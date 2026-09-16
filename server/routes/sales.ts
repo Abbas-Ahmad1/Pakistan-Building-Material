@@ -56,7 +56,7 @@ salesRouter.get('/', (req: Request, res: Response): any => {
         (SELECT SUM(COALESCE(si.delivered_quantity, si.quantity)) FROM sale_items si WHERE si.sale_id = s.id) as total_delivered_qty,
         (SELECT SUM(MAX(0, si.quantity - COALESCE(si.returned_quantity, 0) - COALESCE(si.delivered_quantity, si.quantity))) FROM sale_items si WHERE si.sale_id = s.id) as total_remaining_qty,
         s.cashier_id,
-        COALESCE(s.cashier_name, u.name, 'Imtiaz Ali') as cashier_name,
+        COALESCE(s.cashier_name, u.name, 'Imtayaz Ali') as cashier_name,
         (SELECT COUNT(*) FROM sale_items si WHERE si.sale_id = s.id) as items_count
       FROM sales s
       LEFT JOIN customers c ON s.customer_id = c.id
@@ -158,7 +158,7 @@ salesRouter.get('/:id', (req: Request, res: Response): any => {
           c.address as customer_address,
           c.outstanding_balance as customer_current_balance,
           c.is_walk_in,
-          COALESCE(s.cashier_name, u.name, 'Imtiaz Ali') as cashier_name,
+          COALESCE(s.cashier_name, u.name, 'Imtayaz Ali') as cashier_name,
           b.name as branch_name,
           b.code as branch_code,
           b.address as branch_address,
@@ -284,7 +284,7 @@ salesRouter.post('/', (req: Request, res: Response): any => {
     const cashierUser = db.prepare('SELECT name FROM users WHERE id = ?').get(session.userId) as any;
     const resolvedCashierName = (typeof cashier_name === 'string' && cashier_name.trim().length > 0)
       ? cashier_name.trim()
-      : (cashierUser?.name || 'Imtiaz Ali');
+      : (cashierUser?.name || 'Imtayaz Ali');
 
     // 1. Fetch customer
     const customer = db.prepare('SELECT * FROM customers WHERE id = ?').get(Number(customer_id)) as any;
@@ -672,7 +672,7 @@ salesRouter.post('/', (req: Request, res: Response): any => {
           c.address as customer_address,
           c.outstanding_balance as customer_current_balance,
           c.is_walk_in,
-          COALESCE(s.cashier_name, u.name, 'Imtiaz Ali') as cashier_name,
+          COALESCE(s.cashier_name, u.name, 'Imtayaz Ali') as cashier_name,
           b.name as branch_name,
           b.code as branch_code,
           b.address as branch_address,

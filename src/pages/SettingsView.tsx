@@ -259,7 +259,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack }) => {
                 name="owner_name"
                 value={formData.owner_name || ''}
                 onChange={handleChange}
-                placeholder="e.g. Imtiaz Ali"
+                placeholder="e.g. Imtayaz Ali"
                 className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs focus:ring-2 focus:ring-amber-600 focus:outline-none font-bold text-stone-900"
               />
             </div>

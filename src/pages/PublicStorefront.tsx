@@ -215,7 +215,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
       message += `*Estimate Ref:* #${createdQuotationNumber}\n`;
     }
     message += `*Store:* ${settings.store_name}\n`;
-    message += `*Proprietor:* ${settings.owner_name || 'Imtiaz Ali'}\n`;
+    message += `*Proprietor:* ${settings.owner_name || 'Imtayaz Ali'}\n`;
     message += `*Location:* ${settings.address}\n`;
     message += `----------------------------------------\n`;
 
@@ -251,7 +251,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
   };
 
   const sendSingleItemInquiry = (product: Product) => {
-    const text = `Assalam o Alaikum Imtiaz Ali Sahib! I am interested in: *${product.name}* (${product.brand || 'Product SKU: ' + product.sku}) priced at Rs. ${product.selling_price?.toLocaleString()} per ${product.unit || 'unit'}. Please confirm wholesale availability at Kumber Bazar store.`;
+    const text = `Assalam o Alaikum Imtayaz Ali Sahib! I am interested in: *${product.name}* (${product.brand || 'Product SKU: ' + product.sku}) priced at Rs. ${product.selling_price?.toLocaleString()} per ${product.unit || 'unit'}. Please confirm wholesale availability at Kumber Bazar store.`;
     window.open(`https://wa.me/${waNumber1}?text=${encodeURIComponent(text)}`, '_blank');
   };
 
@@ -264,7 +264,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
             <span className="font-semibold text-amber-400">🇵🇰 Pakistan Building Materials & Paint Store</span>
             <span className="text-stone-600 hidden md:inline">•</span>
             <span className="hidden md:inline text-stone-400">
-              Proprietor: <strong className="text-stone-200">{settings.owner_name || 'Imtiaz Ali'}</strong>
+              Proprietor: <strong className="text-stone-200">{settings.owner_name || 'Imtayaz Ali'}</strong>
             </span>
             <span className="text-stone-600 hidden lg:inline">•</span>
             <span className="hidden lg:inline text-stone-400">Wholesale & Retail Authorized Dealer</span>
@@ -330,7 +330,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                   {settings.store_name}
                 </h1>
                 <p className="text-xs text-stone-600 font-medium hidden sm:block">
-                  Proprietor: <span className="text-amber-900 font-bold">{settings.owner_name || 'Imtiaz Ali'}</span> • Hardware, Sanitary, Pipes & Paints
+                  Proprietor: <span className="text-amber-900 font-bold">{settings.owner_name || 'Imtayaz Ali'}</span> • Hardware, Sanitary, Pipes & Paints
                 </p>
               </div>
             </div>
@@ -361,7 +361,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
             {/* Action Buttons (Cart / WhatsApp) */}
             <div className="flex items-center space-x-3">
               <a
-                href={`https://wa.me/${waNumber1}?text=${encodeURIComponent('Assalam o Alaikum Imtiaz Ali Sahib! I want to inquire about building materials, sanitary and paint prices.')}`}
+                href={`https://wa.me/${waNumber1}?text=${encodeURIComponent('Assalam o Alaikum Imtayaz Ali Sahib! I want to inquire about building materials, sanitary and paint prices.')}`}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="hidden sm:flex items-center space-x-1.5 px-3 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold transition-colors shadow-xs"
@@ -412,7 +412,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
             <div className="lg:col-span-8 space-y-4">
               <div className="inline-flex items-center space-x-2 px-3 py-1 rounded-full bg-amber-500/20 border border-amber-500/30 text-amber-300 text-xs font-semibold">
                 <Sparkles className="w-3.5 h-3.5" />
-                <span>Wholesale & Retail Construction Depot • Imtiaz Ali</span>
+                <span>Wholesale & Retail Construction Depot • Imtayaz Ali</span>
               </div>
 
               <h2 className="text-3xl sm:text-4xl lg:text-5xl font-black tracking-tight leading-tight text-white">
@@ -450,7 +450,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                 </a>
 
                 <a
-                  href={`https://wa.me/${waNumber1}?text=${encodeURIComponent('Assalam o Alaikum Imtiaz Ali Sahib! We have a construction project and need a bulk quotation for cement, sanitary and paints.')}`}
+                  href={`https://wa.me/${waNumber1}?text=${encodeURIComponent('Assalam o Alaikum Imtayaz Ali Sahib! We have a construction project and need a bulk quotation for cement, sanitary and paints.')}`}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="px-5 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-xs font-bold tracking-wide transition-all shadow-md flex items-center space-x-2"
@@ -468,7 +468,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                   IA
                 </div>
                 <div>
-                  <h3 className="font-bold text-sm text-white">{settings.owner_name || 'Imtiaz Ali'}</h3>
+                  <h3 className="font-bold text-sm text-white">{settings.owner_name || 'Imtayaz Ali'}</h3>
                   <p className="text-xs text-amber-300 font-medium">Proprietor / Managing Partner</p>
                 </div>
               </div>
@@ -659,7 +659,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
             <Search className="w-10 h-10 text-stone-400 mx-auto" />
             <h3 className="font-bold text-stone-800 text-sm">No items found matching your search</h3>
             <p className="text-xs text-stone-500">
-              Try searching with a broader word or contact Imtiaz Ali on WhatsApp for custom orders.
+              Try searching with a broader word or contact Imtayaz Ali on WhatsApp for custom orders.
             </p>
             <button
               type="button"
@@ -907,7 +907,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
               </div>
 
               <div className="text-stone-600 pt-1">
-                Owner: <strong>{settings.owner_name || 'Imtiaz Ali'}</strong> • Email: <span className="font-mono text-stone-800">{settings.email}</span>
+                Owner: <strong>{settings.owner_name || 'Imtayaz Ali'}</strong> • Email: <span className="font-mono text-stone-800">{settings.email}</span>
               </div>
             </div>
           </div>
@@ -923,7 +923,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
               {settings.store_name}
             </span>
             <span className="text-stone-600">•</span>
-            <span>Proprietor: {settings.owner_name || 'Imtiaz Ali'}</span>
+            <span>Proprietor: {settings.owner_name || 'Imtayaz Ali'}</span>
           </div>
 
           <div className="flex items-center space-x-4">
@@ -1123,7 +1123,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                   <span>
                     {isSubmittingInquiry
                       ? 'Saving Estimate to Store Database...'
-                      : 'Send Estimate to Imtiaz Ali on WhatsApp'}
+                      : 'Send Estimate to Imtayaz Ali on WhatsApp'}
                   </span>
                 </button>
 

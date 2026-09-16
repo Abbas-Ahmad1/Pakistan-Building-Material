@@ -703,12 +703,15 @@ export function initDatabase() {
   try {
     db.prepare(`UPDATE settings SET value = 'Pakistan Building Materials & paint store' WHERE key = 'store_name'`).run();
     db.prepare(`INSERT OR REPLACE INTO settings (key, value) VALUES ('email', 'imtayazautos@gmail.com')`).run();
-    db.prepare(`INSERT OR REPLACE INTO settings (key, value) VALUES ('owner_name', 'Imtiaz Ali')`).run();
+    db.prepare(`INSERT OR REPLACE INTO settings (key, value) VALUES ('owner_name', 'Imtayaz Ali')`).run();
+    db.prepare(`UPDATE settings SET value = 'Imtayaz Ali' WHERE key = 'owner_name'`).run();
     db.prepare(`INSERT OR REPLACE INTO settings (key, value) VALUES ('address', 'Kumber Bazar Lower Dir Maidan')`).run();
     db.prepare(`INSERT OR REPLACE INTO settings (key, value) VALUES ('phone', '+92 300 5936652 / +92 300 1801818')`).run();
     db.prepare(`INSERT OR REPLACE INTO settings (key, value) VALUES ('phone_primary', '+92 300 5936652')`).run();
     db.prepare(`INSERT OR REPLACE INTO settings (key, value) VALUES ('phone_secondary', '+92 300 1801818')`).run();
-    db.prepare(`UPDATE users SET name = 'Imtiaz Ali (Owner)', email = 'imtayazautos@gmail.com' WHERE username = 'admin'`).run();
+    db.prepare(`UPDATE users SET name = 'Imtayaz Ali (Owner)', email = 'imtayazautos@gmail.com' WHERE username = 'admin'`).run();
+    db.prepare(`UPDATE users SET name = 'Imtayaz Ali (Owner)' WHERE name LIKE '%Imtiaz Ali%'`).run();
+    db.prepare(`UPDATE branches SET manager_name = 'Imtayaz Ali (Owner)' WHERE manager_name LIKE '%Imtiaz%' OR manager_name LIKE '%Imtayaz%'`).run();
     db.prepare(`UPDATE users SET name = 'Majid Mashwani (Cashier)' WHERE username = 'cashier'`).run();
     try {
       db.prepare(`UPDATE branches SET phone = '+92 300 1801818' WHERE phone = '+92 305 9632244'`).run();
@@ -942,7 +945,7 @@ function seedAndSyncBranches() {
         code: 'BR-01',
         address: 'Kumber Bazar Lower Dir Maidan',
         phone: '+92 300 5936652',
-        manager_name: 'Imtiaz Ali (Owner)',
+        manager_name: 'Imtayaz Ali (Owner)',
         is_main: 1,
       },
       {
@@ -1093,13 +1096,13 @@ function seedInitialData() {
   const cashierHash = bcrypt.hashSync('cashier123', salt);
 
   const insertUser = db.prepare('INSERT INTO users (name, username, email, password_hash, role_id, status) VALUES (?, ?, ?, ?, ?, ?)');
-  insertUser.run('Imtiaz Ali (Owner)', 'admin', 'imtayazautos@gmail.com', adminHash, 1, 'active');
+  insertUser.run('Imtayaz Ali (Owner)', 'admin', 'imtayazautos@gmail.com', adminHash, 1, 'active');
   insertUser.run('Majid Mashwani (Cashier)', 'cashier', 'majid@pakistanmaterials.pk', cashierHash, 2, 'active');
 
   // 3. Settings
   const insertSetting = db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)');
   insertSetting.run('store_name', 'Pakistan Building Materials & paint store');
-  insertSetting.run('owner_name', 'Imtiaz Ali');
+  insertSetting.run('owner_name', 'Imtayaz Ali');
   insertSetting.run('address', 'Kumber Bazar Lower Dir Maidan');
   insertSetting.run('phone', '+92 300 5936652 / +92 300 1801818');
   insertSetting.run('phone_primary', '+92 300 5936652');

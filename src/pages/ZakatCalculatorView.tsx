@@ -320,7 +320,7 @@ export const ZakatCalculatorView: React.FC = () => {
                 </label>
                 <textarea
                   rows={2}
-                  placeholder="e.g. Calculated on 1st of Ramadan by Imtiaz Ali; reviewed by local Mufti."
+                  placeholder="e.g. Calculated on 1st of Ramadan by Imtayaz Ali; reviewed by local Mufti."
                   value={notes}
                   onChange={(e) => setNotes(e.target.value)}
                   className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs"

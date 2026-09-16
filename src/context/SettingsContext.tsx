@@ -4,7 +4,7 @@ import { apiRequest } from '../services/api';
 
 const defaultSettings: StoreSettings = {
   store_name: 'Pakistan Building Materials & paint store',
-  owner_name: 'Imtiaz Ali',
+  owner_name: 'Imtayaz Ali',
   tagline: 'Wholesale & Retail Hardware, Sanitary, Building Materials & Paints',
   address: 'Kumber Bazar Lower Dir Maidan',
   phone: '+92 300 5936652 / +92 300 1801818',

@@ -56,7 +56,7 @@ export const PosTerminal: React.FC = () => {
   // Customers & Contractor Khata State
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [selectedCustomerId, setSelectedCustomerId] = useState<number>(1);
-  const [cashierName, setCashierName] = useState<string>('Imtiaz Ali');
+  const [cashierName, setCashierName] = useState<string>('Imtayaz Ali');
   const [showAddCustomerModal, setShowAddCustomerModal] = useState(false);
   const [isContractorDropdownOpen, setIsContractorDropdownOpen] = useState(false);
   const [contractorSearchQuery, setContractorSearchQuery] = useState('');
@@ -417,7 +417,7 @@ export const PosTerminal: React.FC = () => {
       const payload = {
         branch_id: activeBranchId,
         customer_id: selectedCustomerId,
-        cashier_name: cashierName.trim() || 'Imtiaz Ali',
+        cashier_name: cashierName.trim() || 'Imtayaz Ali',
         items: cart.map((item) => ({
           product_id: item.product.id,
           quantity: item.quantity,
@@ -439,7 +439,7 @@ export const PosTerminal: React.FC = () => {
       if (res.success && res.data) {
         const fullSale: Sale = {
           ...res.data.invoice,
-          cashier_name: res.data.invoice.cashier_name || cashierName.trim() || 'Imtiaz Ali',
+          cashier_name: res.data.invoice.cashier_name || cashierName.trim() || 'Imtayaz Ali',
           items: res.data.items,
           settings: res.data.settings,
         };
@@ -821,14 +821,14 @@ export const PosTerminal: React.FC = () => {
                   <span>Cashier / Billed By</span>
                 </label>
                 <div className="flex items-center space-x-1.5 text-[10px]">
-                  {cashierName !== 'Imtiaz Ali' && (
+                  {cashierName !== 'Imtayaz Ali' && (
                     <button
                       type="button"
-                      onClick={() => setCashierName('Imtiaz Ali')}
+                      onClick={() => setCashierName('Imtayaz Ali')}
                       className="text-amber-700 hover:text-amber-900 font-bold underline"
-                      title="Reset to default (Imtiaz Ali)"
+                      title="Reset to default (Imtayaz Ali)"
                     >
-                      Reset (Imtiaz Ali)
+                      Reset (Imtayaz Ali)
                     </button>
                   )}
                   <span className="text-stone-400 font-medium">Prints on Bill</span>
@@ -840,7 +840,7 @@ export const PosTerminal: React.FC = () => {
                   type="text"
                   value={cashierName}
                   onChange={(e) => setCashierName(e.target.value)}
-                  placeholder="Cashier Name (e.g. Imtiaz Ali)"
+                  placeholder="Cashier Name (e.g. Imtayaz Ali)"
                   className="w-full px-3 py-1.5 bg-white border border-stone-300 rounded-lg text-xs font-bold text-stone-900 placeholder-stone-400 focus:outline-none focus:ring-2 focus:ring-amber-500 focus:border-amber-500 transition-all shadow-2xs"
                 />
               </div>
@@ -1445,14 +1445,14 @@ export const PosTerminal: React.FC = () => {
                       <span>Cashier / Billed By</span>
                     </label>
                     <div className="flex items-center space-x-1.5 text-[10px]">
-                      {cashierName !== 'Imtiaz Ali' && (
+                      {cashierName !== 'Imtayaz Ali' && (
                         <button
                           type="button"
-                          onClick={() => setCashierName('Imtiaz Ali')}
+                          onClick={() => setCashierName('Imtayaz Ali')}
                           className="text-amber-700 hover:text-amber-900 font-bold underline"
-                          title="Reset to default (Imtiaz Ali)"
+                          title="Reset to default (Imtayaz Ali)"
                         >
-                          Reset (Imtiaz Ali)
+                          Reset (Imtayaz Ali)
                         </button>
                       )}
                       <span className="text-stone-400 font-medium">Prints on Bill</span>
@@ -1464,7 +1464,7 @@ export const PosTerminal: React.FC = () => {
                       type="text"
                       value={cashierName}
                       onChange={(e) => setCashierName(e.target.value)}
-                      placeholder="Cashier Name (e.g. Imtiaz Ali)"
+                      placeholder="Cashier Name (e.g. Imtayaz Ali)"
                       className="w-full px-3 py-1.5 bg-white border border-stone-300 rounded-lg text-xs font-bold text-stone-900 placeholder-stone-400 focus:outline-none focus:ring-2 focus:ring-amber-500 focus:border-amber-500 transition-all shadow-2xs"
                     />
                   </div>

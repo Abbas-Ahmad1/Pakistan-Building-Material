@@ -15,14 +15,14 @@ INSERT INTO `roles` (`id`, `name`, `description`, `created_at`) VALUES (2, 'CASH
 -- ----------------------------------------------------------------------------
 -- Table: branches (3 rows)
 -- ----------------------------------------------------------------------------
-INSERT INTO `branches` (`id`, `name`, `code`, `address`, `phone`, `manager_name`, `is_main`, `status`, `created_at`) VALUES (1, 'Branch 1 - Main Store & Central Warehouse', 'BR-01', 'Kumber Bazar Lower Dir Maidan', '+92 300 5936652', 'Imtiaz Ali (Owner)', 1, 'ACTIVE', '2026-09-09 09:39:10') ON DUPLICATE KEY UPDATE `id`=`id`;
+INSERT INTO `branches` (`id`, `name`, `code`, `address`, `phone`, `manager_name`, `is_main`, `status`, `created_at`) VALUES (1, 'Branch 1 - Main Store & Central Warehouse', 'BR-01', 'Kumber Bazar Lower Dir Maidan', '+92 300 5936652', 'Imtayaz Ali (Owner)', 1, 'ACTIVE', '2026-09-09 09:39:10') ON DUPLICATE KEY UPDATE `id`=`id`;
 INSERT INTO `branches` (`id`, `name`, `code`, `address`, `phone`, `manager_name`, `is_main`, `status`, `created_at`) VALUES (2, 'Branch 2 - City Commercial Center', 'BR-02', 'Shop #12-14, Main Commercial Market, Timergara', '+92 300 1801818', 'Majid Mashwani', 0, 'ACTIVE', '2026-09-09 09:39:10') ON DUPLICATE KEY UPDATE `id`=`id`;
 INSERT INTO `branches` (`id`, `name`, `code`, `address`, `phone`, `manager_name`, `is_main`, `status`, `created_at`) VALUES (3, 'Branch 3 - Highway Industrial Depot', 'BR-03', 'Plot 28, Bypass Road, Chakdara Zone', '+92 300 1234567', 'Tariq Khan', 0, 'ACTIVE', '2026-09-09 09:39:10') ON DUPLICATE KEY UPDATE `id`=`id`;
 
 -- ----------------------------------------------------------------------------
 -- Table: users (2 rows)
 -- ----------------------------------------------------------------------------
-INSERT INTO `users` (`id`, `name`, `username`, `email`, `password_hash`, `role_id`, `status`, `created_at`, `updated_at`, `branch_id`) VALUES (1, 'Imtiaz Ali (Owner)', 'admin', 'imtayazautos@gmail.com', '$2b$10$tbzQTWAjapFfd6DQyZt7meJ.D.NUZBn2Jk5j7Q6uRua1fVpLNUquK', 1, 'active', '2026-09-05 06:14:28', '2026-09-05 06:14:28', 1) ON DUPLICATE KEY UPDATE `id`=`id`;
+INSERT INTO `users` (`id`, `name`, `username`, `email`, `password_hash`, `role_id`, `status`, `created_at`, `updated_at`, `branch_id`) VALUES (1, 'Imtayaz Ali (Owner)', 'admin', 'imtayazautos@gmail.com', '$2b$10$tbzQTWAjapFfd6DQyZt7meJ.D.NUZBn2Jk5j7Q6uRua1fVpLNUquK', 1, 'active', '2026-09-05 06:14:28', '2026-09-05 06:14:28', 1) ON DUPLICATE KEY UPDATE `id`=`id`;
 INSERT INTO `users` (`id`, `name`, `username`, `email`, `password_hash`, `role_id`, `status`, `created_at`, `updated_at`, `branch_id`) VALUES (2, 'Majid Mashwani (Cashier)', 'cashier', 'majid@pakistanmaterials.pk', '$2b$10$5lmWn6O64NCthMlZkCDUy.8PWL1f9hxP6WQT6.JHg8hVS7i.Dfx76', 2, 'active', '2026-09-05 06:14:28', '2026-09-05 06:14:28', 1) ON DUPLICATE KEY UPDATE `id`=`id`;
 
 -- ----------------------------------------------------------------------------
@@ -222,7 +222,7 @@ INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('low_stock_thresho
 INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('zakat_rate', '2.5', '2026-09-05 06:14:28') ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);
 INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('invoice_footer', 'Thank you for your business! Goods once sold can be exchanged within 7 days with original invoice.', '2026-09-05 06:14:28') ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);
 INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('email', 'imtayazautos@gmail.com', '2026-09-12 18:19:09') ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);
-INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('owner_name', 'Imtiaz Ali', '2026-09-12 18:19:09') ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);
+INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('owner_name', 'Imtayaz Ali', '2026-09-12 18:19:09') ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);
 INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('address', 'Kumber Bazar Lower Dir Maidan', '2026-09-12 18:19:09') ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);
 INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('phone', '+92 300 5936652 / +92 300 1801818', '2026-09-12 18:19:09') ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);
 INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('phone_primary', '+92 300 5936652', '2026-09-12 18:19:09') ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);

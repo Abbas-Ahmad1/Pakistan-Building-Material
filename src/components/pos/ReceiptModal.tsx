@@ -26,7 +26,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
 
   const settings = sale.settings || {
     store_name: 'Pakistan Building Materials & paint store',
-    owner_name: 'Imtiaz Ali',
+    owner_name: 'Imtayaz Ali',
     address: 'Main Wholesale Market, Building Materials Boulevard, Shop #14-18',
     phone: '+92 300 5936652 / +92 300 1801818',
     email: 'imtayazautos@gmail.com',
@@ -77,7 +77,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
   // Build clean, standalone HTML document for printing / PDF saving (0 dependencies, 100% reliable)
   const generateReceiptHtml = (format: 'thermal' | 'a4') => {
     const storeName = settings.store_name || 'Pakistan Building Materials & Paint Store';
-    const ownerName = settings.owner_name || 'Imtiaz Ali';
+    const ownerName = settings.owner_name || 'Imtayaz Ali';
     const address = settings.address || '';
     const phone = settings.phone || '+92 300 5936652';
     const email = settings.email || '';
@@ -292,7 +292,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
       </tr>
       <tr>
         <td><strong>Phone:</strong> ${sale.customer_phone || 'N/A'}</td>
-        <td><strong>Cashier:</strong> ${sale.cashier_name || 'Imtiaz Ali'}</td>
+        <td><strong>Cashier:</strong> ${sale.cashier_name || 'Imtayaz Ali'}</td>
       </tr>
       <tr>
         <td><strong>Delivery Status:</strong> ${deliveryStatus}</td>
@@ -483,7 +483,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
     <tr><td>Inv #: <span class="bold">${sale.invoice_number}</span></td><td class="right">${invoiceDate}</td></tr>
     <tr><td>Time: <span class="bold">${invoiceTime}</span></td><td class="right">${sale.payment_method}</td></tr>
     <tr><td>Cust: <span class="bold">${sale.customer_name || 'Walk-in'}</span></td><td class="right">${sale.customer_phone || ''}</td></tr>
-    <tr><td>Cashier: ${sale.cashier_name || 'Imtiaz Ali'}</td><td class="right">${sale.branch_name || 'Main Store'}</td></tr>
+    <tr><td>Cashier: ${sale.cashier_name || 'Imtayaz Ali'}</td><td class="right">${sale.branch_name || 'Main Store'}</td></tr>
   </table>
 
   <div class="divider"></div>
@@ -819,7 +819,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
 *Sales Invoice:* #${invoiceNum}
 *Date:* ${dateFormatted}
 *Customer:* ${customerName}${customerPhone ? ` (${customerPhone})` : ''}
-*Cashier:* ${sale.cashier_name || 'Imtiaz Ali'} | *Branch:* ${sale.branch_name || 'Main Store'}
+*Cashier:* ${sale.cashier_name || 'Imtayaz Ali'} | *Branch:* ${sale.branch_name || 'Main Store'}
 ━━━━━━━━━━━━━━━━━━━━
 *ITEMS LIST:*
 ${itemsLines}
@@ -1016,7 +1016,7 @@ _Store Contact: ${storePhone}_`;
                 </div>
                 <div className="flex justify-between">
                   <span className="text-stone-600">Cashier:</span>
-                  <span className="font-bold">{sale.cashier_name || 'Imtiaz Ali'}</span>
+                  <span className="font-bold">{sale.cashier_name || 'Imtayaz Ali'}</span>
                 </div>
                 <div className="flex justify-between">
                   <span className="text-stone-600">Customer:</span>
@@ -1290,7 +1290,7 @@ _Store Contact: ${storePhone}_`;
                     {settings.store_name}
                   </h1>
                   <p className="text-stone-700 text-xs font-semibold mt-0.5">
-                    Proprietor: {settings.owner_name || 'Imtiaz Ali'}
+                    Proprietor: {settings.owner_name || 'Imtayaz Ali'}
                   </p>
                   <p className="text-stone-600 text-xs mt-0.5">Hardware, Sanitary, Pipes, Paints & Building Materials</p>
                   <p className="text-stone-500 text-xs mt-0.5">{settings.address}</p>
@@ -1366,7 +1366,7 @@ _Store Contact: ${storePhone}_`;
                   </div>
                   <div>
                     <span className="text-stone-500">Served by (Cashier): </span>
-                    <span className="font-bold text-stone-900">{sale.cashier_name || 'Imtiaz Ali'}</span>
+                    <span className="font-bold text-stone-900">{sale.cashier_name || 'Imtayaz Ali'}</span>
                   </div>
                   <div>
                     <span className="text-stone-500">Branch Location: </span>

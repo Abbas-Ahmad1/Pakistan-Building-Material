@@ -152,7 +152,7 @@ export const Login: React.FC<LoginProps> = ({ onBackToWebsite }) => {
                   </div>
                   <div>
                     <div className="text-xs font-bold leading-tight">Admin Slot</div>
-                    <div className="text-[10px] text-stone-500 font-medium">Imtiaz Ali (Owner)</div>
+                    <div className="text-[10px] text-stone-500 font-medium">Imtayaz Ali (Owner)</div>
                   </div>
                 </div>
                 <div className="mt-2.5 flex items-center justify-between border-t border-stone-200/60 pt-2">
