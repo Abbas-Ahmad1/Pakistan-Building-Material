@@ -137,12 +137,33 @@ class InventoryController
         Auth::requireAdmin($session);
 
         $productId = (int)$request->body('product_id', 0);
-        $newStock = (float)$request->body('new_stock', 0);
-        $reason = trim((string)$request->body('reason', 'Physical stock audit'));
+        $reason = trim((string)($request->body('reason') ?: $request->body('notes') ?: 'Physical stock audit'));
         $branchId = (int)($request->body('branch_id') ?: $session['branchId']);
+        // Two explicit contracts, never a silent default:
+        //  (a) adjustment_type ADJUSTMENT_IN|ADJUSTMENT_OUT + quantity (>0)
+        //  (b) new_stock = absolute branch stock to set (>=0)
+        $adjustmentType = strtoupper(trim((string)$request->body('adjustment_type', '')));
+        $quantityRaw = $request->body('quantity');
+        $newStockRaw = $request->body('new_stock');
 
-        if ($productId <= 0 || $newStock < 0) {
-            Response::error('Valid product ID and non-negative stock quantity are required.', 400);
+        if ($productId <= 0) {
+            Response::error('Valid product ID is required.', 422);
+            return;
+        }
+        if ($adjustmentType !== '' && !in_array($adjustmentType, ['ADJUSTMENT_IN', 'ADJUSTMENT_OUT'], true)) {
+            Response::error('adjustment_type must be ADJUSTMENT_IN or ADJUSTMENT_OUT.', 422);
+            return;
+        }
+        if ($adjustmentType !== '' && ($quantityRaw === null || (float)$quantityRaw <= 0)) {
+            Response::error('Quantity greater than zero is required for adjustment.', 422);
+            return;
+        }
+        if ($adjustmentType === '' && $newStockRaw === null) {
+            Response::error('Provide adjustment_type with quantity, or new_stock to set absolute stock.', 422);
+            return;
+        }
+        if ($newStockRaw !== null && (float)$newStockRaw < 0) {
+            Response::error('new_stock cannot be negative.', 422);
             return;
         }
 
@@ -161,6 +182,18 @@ class InventoryController
         $bsStmt = $pdo->prepare("SELECT current_stock FROM branch_stocks WHERE branch_id = ? AND product_id = ?");
         $bsStmt->execute([$branchId, $productId]);
         $currentBranchStock = (float)($bsStmt->fetchColumn() ?: 0.00);
+
+        if ($adjustmentType === 'ADJUSTMENT_IN') {
+            $newStock = $currentBranchStock + (float)$quantityRaw;
+        } elseif ($adjustmentType === 'ADJUSTMENT_OUT') {
+            if ((float)$quantityRaw > $currentBranchStock + 0.001) {
+                Response::error('Cannot deduct more than available branch stock (' . $currentBranchStock . ').', 422);
+                return;
+            }
+            $newStock = $currentBranchStock - (float)$quantityRaw;
+        } else {
+            $newStock = (float)$newStockRaw;
+        }
 
         $difference = $newStock - $currentBranchStock;
         if (abs($difference) < 0.001) {
@@ -183,6 +216,27 @@ class InventoryController
             // Update product global stock
             $pdo->prepare("UPDATE products SET current_stock = current_stock + ? WHERE id = ?")
                 ->execute([$difference, $productId]);
+
+            // Keep batch layers consistent with branch stock:
+            // IN creates an adjustment batch at current cost; OUT depletes FIFO.
+            if ($difference > 0) {
+                $batchNum = 'ADJ-' . date('Ymd') . '-P' . $productId . '-' . strtoupper(substr(uniqid(), -4));
+                $pdo->prepare("
+                    INSERT INTO inventory_batches (product_id, branch_id, batch_number, unit_cost, initial_quantity, remaining_quantity, received_date, notes)
+                    VALUES (?, ?, ?, ?, ?, ?, NOW(), ?)
+                ")->execute([$productId, $branchId, $batchNum, $product['purchase_price'], $difference, $difference, 'Stock adjustment in: ' . $reason]);
+            } elseif ($difference < 0) {
+                $toDeplete = -$difference;
+                $bStmt = $pdo->prepare("SELECT id, remaining_quantity FROM inventory_batches WHERE product_id = ? AND branch_id = ? AND remaining_quantity > 0 ORDER BY received_date ASC, id ASC FOR UPDATE");
+                $bStmt->execute([$productId, $branchId]);
+                $updBatch = $pdo->prepare("UPDATE inventory_batches SET remaining_quantity = ? WHERE id = ?");
+                foreach ($bStmt->fetchAll(PDO::FETCH_ASSOC) as $b) {
+                    if ($toDeplete <= 0) break;
+                    $take = min($toDeplete, (float)$b['remaining_quantity']);
+                    $updBatch->execute([round((float)$b['remaining_quantity'] - $take, 2), (int)$b['id']]);
+                    $toDeplete = round($toDeplete - $take, 2);
+                }
+            }
 
             // Log inventory transaction
             $pdo->prepare("

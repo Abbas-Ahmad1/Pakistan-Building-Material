@@ -22,12 +22,12 @@ export const ExpensesView: React.FC = () => {
   const isAdmin = user?.role === 'ADMIN';
 
   const [expenses, setExpenses] = useState<any[]>([]);
-  const [summary, setSummary] = useState<any>({
-    total_all_time: 0,
-    today_expenses: 0,
-    this_month_expenses: 0,
-    category_breakdown: [],
-  });
+  // GET /api/expenses summary is only { total_expenses, count } (all-time,
+  // unfiltered). Today/month/category figures are not provided by the
+  // backend, so the other KPIs are derived from the listed rows and labelled
+  // as such.
+  const [summary, setSummary] = useState<any>({ total_expenses: 0, count: 0 });
+  const [pageError, setPageError] = useState<string | null>(null);
   const [categories, setCategories] = useState<string[]>([]);
   const [isLoading, setIsLoading] = useState(true);
 
@@ -55,21 +55,26 @@ export const ExpensesView: React.FC = () => {
   const fetchExpenses = async () => {
     setIsLoading(true);
     try {
+      // Backend supports search/category/date_from/date_to only; the payment
+      // method filter is applied to the listed rows below.
       let url = `/api/expenses?search=${encodeURIComponent(search)}`;
       if (selectedCategory !== 'all') url += `&category=${encodeURIComponent(selectedCategory)}`;
-      if (selectedMethod !== 'all') url += `&payment_method=${encodeURIComponent(selectedMethod)}`;
       if (dateFrom) url += `&date_from=${dateFrom}`;
       if (dateTo) url += `&date_to=${dateTo}`;
 
       const res = await apiRequest<any[]>(url);
-      if (res.success && res.data) {
+      if (res.success && Array.isArray(res.data)) {
         setExpenses(res.data);
         if (res.summary) {
           setSummary(res.summary);
         }
+        setPageError(null);
+      } else {
+        setPageError(res.message || 'Failed to load expenses.');
       }
     } catch (err) {
       console.error('Error fetching expenses:', err);
+      setPageError('Failed to load expenses.');
     } finally {
       setIsLoading(false);
     }
@@ -78,7 +83,7 @@ export const ExpensesView: React.FC = () => {
   const fetchCategories = async () => {
     try {
       const res = await apiRequest<string[]>('/api/expenses/categories');
-      if (res.success && res.data) {
+      if (res.success && Array.isArray(res.data)) {
         setCategories(res.data);
         if (res.data.length > 0 && !formData.category) {
           setFormData((prev) => ({ ...prev, category: res.data[0] }));
@@ -165,12 +170,31 @@ export const ExpensesView: React.FC = () => {
     try {
       const res = await apiRequest(`/api/expenses/${id}`, { method: 'DELETE' });
       if (res.success) {
+        setPageError(null);
         fetchExpenses();
+      } else {
+        setPageError(res.message || 'Failed to delete expense.');
       }
     } catch (err) {
       console.error('Error deleting expense:', err);
+      setPageError('Failed to delete expense.');
     }
   };
+
+  const displayedExpenses =
+    selectedMethod === 'all'
+      ? expenses
+      : expenses.filter((e) => e.payment_method === selectedMethod);
+  const listedTotal = displayedExpenses.reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
+  const categoryBreakdown = Object.values(
+    displayedExpenses.reduce((acc: Record<string, any>, e) => {
+      const cat = e.category || 'Miscellaneous';
+      if (!acc[cat]) acc[cat] = { category: cat, total_amount: 0, count: 0 };
+      acc[cat].total_amount += Number(e.amount) || 0;
+      acc[cat].count += 1;
+      return acc;
+    }, {})
+  ).sort((a: any, b: any) => b.total_amount - a.total_amount);
 
   return (
     <div className="flex-1 p-6 lg:p-8 bg-stone-50 overflow-y-auto space-y-6">
@@ -195,59 +219,68 @@ export const ExpensesView: React.FC = () => {
         </button>
       </div>
 
+      {pageError && (
+        <div className="p-3.5 rounded-lg bg-red-50 border border-red-200 text-red-800 text-xs font-semibold flex items-center space-x-2">
+          <AlertCircle className="w-4 h-4 shrink-0" />
+          <span>{pageError}</span>
+        </div>
+      )}
+
       {/* KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
         <div className="p-4 bg-white rounded-xl border border-stone-200 shadow-xs">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-bold text-stone-500 uppercase tracking-wider">Today's Expenses</span>
+            <span className="text-xs font-bold text-stone-500 uppercase tracking-wider">All-Time Recorded</span>
             <Wallet className="w-4 h-4 text-amber-600" />
           </div>
           <div className="mt-2 text-2xl font-black text-stone-900">
-            Rs. {Number(summary.today_expenses || 0).toLocaleString()}
+            Rs. {(Number(summary.total_expenses) || 0).toLocaleString()}
           </div>
-          <span className="text-[11px] text-stone-500">Paid today from cash drawer/bank</span>
+          <span className="text-[11px] text-stone-500">Overall cumulative expense log</span>
         </div>
 
         <div className="p-4 bg-white rounded-xl border border-stone-200 shadow-xs">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-bold text-stone-500 uppercase tracking-wider">This Month's Total</span>
+            <span className="text-xs font-bold text-stone-500 uppercase tracking-wider">Total Vouchers</span>
             <Calendar className="w-4 h-4 text-rose-600" />
           </div>
           <div className="mt-2 text-2xl font-black text-rose-700">
-            Rs. {Number(summary.this_month_expenses || 0).toLocaleString()}
+            {Number(summary.count) || 0}
           </div>
-          <span className="text-[11px] text-stone-500">Current calendar month operating cost</span>
+          <span className="text-[11px] text-stone-500">Expense records in the system</span>
         </div>
 
         <div className="p-4 bg-white rounded-xl border border-stone-200 shadow-xs">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-bold text-stone-500 uppercase tracking-wider">All-Time Recorded</span>
+            <span className="text-xs font-bold text-stone-500 uppercase tracking-wider">Listed Total (Filtered)</span>
             <TrendingDown className="w-4 h-4 text-blue-600" />
           </div>
           <div className="mt-2 text-2xl font-black text-stone-900">
-            Rs. {Number(summary.total_all_time || 0).toLocaleString()}
+            Rs. {listedTotal.toLocaleString()}
           </div>
-          <span className="text-[11px] text-stone-500">Overall cumulative expense log</span>
+          <span className="text-[11px] text-stone-500">
+            Sum of the {displayedExpenses.length} expense(s) listed below
+          </span>
         </div>
       </div>
 
       {/* Category Breakdown Chips */}
-      {summary.category_breakdown && summary.category_breakdown.length > 0 && (
+      {categoryBreakdown.length > 0 && (
         <div className="bg-white p-4 rounded-xl border border-stone-200 shadow-xs">
           <div className="flex items-center space-x-2 mb-3">
             <PieChart className="w-4 h-4 text-stone-500" />
             <h3 className="text-xs font-bold text-stone-700 uppercase tracking-wider">
-              Expense Distribution by Category
+              Expense Distribution by Category (listed expenses)
             </h3>
           </div>
           <div className="flex flex-wrap gap-2">
-            {summary.category_breakdown.map((c: any, i: number) => (
+            {categoryBreakdown.map((c: any, i: number) => (
               <div
                 key={i}
                 className="px-3 py-1.5 bg-stone-50 border border-stone-200 rounded-lg text-xs flex items-center space-x-2"
               >
                 <span className="font-semibold text-stone-700">{c.category}:</span>
-                <span className="font-black text-stone-900">Rs. {Number(c.total_amount).toLocaleString()}</span>
+                <span className="font-black text-stone-900">Rs. {(Number(c.total_amount) || 0).toLocaleString()}</span>
                 <span className="text-[10px] text-stone-400">({c.count})</span>
               </div>
             ))}
@@ -354,7 +387,7 @@ export const ExpensesView: React.FC = () => {
                     Loading expenses...
                   </td>
                 </tr>
-              ) : expenses.length === 0 ? (
+              ) : displayedExpenses.length === 0 ? (
                 <tr>
                   <td colSpan={isAdmin ? 7 : 6} className="py-12 text-center text-stone-400">
                     <Wallet className="w-8 h-8 mx-auto mb-2 text-stone-300" />
@@ -362,7 +395,7 @@ export const ExpensesView: React.FC = () => {
                   </td>
                 </tr>
               ) : (
-                expenses.map((exp) => (
+                displayedExpenses.map((exp) => (
                   <tr key={exp.id} className="hover:bg-stone-50/70 transition-colors">
                     <td className="py-3 px-4 text-stone-600 whitespace-nowrap">
                       {new Date(exp.expense_date).toLocaleDateString('en-PK', {
@@ -393,11 +426,11 @@ export const ExpensesView: React.FC = () => {
                     </td>
 
                     <td className="py-3 px-4 text-stone-600 font-medium">
-                      {exp.recorder_name || 'Admin'}
+                      {exp.recorded_by_name || 'Admin'}
                     </td>
 
                     <td className="py-3 px-4 text-right font-black text-rose-700 text-sm">
-                      Rs. {Number(exp.amount).toLocaleString()}
+                      Rs. {(Number(exp.amount) || 0).toLocaleString()}
                     </td>
 
                     {isAdmin && (

@@ -41,20 +41,30 @@ export const SuppliersView: React.FC = () => {
   const [paymentNotes, setPaymentNotes] = useState('');
   const [paymentRef, setPaymentRef] = useState('');
   const [isProcessingPayment, setIsProcessingPayment] = useState(false);
+  const [paymentError, setPaymentError] = useState<string | null>(null);
+  const [actionMessage, setActionMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
-  // Ledger Modal
+  // Ledger Modal (no supplier ledger route yet — Stage D)
   const [ledgerSupplier, setLedgerSupplier] = useState<Supplier | null>(null);
-  const [ledgerData, setLedgerData] = useState<any[]>([]);
-  const [isLoadingLedger, setIsLoadingLedger] = useState(false);
 
   const fetchSuppliers = async () => {
     setIsLoading(true);
     try {
-      let url = `/api/suppliers?search=${encodeURIComponent(search)}`;
-      if (hasPayableOnly) url += '&has_payable=true';
+      // Payable-only is filtered client-side (see displayedSuppliers) so the
+      // KPI totals always cover all suppliers, not just the filtered rows.
+      const url = `/api/suppliers?search=${encodeURIComponent(search)}`;
       const res = await apiRequest<Supplier[]>(url);
       if (res.success && res.data) {
-        setSuppliers(res.data);
+        setSuppliers(
+          res.data.map((sup) => ({
+            ...sup,
+            payable_balance: Number(sup.payable_balance || 0),
+            total_purchases: Number(sup.total_purchases || 0),
+            paid_amount: Number(sup.paid_amount || 0),
+          }))
+        );
+      } else if (!res.success) {
+        setActionMessage({ type: 'error', text: res.message || 'Failed to load suppliers.' });
       }
     } catch (err) {
       console.error('Error fetching suppliers:', err);
@@ -65,7 +75,7 @@ export const SuppliersView: React.FC = () => {
 
   useEffect(() => {
     fetchSuppliers();
-  }, [hasPayableOnly]);
+  }, []);
 
   const handleSearchSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -90,6 +100,7 @@ export const SuppliersView: React.FC = () => {
       });
 
       if (res.success) {
+        setActionMessage({ type: 'success', text: res.message || 'Supplier created successfully.' });
         setShowAddModal(false);
         setNewSupplier({
           name: '',
@@ -100,6 +111,8 @@ export const SuppliersView: React.FC = () => {
           opening_balance: '',
         });
         fetchSuppliers();
+      } else {
+        setActionMessage({ type: 'error', text: res.message || 'Failed to add supplier.' });
       }
     } catch (err) {
       console.error('Error adding supplier:', err);
@@ -111,9 +124,12 @@ export const SuppliersView: React.FC = () => {
     if (!paySupplier || !paymentAmount) return;
 
     setIsProcessingPayment(true);
+    setPaymentError(null);
     try {
-      const res = await apiRequest<{ success: boolean; message: string }>(
-        `/api/suppliers/${paySupplier.id}/payment`,
+      // Backend: POST /api/suppliers/{id}/payments (plural, ADMIN only),
+      // body { amount, payment_method, reference_no, notes }.
+      const res = await apiRequest<{ payment_id: number; new_balance: number }>(
+        `/api/suppliers/${paySupplier.id}/payments`,
         {
           method: 'POST',
           body: JSON.stringify({
@@ -126,37 +142,38 @@ export const SuppliersView: React.FC = () => {
       );
 
       if (res.success) {
+        setActionMessage({
+          type: 'success',
+          text: res.message || 'Supplier payment recorded successfully.',
+        });
         setPaySupplier(null);
         setPaymentAmount('');
         setPaymentNotes('');
         setPaymentRef('');
         fetchSuppliers();
+      } else {
+        // Keep the modal open and show the API error (e.g. ADMIN-only).
+        setPaymentError(res.message || 'Failed to record supplier payment.');
       }
-    } catch (err) {
-      console.error('Error recording supplier payment:', err);
+    } catch (err: any) {
+      setPaymentError(err?.message || 'Failed to record supplier payment.');
     } finally {
       setIsProcessingPayment(false);
     }
   };
 
-  const openLedger = async (supplier: Supplier) => {
+  // There is no supplier-ledger route yet (planned Stage D),
+  // so the modal shows an honest not-available state instead of calling a
+  // dead route or showing fake entries.
+  const openLedger = (supplier: Supplier) => {
     setLedgerSupplier(supplier);
-    setIsLoadingLedger(true);
-    try {
-      const res = await apiRequest<{ ledger: any[] }>(`/api/suppliers/${supplier.id}/ledger`);
-
-      if (res.success && res.data) {
-        setLedgerData(res.data.ledger);
-      }
-    } catch (err) {
-      console.error('Error fetching supplier ledger:', err);
-    } finally {
-      setIsLoadingLedger(false);
-    }
   };
 
   const totalPayable = suppliers.reduce((sum, s) => sum + (s.payable_balance || 0), 0);
   const suppliersWithPayableCount = suppliers.filter((s) => s.payable_balance > 0).length;
+  const displayedSuppliers = hasPayableOnly
+    ? suppliers.filter((s) => s.payable_balance > 0)
+    : suppliers;
 
   return (
     <div className="flex-1 p-6 lg:p-8 bg-stone-50 overflow-y-auto space-y-6">
@@ -180,6 +197,26 @@ export const SuppliersView: React.FC = () => {
           <span>Register New Supplier</span>
         </button>
       </div>
+
+      {actionMessage && (
+        <div
+          className={`p-3 rounded-xl border text-xs font-semibold flex items-center space-x-2 ${
+            actionMessage.type === 'success'
+              ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+              : 'bg-rose-50 border-rose-200 text-rose-800'
+          }`}
+        >
+          {actionMessage.type === 'success' ? (
+            <CheckCircle2 className="w-4 h-4 shrink-0" />
+          ) : (
+            <AlertCircle className="w-4 h-4 shrink-0" />
+          )}
+          <span className="flex-1">{actionMessage.text}</span>
+          <button type="button" onClick={() => setActionMessage(null)} className="opacity-60 hover:opacity-100">
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
@@ -259,7 +296,7 @@ export const SuppliersView: React.FC = () => {
                     Loading suppliers...
                   </td>
                 </tr>
-              ) : suppliers.length === 0 ? (
+              ) : displayedSuppliers.length === 0 ? (
                 <tr>
                   <td colSpan={6} className="py-12 text-center text-stone-400">
                     <Truck className="w-8 h-8 mx-auto mb-2 text-stone-300" />
@@ -267,7 +304,7 @@ export const SuppliersView: React.FC = () => {
                   </td>
                 </tr>
               ) : (
-                suppliers.map((s) => (
+                displayedSuppliers.map((s) => (
                   <tr key={s.id} className="hover:bg-stone-50/70 transition-colors">
                     <td className="py-3 px-4">
                       <div className="font-bold text-stone-900">{s.company || s.name}</div>
@@ -306,6 +343,7 @@ export const SuppliersView: React.FC = () => {
                         <button
                           type="button"
                           onClick={() => {
+                            setPaymentError(null);
                             setPaySupplier(s);
                             setPaymentAmount(s.payable_balance > 0 ? s.payable_balance.toString() : '');
                           }}
@@ -355,6 +393,13 @@ export const SuppliersView: React.FC = () => {
                 Rs. {paySupplier.payable_balance?.toLocaleString()}
               </span>
             </div>
+
+            {paymentError && (
+              <div className="p-3 bg-rose-50 border border-rose-200 rounded-lg text-xs font-semibold text-rose-800 flex items-center space-x-2">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span>{paymentError}</span>
+              </div>
+            )}
 
             <form onSubmit={handlePaymentSubmit} className="space-y-3">
               <div>
@@ -550,52 +595,14 @@ export const SuppliersView: React.FC = () => {
             </div>
 
             <div className="flex-1 overflow-y-auto p-4">
-              {isLoadingLedger ? (
-                <div className="py-12 text-center text-stone-400">
-                  <RefreshCw className="w-6 h-6 animate-spin mx-auto mb-2 text-amber-600" />
-                  Loading supplier ledger...
-                </div>
-              ) : ledgerData.length === 0 ? (
-                <div className="py-12 text-center text-stone-400 text-xs">
-                  No purchase bills or payments on record yet.
-                </div>
-              ) : (
-                <table className="w-full text-left text-xs border-collapse">
-                  <thead>
-                    <tr className="border-b border-stone-300 text-[10px] font-bold uppercase text-stone-600">
-                      <th className="pb-2">Date</th>
-                      <th className="pb-2">Reference</th>
-                      <th className="pb-2 text-right">Credit (Bill)</th>
-                      <th className="pb-2 text-right">Debit (Paid)</th>
-                      <th className="pb-2 text-right">Payable Balance</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-stone-200">
-                    {ledgerData.map((entry, idx) => (
-                      <tr key={idx} className="hover:bg-stone-50">
-                        <td className="py-2 text-stone-600 whitespace-nowrap">
-                          {new Date(entry.date).toLocaleDateString('en-PK')}
-                        </td>
-                        <td className="py-2">
-                          <span className="font-mono font-semibold text-stone-800">{entry.reference}</span>
-                          <span className="block text-[10px] text-stone-500">
-                            {entry.type === 'PURCHASE' ? 'Stock Inward Bill' : `Payment (${entry.payment_method || 'Cash'})`}
-                          </span>
-                        </td>
-                        <td className="py-2 text-right font-medium text-stone-900">
-                          {entry.credit > 0 ? `Rs. ${entry.credit.toLocaleString()}` : '-'}
-                        </td>
-                        <td className="py-2 text-right font-semibold text-emerald-700">
-                          {entry.debit > 0 ? `Rs. ${entry.debit.toLocaleString()}` : '-'}
-                        </td>
-                        <td className="py-2 text-right font-black text-stone-900">
-                          Rs. {entry.running_balance.toLocaleString()}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              )}
+              <div className="py-12 text-center space-y-2">
+                <FileText className="w-8 h-8 mx-auto text-stone-300" />
+                <p className="text-xs font-bold text-stone-700">Supplier ledger is not available yet.</p>
+                <p className="text-xs text-stone-500 max-w-sm mx-auto">
+                  Purchase bills and payment history for this supplier will appear here once the
+                  supplier ledger (Stage D) is added. The current payable balance above is up to date.
+                </p>
+              </div>
             </div>
           </div>
         </div>

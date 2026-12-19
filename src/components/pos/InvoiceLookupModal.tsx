@@ -26,6 +26,23 @@ import { BarcodeSvg } from '../common/BarcodeSvg';
 import { QrCodeSvg } from '../common/QrCodeSvg';
 import { ReceiptModal } from './ReceiptModal';
 
+// SalesController::show()/lookup() return the raw sales row, so DECIMAL
+// columns may arrive as strings; coerce the money fields the UI formats.
+const normalizeSale = (sale: Sale): Sale => ({
+  ...sale,
+  id: Number(sale.id),
+  subtotal: Number(sale.subtotal || 0),
+  tax_amount: Number(sale.tax_amount || 0),
+  discount_amount: Number(sale.discount_amount || 0),
+  grand_total: Number(sale.grand_total || 0),
+  original_grand_total:
+    sale.original_grand_total === undefined ? undefined : Number(sale.original_grand_total),
+  net_total: sale.net_total === undefined ? undefined : Number(sale.net_total),
+  paid_amount: Number(sale.paid_amount || 0),
+  due_amount: Number(sale.due_amount || 0),
+  returned_amount: Number(sale.returned_amount || 0),
+});
+
 interface InvoiceLookupModalProps {
   initialSale?: Sale | null;
   initialTab?: 'details' | 'payment' | 'delivery' | 'returns' | 'history';
@@ -43,16 +60,16 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
   const [isLoading, setIsLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
-  const [currentSale, setCurrentSale] = useState<Sale | null>(initialSale || null);
+  const [currentSale, setCurrentSale] = useState<Sale | null>(initialSale ? normalizeSale(initialSale) : null);
 
   // Active sub-tab
   const [activeTab, setActiveTab] = useState<'details' | 'payment' | 'delivery' | 'returns' | 'history'>(
-    initialTab || (initialSale?.delivery_status === 'PARTIAL' || initialSale?.delivery_status === 'PENDING' ? 'delivery' : 'details')
+    initialTab || (initialSale?.delivery_status === 'PARTIAL' || (initialSale?.delivery_status as string) === 'PARTIAL_DELIVERY' || initialSale?.delivery_status === 'PENDING' ? 'delivery' : 'details')
   );
 
   // Quick Pay State
   const [payAmount, setPayAmount] = useState<string>('');
-  const [paymentMethod, setPaymentMethod] = useState<'Cash' | 'Credit' | 'Bank Transfer' | 'Card'>('Cash');
+  const [paymentMethod, setPaymentMethod] = useState<'Cash' | 'Bank Transfer' | 'Card'>('Cash');
   const [payNotes, setPayNotes] = useState('');
   const [isProcessingPayment, setIsProcessingPayment] = useState(false);
 
@@ -99,9 +116,9 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
   const [showReceiptModal, setShowReceiptModal] = useState(false);
 
   // Perform search / lookup by barcode or invoice ID
-  const handleLookup = async (queryToSearch?: string) => {
+  const handleLookup = async (queryToSearch?: string): Promise<Sale | null> => {
     const query = (queryToSearch || searchInput).trim();
-    if (!query) return;
+    if (!query) return null;
 
     setIsLoading(true);
     setErrorMessage(null);
@@ -109,24 +126,29 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
     setLatestReturnSlip(null);
 
     try {
+      // GET /api/sales/lookup/{code} returns the same shape as show():
+      // sale row + items + returns + delivery_logs.
       const res = await apiRequest<Sale>(`/api/sales/lookup/${encodeURIComponent(query)}`);
       if (res.success && res.data) {
-        setCurrentSale(res.data);
+        const sale = normalizeSale(res.data);
+        setCurrentSale(sale);
         // Reset pay amount to pending due
-        setPayAmount(res.data.due_amount > 0 ? String(res.data.due_amount) : '');
+        setPayAmount(sale.due_amount > 0 ? String(sale.due_amount) : '');
         // Reset return selections
         setReturnMap({});
         // Default to payment tab if invoice is unpaid, or returns tab if user wanted returns
-        if (res.data.due_amount > 0) {
+        if (sale.due_amount > 0) {
           setActiveTab('payment');
         } else {
           setActiveTab('details');
         }
-      } else {
-        setErrorMessage(res.message || `No invoice found matching "${query}".`);
+        return sale;
       }
+      setErrorMessage(res.message || `No invoice found matching "${query}".`);
+      return null;
     } catch (err: any) {
       setErrorMessage(err.message || 'Error communicating with server.');
+      return null;
     } finally {
       setIsLoading(false);
     }
@@ -140,9 +162,35 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
     setSuccessMessage(null);
 
     const amountToSettle = Number(payAmount) || currentSale.due_amount;
+    if (!(amountToSettle > 0)) {
+      setErrorMessage('Please enter a payment amount greater than zero.');
+      setIsProcessingPayment(false);
+      return;
+    }
+    if (amountToSettle > currentSale.due_amount) {
+      // Backend rejects excess over the invoice due (422); it is not capped
+      // and does not become an advance through this endpoint.
+      setErrorMessage(
+        `Payment amount Rs. ${amountToSettle.toLocaleString()} is greater than the invoice due Rs. ${currentSale.due_amount.toLocaleString()}.`
+      );
+      setIsProcessingPayment(false);
+      return;
+    }
 
     try {
-      const res = await apiRequest<Sale>(`/api/sales/${currentSale.id}/pay`, {
+      // POST /api/sales/{id}/pay (alias of /payments) accepts
+      // { amount, payment_method, reference_no?, notes? } and returns the
+      // flat payment result, not a full Sale.
+      const res = await apiRequest<{
+        payment_id: number;
+        invoice_number: string;
+        amount: number;
+        payment_method: string;
+        paid_amount: number;
+        due_amount: number;
+        payment_status: string;
+        new_balance: number;
+      }>(`/api/sales/${currentSale.id}/pay`, {
         method: 'POST',
         body: JSON.stringify({
           amount: amountToSettle,
@@ -152,10 +200,10 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
       });
 
       if (res.success && res.data) {
-        setSuccessMessage(res.message || 'Payment recorded successfully!');
         // Refresh lookup to get full items & state
-        await handleLookup(res.data.invoice_number);
-        if (onInvoiceUpdated) onInvoiceUpdated(res.data);
+        const refreshed = await handleLookup(res.data.invoice_number || currentSale.invoice_number);
+        setSuccessMessage(res.message || 'Payment recorded successfully!');
+        if (onInvoiceUpdated && refreshed) onInvoiceUpdated(refreshed);
       } else {
         setErrorMessage(res.message || 'Failed to record payment.');
       }
@@ -174,28 +222,47 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
     setSuccessMessage(null);
 
     try {
-      const deliveries = currentSale.items.map((item) => {
-        const dQty = deliveryMap[item.id!] !== undefined 
-          ? deliveryMap[item.id!] 
-          : (item.delivered_quantity !== undefined ? item.delivered_quantity : item.quantity);
-        return {
-          sale_item_id: item.id!,
-          delivered_quantity: Math.max(0, Math.min(item.quantity, Number(dQty) || 0)),
-        };
-      });
+      // Backend delivery() expects { items: [{ sale_item_id,
+      // delivered_quantity }] } where delivered_quantity is the increment
+      // being handed over now, not the new absolute total shown in the UI.
+      const items = currentSale.items
+        .map((item) => {
+          const alreadyDelivered =
+            item.delivered_quantity !== undefined ? Number(item.delivered_quantity) : Number(item.quantity || 0);
+          const targetTotal =
+            deliveryMap[item.id!] !== undefined ? Number(deliveryMap[item.id!]) || 0 : alreadyDelivered;
+          const increment = Math.max(
+            0,
+            Math.min(item.quantity, targetTotal) - alreadyDelivered
+          );
+          return { sale_item_id: item.id!, delivered_quantity: increment };
+        })
+        .filter((it) => it.delivered_quantity > 0);
 
-      const res = await apiRequest<Sale>(`/api/sales/${currentSale.id}/delivery`, {
+      if (items.length === 0) {
+        setErrorMessage('No additional delivery quantity to record. Increase a delivered quantity first.');
+        setIsProcessingDelivery(false);
+        return;
+      }
+
+      const res = await apiRequest<{
+        sale_id: number;
+        delivery_status: string;
+        remaining_total: number;
+      }>(`/api/sales/${currentSale.id}/delivery`, {
         method: 'POST',
         body: JSON.stringify({
-          deliveries,
+          items,
           notes: deliveryNotes || 'Stock balance delivered / handed over to customer',
         }),
       });
 
       if (res.success && res.data) {
+        // Response is a flat summary; reload the full invoice.
+        const refreshed = await handleLookup(currentSale.invoice_number);
         setSuccessMessage(res.message || 'Delivery quantities updated successfully! Remaining count refreshed.');
-        setCurrentSale(res.data);
-        if (onInvoiceUpdated) onInvoiceUpdated(res.data);
+        setActiveTab('delivery');
+        if (onInvoiceUpdated && refreshed) onInvoiceUpdated(refreshed);
       } else {
         setErrorMessage(res.message || 'Failed to update deliveries.');
       }
@@ -270,37 +337,58 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
     setSuccessMessage(null);
 
     try {
+      // Backend returns() expects items[].quantity, refund_type
+      // (CASH_REFUND | LEDGER_ADJUSTMENT | MIXED + cash_refund_amount) and
+      // reason. AUTO = offset the invoice due first, cash for the rest.
+      const refundType =
+        refundAction === 'AUTO'
+          ? returnSummary.totalRefund <= currentSale.due_amount
+            ? 'LEDGER_ADJUSTMENT'
+            : currentSale.due_amount > 0
+              ? 'MIXED'
+              : 'CASH_REFUND'
+          : refundAction;
+      const cashRefundAmount =
+        refundType === 'MIXED'
+          ? Math.max(0, Math.round((returnSummary.totalRefund - currentSale.due_amount) * 100) / 100)
+          : 0;
+
       const res = await apiRequest<{
+        return_id: number;
         return_number: string;
         total_refund_amount: number;
         cash_refund_amount: number;
-        ledger_credit_amount: number;
-        refund_type: string;
-        invoice: Sale;
+        ledger_credit: number;
       }>(`/api/sales/${currentSale.id}/returns`, {
         method: 'POST',
         body: JSON.stringify({
-          items: returnSummary.itemsToReturn,
-          refund_action: refundAction,
-          notes: returnNotes || 'Item return processed at POS terminal',
+          items: returnSummary.itemsToReturn.map((it) => ({
+            sale_item_id: it.sale_item_id,
+            product_id: it.product_id,
+            quantity: it.return_quantity,
+          })),
+          refund_type: refundType,
+          cash_refund_amount: cashRefundAmount,
+          reason: returnNotes || 'Item return processed at POS terminal',
         }),
       });
 
       if (res.success && res.data) {
         setLatestReturnSlip({
           returnNumber: res.data.return_number,
-          totalRefund: res.data.total_refund_amount,
-          cashRefund: res.data.cash_refund_amount,
-          ledgerCredit: res.data.ledger_credit_amount,
-          refundType: res.data.refund_type,
+          totalRefund: Number(res.data.total_refund_amount || 0),
+          cashRefund: Number(res.data.cash_refund_amount || 0),
+          ledgerCredit: Number(res.data.ledger_credit || 0),
+          refundType,
         });
+        // Reload full invoice details (response has no nested invoice)
+        const refreshed = await handleLookup(currentSale.invoice_number);
         setSuccessMessage(
-          `Return ${res.data.return_number} processed! Stock replenished in database. Total adjusted: Rs. ${res.data.total_refund_amount.toLocaleString()}`
+          `Return ${res.data.return_number} processed! Stock replenished in database. Total adjusted: Rs. ${Number(res.data.total_refund_amount || 0).toLocaleString()}`
         );
-        // Reload full invoice details
-        await handleLookup(currentSale.invoice_number);
-        if (onInvoiceUpdated && res.data.invoice) {
-          onInvoiceUpdated(res.data.invoice);
+        setActiveTab('returns');
+        if (onInvoiceUpdated && refreshed) {
+          onInvoiceUpdated(refreshed);
         }
       } else {
         setErrorMessage(res.message || 'Failed to process item return.');

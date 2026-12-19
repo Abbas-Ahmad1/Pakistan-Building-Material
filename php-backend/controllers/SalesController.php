@@ -74,8 +74,10 @@ class SalesController
         $bindings = [];
 
         if ($search !== '') {
-            $query .= " AND (s.invoice_number LIKE :search OR c.name LIKE :search OR c.phone LIKE :search)";
-            $bindings[':search'] = "%{$search}%";
+            $query .= " AND (s.invoice_number LIKE :search_1 OR c.name LIKE :search_2 OR c.phone LIKE :search_3)";
+            $bindings[':search_1'] = "%{$search}%";
+            $bindings[':search_2'] = "%{$search}%";
+            $bindings[':search_3'] = "%{$search}%";
         }
 
         if ($paymentStatus && $paymentStatus !== 'all') {
@@ -538,7 +540,7 @@ class SalesController
             $stockUpdateBranch = $pdo->prepare("
                 INSERT INTO branch_stocks (branch_id, product_id, current_stock, minimum_stock)
                 VALUES (?, ?, -?, 5.00)
-                ON DUPLICATE KEY UPDATE current_stock = current_stock - VALUES(current_stock)
+                ON DUPLICATE KEY UPDATE current_stock = current_stock + VALUES(current_stock) /* VALUES is -qty on sale */
             ");
 
             $invTxInsert = $pdo->prepare("
@@ -705,6 +707,29 @@ class SalesController
             error_log('Failed to create sale: ' . $msg);
             Response::error('Failed to create sale. Please try again.', 500);
         }
+    }
+
+    /**
+     * GET /api/sales/lookup/{code} — find invoice by invoice_number or numeric id.
+     * Branch isolation identical to show().
+     */
+    public function lookup(Request $request, array $params = []): void
+    {
+        Auth::requireAuth($request);
+        $code = trim(urldecode((string)($params['code'] ?? '')));
+        if ($code === '') {
+            Response::error('Invoice code is required.', 422);
+            return;
+        }
+        $pdo = Database::getConnection();
+        $stmt = $pdo->prepare("SELECT id FROM sales WHERE invoice_number = ? OR id = ? ORDER BY (invoice_number = ?) DESC LIMIT 1");
+        $stmt->execute([$code, ctype_digit($code) ? (int)$code : 0, $code]);
+        $id = $stmt->fetchColumn();
+        if (!$id) {
+            Response::error('Sale invoice not found.', 404);
+            return;
+        }
+        $this->show($request, ['id' => (int)$id]);
     }
 
     /**
@@ -996,6 +1021,7 @@ class SalesController
     public function delivery(Request $request, array $params = []): void
     {
         $session = Auth::requireAuth($request);
+        $isAdmin = ($session['role'] ?? '') === 'ADMIN';
         $saleId = (int)($params['id'] ?? 0);
         $items = $request->body('items', []); // [{ sale_item_id, delivered_quantity }]
         $notes = trim((string)$request->body('notes', ''));

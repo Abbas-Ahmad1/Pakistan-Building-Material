@@ -40,8 +40,10 @@ class QuotationsController
         $bindings = [];
 
         if ($search !== '') {
-            $query .= " AND (q.quotation_number LIKE :search OR c.name LIKE :search OR c.phone LIKE :search)";
-            $bindings[':search'] = "%{$search}%";
+            $query .= " AND (q.quotation_number LIKE :search_1 OR c.name LIKE :search_2 OR c.phone LIKE :search_3)";
+            $bindings[':search_1'] = "%{$search}%";
+            $bindings[':search_2'] = "%{$search}%";
+            $bindings[':search_3'] = "%{$search}%";
         }
 
         if ($status && $status !== 'all') {
@@ -350,7 +352,7 @@ class QuotationsController
                 INSERT INTO branch_stocks (branch_id, product_id, current_stock, minimum_stock)
                 VALUES (?, ?, -?, 5)
                 ON DUPLICATE KEY UPDATE 
-                    current_stock = current_stock - VALUES(current_stock)
+                    current_stock = current_stock + VALUES(current_stock) /* VALUES is -qty on sale */
             ");
 
             $insertTxStmt = $pdo->prepare("

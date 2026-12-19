@@ -66,17 +66,23 @@ export const Products: React.FC<ProductsProps> = ({ onNavigate }) => {
 
   const [alertMessage, setAlertMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
-  // Load auxiliary meta
+  // Load auxiliary meta. There is no products brands-meta route, so the
+  // brand list is derived from the product catalog itself.
   const fetchMetadata = async () => {
-    const [catRes, supRes, brandRes] = await Promise.all([
+    const [catRes, supRes, prodRes] = await Promise.all([
       apiRequest<Category[]>('/api/categories'),
       apiRequest<Supplier[]>('/api/suppliers'),
-      apiRequest<string[]>('/api/products/meta/brands'),
+      apiRequest<Product[]>('/api/products'),
     ]);
 
     if (catRes.success && catRes.data) setCategories(catRes.data);
     if (supRes.success && supRes.data) setSuppliers(supRes.data);
-    if (brandRes.success && brandRes.data) setBrands(brandRes.data);
+    if (prodRes.success && prodRes.data) {
+      const derived = Array.from(
+        new Set(prodRes.data.map((p) => (p.brand || '').trim()).filter(Boolean))
+      ).sort((a, b) => a.localeCompare(b));
+      setBrands(derived);
+    }
   };
 
   // Load products list with current filters
@@ -85,13 +91,26 @@ export const Products: React.FC<ProductsProps> = ({ onNavigate }) => {
     let url = `/api/products?limit=250`;
     if (search.trim()) url += `&search=${encodeURIComponent(search.trim())}`;
     if (selectedCategory !== 'all') url += `&category_id=${selectedCategory}`;
-    if (selectedBrand !== 'all') url += `&brand=${encodeURIComponent(selectedBrand)}`;
+    // Brand is filtered client-side below: ProductsController::index has no
+    // brand query parameter.
     if (stockFilter !== 'all') url += `&stock_status=${stockFilter}`;
     if (statusFilter !== 'all') url += `&status=${statusFilter}`;
 
     const res = await apiRequest<Product[]>(url);
     if (res.success && res.data) {
-      setProducts(res.data);
+      // Keep the brand dropdown complete as new brands appear in results.
+      setBrands((prev) =>
+        Array.from(
+          new Set([...prev, ...res.data!.map((p) => (p.brand || '').trim()).filter(Boolean)])
+        ).sort((a, b) => a.localeCompare(b))
+      );
+      setProducts(
+        selectedBrand === 'all'
+          ? res.data
+          : res.data.filter(
+              (p) => (p.brand || '').trim().toLowerCase() === selectedBrand.trim().toLowerCase()
+            )
+      );
     }
     setIsLoading(false);
   };

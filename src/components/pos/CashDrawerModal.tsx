@@ -79,28 +79,42 @@ export const CashDrawerModal: React.FC<CashDrawerModalProps> = ({
     setIsLoading(true);
     setErrorMsg(null);
     try {
+      // Backend: GET /api/cash-drawer/status -> { is_open, shift | null }.
+      // The open shift carries live metrics plus expenses_list (not expenses).
       const res = await apiRequest<{
-        hasActiveShift: boolean;
-        shift?: CashDrawerShift;
-        recentShifts?: CashDrawerShift[];
-      }>(`/api/cash-drawer/current?branch_id=${branchId}`);
+        is_open: boolean;
+        shift: (CashDrawerShift & { expenses_list?: DrawerExpense[] }) | null;
+      }>(`/api/cash-drawer/status?branch_id=${branchId}`);
 
       if (res.success && res.data) {
-        if (res.data.hasActiveShift && res.data.shift) {
-          setActiveShift(res.data.shift);
+        if (res.data.is_open && res.data.shift) {
+          const s = res.data.shift;
+          setActiveShift({
+            ...s,
+            branch_id: branchId,
+            status: 'OPEN',
+            opening_balance: Number(s.opening_balance || 0),
+            cash_sales_amount: Number(s.cash_sales_amount || 0),
+            other_sales_amount: Number(s.other_sales_amount || 0),
+            total_sales_amount: Number(s.total_sales_amount || 0),
+            cash_refunds_amount: Number(s.cash_refunds_amount || 0),
+            drawer_expenses_amount: Number(s.drawer_expenses_amount || 0),
+            expected_closing_cash: Number(s.expected_closing_cash || 0),
+            expenses: s.expenses_list || [],
+          });
           setActiveTab('register');
         } else {
           setActiveShift(null);
-          if (res.data.recentShifts) {
-            setRecentShifts(res.data.recentShifts);
-          }
         }
+      } else if (!res.success) {
+        setErrorMsg(res.message || 'Failed to load shift information');
       }
 
-      // Also load recent shifts list for history tab
-      const histRes = await apiRequest<CashDrawerShift[]>(`/api/cash-drawer/shifts?branch_id=${branchId}&limit=10`);
+      // Also load recent shifts list for history tab (backend caps at 100;
+      // there is no limit parameter, so trim client-side).
+      const histRes = await apiRequest<CashDrawerShift[]>(`/api/cash-drawer/shifts?branch_id=${branchId}`);
       if (histRes.success && histRes.data) {
-        setRecentShifts(histRes.data);
+        setRecentShifts(histRes.data.slice(0, 10));
       }
     } catch (err: any) {
       setErrorMsg(err.message || 'Failed to load shift information');
@@ -121,19 +135,25 @@ export const CashDrawerModal: React.FC<CashDrawerModalProps> = ({
     setIsOpeningShift(true);
 
     try {
-      const res = await apiRequest<CashDrawerShift>('/api/cash-drawer/open', {
-        method: 'POST',
-        body: JSON.stringify({
-          branch_id: branchId,
-          opening_balance: Number(openingBalance) || 0,
-          notes: openingNotes.trim(),
-        }),
-      });
+      // Backend open() returns flat { shift_id, shift_code, opening_balance }
+      // and accepts only branch_id + opening_balance.
+      const res = await apiRequest<{ shift_id: number; shift_code: string; opening_balance: number }>(
+        '/api/cash-drawer/open',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            branch_id: branchId,
+            opening_balance: Number(openingBalance) || 0,
+          }),
+        }
+      );
 
-      if (res.success && res.data) {
+      if (res.success) {
         setSuccessMsg(res.message || 'Register shift opened successfully!');
         await loadShiftData();
         if (onShiftStatusChange) onShiftStatusChange();
+      } else {
+        setErrorMsg(res.message || 'Failed to open register shift');
       }
     } catch (err: any) {
       setErrorMsg(err.message || 'Failed to open register shift');
@@ -162,7 +182,8 @@ export const CashDrawerModal: React.FC<CashDrawerModalProps> = ({
     setIsLoggingExpense(true);
 
     try {
-      const res = await apiRequest<DrawerExpense>('/api/cash-drawer/expense', {
+      // Backend expense() returns flat { expense_id, shift_id, amount }.
+      const res = await apiRequest<{ expense_id: number; shift_id: number; amount: number }>('/api/cash-drawer/expense', {
         method: 'POST',
         body: JSON.stringify({
           shift_id: activeShift.id,
@@ -181,6 +202,8 @@ export const CashDrawerModal: React.FC<CashDrawerModalProps> = ({
         await loadShiftData();
         setActiveTab('register');
         if (onShiftStatusChange) onShiftStatusChange();
+      } else {
+        setErrorMsg(res.message || 'Failed to record drawer expense');
       }
     } catch (err: any) {
       setErrorMsg(err.message || 'Failed to record drawer expense');
@@ -204,7 +227,21 @@ export const CashDrawerModal: React.FC<CashDrawerModalProps> = ({
     setIsClosingShift(true);
 
     try {
-      const res = await apiRequest<{ shift: CashDrawerShift; settings: any }>('/api/cash-drawer/close', {
+      // Backend close() returns a flat Z-report summary (total_sales, not
+      // total_sales_amount) with no nested shift/settings objects.
+      const res = await apiRequest<{
+        shift_id: number;
+        shift_code: string;
+        opening_balance: number;
+        cash_sales_amount: number;
+        other_sales_amount: number;
+        total_sales: number;
+        cash_refunds_amount: number;
+        drawer_expenses_amount: number;
+        expected_closing_cash: number;
+        actual_closing_cash: number;
+        cash_difference: number;
+      }>('/api/cash-drawer/close', {
         method: 'POST',
         body: JSON.stringify({
           shift_id: activeShift.id,
@@ -215,10 +252,28 @@ export const CashDrawerModal: React.FC<CashDrawerModalProps> = ({
 
       if (res.success && res.data) {
         setSuccessMsg(res.message || 'Shift closed successfully.');
-        setPrintedShift(res.data.shift);
-        setStoreSettings(res.data.settings);
+        setPrintedShift({
+          ...activeShift,
+          id: res.data.shift_id,
+          shift_code: res.data.shift_code,
+          status: 'CLOSED',
+          closed_at: new Date().toISOString(),
+          opening_balance: Number(res.data.opening_balance || 0),
+          cash_sales_amount: Number(res.data.cash_sales_amount || 0),
+          other_sales_amount: Number(res.data.other_sales_amount || 0),
+          total_sales_amount: Number(res.data.total_sales || 0),
+          cash_refunds_amount: Number(res.data.cash_refunds_amount || 0),
+          drawer_expenses_amount: Number(res.data.drawer_expenses_amount || 0),
+          expected_closing_cash: Number(res.data.expected_closing_cash || 0),
+          actual_closing_cash: Number(res.data.actual_closing_cash || 0),
+          cash_difference: Number(res.data.cash_difference || 0),
+          closing_notes: closingNotes.trim() || null,
+        });
+        setStoreSettings(null);
         await loadShiftData();
         if (onShiftStatusChange) onShiftStatusChange();
+      } else {
+        setErrorMsg(res.message || 'Failed to close register shift');
       }
     } catch (err: any) {
       setErrorMsg(err.message || 'Failed to close register shift');
@@ -227,28 +282,62 @@ export const CashDrawerModal: React.FC<CashDrawerModalProps> = ({
     }
   };
 
-  // Handle Reprint Historic Shift
+  // Handle Reprint Historic Shift: GET /api/cash-drawer/shifts/{id} ->
+  // { shift: {...cash_drawer_shifts, expenses_list}, settings }.
   const handleReprintShift = async (shiftId: number) => {
     try {
-      const res = await apiRequest<{ shift: CashDrawerShift; settings: any }>(`/api/cash-drawer/shifts/${shiftId}`);
-      if (res.success && res.data) {
-        setPrintedShift(res.data.shift);
-        setStoreSettings(res.data.settings);
+      const res = await apiRequest<{
+        shift: CashDrawerShift & { expenses_list?: DrawerExpense[] };
+        settings: any;
+      }>(`/api/cash-drawer/shifts/${shiftId}`);
+      if (res.success && res.data?.shift) {
+        const s = res.data.shift;
+        setPrintedShift({
+          ...s,
+          opening_balance: Number(s.opening_balance || 0),
+          cash_sales_amount: Number(s.cash_sales_amount || 0),
+          other_sales_amount: Number(s.other_sales_amount || 0),
+          total_sales_amount: Number(s.total_sales_amount || 0),
+          cash_refunds_amount: Number(s.cash_refunds_amount || 0),
+          drawer_expenses_amount: Number(s.drawer_expenses_amount || 0),
+          expected_closing_cash: Number(s.expected_closing_cash || 0),
+          actual_closing_cash:
+            s.actual_closing_cash === null || s.actual_closing_cash === undefined
+              ? null
+              : Number(s.actual_closing_cash),
+          cash_difference:
+            s.cash_difference === null || s.cash_difference === undefined
+              ? null
+              : Number(s.cash_difference),
+          expenses: s.expenses_list || [],
+        });
+        setStoreSettings(res.data.settings || null);
+      } else {
+        setErrorMsg(res.message || 'Failed to fetch shift details for printing');
       }
     } catch (err: any) {
       setErrorMsg(err.message || 'Failed to fetch shift details for printing');
     }
   };
 
-  // Derived live metrics
-  const opening = activeShift?.runningMetrics?.opening_balance ?? Number(activeShift?.opening_balance || 0);
-  const cashSales = activeShift?.runningMetrics?.cash_sales ?? Number(activeShift?.cash_sales_amount || 0);
-  const otherSales = activeShift?.runningMetrics?.other_sales ?? Number(activeShift?.other_sales_amount || 0);
-  const totalRev = activeShift?.runningMetrics?.total_revenue ?? Number(activeShift?.total_sales_amount || (cashSales + otherSales));
-  const refunds = activeShift?.runningMetrics?.cash_refunds ?? Number(activeShift?.cash_refunds_amount || 0);
+  // Derived live metrics from the status() shift fields. Expected cash is
+  // computed by the backend (it also nets khata cash payments, reversals and
+  // settlement allocations), so prefer its value over a local formula.
+  const opening = Number(activeShift?.opening_balance || 0);
+  const cashSales = Number(activeShift?.cash_sales_amount || 0);
+  const otherSales = Number(activeShift?.other_sales_amount || 0);
+  const totalRev = Number(activeShift?.total_sales_amount || cashSales + otherSales);
+  const refunds = Number(activeShift?.cash_refunds_amount || 0);
   const expensesList = activeShift?.expenses || [];
-  const expensesTotal = activeShift?.runningMetrics?.total_expenses ?? expensesList.reduce((s, e) => s + Number(e.amount || 0), 0);
-  const expectedCash = activeShift?.runningMetrics?.expected_closing_cash ?? Math.max(0, opening + cashSales - refunds - expensesTotal);
+  const expensesTotal =
+    activeShift?.drawer_expenses_amount !== undefined
+      ? Number(activeShift.drawer_expenses_amount)
+      : expensesList.reduce((s, e) => s + Number(e.amount || 0), 0);
+  const khataCash = Number((activeShift as any)?.customer_cash_payments_amount || 0);
+  const expectedCash =
+    activeShift?.expected_closing_cash !== undefined
+      ? Number(activeShift.expected_closing_cash)
+      : Math.max(0, opening + cashSales + khataCash - refunds - expensesTotal);
 
   const countedCashNumber = Number(actualCashCount) || 0;
   const liveDifference = Math.round((countedCashNumber - expectedCash) * 100) / 100;
@@ -423,7 +512,7 @@ export const CashDrawerModal: React.FC<CashDrawerModalProps> = ({
 
                   <div>
                     <label className="block text-xs font-bold text-stone-700 mb-1">
-                      Opening Note / Register Float Detail (Optional)
+                      Opening Note / Register Float Detail (Optional, not saved)
                     </label>
                     <input
                       type="text"
@@ -538,7 +627,7 @@ export const CashDrawerModal: React.FC<CashDrawerModalProps> = ({
                   <span className="text-[10px] font-bold uppercase text-emerald-700">(+) Cash Sales</span>
                   <div className="text-sm font-black text-emerald-800">Rs. {cashSales.toLocaleString()}</div>
                   <span className="text-[10px] text-emerald-600 font-medium">
-                    {activeShift.runningMetrics?.sales_count || 0} invoices paid
+                    Total sales Rs. {totalRev.toLocaleString()}
                   </span>
                 </div>
 
@@ -713,7 +802,7 @@ export const CashDrawerModal: React.FC<CashDrawerModalProps> = ({
                   End of Shift Reconciliation
                 </h4>
                 <p className="text-xs text-amber-800">
-                  Formula: <span className="font-mono font-bold">Expected = Opening (Rs. {opening.toLocaleString()}) + Cash Sales (Rs. {cashSales.toLocaleString()}) - Drawer Expenses (Rs. {expensesTotal.toLocaleString()})</span>
+                  Formula: <span className="font-mono font-bold">Expected = Opening (Rs. {opening.toLocaleString()}) + Cash Sales (Rs. {cashSales.toLocaleString()}) + Khata Cash Received (Rs. {khataCash.toLocaleString()}) - Cash Refunds (Rs. {refunds.toLocaleString()}) - Drawer Expenses (Rs. {expensesTotal.toLocaleString()})</span>
                 </p>
                 <div className="pt-2 border-t border-amber-200 flex justify-between items-center">
                   <span className="text-xs font-bold text-amber-900">Expected Closing Cash:</span>

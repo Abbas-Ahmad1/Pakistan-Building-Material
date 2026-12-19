@@ -37,8 +37,9 @@ class ExpensesController
         $bindings = [];
 
         if ($search !== '') {
-            $query .= " AND (e.title LIKE :search OR e.description LIKE :search)";
-            $bindings[':search'] = "%{$search}%";
+            $query .= " AND (e.title LIKE :search_1 OR e.description LIKE :search_2)";
+            $bindings[':search_1'] = "%{$search}%";
+            $bindings[':search_2'] = "%{$search}%";
         }
 
         if ($category && $category !== 'all') {

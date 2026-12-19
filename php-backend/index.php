@@ -169,10 +169,12 @@ $router->delete('/api/products/{id}', [ProductsController::class, 'destroy']);
 
 // POS & Sales Financial Transaction Routes
 $router->get('/api/sales', [SalesController::class, 'index']);
+$router->get('/api/sales/lookup/{code}', [SalesController::class, 'lookup']);
 $router->get('/api/sales/{id}', [SalesController::class, 'show']);
 $router->post('/api/sales', [SalesController::class, 'store']);
 $router->post('/api/sales/{id}/returns', [SalesController::class, 'returns']);
 $router->post('/api/sales/{id}/payments', [SalesController::class, 'payments']);
+$router->post('/api/sales/{id}/pay', [SalesController::class, 'payments']); // alias used by POS invoice lookup
 $router->post('/api/sales/{id}/delivery', [SalesController::class, 'delivery']);
 $router->patch('/api/sales/{id}/loading-fee', [SalesController::class, 'updateLoadingFee']);
 
@@ -204,7 +206,9 @@ $router->post('/api/purchases', [PurchasesController::class, 'store']);
 
 // Cash Drawer & Shift Management (Z-Report) Routes
 $router->get('/api/cash-drawer/status', [CashDrawerController::class, 'status']);
+$router->get('/api/cash-drawer/current', [CashDrawerController::class, 'status']); // alias used by POS
 $router->get('/api/cash-drawer/shifts', [CashDrawerController::class, 'shifts']);
+$router->get('/api/cash-drawer/shifts/{id}', [CashDrawerController::class, 'shiftDetail']);
 $router->post('/api/cash-drawer/open', [CashDrawerController::class, 'open']);
 $router->post('/api/cash-drawer/expense', [CashDrawerController::class, 'expense']);
 $router->post('/api/cash-drawer/close', [CashDrawerController::class, 'close']);

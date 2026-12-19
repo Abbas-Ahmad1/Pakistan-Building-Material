@@ -526,4 +526,53 @@ class CashDrawerController
 
         Response::success($shifts);
     }
+
+    /**
+     * GET /api/cash-drawer/shifts/{id} — single shift detail for Z-report reprint.
+     * ADMIN or the shift's own cashier only.
+     */
+    public function shiftDetail(Request $request, array $params = []): void
+    {
+        $session = Auth::requireAuth($request);
+        $id = (int)($params['id'] ?? 0);
+        $pdo = Database::getConnection();
+        $stmt = $pdo->prepare("
+            SELECT cds.*, b.name as branch_name, u.name as cashier_name
+            FROM cash_drawer_shifts cds
+            LEFT JOIN branches b ON cds.branch_id = b.id
+            LEFT JOIN users u ON cds.cashier_id = u.id
+            WHERE cds.id = ?
+        ");
+        $stmt->execute([$id]);
+        $shift = $stmt->fetch(PDO::FETCH_ASSOC);
+        if (!$shift) {
+            Response::error('Shift not found.', 404);
+            return;
+        }
+        if (($session['role'] ?? '') !== 'ADMIN' && (int)$shift['cashier_id'] !== (int)$session['userId']) {
+            Response::error('Shift not found.', 404);
+            return;
+        }
+        $metrics = self::drawerCashMetrics($pdo, $id);
+        $shift['cash_sales_amount'] = $metrics['cash_sales_amount'];
+        $shift['other_sales_amount'] = $metrics['other_sales_amount'];
+        $shift['total_sales_amount'] = $metrics['cash_sales_amount'] + $metrics['other_sales_amount'];
+        $shift['cash_refunds_amount'] = $metrics['cash_refunds_amount'];
+        $shift['drawer_expenses_amount'] = $metrics['drawer_expenses_amount'];
+        $shift['customer_cash_payments_amount'] = $metrics['customer_cash_payments_amount'];
+        $shift['reversal_cash_out_amount'] = $metrics['reversal_cash_out_amount'];
+        $shift['expected_closing_cash'] = self::expectedCash((float)$shift['opening_balance'], $metrics);
+        $expStmt = $pdo->prepare("SELECT * FROM drawer_expenses WHERE shift_id = ? ORDER BY id DESC LIMIT 50");
+        $expStmt->execute([$id]);
+        $shift['expenses_list'] = $expStmt->fetchAll(PDO::FETCH_ASSOC);
+        $settings = [];
+        try {
+            foreach ($pdo->query("SELECT `key`, `value` FROM settings")->fetchAll(PDO::FETCH_ASSOC) as $row) {
+                $settings[$row['key']] = $row['value'];
+            }
+        } catch (\Throwable $e) {
+            $settings = [];
+        }
+        Response::success(['shift' => $shift, 'settings' => $settings]);
+    }
 }

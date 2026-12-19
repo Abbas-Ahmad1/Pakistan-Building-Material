@@ -24,16 +24,39 @@ export const BestSellersView: React.FC = () => {
     dead_stock: [],
   });
   const [isLoading, setIsLoading] = useState(true);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const fetchData = async () => {
     setIsLoading(true);
     try {
-      const res = await apiRequest<any>('/api/reports/bestsellers');
-      if (res.success && res.data) {
-        setData(res.data);
-      }
+      // Backend shapes:
+      //  GET /api/reports/bestsellers?limit=15 -> data: [{ id, name, sku, unit,
+      //    category_name, units_sold, total_revenue, total_profit }] (month to date)
+      //  GET /api/reports/dead-stock?days=60   -> data: { items: [{ ..., tied_capital,
+      //    last_sold_date }], total_tied_capital, ... }
+      //  Low/out-of-stock lists come from /api/products?stock_status=...
+      const [bestRes, deadRes, lowRes, outRes] = await Promise.all([
+        apiRequest<any[]>('/api/reports/bestsellers?limit=15'),
+        apiRequest<any>('/api/reports/dead-stock?days=60'),
+        apiRequest<any[]>('/api/products?stock_status=low_stock'),
+        apiRequest<any[]>('/api/products?stock_status=out_of_stock'),
+      ]);
+      const errors: string[] = [];
+      if (!bestRes.success) errors.push(bestRes.message || 'Failed to load best sellers.');
+      if (!deadRes.success) errors.push(deadRes.message || 'Failed to load dead stock.');
+      setErrorMessage(errors.length ? errors.join(' ') : null);
+      setData({
+        bestsellers: bestRes.success && Array.isArray(bestRes.data) ? bestRes.data : [],
+        low_stock: [
+          ...(outRes.success && Array.isArray(outRes.data) ? outRes.data : []),
+          ...(lowRes.success && Array.isArray(lowRes.data) ? lowRes.data : []),
+        ],
+        dead_stock:
+          deadRes.success && Array.isArray(deadRes.data?.items) ? deadRes.data.items : [],
+      });
     } catch (err) {
       console.error('Error fetching bestsellers:', err);
+      setErrorMessage('Failed to load best sellers report.');
     } finally {
       setIsLoading(false);
     }
@@ -67,6 +90,12 @@ export const BestSellersView: React.FC = () => {
         </button>
       </div>
 
+      {errorMessage && (
+        <div className="p-3.5 rounded-lg bg-red-50 border border-red-200 text-red-800 text-xs font-semibold">
+          {errorMessage}
+        </div>
+      )}
+
       {isLoading ? (
         <div className="py-16 text-center text-stone-400 bg-white rounded-xl border border-stone-200">
           <RefreshCw className="w-6 h-6 animate-spin mx-auto mb-2 text-amber-600" />
@@ -81,7 +110,7 @@ export const BestSellersView: React.FC = () => {
                 <Flame className="w-5 h-5 text-amber-500" />
                 <h2 className="font-bold text-sm">Top 15 Fast-Moving & Highest Revenue Products</h2>
               </div>
-              <span className="text-xs text-stone-400">Ranked by volume & turnover</span>
+              <span className="text-xs text-stone-400">This month, ranked by units sold</span>
             </div>
 
             <div className="overflow-x-auto">
@@ -90,24 +119,22 @@ export const BestSellersView: React.FC = () => {
                   <tr className="bg-stone-50 text-stone-600 font-bold uppercase border-b border-stone-200 text-[10px] tracking-wider">
                     <th className="py-3 px-4 text-center">Rank</th>
                     <th className="py-3 px-4">Product Name & SKU</th>
-                    <th className="py-3 px-4">Brand / Category</th>
+                    <th className="py-3 px-4">Category</th>
                     <th className="py-3 px-4 text-center">Units Sold</th>
-                    <th className="py-3 px-4 text-right">Retail Rate</th>
                     <th className="py-3 px-4 text-right">Total Revenue</th>
                     <th className="py-3 px-4 text-right">Profit Generated</th>
-                    <th className="py-3 px-4 text-center">Current Stock</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-stone-200">
                   {data.bestsellers.length === 0 ? (
                     <tr>
-                      <td colSpan={8} className="py-8 text-center text-stone-400">
-                        No sales data available yet to rank products.
+                      <td colSpan={5} className="py-8 text-center text-stone-400">
+                        No sales data available yet this month to rank products.
                       </td>
                     </tr>
                   ) : (
                     data.bestsellers.map((item, idx) => (
-                      <tr key={item.product_id} className="hover:bg-stone-50/80 transition-colors">
+                      <tr key={item.id} className="hover:bg-stone-50/80 transition-colors">
                         <td className="py-3 px-4 text-center">
                           <span
                             className={`inline-flex items-center justify-center w-6 h-6 rounded-full text-xs font-black ${
@@ -125,41 +152,25 @@ export const BestSellersView: React.FC = () => {
                         </td>
 
                         <td className="py-3 px-4">
-                          <div className="font-bold text-stone-900">{item.product_name}</div>
+                          <div className="font-bold text-stone-900">{item.name}</div>
                           <span className="font-mono text-[10px] text-stone-400">{item.sku}</span>
                         </td>
 
                         <td className="py-3 px-4">
-                          <div className="font-semibold text-stone-800">{item.brand || 'Local'}</div>
-                          <span className="text-[10px] text-stone-500">{item.category_name}</span>
+                          <span className="text-[11px] text-stone-600">{item.category_name || '-'}</span>
                         </td>
 
                         <td className="py-3 px-4 text-center font-black text-blue-700 text-sm">
-                          {item.units_sold} <span className="text-[10px] font-normal text-stone-500">{item.unit}</span>
-                        </td>
-
-                        <td className="py-3 px-4 text-right font-medium text-stone-700">
-                          Rs. {Number(item.selling_price).toLocaleString()}
+                          {Number(item.units_sold) || 0}{' '}
+                          <span className="text-[10px] font-normal text-stone-500">{item.unit}</span>
                         </td>
 
                         <td className="py-3 px-4 text-right font-black text-stone-900">
-                          Rs. {Number(item.total_revenue).toLocaleString()}
+                          Rs. {(Number(item.total_revenue) || 0).toLocaleString()}
                         </td>
 
                         <td className="py-3 px-4 text-right font-bold text-emerald-700">
-                          Rs. {Number(item.total_profit).toLocaleString()}
-                        </td>
-
-                        <td className="py-3 px-4 text-center">
-                          <span
-                            className={`inline-flex items-center px-2 py-0.5 rounded text-[10px] font-bold ${
-                              item.current_stock <= 5
-                                ? 'bg-rose-100 text-rose-800'
-                                : 'bg-stone-100 text-stone-800'
-                            }`}
-                          >
-                            {item.current_stock} {item.unit}
-                          </span>
+                          Rs. {(Number(item.total_profit) || 0).toLocaleString()}
                         </td>
                       </tr>
                     ))
@@ -197,19 +208,20 @@ export const BestSellersView: React.FC = () => {
                       <div>
                         <div className="font-bold text-stone-900">{item.name}</div>
                         <div className="text-[10px] text-stone-500">
-                          {item.brand} • {item.category_name} • SKU: {item.sku}
+                          {[item.brand, item.category_name].filter(Boolean).join(' • ')}
+                          {item.brand || item.category_name ? ' • ' : ''}SKU: {item.sku}
                         </div>
                       </div>
                       <div className="text-right">
                         <span
                           className={`font-black text-sm block ${
-                            item.current_stock <= 0 ? 'text-rose-700' : 'text-amber-700'
+                            Number(item.current_stock) <= 0 ? 'text-rose-700' : 'text-amber-700'
                           }`}
                         >
-                          {item.current_stock} {item.unit} left
+                          {Number(item.current_stock) || 0} {item.unit} left
                         </span>
                         <span className="text-[10px] text-stone-400">
-                          Min Alert: {item.minimum_stock} {item.unit}
+                          Min Alert: {Number(item.minimum_stock) || 0} {item.unit}
                         </span>
                       </div>
                     </div>
@@ -224,7 +236,7 @@ export const BestSellersView: React.FC = () => {
                 <div className="flex items-center space-x-2">
                   <Clock className="w-5 h-5 text-amber-600" />
                   <h3 className="font-bold text-xs uppercase tracking-wider">
-                    Dormant / Slow-Moving Stock ({data.dead_stock.length})
+                    Dormant / Slow-Moving Stock — not sold in 60+ days ({data.dead_stock.length})
                   </h3>
                 </div>
                 <span className="text-[10px] font-semibold">Tied-up working capital</span>
@@ -244,12 +256,15 @@ export const BestSellersView: React.FC = () => {
                       <div>
                         <div className="font-bold text-stone-900">{item.name}</div>
                         <div className="text-[10px] text-stone-500">
-                          {item.current_stock} {item.unit} in warehouse • {item.category_name}
+                          {Number(item.current_stock) || 0} {item.unit} in warehouse • {item.category_name || '-'}
+                          {item.last_sold_date
+                            ? ` • Last sold ${new Date(item.last_sold_date).toLocaleDateString('en-PK')}`
+                            : ' • Never sold'}
                         </div>
                       </div>
                       <div className="text-right">
                         <span className="font-black text-sm text-stone-900 block">
-                          Rs. {Number(item.tied_up_capital).toLocaleString()}
+                          Rs. {(Number(item.tied_capital) || 0).toLocaleString()}
                         </span>
                         <span className="text-[10px] text-stone-400">Tied-up purchase cost</span>
                       </div>

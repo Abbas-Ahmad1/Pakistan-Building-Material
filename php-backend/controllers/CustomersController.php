@@ -36,8 +36,11 @@ class CustomersController
         $bindings = [];
 
         if ($search !== '') {
-            $query .= " AND (c.name LIKE :search OR c.phone LIKE :search OR c.email LIKE :search OR c.address LIKE :search)";
-            $bindings[':search'] = "%{$search}%";
+            $query .= " AND (c.name LIKE :search_1 OR c.phone LIKE :search_2 OR c.email LIKE :search_3 OR c.address LIKE :search_4)";
+            $bindings[':search_1'] = "%{$search}%";
+            $bindings[':search_2'] = "%{$search}%";
+            $bindings[':search_3'] = "%{$search}%";
+            $bindings[':search_4'] = "%{$search}%";
         }
 
         if ($balanceFilter === 'due') {

@@ -29,31 +29,53 @@ export const BusinessReportsView: React.FC = () => {
   const [priceAlerts, setPriceAlerts] = useState<any[]>([]);
   const [alertThreshold, setAlertThreshold] = useState<number>(5.0);
   const [isLoadingAlerts, setIsLoadingAlerts] = useState(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const fetchReports = async () => {
     setIsLoading(true);
     try {
-      const [sumRes, custRes, supRes, alertRes] = await Promise.all([
+      // Backend shapes:
+      //  GET /api/reports/summary -> { today, this_month,
+      //    financials: { total_receivables, total_payables },
+      //    inventory: { out_of_stock, low_stock, total_items } }
+      //  GET /api/inventory/summary -> { total_products, total_units,
+      //    total_cost_value, total_retail_value, potential_profit, ... }
+      //  Customers with dues: /api/customers?balance_filter=due
+      const [sumRes, invRes, custRes, supRes, alertRes] = await Promise.all([
         apiRequest<any>('/api/reports/summary'),
-        apiRequest<Customer[]>('/api/customers?has_dues=true'),
+        apiRequest<any>('/api/inventory/summary'),
+        apiRequest<Customer[]>('/api/customers?balance_filter=due'),
         apiRequest<Supplier[]>('/api/suppliers?has_payable=true'),
         apiRequest<any[]>(`/api/reports/price-change-alerts?threshold=${alertThreshold}`),
       ]);
 
+      const errors: string[] = [];
       if (sumRes.success && sumRes.data) {
-        setSummaryData(sumRes.data);
+        setSummaryData({
+          ...sumRes.data,
+          valuation: invRes.success && invRes.data ? invRes.data : null,
+        });
+      } else {
+        errors.push(sumRes.message || 'Failed to load report summary.');
       }
-      if (custRes.success && custRes.data) {
+      if (!invRes.success) errors.push(invRes.message || 'Failed to load inventory valuation.');
+      if (custRes.success && Array.isArray(custRes.data)) {
         setCustomersWithDues(custRes.data);
+      } else if (!custRes.success) {
+        errors.push(custRes.message || 'Failed to load receivables.');
       }
-      if (supRes.success && supRes.data) {
+      if (supRes.success && Array.isArray(supRes.data)) {
         setSuppliersWithDues(supRes.data);
+      } else if (!supRes.success) {
+        errors.push(supRes.message || 'Failed to load payables.');
       }
-      if (alertRes.success && alertRes.data) {
+      if (alertRes.success && Array.isArray(alertRes.data)) {
         setPriceAlerts(alertRes.data);
       }
+      setErrorMessage(errors.length ? errors.join(' ') : null);
     } catch (err) {
       console.error('Error fetching business reports:', err);
+      setErrorMessage('Failed to load business reports.');
     } finally {
       setIsLoading(false);
     }
@@ -63,11 +85,14 @@ export const BusinessReportsView: React.FC = () => {
     setIsLoadingAlerts(true);
     try {
       const res = await apiRequest<any[]>(`/api/reports/price-change-alerts?threshold=${thresh}`);
-      if (res.success && res.data) {
+      if (res.success && Array.isArray(res.data)) {
         setPriceAlerts(res.data);
+      } else {
+        setErrorMessage(res.message || 'Failed to load price change alerts.');
       }
     } catch (err) {
       console.error('Error fetching price alerts:', err);
+      setErrorMessage('Failed to load price change alerts.');
     } finally {
       setIsLoadingAlerts(false);
     }
@@ -129,11 +154,11 @@ export const BusinessReportsView: React.FC = () => {
     const rows = priceAlerts.map((p) => [
       p.name,
       p.sku,
-      p.previous_cost || p.purchase_price,
-      p.purchase_price,
-      p.cost_change_percent?.toFixed(2) || '0.00',
+      p.previous_cost || p.current_cost,
+      p.current_cost,
+      (Number(p.cost_change_percent) || 0).toFixed(2),
       p.selling_price,
-      p.gross_margin_percent?.toFixed(2) || '0.00',
+      (Number(p.current_margin_percent) || 0).toFixed(2),
       p.pricing_mode || 'FIXED',
       p.auto_price_update ? 'YES' : 'NO',
       p.last_cost_update || 'N/A',
@@ -242,6 +267,13 @@ export const BusinessReportsView: React.FC = () => {
         </button>
       </div>
 
+      {errorMessage && (
+        <div className="p-3.5 rounded-lg bg-red-50 border border-red-200 text-red-800 text-xs font-semibold flex items-center space-x-2">
+          <AlertCircle className="w-4 h-4 shrink-0" />
+          <span>{errorMessage}</span>
+        </div>
+      )}
+
       {isLoading ? (
         <div className="p-12 text-center text-stone-400 bg-white rounded-b-xl border border-t-0 border-stone-200">
           <RefreshCw className="w-6 h-6 animate-spin mx-auto mb-2 text-amber-600" />
@@ -259,10 +291,10 @@ export const BusinessReportsView: React.FC = () => {
                     Total Inventory Cost Capital
                   </span>
                   <div className="mt-2 text-2xl font-black text-stone-900">
-                    Rs. {Number(summaryData.inventory_valuation.total_cost_value).toLocaleString()}
+                    Rs. {(Number(summaryData.valuation?.total_cost_value) || 0).toLocaleString()}
                   </div>
                   <span className="text-[11px] text-stone-500">
-                    {summaryData.inventory_valuation.total_skus} Active SKUs in Warehouse
+                    {Number(summaryData.valuation?.total_products) || 0} Active SKUs in Warehouse
                   </span>
                 </div>
 
@@ -271,10 +303,10 @@ export const BusinessReportsView: React.FC = () => {
                     Total Retail Valuation
                   </span>
                   <div className="mt-2 text-2xl font-black text-blue-700">
-                    Rs. {Number(summaryData.inventory_valuation.total_retail_value).toLocaleString()}
+                    Rs. {(Number(summaryData.valuation?.total_retail_value) || 0).toLocaleString()}
                   </div>
                   <span className="text-[11px] text-emerald-600 font-bold">
-                    +Rs. {Number(summaryData.inventory_valuation.potential_margin).toLocaleString()} Gross Potential
+                    +Rs. {(Number(summaryData.valuation?.potential_profit) || 0).toLocaleString()} Gross Potential
                   </span>
                 </div>
 
@@ -283,10 +315,10 @@ export const BusinessReportsView: React.FC = () => {
                     Contractor Receivables
                   </span>
                   <div className="mt-2 text-2xl font-black text-amber-700">
-                    Rs. {Number(summaryData.receivables.total_receivables).toLocaleString()}
+                    Rs. {(Number(summaryData.financials?.total_receivables) || 0).toLocaleString()}
                   </div>
                   <span className="text-[11px] text-stone-500">
-                    {summaryData.receivables.customers_with_dues} contractors with outstanding khata
+                    {customersWithDues.length} contractors with outstanding khata
                   </span>
                 </div>
 
@@ -295,59 +327,43 @@ export const BusinessReportsView: React.FC = () => {
                     Supplier Factory Payables
                   </span>
                   <div className="mt-2 text-2xl font-black text-rose-700">
-                    Rs. {Number(summaryData.payables.total_payables).toLocaleString()}
+                    Rs. {(Number(summaryData.financials?.total_payables) || 0).toLocaleString()}
                   </div>
                   <span className="text-[11px] text-stone-500">
-                    {summaryData.payables.suppliers_with_dues} factories to be paid
+                    {suppliersWithDues.length} factories to be paid
                   </span>
                 </div>
               </div>
 
-              {/* Payment Channels & Cashier Performance */}
+              {/* Today / This Month (from /api/reports/summary) */}
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-                {/* Payment Channels */}
-                <div className="bg-white p-5 rounded-xl border border-stone-200 shadow-xs">
-                  <h3 className="text-xs font-bold text-stone-700 uppercase tracking-wider mb-4 flex items-center space-x-2">
-                    <CreditCard className="w-4 h-4 text-stone-500" />
-                    <span>Sales Breakdown by Payment Method</span>
-                  </h3>
-                  <div className="space-y-3">
-                    {summaryData.sales_by_method.map((m: any, idx: number) => (
-                      <div key={idx} className="flex justify-between items-center p-3 bg-stone-50 rounded-lg text-xs">
-                        <div className="font-bold text-stone-800">{m.payment_method}</div>
-                        <div className="text-right">
-                          <span className="font-black text-stone-900 block">
-                            Rs. {Number(m.total_amount).toLocaleString()}
-                          </span>
-                          <span className="text-[10px] text-stone-500">{m.transaction_count} sales</span>
+                {[
+                  { title: "Today's Sales", d: summaryData.today },
+                  { title: "This Month's Sales", d: summaryData.this_month },
+                ].map((panel) => (
+                  <div key={panel.title} className="bg-white p-5 rounded-xl border border-stone-200 shadow-xs">
+                    <h3 className="text-xs font-bold text-stone-700 uppercase tracking-wider mb-4 flex items-center space-x-2">
+                      <CreditCard className="w-4 h-4 text-stone-500" />
+                      <span>{panel.title}</span>
+                    </h3>
+                    <div className="space-y-3">
+                      {[
+                        ['Invoices', `${Number(panel.d?.invoices_count) || 0}`],
+                        ['Revenue', `Rs. ${(Number(panel.d?.revenue) || 0).toLocaleString()}`],
+                        ['Collected (Paid)', `Rs. ${(Number(panel.d?.paid) || 0).toLocaleString()}`],
+                        ['Gross Profit', `Rs. ${(Number(panel.d?.gross_profit) || 0).toLocaleString()}`],
+                      ].map(([label, value]) => (
+                        <div
+                          key={label}
+                          className="flex justify-between items-center p-3 bg-stone-50 rounded-lg text-xs"
+                        >
+                          <div className="font-bold text-stone-800">{label}</div>
+                          <span className="font-black text-stone-900">{value}</span>
                         </div>
-                      </div>
-                    ))}
+                      ))}
+                    </div>
                   </div>
-                </div>
-
-                {/* Cashier Volumes */}
-                <div className="bg-white p-5 rounded-xl border border-stone-200 shadow-xs">
-                  <h3 className="text-xs font-bold text-stone-700 uppercase tracking-wider mb-4 flex items-center space-x-2">
-                    <Users className="w-4 h-4 text-stone-500" />
-                    <span>Cashier Billing Volume</span>
-                  </h3>
-                  <div className="space-y-3">
-                    {summaryData.cashier_performance.map((c: any, idx: number) => (
-                      <div key={idx} className="flex justify-between items-center p-3 bg-stone-50 rounded-lg text-xs">
-                        <div>
-                          <div className="font-bold text-stone-800">{c.cashier_name}</div>
-                          <span className="text-[10px] text-stone-500">{c.orders_completed} orders completed</span>
-                        </div>
-                        <div className="text-right">
-                          <span className="font-black text-emerald-700 block">
-                            Rs. {Number(c.total_sales_volume).toLocaleString()}
-                          </span>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
+                ))}
               </div>
             </div>
           )}
@@ -368,7 +384,7 @@ export const BusinessReportsView: React.FC = () => {
                 <div className="p-4 bg-stone-50 border border-stone-200 rounded-lg">
                   <span className="text-[11px] uppercase font-bold text-stone-500">Tied-Up Cost Capital</span>
                   <div className="text-xl font-black text-stone-900 mt-1">
-                    Rs. {Number(summaryData.inventory_valuation.total_cost_value).toLocaleString()}
+                    Rs. {(Number(summaryData.valuation?.total_cost_value) || 0).toLocaleString()}
                   </div>
                   <span className="text-[10px] text-stone-400">Actual money invested in stock</span>
                 </div>
@@ -376,7 +392,7 @@ export const BusinessReportsView: React.FC = () => {
                 <div className="p-4 bg-stone-50 border border-stone-200 rounded-lg">
                   <span className="text-[11px] uppercase font-bold text-stone-500">Total Retail Value</span>
                   <div className="text-xl font-black text-blue-700 mt-1">
-                    Rs. {Number(summaryData.inventory_valuation.total_retail_value).toLocaleString()}
+                    Rs. {(Number(summaryData.valuation?.total_retail_value) || 0).toLocaleString()}
                   </div>
                   <span className="text-[10px] text-stone-400">Expected counter sales realization</span>
                 </div>
@@ -384,9 +400,30 @@ export const BusinessReportsView: React.FC = () => {
                 <div className="p-4 bg-emerald-50 border border-emerald-200 rounded-lg">
                   <span className="text-[11px] uppercase font-bold text-emerald-700">Projected Margin</span>
                   <div className="text-xl font-black text-emerald-800 mt-1">
-                    Rs. {Number(summaryData.inventory_valuation.potential_margin).toLocaleString()}
+                    Rs. {(Number(summaryData.valuation?.potential_profit) || 0).toLocaleString()}
                   </div>
                   <span className="text-[10px] text-emerald-600">Unrealized retail gross profit</span>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                <div className="p-4 bg-stone-50 border border-stone-200 rounded-lg">
+                  <span className="text-[11px] uppercase font-bold text-stone-500">Total Active Items</span>
+                  <div className="text-xl font-black text-stone-900 mt-1">
+                    {Number(summaryData.inventory?.total_items) || 0}
+                  </div>
+                </div>
+                <div className="p-4 bg-amber-50 border border-amber-200 rounded-lg">
+                  <span className="text-[11px] uppercase font-bold text-amber-700">Low Stock Items</span>
+                  <div className="text-xl font-black text-amber-800 mt-1">
+                    {Number(summaryData.inventory?.low_stock) || 0}
+                  </div>
+                </div>
+                <div className="p-4 bg-rose-50 border border-rose-200 rounded-lg">
+                  <span className="text-[11px] uppercase font-bold text-rose-700">Out of Stock Items</span>
+                  <div className="text-xl font-black text-rose-800 mt-1">
+                    {Number(summaryData.inventory?.out_of_stock) || 0}
+                  </div>
                 </div>
               </div>
             </div>
@@ -401,7 +438,7 @@ export const BusinessReportsView: React.FC = () => {
                     Contractors with Outstanding Udhaar ({customersWithDues.length})
                   </h3>
                   <span className="text-[11px] text-stone-500">
-                    Total Market Dues: Rs. {Number(summaryData.receivables.total_receivables).toLocaleString()}
+                    Total Market Dues: Rs. {(Number(summaryData.financials?.total_receivables) || 0).toLocaleString()}
                   </span>
                 </div>
 
@@ -441,10 +478,10 @@ export const BusinessReportsView: React.FC = () => {
                           <td className="py-2.5 px-4 text-stone-600 font-mono">{c.phone || '-'}</td>
                           <td className="py-2.5 px-4 text-stone-600 truncate max-w-xs">{c.address || '-'}</td>
                           <td className="py-2.5 px-4 text-right font-medium text-stone-600">
-                            Rs. {Number(c.credit_limit || 0).toLocaleString()}
+                            Rs. {(Number(c.credit_limit) || 0).toLocaleString()}
                           </td>
                           <td className="py-2.5 px-4 text-right font-black text-rose-700">
-                            Rs. {Number(c.outstanding_balance).toLocaleString()}
+                            Rs. {(Number(c.outstanding_balance) || 0).toLocaleString()}
                           </td>
                           <td className="py-2.5 px-4 text-center">
                             {c.phone && (
@@ -481,7 +518,7 @@ export const BusinessReportsView: React.FC = () => {
                     Factories & Suppliers with Payable Balances ({suppliersWithDues.length})
                   </h3>
                   <span className="text-[11px] text-stone-500">
-                    Total Payable: Rs. {Number(summaryData.payables.total_payables).toLocaleString()}
+                    Total Payable: Rs. {(Number(summaryData.financials?.total_payables) || 0).toLocaleString()}
                   </span>
                 </div>
 
@@ -521,13 +558,13 @@ export const BusinessReportsView: React.FC = () => {
                           <td className="py-2.5 px-4 text-stone-700">{s.name}</td>
                           <td className="py-2.5 px-4 text-stone-600 font-mono">{s.phone}</td>
                           <td className="py-2.5 px-4 text-right text-stone-600">
-                            Rs. {Number(s.total_purchases).toLocaleString()}
+                            Rs. {(Number(s.total_purchases) || 0).toLocaleString()}
                           </td>
                           <td className="py-2.5 px-4 text-right text-emerald-700 font-medium">
-                            Rs. {Number(s.paid_amount).toLocaleString()}
+                            Rs. {(Number(s.paid_amount) || 0).toLocaleString()}
                           </td>
                           <td className="py-2.5 px-4 text-right font-black text-rose-700">
-                            Rs. {Number(s.payable_balance).toLocaleString()}
+                            Rs. {(Number(s.payable_balance) || 0).toLocaleString()}
                           </td>
                         </tr>
                       ))
@@ -615,8 +652,8 @@ export const BusinessReportsView: React.FC = () => {
                         </tr>
                       ) : (
                         priceAlerts.map((p) => {
-                          const isUp = (p.cost_change_percent || 0) > 0;
-                          const margin = p.gross_margin_percent ?? 0;
+                          const isUp = (Number(p.cost_change_percent) || 0) > 0;
+                          const margin = Number(p.current_margin_percent) || 0;
                           const isMarginTight = margin < 10;
 
                           return (
@@ -627,10 +664,10 @@ export const BusinessReportsView: React.FC = () => {
                               </td>
                               <td className="py-2.5 px-4 text-stone-600">{p.category_name}</td>
                               <td className="py-2.5 px-4 text-right font-mono text-stone-600">
-                                Rs. {Number(p.previous_cost || p.purchase_price).toLocaleString()}
+                                Rs. {(Number(p.previous_cost) || Number(p.current_cost) || 0).toLocaleString()}
                               </td>
                               <td className="py-2.5 px-4 text-right font-mono font-bold text-stone-900">
-                                Rs. {Number(p.purchase_price).toLocaleString()}
+                                Rs. {(Number(p.current_cost) || 0).toLocaleString()}
                               </td>
                               <td className="py-2.5 px-4 text-center">
                                 <span
@@ -647,12 +684,12 @@ export const BusinessReportsView: React.FC = () => {
                                   )}
                                   <span>
                                     {isUp ? '+' : ''}
-                                    {p.cost_change_percent?.toFixed(1)}%
+                                    {(Number(p.cost_change_percent) || 0).toFixed(1)}%
                                   </span>
                                 </span>
                               </td>
                               <td className="py-2.5 px-4 text-right font-mono font-bold text-amber-950">
-                                Rs. {Number(p.selling_price).toLocaleString()}
+                                Rs. {(Number(p.selling_price) || 0).toLocaleString()}
                               </td>
                               <td className="py-2.5 px-4 text-center">
                                 <span
@@ -696,7 +733,11 @@ export const BusinessReportsView: React.FC = () => {
             </div>
           )}
         </div>
-      ) : null}
+      ) : (
+        <div className="p-12 text-center text-stone-400 bg-white rounded-b-xl border border-t-0 border-stone-200 text-xs">
+          Report summary could not be loaded. {errorMessage || 'Please try refreshing.'}
+        </div>
+      )}
     </div>
   );
 };

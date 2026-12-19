@@ -54,8 +54,10 @@ class AuditLogsController
         }
 
         if ($search !== '') {
-            $query .= " AND (al.details LIKE :search OR u.name LIKE :search OR al.action LIKE :search)";
-            $bindings[':search'] = "%{$search}%";
+            $query .= " AND (al.details LIKE :search_1 OR u.name LIKE :search_2 OR al.action LIKE :search_3)";
+            $bindings[':search_1'] = "%{$search}%";
+            $bindings[':search_2'] = "%{$search}%";
+            $bindings[':search_3'] = "%{$search}%";
         }
 
         if ($dateFrom) {

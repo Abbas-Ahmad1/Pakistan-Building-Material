@@ -26,6 +26,9 @@ interface UserEditState {
   username: string;
   email: string;
   role: string;
+  role_id: number;
+  branch_id: number;
+  status: string;
   newPassword: string;
   confirmPassword: string;
   showPassword: boolean;
@@ -42,20 +45,28 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack }) => {
 
   // User credentials management
   const [userStates, setUserStates] = useState<{ [id: number]: UserEditState }>({});
+  const [branches, setBranches] = useState<{ id: number; name: string; status?: string }[]>([]);
   const [loadingUsers, setLoadingUsers] = useState(false);
+  const [usersError, setUsersError] = useState<string | null>(null);
 
   const fetchUsers = async () => {
     setLoadingUsers(true);
-    const res = await apiRequest<User[]>('/api/auth/users');
-    if (res.success && res.data) {
+    const [res, branchRes] = await Promise.all([
+      apiRequest<(User & { role_id?: number })[]>('/api/users'),
+      apiRequest<{ id: number; name: string; status?: string }[]>('/api/branches'),
+    ]);
+    if (res.success && Array.isArray(res.data)) {
       const initialStates: { [id: number]: UserEditState } = {};
       res.data.forEach((u) => {
         initialStates[u.id] = {
           id: u.id,
           name: u.name,
           username: u.username,
-          email: u.email,
+          email: u.email || '',
           role: u.role,
+          role_id: Number(u.role_id) || (u.role === 'ADMIN' ? 1 : 2),
+          branch_id: Number(u.branch_id) || 1,
+          status: u.status || 'active',
           newPassword: '',
           confirmPassword: '',
           showPassword: false,
@@ -64,6 +75,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack }) => {
         };
       });
       setUserStates(initialStates);
+      setUsersError(null);
+    } else {
+      setUsersError(res.message || 'Failed to load user accounts.');
+    }
+    if (branchRes.success && Array.isArray(branchRes.data)) {
+      setBranches(branchRes.data);
     }
     setLoadingUsers(false);
   };
@@ -87,10 +104,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack }) => {
     const uState = userStates[userId];
     if (!uState) return;
 
-    if (!uState.username.trim()) {
+    if (!uState.name.trim()) {
       setUserStates((prev) => ({
         ...prev,
-        [userId]: { ...prev[userId], feedback: { type: 'error', text: 'Username cannot be empty.' } },
+        [userId]: { ...prev[userId], feedback: { type: 'error', text: 'Full name cannot be empty.' } },
       }));
       return;
     }
@@ -124,19 +141,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack }) => {
       [userId]: { ...prev[userId], isSaving: true, feedback: null },
     }));
 
-    const res = await apiRequest<{ id: number; username: string; passwordUpdated: boolean }>(
-      '/api/auth/update-credentials',
-      {
-        method: 'POST',
-        body: JSON.stringify({
-          userId: uState.id,
-          name: uState.name,
-          username: uState.username,
-          email: uState.email,
-          password: uState.newPassword || undefined,
-        }),
-      }
-    );
+    // PUT /api/users/{id}: username is not editable on the backend (shown
+    // read-only, not sent). A non-empty password resets the password.
+    const res = await apiRequest(`/api/users/${uState.id}`, {
+      method: 'PUT',
+      body: JSON.stringify({
+        name: uState.name.trim(),
+        email: uState.email.trim(),
+        role_id: uState.role_id,
+        branch_id: uState.branch_id,
+        status: uState.status,
+        password: uState.newPassword || undefined,
+      }),
+    });
 
     if (res.success) {
       setUserStates((prev) => ({
@@ -148,9 +165,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack }) => {
           confirmPassword: '',
           feedback: {
             type: 'success',
-            text: `Credentials for ${uState.role} (${uState.username}) saved successfully! ${
-              uState.newPassword ? 'New password is now active.' : 'Details updated.'
-            }`,
+            text:
+              res.message ||
+              `Credentials for ${uState.role} (${uState.username}) saved successfully! ${
+                uState.newPassword ? 'New password is now active.' : 'Details updated.'
+              }`,
           },
         },
       }));
@@ -415,13 +434,20 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack }) => {
                 </h2>
               </div>
               <p className="text-xs text-stone-500 mt-0.5">
-                Admin aur Cashier dono ke username aur password yahan se tabdeel (change) karein
+                Admin aur Cashier dono ke password aur branch yahan se tabdeel (change) karein. Username tabdeel nahi ho sakta.
               </p>
             </div>
             <span className="text-[11px] font-medium text-stone-500 bg-stone-100 px-2.5 py-1 rounded-full border border-stone-200">
               Admin Protected
             </span>
           </div>
+
+          {usersError && (
+            <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700 flex items-center space-x-2">
+              <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
+              <span>{usersError}</span>
+            </div>
+          )}
 
           {loadingUsers ? (
             <div className="py-6 text-center text-xs text-stone-400">Loading user accounts...</div>
@@ -502,8 +528,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack }) => {
                           <input
                             type="text"
                             value={u.username}
-                            onChange={(e) => handleUserInputChange(u.id, 'username', e.target.value)}
-                            className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs bg-white font-mono focus:ring-2 focus:ring-amber-600 focus:outline-none"
+                            readOnly
+                            title="Username cannot be changed"
+                            className="w-full px-3 py-2 border border-stone-200 rounded-lg text-xs bg-stone-100 text-stone-500 font-mono focus:outline-none"
                             placeholder="Username"
                           />
                         </div>
@@ -519,6 +546,28 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack }) => {
                             className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs bg-white focus:ring-2 focus:ring-amber-600 focus:outline-none"
                             placeholder="Email address"
                           />
+                        </div>
+
+                        <div>
+                          <label className="block text-[11px] font-semibold text-stone-700 uppercase tracking-wider mb-1">
+                            Assigned Branch
+                          </label>
+                          <select
+                            value={u.branch_id}
+                            onChange={(e) => handleUserInputChange(u.id, 'branch_id', Number(e.target.value))}
+                            className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs bg-white focus:ring-2 focus:ring-amber-600 focus:outline-none"
+                          >
+                            {branches
+                              .filter(
+                                (b) =>
+                                  !b.status || b.status === 'ACTIVE' || Number(b.id) === Number(u.branch_id)
+                              )
+                              .map((b) => (
+                                <option key={b.id} value={b.id}>
+                                  {b.name}
+                                </option>
+                              ))}
+                          </select>
                         </div>
 
                         <div className="pt-2 border-t border-stone-200">

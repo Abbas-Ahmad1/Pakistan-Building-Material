@@ -95,13 +95,28 @@ export const PosTerminal: React.FC = () => {
     const branchId = user?.branch_id || currentBranch?.id || 1;
     setIsLoadingShift(true);
     try {
+      // Backend: GET /api/cash-drawer/status -> { is_open, shift | null }
+      // with live metrics + expenses_list on the open shift.
       const res = await apiRequest<{
-        hasActiveShift: boolean;
-        shift?: CashDrawerShift;
-      }>(`/api/cash-drawer/current?branch_id=${branchId}`);
+        is_open: boolean;
+        shift: (CashDrawerShift & { expenses_list?: any[] }) | null;
+      }>(`/api/cash-drawer/status?branch_id=${branchId}`);
 
-      if (res.success && res.data?.hasActiveShift && res.data?.shift) {
-        setActiveShift(res.data.shift);
+      if (res.success && res.data?.is_open && res.data?.shift) {
+        const s = res.data.shift;
+        setActiveShift({
+          ...s,
+          branch_id: branchId,
+          status: 'OPEN',
+          opening_balance: Number(s.opening_balance || 0),
+          cash_sales_amount: Number(s.cash_sales_amount || 0),
+          other_sales_amount: Number(s.other_sales_amount || 0),
+          total_sales_amount: Number(s.total_sales_amount || 0),
+          cash_refunds_amount: Number(s.cash_refunds_amount || 0),
+          drawer_expenses_amount: Number(s.drawer_expenses_amount || 0),
+          expected_closing_cash: Number(s.expected_closing_cash || 0),
+          expenses: s.expenses_list || [],
+        });
       } else {
         setActiveShift(null);
       }
@@ -167,9 +182,22 @@ export const PosTerminal: React.FC = () => {
 
     setIsScanningInvoice(true);
     try {
+      // GET /api/sales/lookup/{code} returns the show() shape; DECIMAL
+      // columns may arrive as strings, so coerce money fields for the modal.
       const res = await apiRequest<Sale>(`/api/sales/lookup/${encodeURIComponent(code)}`);
       if (res.success && res.data) {
-        setActiveInvoiceForLookup(res.data);
+        setActiveInvoiceForLookup({
+          ...res.data,
+          id: Number(res.data.id),
+          subtotal: Number(res.data.subtotal || 0),
+          tax_amount: Number(res.data.tax_amount || 0),
+          discount_amount: Number(res.data.discount_amount || 0),
+          grand_total: Number(res.data.grand_total || 0),
+          net_total: res.data.net_total === undefined ? undefined : Number(res.data.net_total),
+          paid_amount: Number(res.data.paid_amount || 0),
+          due_amount: Number(res.data.due_amount || 0),
+          returned_amount: Number(res.data.returned_amount || 0),
+        });
       } else {
         setActiveInvoiceForLookup(null);
       }
@@ -431,18 +459,83 @@ export const PosTerminal: React.FC = () => {
         payment_method: paymentMethod,
       };
 
-      const res = await apiRequest<{ invoice: Sale; items: any[]; settings: any }>('/api/sales', {
+      // Backend store() returns a flat summary { sale_id, invoice_number,
+      // grand_total, paid_amount, due_amount, payment_status, ... }, not a
+      // nested invoice/items/settings object.
+      const res = await apiRequest<{
+        sale_id: number;
+        invoice_number: string;
+        grand_total: number;
+        paid_amount: number;
+        due_amount: number;
+        payment_status: Sale['payment_status'];
+      }>('/api/sales', {
         method: 'POST',
         body: JSON.stringify(payload),
       });
 
       if (res.success && res.data) {
-        const fullSale: Sale = {
-          ...res.data.invoice,
-          cashier_name: res.data.invoice.cashier_name || cashierName.trim() || 'Imtayaz Ali',
-          items: res.data.items,
-          settings: res.data.settings,
-        };
+        // Load the full invoice (items, customer, branch) for the receipt.
+        let fullSale: Sale | null = null;
+        const lookupRes = await apiRequest<Sale>(
+          `/api/sales/lookup/${encodeURIComponent(res.data.invoice_number)}`
+        );
+        if (lookupRes.success && lookupRes.data) {
+          fullSale = {
+            ...lookupRes.data,
+            id: Number(lookupRes.data.id),
+            subtotal: Number(lookupRes.data.subtotal || 0),
+            tax_amount: Number(lookupRes.data.tax_amount || 0),
+            discount_amount: Number(lookupRes.data.discount_amount || 0),
+            grand_total: Number(lookupRes.data.grand_total || 0),
+            net_total:
+              lookupRes.data.net_total === undefined ? undefined : Number(lookupRes.data.net_total),
+            paid_amount: Number(lookupRes.data.paid_amount || 0),
+            due_amount: Number(lookupRes.data.due_amount || 0),
+            returned_amount: Number(lookupRes.data.returned_amount || 0),
+            cashier_name:
+              lookupRes.data.cashier_name || cashierName.trim() || user?.name || 'Terminal Cashier',
+          };
+        } else {
+          // Receipt fallback from the flat summary + cart if lookup fails.
+          fullSale = {
+            id: res.data.sale_id,
+            invoice_number: res.data.invoice_number,
+            customer_id: selectedCustomerId,
+            customer_name: selectedCustomer?.name || 'Walk-in Customer',
+            customer_phone: selectedCustomer?.phone,
+            sale_date: new Date().toISOString(),
+            subtotal: Math.max(
+              0,
+              Number(res.data.grand_total || 0) +
+                (Number(orderDiscount) || 0) -
+                (Number(loadingFee) || 0)
+            ),
+            tax_amount: 0,
+            discount_amount: Number(orderDiscount) || 0,
+            loading_fee: Number(loadingFee) || 0,
+            grand_total: Number(res.data.grand_total || 0),
+            paid_amount: Number(res.data.paid_amount || 0),
+            due_amount: Number(res.data.due_amount || 0),
+            payment_method: paymentMethod,
+            payment_status: res.data.payment_status,
+            cashier_id: user?.id || 0,
+            cashier_name: cashierName.trim() || user?.name || 'Terminal Cashier',
+            branch_id: activeBranchId,
+            branch_name: currentBranch?.name,
+            items: cart.map((item) => ({
+              product_id: item.product.id,
+              product_name: item.product.name,
+              sku: item.product.sku,
+              unit: item.product.unit,
+              quantity: item.quantity,
+              delivered_quantity: item.delivered_quantity,
+              unit_price: item.unitPrice,
+              discount: item.discount,
+              line_total: item.lineTotal,
+            })),
+          };
+        }
 
         // Open print modal
         setCompletedSale(fullSale);
@@ -456,6 +549,8 @@ export const PosTerminal: React.FC = () => {
         // Refresh product stock list & customer balance
         fetchData();
         fetchShiftData();
+      } else {
+        setErrorMsg(res.message || 'Failed to complete transaction.');
       }
     } catch (err: any) {
       setErrorMsg(err.message || 'Failed to complete transaction.');
@@ -525,7 +620,7 @@ export const PosTerminal: React.FC = () => {
               </span>
               <span className="font-bold text-white text-xs">
                 {activeShift
-                  ? `Rs. ${(activeShift.runningMetrics?.expected_closing_cash ?? activeShift.expected_closing_cash ?? 0).toLocaleString()}`
+                  ? `Rs. ${Number(activeShift.expected_closing_cash ?? 0).toLocaleString()}`
                   : 'Open Shift (F4)'}
               </span>
             </div>

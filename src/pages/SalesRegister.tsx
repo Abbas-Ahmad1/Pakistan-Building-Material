@@ -44,6 +44,7 @@ export const SalesRegister: React.FC = () => {
   });
 
   const [isLoading, setIsLoading] = useState(true);
+  const [pageError, setPageError] = useState<string | null>(null);
   const [search, setSearch] = useState('');
   const [paymentStatus, setPaymentStatus] = useState<string>('ALL');
   const [paymentMethod, setPaymentMethod] = useState<string>('ALL');
@@ -66,12 +67,25 @@ export const SalesRegister: React.FC = () => {
 
       const res = await apiRequest<Sale[]>(url);
 
-      if (res.success && res.data) {
+      if (res.success && Array.isArray(res.data)) {
         setSales(res.data);
-        if (res.summary) setSummary(res.summary);
+        // GET /api/sales summary: { total_invoices, total_sales, total_paid,
+        // total_due, total_returned, total_profit } (may be numeric strings).
+        if (res.summary) {
+          setSummary({
+            total_invoices: Number(res.summary.total_invoices) || 0,
+            total_revenue: Number(res.summary.total_sales) || 0,
+            total_collected: Number(res.summary.total_paid) || 0,
+            total_due: Number(res.summary.total_due) || 0,
+          });
+        }
+        setPageError(null);
+      } else {
+        setPageError(res.message || 'Failed to load sales register.');
       }
     } catch (err) {
       console.error('Error fetching sales register:', err);
+      setPageError('Failed to load sales register.');
     } finally {
       setIsLoading(false);
     }
@@ -92,9 +106,13 @@ export const SalesRegister: React.FC = () => {
       const res = await apiRequest<Sale>(`/api/sales/${saleId}`);
       if (res.success && res.data) {
         setSelectedSaleForModal(res.data);
+        setPageError(null);
+      } else {
+        setPageError(res.message || 'Failed to load invoice details.');
       }
     } catch (err) {
       console.error('Error loading full invoice details:', err);
+      setPageError('Failed to load invoice details.');
     } finally {
       setIsLoadingInvoiceDetails(false);
     }
@@ -137,6 +155,13 @@ export const SalesRegister: React.FC = () => {
         </div>
       </div>
 
+      {pageError && (
+        <div className="p-3.5 rounded-lg bg-red-50 border border-red-200 text-red-800 text-xs font-semibold flex items-center space-x-2">
+          <AlertCircle className="w-4 h-4 shrink-0" />
+          <span>{pageError}</span>
+        </div>
+      )}
+
       {/* Summary KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="p-4 bg-white rounded-xl border border-stone-200 shadow-xs">
@@ -156,7 +181,7 @@ export const SalesRegister: React.FC = () => {
             <TrendingUp className="w-4 h-4 text-blue-600" />
           </div>
           <div className="mt-2 text-2xl font-black text-stone-900">
-            Rs. {summary.total_revenue?.toLocaleString()}
+            Rs. {(Number(summary.total_revenue) || 0).toLocaleString()}
           </div>
           <span className="text-[11px] text-stone-500">Gross billings amount</span>
         </div>
@@ -167,7 +192,7 @@ export const SalesRegister: React.FC = () => {
             <Banknote className="w-4 h-4 text-emerald-600" />
           </div>
           <div className="mt-2 text-2xl font-black text-emerald-700">
-            Rs. {summary.total_collected?.toLocaleString()}
+            Rs. {(Number(summary.total_collected) || 0).toLocaleString()}
           </div>
           <span className="text-[11px] text-stone-500">Paid upfront or settled</span>
         </div>
@@ -178,7 +203,7 @@ export const SalesRegister: React.FC = () => {
             <AlertCircle className="w-4 h-4 text-rose-600" />
           </div>
           <div className="mt-2 text-2xl font-black text-rose-700">
-            Rs. {summary.total_due?.toLocaleString()}
+            Rs. {(Number(summary.total_due) || 0).toLocaleString()}
           </div>
           <span className="text-[11px] text-stone-500">Pending customer credit (Khata)</span>
         </div>
@@ -288,22 +313,24 @@ export const SalesRegister: React.FC = () => {
                     </td>
 
                     <td className="py-3 px-4 text-right font-black text-stone-900">
-                      <div>Rs. {(sale.net_total || sale.grand_total).toLocaleString()}</div>
-                      {(sale.returned_amount || 0) > 0 && (
+                      <div>
+                        Rs. {(Number(sale.net_total ?? sale.grand_total) || 0).toLocaleString()}
+                      </div>
+                      {(Number(sale.returned_amount) || 0) > 0 && (
                         <div className="text-[10px] text-rose-600 font-medium">
-                          (Ret: -Rs. {sale.returned_amount?.toLocaleString()})
+                          (Ret: -Rs. {(Number(sale.returned_amount) || 0).toLocaleString()})
                         </div>
                       )}
                     </td>
 
                     <td className="py-3 px-4 text-right font-semibold text-emerald-700">
-                      Rs. {sale.paid_amount.toLocaleString()}
+                      Rs. {(Number(sale.paid_amount) || 0).toLocaleString()}
                     </td>
 
                     <td className="py-3 px-4 text-right font-semibold">
-                      {sale.due_amount > 0 ? (
+                      {Number(sale.due_amount) > 0 ? (
                         <span className="text-rose-700 font-bold">
-                          Rs. {sale.due_amount.toLocaleString()}
+                          Rs. {(Number(sale.due_amount) || 0).toLocaleString()}
                         </span>
                       ) : (
                         <span className="text-stone-400">-</span>
@@ -312,7 +339,7 @@ export const SalesRegister: React.FC = () => {
 
                     {isAdmin && (
                       <td className="py-3 px-4 text-right font-bold text-amber-700">
-                        Rs. {(sale.gross_profit || 0).toLocaleString()}
+                        Rs. {(Number(sale.gross_profit) || 0).toLocaleString()}
                       </td>
                     )}
 
@@ -343,7 +370,7 @@ export const SalesRegister: React.FC = () => {
                       >
                         <Truck className="w-2.5 h-2.5 mr-1" />
                         {sale.delivery_status === 'PARTIAL'
-                          ? `Partial (${sale.total_delivered_qty ?? 0}/${sale.total_purchased_qty ?? 0})`
+                          ? 'Partial'
                           : sale.delivery_status === 'PENDING'
                           ? 'Pending'
                           : 'Delivered'}

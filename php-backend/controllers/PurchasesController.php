@@ -60,8 +60,10 @@ class PurchasesController
         $bindings = [];
 
         if ($search !== '') {
-            $query .= " AND (p.purchase_number LIKE :search OR s.company LIKE :search OR p.notes LIKE :search)";
-            $bindings[':search'] = "%{$search}%";
+            $query .= " AND (p.purchase_number LIKE :search_1 OR s.company LIKE :search_2 OR p.notes LIKE :search_3)";
+            $bindings[':search_1'] = "%{$search}%";
+            $bindings[':search_2'] = "%{$search}%";
+            $bindings[':search_3'] = "%{$search}%";
         }
 
         if ($supplierId && $supplierId !== 'all') {
@@ -320,11 +322,8 @@ class PurchasesController
                 // Insert item
                 $insItem->execute([$purchaseId, $pId, $qty, $unitCost, $lineTotal]);
 
-                // Update product current_stock
-                $pdo->prepare("UPDATE products SET current_stock = current_stock + ?, updated_at = NOW() WHERE id = ?")->execute([$qty, $pId]);
-                $updateBranchStock->execute([$branchId, $pId, $qty]);
-
-                // Process dynamic batch tracking, cost history, and automatic price updates
+                // Batch/WAC first: helper reads pre-purchase stock to compute
+                // weighted average; incrementing stock before it double-counts.
                 $batchResult = InventoryBatchHelper::processStockInward(
                     $pdo,
                     $pId,
@@ -337,6 +336,10 @@ class PurchasesController
                     $session['userId'],
                     'PURCHASE_ORDER'
                 );
+
+                // Update product + branch current_stock after WAC calculation
+                $pdo->prepare("UPDATE products SET current_stock = current_stock + ?, updated_at = NOW() WHERE id = ?")->execute([$qty, $pId]);
+                $updateBranchStock->execute([$branchId, $pId, $qty]);
 
                 // Inventory transaction audit
                 $invTxStmt->execute([

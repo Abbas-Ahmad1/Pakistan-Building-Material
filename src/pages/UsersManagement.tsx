@@ -22,16 +22,46 @@ interface UsersManagementProps {
   onBack: () => void;
 }
 
+// GET /api/users rows also carry role_id / branch_id / branch_name.
+interface ManagedUser extends User {
+  role_id?: number;
+}
+
+interface BranchOption {
+  id: number;
+  name: string;
+  status?: string;
+}
+
 export const UsersManagement: React.FC<UsersManagementProps> = ({ onBack }) => {
   const { user } = useAuth();
-  const [users, setUsers] = useState<User[]>([]);
+  const [users, setUsers] = useState<ManagedUser[]>([]);
+  const [branches, setBranches] = useState<BranchOption[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [listError, setListError] = useState<string | null>(null);
 
   // Edit User / Change Password Modal State
-  const [editModalUser, setEditModalUser] = useState<User | null>(null);
+  const [editModalUser, setEditModalUser] = useState<ManagedUser | null>(null);
   const [editName, setEditName] = useState('');
   const [editUsername, setEditUsername] = useState('');
   const [editEmail, setEditEmail] = useState('');
+  const [editRoleId, setEditRoleId] = useState(2);
+  const [editBranchId, setEditBranchId] = useState(1);
+  const [editStatus, setEditStatus] = useState<'active' | 'inactive'>('active');
+
+  // Create User Modal State
+  const [showCreateModal, setShowCreateModal] = useState(false);
+  const [createForm, setCreateForm] = useState({
+    name: '',
+    username: '',
+    email: '',
+    password: '',
+    confirmPassword: '',
+    role_id: 2,
+    branch_id: 1,
+  });
+  const [createError, setCreateError] = useState<string | null>(null);
+  const [isCreating, setIsCreating] = useState(false);
   const [editPassword, setEditPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -41,22 +71,41 @@ export const UsersManagement: React.FC<UsersManagementProps> = ({ onBack }) => {
 
   const fetchUsers = async () => {
     setIsLoading(true);
-    const res = await apiRequest<User[]>('/api/auth/users');
-    if (res.success && res.data) {
+    const [res, branchRes] = await Promise.all([
+      apiRequest<ManagedUser[]>('/api/users'),
+      apiRequest<BranchOption[]>('/api/branches'),
+    ]);
+    if (res.success && Array.isArray(res.data)) {
       setUsers(res.data);
+      setListError(null);
+    } else {
+      setListError(res.message || 'Failed to load user accounts.');
+    }
+    if (branchRes.success && Array.isArray(branchRes.data)) {
+      setBranches(branchRes.data);
     }
     setIsLoading(false);
   };
+
+  // Only ACTIVE branches can be assigned (backend rejects others on create);
+  // keep a user's current branch selectable even if it was later deactivated.
+  const branchOptions = (currentBranchId?: number) =>
+    branches.filter(
+      (b) => !b.status || b.status === 'ACTIVE' || Number(b.id) === Number(currentBranchId)
+    );
 
   useEffect(() => {
     fetchUsers();
   }, []);
 
-  const openEditModal = (u: User) => {
+  const openEditModal = (u: ManagedUser) => {
     setEditModalUser(u);
     setEditName(u.name);
     setEditUsername(u.username);
     setEditEmail(u.email || '');
+    setEditRoleId(Number(u.role_id) || (u.role === 'ADMIN' ? 1 : 2));
+    setEditBranchId(Number(u.branch_id) || 1);
+    setEditStatus(u.status === 'inactive' ? 'inactive' : 'active');
     setEditPassword('');
     setConfirmPassword('');
     setShowPassword(false);
@@ -72,14 +121,14 @@ export const UsersManagement: React.FC<UsersManagementProps> = ({ onBack }) => {
     e.preventDefault();
     if (!editModalUser) return;
 
-    if (!editUsername.trim()) {
-      setModalError('Username is required.');
+    if (!editName.trim()) {
+      setModalError('Full name is required.');
       return;
     }
 
     if (editPassword) {
-      if (editPassword.length < 4) {
-        setModalError('Password must be at least 4 characters long.');
+      if (editPassword.length < 8) {
+        setModalError('Password must be at least 8 characters long.');
         return;
       }
       if (editPassword !== confirmPassword) {
@@ -91,19 +140,23 @@ export const UsersManagement: React.FC<UsersManagementProps> = ({ onBack }) => {
     setIsSaving(true);
     setModalError(null);
 
-    const res = await apiRequest<{ id: number; username: string }>('/api/auth/update-credentials', {
-      method: 'POST',
+    // PUT /api/users/{id}: username is not editable on the backend, so it is
+    // shown read-only and not sent. A non-empty password resets the password
+    // (and revokes that user's sessions server-side).
+    const res = await apiRequest(`/api/users/${editModalUser.id}`, {
+      method: 'PUT',
       body: JSON.stringify({
-        userId: editModalUser.id,
-        name: editName,
-        username: editUsername,
-        email: editEmail,
+        name: editName.trim(),
+        email: editEmail.trim(),
+        role_id: editRoleId,
+        branch_id: editBranchId,
+        status: editStatus,
         password: editPassword || undefined,
       }),
     });
 
     if (res.success) {
-      setSuccessToast(`Credentials and password for ${editUsername} updated successfully!`);
+      setSuccessToast(res.message || `User ${editUsername} updated successfully!`);
       setTimeout(() => setSuccessToast(null), 4000);
       closeEditModal();
       await fetchUsers();
@@ -111,6 +164,65 @@ export const UsersManagement: React.FC<UsersManagementProps> = ({ onBack }) => {
       setModalError(res.message || 'Failed to update user credentials.');
     }
     setIsSaving(false);
+  };
+
+  const handleCreateUser = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setCreateError(null);
+    if (!createForm.name.trim() || !createForm.username.trim()) {
+      setCreateError('Full name and username are required.');
+      return;
+    }
+    if (createForm.password.length < 8) {
+      setCreateError('Password must be at least 8 characters long.');
+      return;
+    }
+    if (createForm.password !== createForm.confirmPassword) {
+      setCreateError('Passwords do not match. Please re-enter.');
+      return;
+    }
+    setIsCreating(true);
+    const res = await apiRequest<{ id: number; username: string }>('/api/users', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: createForm.name.trim(),
+        username: createForm.username.trim(),
+        email: createForm.email.trim(),
+        password: createForm.password,
+        role_id: createForm.role_id,
+        branch_id: createForm.branch_id,
+      }),
+    });
+    setIsCreating(false);
+    if (res.success) {
+      setShowCreateModal(false);
+      setCreateForm({
+        name: '',
+        username: '',
+        email: '',
+        password: '',
+        confirmPassword: '',
+        role_id: 2,
+        branch_id: 1,
+      });
+      setSuccessToast(res.message || `User ${createForm.username} created successfully!`);
+      setTimeout(() => setSuccessToast(null), 4000);
+      await fetchUsers();
+    } else {
+      setCreateError(res.message || 'Failed to create user.');
+    }
+  };
+
+  const handleDeactivate = async (u: ManagedUser) => {
+    if (!window.confirm(`Deactivate user "${u.username}"? They will be signed out and cannot log in.`)) return;
+    const res = await apiRequest(`/api/users/${u.id}`, { method: 'DELETE' });
+    if (res.success) {
+      setSuccessToast(res.message || `User ${u.username} deactivated.`);
+      setTimeout(() => setSuccessToast(null), 4000);
+      await fetchUsers();
+    } else {
+      setListError(res.message || 'Failed to deactivate user.');
+    }
   };
 
   return (
@@ -132,7 +244,25 @@ export const UsersManagement: React.FC<UsersManagementProps> = ({ onBack }) => {
               Role-Based Access Control (RBAC): Administrator vs. Cashier (Credentials & Passwords)
             </p>
           </div>
+          <button
+            type="button"
+            onClick={() => {
+              setCreateError(null);
+              setShowCreateModal(true);
+            }}
+            className="inline-flex items-center space-x-1.5 px-3.5 py-2 bg-amber-800 hover:bg-amber-900 text-white rounded-lg text-xs font-bold shadow-xs transition-colors"
+          >
+            <Plus className="w-4 h-4" />
+            <span>Add User</span>
+          </button>
         </div>
+
+        {listError && (
+          <div className="p-3.5 rounded-lg bg-red-50 border border-red-200 text-red-800 text-xs flex items-center space-x-2">
+            <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
+            <span className="font-semibold">{listError}</span>
+          </div>
+        )}
 
         {successToast && (
           <div className="p-3.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs flex items-center space-x-2">
@@ -156,12 +286,20 @@ export const UsersManagement: React.FC<UsersManagementProps> = ({ onBack }) => {
                   <th className="py-3 px-4 font-semibold">Username</th>
                   <th className="py-3 px-4 font-semibold">Email</th>
                   <th className="py-3 px-4 font-semibold">Role</th>
+                  <th className="py-3 px-4 font-semibold">Branch</th>
                   <th className="py-3 px-4 font-semibold">Permissions</th>
                   <th className="py-3 px-4 font-semibold text-center">Status</th>
                   <th className="py-3 px-4 font-semibold text-right">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-stone-100">
+                {!isLoading && users.length === 0 && (
+                  <tr>
+                    <td colSpan={8} className="py-8 text-center text-stone-400">
+                      No user accounts found.
+                    </td>
+                  </tr>
+                )}
                 {users.map((u) => {
                   const isAdmin = u.role === 'ADMIN';
                   return (
@@ -190,13 +328,20 @@ export const UsersManagement: React.FC<UsersManagementProps> = ({ onBack }) => {
                           <span>{u.role}</span>
                         </span>
                       </td>
+                      <td className="py-3 px-4 text-stone-600">{u.branch_name || '-'}</td>
                       <td className="py-3 px-4 text-stone-600 text-[11px]">
                         {isAdmin
                           ? 'Full Store Access, Inventory, P&L, Settings, Audits'
                           : 'POS Terminal, Invoices, Barcode Lookup, Shift Sales'}
                       </td>
                       <td className="py-3 px-4 text-center">
-                        <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800">
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                            u.status === 'active'
+                              ? 'bg-emerald-100 text-emerald-800'
+                              : 'bg-stone-200 text-stone-600'
+                          }`}
+                        >
                           {u.status}
                         </span>
                       </td>
@@ -207,8 +352,17 @@ export const UsersManagement: React.FC<UsersManagementProps> = ({ onBack }) => {
                           className="inline-flex items-center space-x-1 px-2.5 py-1 text-[11px] font-bold rounded-lg border border-stone-300 hover:bg-stone-100 text-stone-700 transition-colors"
                         >
                           <Key className="w-3 h-3 text-amber-700" />
-                          <span>Change Password</span>
+                          <span>Edit / Password</span>
                         </button>
+                        {u.status === 'active' && Number(u.id) !== Number(user?.id) && (
+                          <button
+                            type="button"
+                            onClick={() => handleDeactivate(u)}
+                            className="inline-flex items-center space-x-1 px-2.5 py-1 ml-1.5 text-[11px] font-bold rounded-lg border border-red-300 hover:bg-red-50 text-red-700 transition-colors"
+                          >
+                            <span>Deactivate</span>
+                          </button>
+                        )}
                       </td>
                     </tr>
                   );
@@ -266,10 +420,50 @@ export const UsersManagement: React.FC<UsersManagementProps> = ({ onBack }) => {
                   <input
                     type="text"
                     value={editUsername}
-                    onChange={(e) => setEditUsername(e.target.value)}
-                    required
-                    className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs font-mono focus:ring-2 focus:ring-amber-600 focus:outline-none"
+                    readOnly
+                    title="Username cannot be changed"
+                    className="w-full px-3 py-2 border border-stone-200 bg-stone-100 text-stone-500 rounded-lg text-xs font-mono focus:outline-none"
                   />
+                  <p className="text-[10px] text-stone-400 mt-1">Username (login ID) cannot be changed.</p>
+                </div>
+
+                <div className="grid grid-cols-3 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-semibold text-stone-700 uppercase mb-1">Role</label>
+                    <select
+                      value={editRoleId}
+                      onChange={(e) => setEditRoleId(Number(e.target.value))}
+                      className="w-full px-2 py-2 border border-stone-300 rounded-lg text-xs focus:ring-2 focus:ring-amber-600 focus:outline-none"
+                    >
+                      <option value={1}>ADMIN</option>
+                      <option value={2}>CASHIER</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-stone-700 uppercase mb-1">Branch</label>
+                    <select
+                      value={editBranchId}
+                      onChange={(e) => setEditBranchId(Number(e.target.value))}
+                      className="w-full px-2 py-2 border border-stone-300 rounded-lg text-xs focus:ring-2 focus:ring-amber-600 focus:outline-none"
+                    >
+                      {branchOptions(editBranchId).map((b) => (
+                        <option key={b.id} value={b.id}>
+                          {b.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-stone-700 uppercase mb-1">Status</label>
+                    <select
+                      value={editStatus}
+                      onChange={(e) => setEditStatus(e.target.value as 'active' | 'inactive')}
+                      className="w-full px-2 py-2 border border-stone-300 rounded-lg text-xs focus:ring-2 focus:ring-amber-600 focus:outline-none"
+                    >
+                      <option value="active">active</option>
+                      <option value="inactive">inactive</option>
+                    </select>
+                  </div>
                 </div>
 
                 <div>
@@ -336,6 +530,136 @@ export const UsersManagement: React.FC<UsersManagementProps> = ({ onBack }) => {
                   >
                     <Save className="w-3.5 h-3.5" />
                     <span>{isSaving ? 'Saving...' : 'Save Password & Details'}</span>
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        )}
+
+        {/* Create User Modal */}
+        {showCreateModal && (
+          <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+            <div className="bg-white rounded-xl max-w-md w-full p-6 shadow-xl border border-stone-200 space-y-4">
+              <div className="flex items-center justify-between border-b border-stone-100 pb-3">
+                <div className="flex items-center space-x-2">
+                  <Plus className="w-5 h-5 text-amber-800" />
+                  <h3 className="font-bold text-stone-900 text-sm">Add User Account</h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowCreateModal(false)}
+                  className="p-1 text-stone-400 hover:text-stone-700 rounded-lg"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              {createError && (
+                <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700 flex items-center space-x-2">
+                  <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
+                  <span>{createError}</span>
+                </div>
+              )}
+
+              <form onSubmit={handleCreateUser} className="space-y-3">
+                <div>
+                  <label className="block text-[11px] font-semibold text-stone-700 uppercase mb-1">Full Name</label>
+                  <input
+                    type="text"
+                    value={createForm.name}
+                    onChange={(e) => setCreateForm({ ...createForm, name: e.target.value })}
+                    required
+                    className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs focus:ring-2 focus:ring-amber-600 focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-semibold text-stone-700 uppercase mb-1">
+                    Username (Login ID)
+                  </label>
+                  <input
+                    type="text"
+                    value={createForm.username}
+                    onChange={(e) => setCreateForm({ ...createForm, username: e.target.value })}
+                    required
+                    className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs font-mono focus:ring-2 focus:ring-amber-600 focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-semibold text-stone-700 uppercase mb-1">Email Address</label>
+                  <input
+                    type="email"
+                    value={createForm.email}
+                    onChange={(e) => setCreateForm({ ...createForm, email: e.target.value })}
+                    className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs focus:ring-2 focus:ring-amber-600 focus:outline-none"
+                  />
+                </div>
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-semibold text-stone-700 uppercase mb-1">Role</label>
+                    <select
+                      value={createForm.role_id}
+                      onChange={(e) => setCreateForm({ ...createForm, role_id: Number(e.target.value) })}
+                      className="w-full px-2 py-2 border border-stone-300 rounded-lg text-xs focus:ring-2 focus:ring-amber-600 focus:outline-none"
+                    >
+                      <option value={1}>ADMIN</option>
+                      <option value={2}>CASHIER</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-stone-700 uppercase mb-1">Branch</label>
+                    <select
+                      value={createForm.branch_id}
+                      onChange={(e) => setCreateForm({ ...createForm, branch_id: Number(e.target.value) })}
+                      className="w-full px-2 py-2 border border-stone-300 rounded-lg text-xs focus:ring-2 focus:ring-amber-600 focus:outline-none"
+                    >
+                      {branchOptions(createForm.branch_id).map((b) => (
+                        <option key={b.id} value={b.id}>
+                          {b.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold text-stone-800 uppercase mb-1">
+                    Password (min. 8 characters)
+                  </label>
+                  <input
+                    type="password"
+                    value={createForm.password}
+                    onChange={(e) => setCreateForm({ ...createForm, password: e.target.value })}
+                    required
+                    className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs focus:ring-2 focus:ring-amber-600 focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-semibold text-stone-700 uppercase mb-1">
+                    Confirm Password
+                  </label>
+                  <input
+                    type="password"
+                    value={createForm.confirmPassword}
+                    onChange={(e) => setCreateForm({ ...createForm, confirmPassword: e.target.value })}
+                    required
+                    className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs focus:ring-2 focus:ring-amber-600 focus:outline-none"
+                  />
+                </div>
+                <div className="flex justify-end space-x-2 pt-3 border-t border-stone-100">
+                  <button
+                    type="button"
+                    onClick={() => setShowCreateModal(false)}
+                    className="px-3.5 py-2 text-xs font-semibold text-stone-600 hover:text-stone-800 rounded-lg"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={isCreating}
+                    className="px-4 py-2 bg-amber-800 hover:bg-amber-900 text-white rounded-lg text-xs font-bold shadow-xs disabled:opacity-50 flex items-center space-x-1.5"
+                  >
+                    <Save className="w-3.5 h-3.5" />
+                    <span>{isCreating ? 'Creating...' : 'Create User'}</span>
                   </button>
                 </div>
               </form>

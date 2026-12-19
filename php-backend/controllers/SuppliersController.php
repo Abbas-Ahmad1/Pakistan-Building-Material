@@ -34,8 +34,15 @@ class SuppliersController
         $bindings = [];
 
         if ($search !== '') {
-            $query .= " AND (s.name LIKE :search OR s.company LIKE :search OR s.phone LIKE :search OR s.email LIKE :search)";
-            $bindings[':search'] = "%{$search}%";
+            $query .= " AND (s.name LIKE :search_1 OR s.company LIKE :search_2 OR s.phone LIKE :search_3 OR s.email LIKE :search_4)";
+            $bindings[':search_1'] = "%{$search}%";
+            $bindings[':search_2'] = "%{$search}%";
+            $bindings[':search_3'] = "%{$search}%";
+            $bindings[':search_4'] = "%{$search}%";
+        }
+
+        if (in_array((string)$request->query('has_payable', ''), ['true', '1'], true)) {
+            $query .= " AND s.payable_balance > 0";
         }
 
         if ($status && $status !== 'all') {

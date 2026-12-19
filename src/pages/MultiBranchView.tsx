@@ -25,12 +25,21 @@ import {
 import { useAuth } from '../context/AuthContext';
 import { useSettings } from '../context/SettingsContext';
 import { apiRequest } from '../services/api';
-import {
-  Branch,
-  ProductBranchStockMatrix,
-  StockTransfer,
-  BranchAnalyticsData,
-} from '../types';
+import { Branch, ProductBranchStockMatrix, StockTransfer } from '../types';
+
+// GET /api/branches/analytics/comparison (ADMIN only) returns a flat array
+// of per-branch aggregates for the period (default: month to date).
+interface BranchComparisonRow {
+  id: number;
+  name: string;
+  code: string;
+  total_invoices: number;
+  total_revenue: number;
+  total_gross_profit: number;
+  total_cash_collected: number;
+  total_credit_due: number;
+  total_returns: number;
+}
 import { StockTransferModal } from '../components/branches/StockTransferModal';
 import { BranchFormModal } from '../components/branches/BranchFormModal';
 
@@ -42,13 +51,16 @@ export const MultiBranchView: React.FC = () => {
 
   // Data States
   const [stockMatrix, setStockMatrix] = useState<ProductBranchStockMatrix[]>([]);
+  const [matrixBranches, setMatrixBranches] = useState<{ id: number; name: string; code: string }[]>([]);
   const [transfers, setTransfers] = useState<StockTransfer[]>([]);
-  const [analytics, setAnalytics] = useState<BranchAnalyticsData | null>(null);
+  const [analytics, setAnalytics] = useState<BranchComparisonRow[]>([]);
+  const [analyticsError, setAnalyticsError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
 
-  // Search & Filters for Matrix
+  // Search & Filters for Matrix (the stock matrix has no brand field, so
+  // there is no brand filter; search covers name/SKU/category)
   const [matrixSearch, setMatrixSearch] = useState('');
-  const [brandFilter, setBrandFilter] = useState('ALL');
   const [cementOnly, setCementOnly] = useState(false);
 
   // Modals
@@ -56,26 +68,56 @@ export const MultiBranchView: React.FC = () => {
   const [showBranchModal, setShowBranchModal] = useState(false);
   const [editingBranch, setEditingBranch] = useState<Branch | null>(null);
 
-  // Quick cement brands list requested by user
-  const cementBrands = [
-    'Falcon Cement',
-    'Lucky Cement',
-    'Fauji Cement (FCCL)',
-    'Bestway Cement',
-    'Cherat Cement',
-    'D.G. Khan Cement (DGKC)',
-    'Maple Leaf Cement',
-    'Kohat Cement',
-    'Pioneer Cement',
-    'Power Cement',
-  ];
-
-  // Fetch Matrix
+  // Fetch Matrix: GET /api/branches/matrix/stock ->
+  // { branches: [{id,name,code}], products: [{id,sku,name,unit,selling_price,
+  //   global_stock,category_name, branch_stocks: { [branch_id]: stock } }] }
   const fetchStockMatrix = async () => {
     try {
-      const res = await apiRequest<ProductBranchStockMatrix[]>('/api/branches/stock-matrix');
+      const res = await apiRequest<{
+        branches: { id: number; name: string; code: string }[];
+        products: {
+          id: number;
+          sku: string;
+          name: string;
+          unit: string;
+          selling_price: number | string;
+          global_stock: number | string;
+          category_name?: string | null;
+          branch_stocks: Record<string, number>;
+        }[];
+      }>('/api/branches/matrix/stock');
       if (res.success && res.data) {
-        setStockMatrix(res.data);
+        const matrixBranchList = res.data.branches || [];
+        setMatrixBranches(matrixBranchList);
+        setStockMatrix(
+          (res.data.products || []).map((prod) => {
+            const breakdown = matrixBranchList.map((b) => ({
+              branch_id: Number(b.id),
+              branch_name: b.name,
+              branch_code: b.code,
+              current_stock: Number(prod.branch_stocks?.[String(b.id)] ?? 0),
+              // Per-branch minimum stock is not exposed by the matrix.
+              minimum_stock: 0,
+            }));
+            return {
+              id: Number(prod.id),
+              sku: prod.sku,
+              barcode: '',
+              name: prod.name,
+              brand: '',
+              unit: prod.unit,
+              category_name: prod.category_name || undefined,
+              purchase_price: 0,
+              selling_price: Number(prod.selling_price || 0),
+              // Total across branches shown in the matrix columns.
+              total_stock: breakdown.reduce((sum, b) => sum + b.current_stock, 0),
+              minimum_stock: 0,
+              branches: breakdown,
+            };
+          })
+        );
+      } else if (!res.success) {
+        setLoadError(res.message || 'Failed to load branch stock matrix.');
       }
     } catch (e) {
       console.error('Error fetching stock matrix:', e);
@@ -85,21 +127,39 @@ export const MultiBranchView: React.FC = () => {
   // Fetch Transfers
   const fetchTransfers = async () => {
     try {
-      const res = await apiRequest<StockTransfer[]>('/api/branches/transfers?limit=50');
+      const res = await apiRequest<StockTransfer[]>('/api/branches/transfers');
       if (res.success && res.data) {
         setTransfers(res.data);
+      } else if (!res.success) {
+        setLoadError(res.message || 'Failed to load stock transfers.');
       }
     } catch (e) {
       console.error('Error fetching transfers:', e);
     }
   };
 
-  // Fetch Analytics
+  // Fetch Analytics: flat comparison array, ADMIN only (403 for cashiers).
   const fetchAnalytics = async () => {
     try {
-      const res = await apiRequest<BranchAnalyticsData>('/api/branches/analytics/overview');
+      const res = await apiRequest<BranchComparisonRow[]>('/api/branches/analytics/comparison');
       if (res.success && res.data) {
-        setAnalytics(res.data);
+        setAnalyticsError(null);
+        setAnalytics(
+          res.data.map((row) => ({
+            id: Number(row.id),
+            name: row.name,
+            code: row.code,
+            total_invoices: Number(row.total_invoices || 0),
+            total_revenue: Number(row.total_revenue || 0),
+            total_gross_profit: Number(row.total_gross_profit || 0),
+            total_cash_collected: Number(row.total_cash_collected || 0),
+            total_credit_due: Number(row.total_credit_due || 0),
+            total_returns: Number(row.total_returns || 0),
+          }))
+        );
+      } else if (!res.success) {
+        setAnalytics([]);
+        setAnalyticsError(res.message || 'Branch analytics could not be loaded.');
       }
     } catch (e) {
       console.error('Error fetching analytics:', e);
@@ -108,6 +168,7 @@ export const MultiBranchView: React.FC = () => {
 
   const loadAll = async () => {
     setIsLoading(true);
+    setLoadError(null);
     await Promise.all([
       refreshBranches(),
       fetchStockMatrix(),
@@ -123,19 +184,22 @@ export const MultiBranchView: React.FC = () => {
 
   // Filtered Stock Matrix
   const filteredMatrix = stockMatrix.filter((item) => {
+    const q = matrixSearch.toLowerCase();
     const matchesSearch =
-      item.name.toLowerCase().includes(matrixSearch.toLowerCase()) ||
-      item.sku.toLowerCase().includes(matrixSearch.toLowerCase()) ||
-      (item.brand && item.brand.toLowerCase().includes(matrixSearch.toLowerCase()));
-
-    const matchesBrand =
-      brandFilter === 'ALL' ||
-      (item.brand && item.brand.toLowerCase() === brandFilter.toLowerCase());
+      item.name.toLowerCase().includes(q) ||
+      item.sku.toLowerCase().includes(q) ||
+      (item.category_name || '').toLowerCase().includes(q);
 
     const matchesCement = !cementOnly || item.category_name?.toLowerCase().includes('cement');
 
-    return matchesSearch && matchesBrand && matchesCement;
+    return matchesSearch && matchesCement;
   });
+
+  // Columns come from the matrix response when available.
+  const matrixColumns =
+    matrixBranches.length > 0
+      ? matrixBranches.map((b) => ({ id: Number(b.id), name: b.name, code: b.code, is_main: branches.find((x) => x.id === Number(b.id))?.is_main }))
+      : branches;
 
   return (
     <div className="flex-1 flex flex-col h-full bg-stone-100 overflow-hidden">
@@ -273,6 +337,12 @@ export const MultiBranchView: React.FC = () => {
 
       {/* Main Content Area */}
       <div className="flex-1 overflow-y-auto p-6">
+        {loadError && (
+          <div className="mb-4 p-3 bg-rose-50 border border-rose-200 rounded-xl text-xs font-semibold text-rose-800 flex items-center space-x-2">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            <span>{loadError}</span>
+          </div>
+        )}
         {/* ================= TAB 1: STOCK MATRIX ================= */}
         {activeTab === 'matrix' && (
           <div className="space-y-4">
@@ -308,7 +378,7 @@ export const MultiBranchView: React.FC = () => {
                   <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-stone-400" />
                   <input
                     type="text"
-                    placeholder="Search by product name, SKU, brand (e.g. Falcon, Bestway, PVC)..."
+                    placeholder="Search by product name, SKU or category (e.g. Falcon, Cement, PVC)..."
                     value={matrixSearch}
                     onChange={(e) => setMatrixSearch(e.target.value)}
                     className="w-full pl-9 pr-3 py-1.5 bg-stone-50 border border-stone-300 rounded-lg text-xs focus:ring-2 focus:ring-amber-500 focus:bg-white focus:outline-none"
@@ -337,54 +407,10 @@ export const MultiBranchView: React.FC = () => {
                       : 'bg-stone-50 text-stone-700 border-stone-300 hover:bg-stone-100'
                   }`}
                 >
-                  {cementOnly ? '✓ Cement & Aggregates Only' : 'Filter Cement Brands'}
+                  {cementOnly ? '✓ Cement & Aggregates Only' : 'Filter Cement Category'}
                 </button>
 
-                <select
-                  value={brandFilter}
-                  onChange={(e) => setBrandFilter(e.target.value)}
-                  className="py-1.5 px-3 bg-stone-50 border border-stone-300 rounded-lg text-xs font-semibold text-stone-700 focus:ring-2 focus:ring-amber-500 focus:outline-none"
-                >
-                  <option value="ALL">All Brands ({stockMatrix.length} items)</option>
-                  {cementBrands.map((brand) => (
-                    <option key={brand} value={brand}>
-                      {brand}
-                    </option>
-                  ))}
-                </select>
               </div>
-            </div>
-
-            {/* Quick Cement Brand Filter Chips */}
-            <div className="flex items-center space-x-1.5 overflow-x-auto pb-1 text-xs">
-              <span className="text-[11px] font-bold text-stone-500 uppercase tracking-wider shrink-0">
-                Cement Brands:
-              </span>
-              <button
-                type="button"
-                onClick={() => setBrandFilter('ALL')}
-                className={`px-2.5 py-1 rounded-full text-xs font-semibold whitespace-nowrap transition-colors ${
-                  brandFilter === 'ALL'
-                    ? 'bg-stone-900 text-white'
-                    : 'bg-white border border-stone-200 text-stone-700 hover:bg-stone-100'
-                }`}
-              >
-                All Brands
-              </button>
-              {cementBrands.map((brand) => (
-                <button
-                  key={brand}
-                  type="button"
-                  onClick={() => setBrandFilter(brand)}
-                  className={`px-2.5 py-1 rounded-full text-xs font-semibold whitespace-nowrap transition-colors ${
-                    brandFilter === brand
-                      ? 'bg-amber-800 text-white'
-                      : 'bg-white border border-stone-200 text-stone-700 hover:bg-stone-100'
-                  }`}
-                >
-                  {brand}
-                </button>
-              ))}
             </div>
 
             {/* Matrix Table */}
@@ -394,9 +420,9 @@ export const MultiBranchView: React.FC = () => {
                   <thead className="bg-stone-900 text-white uppercase text-[11px] font-bold">
                     <tr>
                       <th className="py-3 px-4">Item Details</th>
-                      <th className="py-3 px-3">Brand & Category</th>
+                      <th className="py-3 px-3">Category & Price</th>
                       <th className="py-3 px-3 text-center bg-stone-800">Total System Stock</th>
-                      {branches.map((branch) => (
+                      {matrixColumns.map((branch) => (
                         <th key={branch.id} className="py-3 px-3 text-center border-l border-stone-800">
                           <div className="flex flex-col items-center">
                             <span>{branch.name}</span>
@@ -412,7 +438,7 @@ export const MultiBranchView: React.FC = () => {
                   <tbody className="divide-y divide-stone-200">
                     {filteredMatrix.length === 0 ? (
                       <tr>
-                        <td colSpan={4 + branches.length} className="py-8 text-center text-stone-400">
+                        <td colSpan={4 + matrixColumns.length} className="py-8 text-center text-stone-400">
                           No products found matching your search or filters.
                         </td>
                       </tr>
@@ -426,17 +452,18 @@ export const MultiBranchView: React.FC = () => {
                             </div>
                           </td>
                           <td className="py-3 px-3">
-                            <span className="font-semibold text-stone-800">{item.brand || 'General'}</span>
-                            <div className="text-[10px] text-stone-500">{item.category_name || 'Hardware'}</div>
+                            <span className="font-semibold text-stone-800">{item.category_name || 'General'}</span>
+                            <div className="text-[10px] text-stone-500">Rs. {Number(item.selling_price || 0).toLocaleString()} / {item.unit}</div>
                           </td>
                           <td className="py-3 px-3 text-center bg-stone-50/60 font-mono font-black text-sm text-stone-900">
                             {item.total_stock} <span className="text-[10px] font-normal text-stone-500">{item.unit}</span>
                           </td>
-                          {branches.map((branch) => {
+                          {matrixColumns.map((branch) => {
                             const bStock = item.branches?.find((b) => b.branch_id === branch.id);
                             const stockCount = bStock ? bStock.current_stock : 0;
                             const isOut = stockCount <= 0;
-                            const isLow = stockCount > 0 && stockCount <= (item.minimum_stock || 5);
+                            // Matrix does not expose per-branch minimum stock.
+                            const isLow = false;
 
                             return (
                               <td key={branch.id} className="py-3 px-3 text-center border-l border-stone-100">
@@ -527,17 +554,17 @@ export const MultiBranchView: React.FC = () => {
                         </td>
                         <td className="py-3 px-3">
                           <span className="font-semibold text-stone-900">{t.from_branch_name}</span>
-                          <span className="text-[10px] text-stone-500 ml-1">({t.from_branch_code})</span>
+                          <span className="text-[10px] text-stone-500 ml-1">({branches.find((b) => b.id === t.from_branch_id)?.code || `#${t.from_branch_id}`})</span>
                         </td>
                         <td className="py-3 px-3">
                           <span className="font-semibold text-stone-900">{t.to_branch_name}</span>
-                          <span className="text-[10px] text-stone-500 ml-1">({t.to_branch_code})</span>
+                          <span className="text-[10px] text-stone-500 ml-1">({branches.find((b) => b.id === t.to_branch_id)?.code || `#${t.to_branch_id}`})</span>
                         </td>
                         <td className="py-3 px-3 text-center font-bold text-stone-800">
                           {t.items_count || 1} item(s)
                         </td>
                         <td className="py-3 px-3 text-center font-mono font-bold text-amber-800">
-                          {t.total_quantity || 0} units
+                          {Number((t as any).total_units ?? t.total_quantity ?? 0)} units
                         </td>
                         <td className="py-3 px-3 text-center">
                           <span className="px-2 py-0.5 rounded text-[10px] font-bold uppercase bg-emerald-100 text-emerald-800">
@@ -559,162 +586,125 @@ export const MultiBranchView: React.FC = () => {
         {/* ================= TAB 3: ADMIN MULTI-BRANCH ANALYTICS ================= */}
         {activeTab === 'analytics' && (
           <div className="space-y-6">
-            {/* Branch Performance Comparison Cards */}
             <div>
               <div className="flex items-center justify-between mb-3">
                 <h3 className="text-sm font-bold text-stone-900">Comparative Store Performance</h3>
-                <span className="text-xs text-stone-500">Live aggregated metrics per branch</span>
+                <span className="text-xs text-stone-500">Month to date, per branch</span>
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                {(analytics?.branch_performance || []).map((bp) => (
-                  <div
-                    key={bp.branch_id}
-                    className="bg-white rounded-xl border border-stone-200 p-5 shadow-xs space-y-3"
-                  >
-                    <div className="flex items-center justify-between border-b border-stone-100 pb-3">
-                      <div>
-                        <h4 className="font-black text-sm text-stone-900">{bp.branch_name}</h4>
-                        <span className="text-[10px] font-mono text-stone-500 uppercase font-bold">
-                          Code: {bp.branch_code} {bp.is_main ? '• Central Store' : ''}
-                        </span>
-                      </div>
-                      <span
-                        className={`w-2.5 h-2.5 rounded-full ${
-                          bp.is_main ? 'bg-amber-600' : 'bg-emerald-500'
-                        }`}
-                      />
-                    </div>
-
-                    {/* Today's Sales */}
-                    <div className="grid grid-cols-2 gap-2 text-xs">
-                      <div className="bg-stone-50 p-2 rounded-lg">
-                        <span className="text-[10px] text-stone-500 font-bold uppercase">Today's Sales</span>
-                        <div className="font-black text-stone-900 text-sm">
-                          Rs. {bp.today.revenue.toLocaleString()}
-                        </div>
-                        <span className="text-[10px] text-stone-500">{bp.today.orders} orders</span>
-                      </div>
-
-                      <div className="bg-emerald-50 p-2 rounded-lg">
-                        <span className="text-[10px] text-emerald-700 font-bold uppercase">Cash Collected</span>
-                        <div className="font-black text-emerald-900 text-sm">
-                          Rs. {bp.today.paid.toLocaleString()}
-                        </div>
-                        <span className="text-[10px] text-emerald-600">Today</span>
-                      </div>
-                    </div>
-
-                    {/* Inventory Overview */}
-                    <div className="pt-2 border-t border-stone-100 flex items-center justify-between text-xs text-stone-600">
-                      <span>Store Stock:</span>
-                      <strong className="text-stone-900">
-                        {bp.inventory.total_units?.toLocaleString() || 0} units ({bp.inventory.total_products || 0} products)
-                      </strong>
-                    </div>
-
-                    <div className="flex items-center justify-between text-xs text-stone-600">
-                      <span>Stock Valuation (Cost):</span>
-                      <strong className="text-stone-900">
-                        Rs. {(bp.inventory.total_cost_value || 0).toLocaleString()}
-                      </strong>
-                    </div>
-
-                    <div className="flex items-center justify-between text-xs">
-                      <span>Low / Out of Stock:</span>
-                      <span className="font-bold text-rose-700">
-                        {bp.inventory.low_stock + bp.inventory.out_of_stock} items
-                      </span>
-                    </div>
-
-                    {/* All-Time Stats */}
-                    <div className="pt-2 border-t border-stone-100 flex items-center justify-between text-xs text-stone-600">
-                      <span>Total All-Time Revenue:</span>
-                      <strong className="text-amber-900 font-bold">
-                        Rs. {bp.all_time.revenue.toLocaleString()}
-                      </strong>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
-
-            {/* Cashier Shift Reconciliation & Collection Table */}
-            <div className="space-y-3 pt-4 border-t border-stone-200">
-              <div className="flex items-center justify-between">
-                <div>
-                  <h3 className="text-sm font-bold text-stone-900">
-                    Cashier Shift Tracking & Till Reconciliation (All Stores)
-                  </h3>
-                  <p className="text-xs text-stone-500">
-                    Audit trail of invoices billed, cash collected, refunds, and net cash in hand per cashier
-                  </p>
-                </div>
-                <div className="flex items-center space-x-2">
-                  <span className="px-2.5 py-1 bg-stone-100 text-stone-700 text-xs font-bold rounded-lg border border-stone-300">
-                    Daily Shift Audit
+              {analyticsError ? (
+                <div className="p-4 bg-amber-50 border border-amber-200 rounded-xl text-xs font-semibold text-amber-900 flex items-center space-x-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                  <span>
+                    {analyticsError} Branch comparison analytics are available to ADMIN accounts only.
                   </span>
                 </div>
-              </div>
-
-              <div className="bg-white rounded-xl border border-stone-200 shadow-xs overflow-hidden">
-                <table className="w-full text-left text-xs">
-                  <thead className="bg-stone-900 text-white uppercase font-bold text-[10px]">
-                    <tr>
-                      <th className="py-3 px-4">Cashier Name</th>
-                      <th className="py-3 px-3">Branch Location</th>
-                      <th className="py-3 px-3 text-center">Invoices Billed</th>
-                      <th className="py-3 px-3 text-right">Total Billed (Rs.)</th>
-                      <th className="py-3 px-3 text-right">Cash In Till</th>
-                      <th className="py-3 px-3 text-right">Card / Bank Pay</th>
-                      <th className="py-3 px-3 text-right">Refunds Paid</th>
-                      <th className="py-3 px-4 text-right bg-stone-800">Net Cash In Hand</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-stone-200">
-                    {(analytics?.cashier_collections || []).length === 0 ? (
-                      <tr>
-                        <td colSpan={8} className="py-8 text-center text-stone-400">
-                          No sales transactions logged under cashiers yet.
-                        </td>
-                      </tr>
-                    ) : (
-                      (analytics?.cashier_collections || []).map((row, idx) => (
-                        <tr key={idx} className="hover:bg-stone-50">
-                          <td className="py-3 px-4 font-bold text-stone-900 flex items-center space-x-2">
-                            <div className="w-6 h-6 rounded-full bg-amber-100 text-amber-800 flex items-center justify-center font-bold text-[10px]">
-                              {row.cashier_name.charAt(0)}
+              ) : analytics.length === 0 ? (
+                <div className="p-8 text-center text-xs text-stone-400 bg-white border border-stone-200 rounded-xl">
+                  No branch sales recorded this month yet.
+                </div>
+              ) : (
+                <>
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                    {analytics.map((bp) => {
+                      const isMain = Boolean(branches.find((b) => b.id === bp.id)?.is_main);
+                      return (
+                        <div
+                          key={bp.id}
+                          className="bg-white rounded-xl border border-stone-200 p-5 shadow-xs space-y-3"
+                        >
+                          <div className="flex items-center justify-between border-b border-stone-100 pb-3">
+                            <div>
+                              <h4 className="font-black text-sm text-stone-900">{bp.name}</h4>
+                              <span className="text-[10px] font-mono text-stone-500 uppercase font-bold">
+                                Code: {bp.code} {isMain ? '• Central Store' : ''}
+                              </span>
                             </div>
-                            <span>{row.cashier_name}</span>
-                          </td>
-                          <td className="py-3 px-3">
-                            <span className="font-semibold text-stone-800">{row.branch_name}</span>
-                            <span className="text-[10px] text-stone-500 ml-1">({row.branch_code})</span>
-                          </td>
-                          <td className="py-3 px-3 text-center font-bold font-mono">
-                            {row.invoices_count}
-                          </td>
-                          <td className="py-3 px-3 text-right font-mono font-bold text-stone-800">
-                            Rs. {row.total_billed.toLocaleString()}
-                          </td>
-                          <td className="py-3 px-3 text-right font-mono text-emerald-700 font-bold">
-                            Rs. {row.cash_collected.toLocaleString()}
-                          </td>
-                          <td className="py-3 px-3 text-right font-mono text-stone-600">
-                            Rs. {row.bank_card_collected.toLocaleString()}
-                          </td>
-                          <td className="py-3 px-3 text-right font-mono text-rose-700">
-                            {row.cash_refund > 0 ? `-Rs. ${row.cash_refund.toLocaleString()}` : 'Rs. 0'}
-                          </td>
-                          <td className="py-3 px-4 text-right bg-stone-50/70 font-mono font-black text-sm text-emerald-800">
-                            Rs. {row.net_cash_in_hand.toLocaleString()}
-                          </td>
+                            <span
+                              className={`w-2.5 h-2.5 rounded-full ${isMain ? 'bg-amber-600' : 'bg-emerald-500'}`}
+                            />
+                          </div>
+
+                          <div className="grid grid-cols-2 gap-2 text-xs">
+                            <div className="bg-stone-50 p-2 rounded-lg">
+                              <span className="text-[10px] text-stone-500 font-bold uppercase">Revenue (MTD)</span>
+                              <div className="font-black text-stone-900 text-sm">
+                                Rs. {bp.total_revenue.toLocaleString()}
+                              </div>
+                              <span className="text-[10px] text-stone-500">{bp.total_invoices} invoices</span>
+                            </div>
+
+                            <div className="bg-emerald-50 p-2 rounded-lg">
+                              <span className="text-[10px] text-emerald-700 font-bold uppercase">Cash Collected</span>
+                              <div className="font-black text-emerald-900 text-sm">
+                                Rs. {bp.total_cash_collected.toLocaleString()}
+                              </div>
+                              <span className="text-[10px] text-emerald-600">Paid amount (MTD)</span>
+                            </div>
+                          </div>
+
+                          <div className="pt-2 border-t border-stone-100 flex items-center justify-between text-xs text-stone-600">
+                            <span>Gross Profit:</span>
+                            <strong className="text-stone-900">Rs. {bp.total_gross_profit.toLocaleString()}</strong>
+                          </div>
+
+                          <div className="flex items-center justify-between text-xs text-stone-600">
+                            <span>Credit Due (Khata):</span>
+                            <strong className="text-rose-700">Rs. {bp.total_credit_due.toLocaleString()}</strong>
+                          </div>
+
+                          <div className="flex items-center justify-between text-xs text-stone-600">
+                            <span>Returns:</span>
+                            <strong className="text-stone-900">Rs. {bp.total_returns.toLocaleString()}</strong>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  <div className="bg-white rounded-xl border border-stone-200 shadow-xs overflow-hidden mt-6">
+                    <table className="w-full text-left text-xs">
+                      <thead className="bg-stone-900 text-white uppercase font-bold text-[10px]">
+                        <tr>
+                          <th className="py-3 px-4">Branch</th>
+                          <th className="py-3 px-3 text-center">Invoices</th>
+                          <th className="py-3 px-3 text-right">Revenue</th>
+                          <th className="py-3 px-3 text-right">Gross Profit</th>
+                          <th className="py-3 px-3 text-right">Collected</th>
+                          <th className="py-3 px-3 text-right">Credit Due</th>
+                          <th className="py-3 px-4 text-right">Returns</th>
                         </tr>
-                      ))
-                    )}
-                  </tbody>
-                </table>
-              </div>
+                      </thead>
+                      <tbody className="divide-y divide-stone-200">
+                        {analytics.map((bp) => (
+                          <tr key={bp.id} className="hover:bg-stone-50">
+                            <td className="py-3 px-4 font-bold text-stone-900">
+                              {bp.name}{' '}
+                              <span className="text-[10px] text-stone-500 font-mono">({bp.code})</span>
+                            </td>
+                            <td className="py-3 px-3 text-center font-bold font-mono">{bp.total_invoices}</td>
+                            <td className="py-3 px-3 text-right font-mono font-bold text-stone-800">
+                              Rs. {bp.total_revenue.toLocaleString()}
+                            </td>
+                            <td className="py-3 px-3 text-right font-mono text-emerald-700 font-bold">
+                              Rs. {bp.total_gross_profit.toLocaleString()}
+                            </td>
+                            <td className="py-3 px-3 text-right font-mono text-stone-600">
+                              Rs. {bp.total_cash_collected.toLocaleString()}
+                            </td>
+                            <td className="py-3 px-3 text-right font-mono text-rose-700">
+                              Rs. {bp.total_credit_due.toLocaleString()}
+                            </td>
+                            <td className="py-3 px-4 text-right font-mono text-stone-600">
+                              Rs. {bp.total_returns.toLocaleString()}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </>
+              )}
             </div>
           </div>
         )}

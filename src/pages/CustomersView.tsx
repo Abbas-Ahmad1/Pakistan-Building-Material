@@ -82,7 +82,7 @@ export const CustomersView: React.FC = () => {
     setIsLoading(true);
     try {
       let url = `/api/customers?search=${encodeURIComponent(search)}`;
-      if (hasDuesOnly) url += `&has_dues=true`;
+      if (hasDuesOnly) url += `&balance_filter=due`;
       const res = await apiRequest<Customer[]>(url);
       if (res.success && res.data) {
         setCustomers(res.data);

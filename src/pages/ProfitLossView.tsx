@@ -22,38 +22,72 @@ export const ProfitLossView: React.FC = () => {
   const [dateTo, setDateTo] = useState('');
   const [isLoading, setIsLoading] = useState(true);
 
-  const [pnlData, setPnlData] = useState<any>({
-    summary: {
-      total_orders: 0,
-      gross_sales: 0,
-      total_subtotal: 0,
-      total_discounts: 0,
-      total_cogs: 0,
-      gross_profit: 0,
-      gross_margin_pct: 0,
-      total_expenses: 0,
-      net_profit: 0,
-      net_margin_pct: 0,
-      total_collected: 0,
-      total_uncollected: 0,
-    },
-    expense_breakdown: [],
-    daily_timeline: [],
-  });
+  // GET /api/reports/profit-loss returns a FLAT object:
+  // { date_from, date_to, total_sales_count, total_revenue, gross_sales,
+  //   total_discounts, total_sales_returns, total_cogs, gross_profit,
+  //   total_expenses, net_profit, net_profit_margin,
+  //   expenses_breakdown: [{ category, category_total }] }
+  // It only accepts date_from/date_to (no range param), so preset ranges are
+  // converted to explicit dates here.
+  const [pnlData, setPnlData] = useState<any>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  const rangeToDates = (): { from: string; to: string } | null => {
+    const fmt = (d: Date) =>
+      `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    const today = new Date();
+    const to = fmt(today);
+    switch (range) {
+      case 'today':
+        return { from: to, to };
+      case 'yesterday': {
+        const y = new Date(today);
+        y.setDate(y.getDate() - 1);
+        return { from: fmt(y), to: fmt(y) };
+      }
+      case 'this_week': {
+        const w = new Date(today);
+        w.setDate(w.getDate() - 6);
+        return { from: fmt(w), to };
+      }
+      case 'this_month':
+        return { from: fmt(new Date(today.getFullYear(), today.getMonth(), 1)), to };
+      case 'last_month':
+        return {
+          from: fmt(new Date(today.getFullYear(), today.getMonth() - 1, 1)),
+          to: fmt(new Date(today.getFullYear(), today.getMonth(), 0)),
+        };
+      case 'this_year':
+        return { from: fmt(new Date(today.getFullYear(), 0, 1)), to };
+      case 'all':
+        return { from: '2000-01-01', to };
+      case 'custom':
+        return dateFrom && dateTo ? { from: dateFrom, to: dateTo } : null;
+      default:
+        return { from: fmt(new Date(today.getFullYear(), today.getMonth(), 1)), to };
+    }
+  };
 
   const fetchPnL = async () => {
+    const dates = rangeToDates();
+    if (!dates) {
+      setErrorMessage('Select both From and To dates for a custom range.');
+      return;
+    }
     setIsLoading(true);
     try {
-      let url = `/api/reports/profit-loss?range=${range}`;
-      if (range === 'custom' && dateFrom) url += `&date_from=${dateFrom}`;
-      if (range === 'custom' && dateTo) url += `&date_to=${dateTo}`;
-
-      const res = await apiRequest<any>(url);
+      const res = await apiRequest<any>(
+        `/api/reports/profit-loss?date_from=${dates.from}&date_to=${dates.to}`
+      );
       if (res.success && res.data) {
         setPnlData(res.data);
+        setErrorMessage(null);
+      } else {
+        setErrorMessage(res.message || 'Failed to load profit & loss report.');
       }
     } catch (err) {
       console.error('Error loading PnL report:', err);
+      setErrorMessage('Failed to load profit & loss report.');
     } finally {
       setIsLoading(false);
     }
@@ -61,9 +95,29 @@ export const ProfitLossView: React.FC = () => {
 
   useEffect(() => {
     fetchPnL();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [range, dateFrom, dateTo]);
 
-  const summary = pnlData.summary;
+  const num = (v: any) => Number(v) || 0;
+  const summary = {
+    total_orders: num(pnlData?.total_sales_count),
+    gross_sales: num(pnlData?.gross_sales),
+    total_revenue: num(pnlData?.total_revenue),
+    total_discounts: num(pnlData?.total_discounts),
+    total_sales_returns: num(pnlData?.total_sales_returns),
+    total_cogs: num(pnlData?.total_cogs),
+    gross_profit: num(pnlData?.gross_profit),
+    total_expenses: num(pnlData?.total_expenses),
+    net_profit: num(pnlData?.net_profit),
+    net_margin_pct: num(pnlData?.net_profit_margin),
+    gross_margin_pct:
+      num(pnlData?.total_revenue) > 0
+        ? Math.round((num(pnlData?.gross_profit) / num(pnlData?.total_revenue)) * 10000) / 100
+        : 0,
+  };
+  const expenseBreakdown: any[] = Array.isArray(pnlData?.expenses_breakdown)
+    ? pnlData.expenses_breakdown
+    : [];
   const isNetPositive = summary.net_profit >= 0;
 
   const rangeButtons = [
@@ -139,16 +193,22 @@ export const ProfitLossView: React.FC = () => {
         )}
       </div>
 
+      {errorMessage && (
+        <div className="p-3.5 rounded-lg bg-red-50 border border-red-200 text-red-800 text-xs font-semibold">
+          {errorMessage}
+        </div>
+      )}
+
       {/* Primary KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
         {/* Gross Revenue */}
         <div className="p-4 bg-white rounded-xl border border-stone-200 shadow-xs">
           <div className="flex items-center justify-between text-xs font-bold text-stone-500 uppercase tracking-wider">
-            <span>Gross Sales Revenue</span>
+            <span>Net Sales Revenue</span>
             <Receipt className="w-4 h-4 text-blue-600" />
           </div>
           <div className="mt-2 text-2xl font-black text-stone-900">
-            Rs. {Number(summary.gross_sales).toLocaleString()}
+            Rs. {Number(summary.total_revenue).toLocaleString()}
           </div>
           <div className="text-[11px] text-stone-500 mt-0.5">
             {summary.total_orders} invoices generated
@@ -232,7 +292,7 @@ export const ProfitLossView: React.FC = () => {
             <h3 className="font-bold text-sm">Income Statement Breakdown (Formal Accounting Ledger)</h3>
           </div>
           <span className="text-xs font-mono text-stone-400">
-            Period: {rangeButtons.find((b) => b.id === range)?.label}
+            Period: {rangeButtons.find((b) => b.id === range)?.label}{isLoading ? ' (loading...)' : ''}
           </span>
         </div>
 
@@ -240,8 +300,8 @@ export const ProfitLossView: React.FC = () => {
           {/* Revenue Section */}
           <div className="space-y-2 pb-4 border-b border-stone-200">
             <div className="flex justify-between items-center text-sm font-bold text-stone-900">
-              <span>1. Total Sales (Turnover)</span>
-              <span>Rs. {Number(summary.total_subtotal).toLocaleString()}</span>
+              <span>1. Total Sales (Turnover, before discounts)</span>
+              <span>Rs. {Number(summary.gross_sales).toLocaleString()}</span>
             </div>
             <div className="flex justify-between items-center text-stone-500 pl-4">
               <span>Less: Customer Discounts Allowed</span>
@@ -249,9 +309,15 @@ export const ProfitLossView: React.FC = () => {
                 - Rs. {Number(summary.total_discounts).toLocaleString()}
               </span>
             </div>
+            <div className="flex justify-between items-center text-stone-500 pl-4">
+              <span>Sales Returns Recorded in Period</span>
+              <span className="text-rose-600 font-semibold">
+                Rs. {Number(summary.total_sales_returns).toLocaleString()}
+              </span>
+            </div>
             <div className="flex justify-between items-center font-black text-stone-900 pl-4 pt-1 bg-stone-50 p-2 rounded">
               <span>Net Sales Revenue</span>
-              <span className="text-blue-700">Rs. {Number(summary.gross_sales).toLocaleString()}</span>
+              <span className="text-blue-700">Rs. {Number(summary.total_revenue).toLocaleString()}</span>
             </div>
           </div>
 
@@ -280,17 +346,19 @@ export const ProfitLossView: React.FC = () => {
               </span>
             </div>
 
-            {pnlData.expense_breakdown && pnlData.expense_breakdown.length > 0 ? (
+            {expenseBreakdown.length > 0 ? (
               <div className="pl-4 space-y-1.5 text-stone-600">
-                {pnlData.expense_breakdown.map((exp: any, i: number) => {
-                  const pctOfSales = summary.gross_sales > 0 ? ((exp.total_amount / summary.gross_sales) * 100).toFixed(1) : '0';
+                {expenseBreakdown.map((exp: any, i: number) => {
+                  const catTotal = Number(exp.category_total) || 0;
+                  const pctOfSales =
+                    summary.total_revenue > 0 ? ((catTotal / summary.total_revenue) * 100).toFixed(1) : '0';
                   return (
                     <div key={i} className="flex justify-between items-center py-0.5">
-                      <span>• {exp.category} ({exp.count} vouchers)</span>
+                      <span>• {exp.category}</span>
                       <div className="space-x-3 text-right">
                         <span className="text-stone-400 text-[10px]">{pctOfSales}% of sales</span>
                         <span className="font-semibold text-stone-800">
-                          Rs. {Number(exp.total_amount).toLocaleString()}
+                          Rs. {catTotal.toLocaleString()}
                         </span>
                       </div>
                     </div>
@@ -321,80 +389,28 @@ export const ProfitLossView: React.FC = () => {
             </div>
           </div>
 
-          {/* Cash Flow Reconciliation */}
           <div className="grid grid-cols-2 gap-4 pt-2 text-xs">
             <div className="p-3 bg-stone-100 rounded-lg">
               <span className="block text-stone-500 text-[10px] uppercase font-bold">
-                Actual Cash / Bank Collected
+                Sales Returns in Period
               </span>
-              <span className="text-sm font-black text-emerald-700">
-                Rs. {Number(summary.total_collected).toLocaleString()}
+              <span className="text-sm font-black text-rose-700">
+                Rs. {Number(summary.total_sales_returns).toLocaleString()}
               </span>
             </div>
 
             <div className="p-3 bg-stone-100 rounded-lg">
               <span className="block text-stone-500 text-[10px] uppercase font-bold">
-                Market Udhaar (Uncollected Credit Dues)
+                Discounts Allowed in Period
               </span>
-              <span className="text-sm font-black text-rose-700">
-                Rs. {Number(summary.total_uncollected).toLocaleString()}
+              <span className="text-sm font-black text-amber-700">
+                Rs. {Number(summary.total_discounts).toLocaleString()}
               </span>
             </div>
           </div>
         </div>
       </div>
 
-      {/* Daily Performance Timeline Table */}
-      {pnlData.daily_timeline && pnlData.daily_timeline.length > 0 && (
-        <div className="bg-white rounded-xl border border-stone-200 shadow-xs overflow-hidden">
-          <div className="p-4 bg-stone-50 border-b border-stone-200 font-bold text-xs text-stone-800 flex justify-between items-center">
-            <span>Daily Profit & Loss Ledger Breakdown</span>
-            <span className="text-[11px] text-stone-500 font-normal">
-              {pnlData.daily_timeline.length} operating days
-            </span>
-          </div>
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse text-xs">
-              <thead>
-                <tr className="bg-stone-100 text-stone-600 font-bold uppercase border-b border-stone-200 text-[10px]">
-                  <th className="py-2.5 px-4">Date</th>
-                  <th className="py-2.5 px-4 text-right">Sales Revenue</th>
-                  <th className="py-2.5 px-4 text-right">COGS (Stock Cost)</th>
-                  <th className="py-2.5 px-4 text-right">Gross Profit</th>
-                  <th className="py-2.5 px-4 text-right">Operating Expenses</th>
-                  <th className="py-2.5 px-4 text-right">Daily Net Profit</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-stone-200">
-                {pnlData.daily_timeline.map((row: any, idx: number) => (
-                  <tr key={idx} className="hover:bg-stone-50">
-                    <td className="py-2.5 px-4 font-mono font-medium text-stone-800">{row.day}</td>
-                    <td className="py-2.5 px-4 text-right font-bold text-stone-900">
-                      Rs. {Number(row.revenue).toLocaleString()}
-                    </td>
-                    <td className="py-2.5 px-4 text-right text-stone-600">
-                      Rs. {Number(row.cogs).toLocaleString()}
-                    </td>
-                    <td className="py-2.5 px-4 text-right font-semibold text-emerald-700">
-                      Rs. {Number(row.gross_profit).toLocaleString()}
-                    </td>
-                    <td className="py-2.5 px-4 text-right font-medium text-rose-700">
-                      {row.expense > 0 ? `Rs. ${Number(row.expense).toLocaleString()}` : '-'}
-                    </td>
-                    <td
-                      className={`py-2.5 px-4 text-right font-black ${
-                        row.net_profit >= 0 ? 'text-emerald-700' : 'text-rose-700'
-                      }`}
-                    >
-                      Rs. {Number(row.net_profit).toLocaleString()}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      )}
     </div>
   );
 };

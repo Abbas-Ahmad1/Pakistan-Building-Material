@@ -69,8 +69,11 @@ class ProductsController
         $bindings = [':branch_id' => $branchId];
 
         if ($search !== '') {
-            $query .= " AND (p.name LIKE :search OR p.sku LIKE :search OR p.barcode LIKE :search OR p.brand LIKE :search)";
-            $bindings[':search'] = "%{$search}%";
+            $query .= " AND (p.name LIKE :search_1 OR p.sku LIKE :search_2 OR p.barcode LIKE :search_3 OR p.brand LIKE :search_4)";
+            $bindings[':search_1'] = "%{$search}%";
+            $bindings[':search_2'] = "%{$search}%";
+            $bindings[':search_3'] = "%{$search}%";
+            $bindings[':search_4'] = "%{$search}%";
         }
 
         if ($categoryId && $categoryId !== 'all') {

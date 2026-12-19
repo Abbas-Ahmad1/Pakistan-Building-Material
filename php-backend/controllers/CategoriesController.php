@@ -66,16 +66,25 @@ class CategoriesController
         Auth::requireAdmin($session);
 
         $name = trim((string)$request->body('name', ''));
+        $code = strtoupper(trim((string)$request->body('code', '')));
         $description = trim((string)$request->body('description', '')) ?: null;
 
         if ($name === '') {
             Response::error('Category name is required.', 400);
             return;
         }
+        if ($code === '') {
+            $code = strtoupper(substr(preg_replace('/[^A-Za-z0-9]/', '', $name), 0, 10)) ?: 'CAT';
+        }
 
         $pdo = Database::getConnection();
-        $stmt = $pdo->prepare("INSERT INTO categories (name, description) VALUES (?, ?)");
-        $stmt->execute([$name, $description]);
+        try {
+            $stmt = $pdo->prepare("INSERT INTO categories (name, code, description) VALUES (?, ?, ?)");
+            $stmt->execute([$name, $code, $description]);
+        } catch (\PDOException $e) {
+            Response::error('Category name or code already exists.', 409);
+            return;
+        }
         $id = (int)$pdo->lastInsertId();
 
         Auth::logAudit($session['userId'], 'CREATE_CATEGORY', 'Categories', $id, "Created category: {$name}", $request->getClientIp());
@@ -93,6 +102,7 @@ class CategoriesController
         $id = (int)($params['id'] ?? 0);
 
         $name = trim((string)$request->body('name', ''));
+        $code = strtoupper(trim((string)$request->body('code', '')));
         $description = trim((string)$request->body('description', '')) ?: null;
 
         if ($name === '') {
@@ -101,8 +111,18 @@ class CategoriesController
         }
 
         $pdo = Database::getConnection();
-        $stmt = $pdo->prepare("UPDATE categories SET name = ?, description = ? WHERE id = ?");
-        $stmt->execute([$name, $description, $id]);
+        try {
+            if ($code !== '') {
+                $stmt = $pdo->prepare("UPDATE categories SET name = ?, code = ?, description = ? WHERE id = ?");
+                $stmt->execute([$name, $code, $description, $id]);
+            } else {
+                $stmt = $pdo->prepare("UPDATE categories SET name = ?, description = ? WHERE id = ?");
+                $stmt->execute([$name, $description, $id]);
+            }
+        } catch (\PDOException $e) {
+            Response::error('Category name or code already exists.', 409);
+            return;
+        }
 
         Auth::logAudit($session['userId'], 'UPDATE_CATEGORY', 'Categories', $id, "Updated category: {$name}", $request->getClientIp());
 
