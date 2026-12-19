@@ -90,25 +90,30 @@ $requestOrigin = $_SERVER['HTTP_ORIGIN'] ?? '';
 $isAllowedOrigin = false;
 
 if ($requestOrigin !== '') {
-    // 1. Exact match in allowed origins configuration
     if (in_array($requestOrigin, $allowedOrigins, true)) {
         $isAllowedOrigin = true;
     } else {
-        // 2. Same-origin match (request host matches server host)
-        $originHost = parse_url($requestOrigin, PHP_URL_HOST);
-        $serverHost = parse_url('http://' . ($_SERVER['HTTP_HOST'] ?? ''), PHP_URL_HOST);
-        if ($originHost && $serverHost && strtolower($originHost) === strtolower($serverHost)) {
-            $isAllowedOrigin = true;
-        } elseif (in_array('*', $allowedOrigins, true) || getenv('APP_ENV') === 'development') {
+        // Same-origin only: scheme, host and port must all match this
+        // server. Arbitrary origins are never reflected, and no CORS
+        // credentials header is sent (auth uses a Bearer token).
+        $originParts = parse_url($requestOrigin);
+        $isHttps = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off')
+            || (($_SERVER['SERVER_PORT'] ?? '') === '443');
+        $serverScheme = $isHttps ? 'https' : 'http';
+        $serverHostPort = strtolower($_SERVER['HTTP_HOST'] ?? '');
+        $originHostPort = strtolower($originParts['host'] ?? '');
+        if (isset($originParts['port'])) {
+            $originHostPort .= ':' . $originParts['port'];
+        }
+        if (($originParts['scheme'] ?? '') === $serverScheme
+            && $originHostPort !== '' && $originHostPort === $serverHostPort) {
             $isAllowedOrigin = true;
         }
     }
 }
 
-// Apply CORS headers safely
 if ($isAllowedOrigin && $requestOrigin !== '') {
     header("Access-Control-Allow-Origin: {$requestOrigin}");
-    header("Access-Control-Allow-Credentials: true");
     header("Vary: Origin");
 }
 
@@ -136,14 +141,17 @@ $router = new Router();
 
 // Health Check
 $router->get('/api/health', function () {
-    Response::success(['status' => 'healthy', 'engine' => 'PHP ' . PHP_VERSION, 'database' => 'MySQL 8+']);
+    Response::success(['status' => 'healthy']);
 });
 
 // Dashboard Metrics Route
 $router->get('/api/dashboard/metrics', [DashboardController::class, 'metrics']);
 
 // Authentication Routes
+$router->get('/api/auth/setup-status', [AuthController::class, 'setupStatus']);
+$router->post('/api/auth/setup', [AuthController::class, 'setup']);
 $router->post('/api/auth/login', [AuthController::class, 'login']);
+$router->post('/api/auth/change-password', [AuthController::class, 'changePassword']);
 $router->get('/api/auth/me', [AuthController::class, 'me']);
 $router->post('/api/auth/logout', [AuthController::class, 'logout']);
 $router->post('/api/auth/switch-branch', [AuthController::class, 'switchBranch']);

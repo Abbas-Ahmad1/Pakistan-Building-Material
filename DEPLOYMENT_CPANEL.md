@@ -14,7 +14,7 @@ This guide provides step-by-step instructions for deploying the Hardware Store P
 6. [Combined Single-Domain Setup (`public_html`)](#6-combined-single-domain-setup-public_html)
 7. [Subdomain / Separate Domain Setup (Optional)](#7-subdomain--separate-domain-setup-optional)
 8. [Apache `.htaccess` & Authorization Header Configuration](#8-apache-htaccess--authorization-header-configuration)
-9. [Default Credentials & Verification](#9-default-credentials--verification)
+9. [First Administrator Setup & Verification](#9-first-administrator-setup--verification)
 10. [Troubleshooting & FAQ](#10-troubleshooting--faq)
 
 ---
@@ -45,7 +45,7 @@ This guide provides step-by-step instructions for deploying the Hardware Store P
    - Click the **Import** tab.
    - Choose `php-backend/database.sql` from your local machine and click **Go** (creates all 36 relational tables with indexes and foreign keys).
    - Next, import `php-backend/seed.sql` to populate default roles, users, categories, settings, and starter inventory.
-   - Note: migrations 001–006 are pre-applied in a fresh install (`database.sql` records them in `schema_migrations` and `seed.sql` applies their data changes). Verify with `cd php-backend && php migrate_schema.php --status` — it should show 0 pending migrations.
+   - Note: migrations 001–007 are pre-applied in a fresh install (`database.sql` records them in `schema_migrations` and `seed.sql` applies their data changes). Verify with `cd php-backend && php migrate_schema.php --status` — it should show 0 pending migrations.
 
 ---
 
@@ -226,14 +226,29 @@ Additionally, `php-backend/core/Request.php` checks all fallback sources:
 
 ---
 
-### 9. Default Credentials & Verification
+### 9. First Administrator Setup & Verification
 
-Log into the application using the pre-seeded credentials:
+There are **no default credentials**. The seed creates roles, branches,
+settings and catalog data, but no user accounts.
 
-| Role | Username | Password | Permissions |
-| :--- | :--- | :--- | :--- |
-| **Administrator** | `admin` | `admin123` | Full access to POS, Financial Reports, Stock Valuation, Settings, Users |
-| **Cashier** | `cashier` | `cashier123` | POS checkout, Khata payments, Quotations, Drawer shifts |
+1. Open the application. While no user exists, the login screen shows the
+   one-time **Create Administrator Account** setup form.
+2. Enter the owner's name, a username, email and a strong password
+   (minimum 8 characters). This creates the first ADMIN account.
+3. The setup form then disables itself permanently (`POST /api/auth/setup`
+   returns 409 once any user exists).
+4. Sign in and create cashier accounts from **Users Management**, assigning
+   each cashier to their branch. Cashiers cannot switch branches.
+
+Security notes:
+- Set `APP_ENV=production` and real `DB_NAME`/`DB_USER`/`DB_PASS` in
+  `php-backend/.env`; production has no fallback database credentials.
+- Single-domain deployment needs no `CORS_ORIGINS` entry. Never use `*`.
+- Web access to `migrate_schema.php` is disabled unless `MIGRATION_KEY` is
+  set in `.env` and sent via the `X-Migration-Key` header. Prefer the CLI
+  or the ADMIN-only `/api/system/migrations/run` route.
+- Do not deploy the legacy Node `server/` folder, `hardware_store.db`, or
+  `test_e2e.py` to production.
 
 ---
 

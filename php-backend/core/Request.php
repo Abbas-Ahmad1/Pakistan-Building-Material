@@ -75,11 +75,8 @@ class Request
             return $matches[1];
         }
 
-        // Fallback: check query parameter ?token=
-        if (!empty($this->queryParams['token'])) {
-            return (string)$this->queryParams['token'];
-        }
-
+        // Tokens are accepted only via the Authorization header, never in
+        // the URL (URLs are logged and shared).
         return null;
     }
 
@@ -88,21 +85,11 @@ class Request
      */
     public function getClientIp(): string
     {
-        $ipKeys = [
-            'HTTP_CF_CONNECTING_IP',
-            'HTTP_X_FORWARDED_FOR',
-            'HTTP_CLIENT_IP',
-            'REMOTE_ADDR'
-        ];
-
-        foreach ($ipKeys as $key) {
-            if (!empty($_SERVER[$key])) {
-                $ips = explode(',', $_SERVER[$key]);
-                return trim($ips[0]);
-            }
-        }
-
-        return '127.0.0.1';
+        // Only REMOTE_ADDR is trusted. Forwarded headers are client-spoofable
+        // unless a known proxy strips them, so they are ignored for audit
+        // logs and login rate limiting.
+        $ip = $_SERVER['REMOTE_ADDR'] ?? '127.0.0.1';
+        return filter_var($ip, FILTER_VALIDATE_IP) ? $ip : '127.0.0.1';
     }
 
     /**

@@ -18,7 +18,8 @@ class PurchasesController
      */
     public function index(Request $request, array $params = []): void
     {
-        Auth::requireAuth($request);
+        $session = Auth::requireAuth($request);
+        Auth::requireAdmin($session);
 
         $search = trim((string)$request->query('search', ''));
         $supplierId = $request->query('supplier_id');
@@ -125,7 +126,8 @@ class PurchasesController
      */
     public function show(Request $request, array $params = []): void
     {
-        Auth::requireAuth($request);
+        $session = Auth::requireAuth($request);
+        Auth::requireAdmin($session);
         $id = (int)($params['id'] ?? 0);
 
         $pdo = Database::getConnection();

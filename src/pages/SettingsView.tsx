@@ -96,12 +96,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack }) => {
     }
 
     if (uState.newPassword) {
-      if (uState.newPassword.length < 4) {
+      if (uState.newPassword.length < 8) {
         setUserStates((prev) => ({
           ...prev,
           [userId]: {
             ...prev[userId],
-            feedback: { type: 'error', text: 'New password must be at least 4 characters long.' },
+            feedback: { type: 'error', text: 'New password must be at least 8 characters long.' },
           },
         }));
         return;

@@ -763,8 +763,20 @@ BEFORE DELETE ON `customer_payment_allocations`
 FOR EACH ROW
 SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Customer payment allocations are immutable';
 
+-- LOGIN ATTEMPTS (login rate limiting; migration 007)
+DROP TABLE IF EXISTS `login_attempts`;
+CREATE TABLE `login_attempts` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `username` VARCHAR(191) NOT NULL,
+  `ip_address` VARCHAR(45) NOT NULL,
+  `success` TINYINT(1) NOT NULL DEFAULT 0,
+  `attempted_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  INDEX `idx_login_attempts_user_ip_time` (`username`, `ip_address`, `attempted_at`),
+  INDEX `idx_login_attempts_time` (`attempted_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 -- 33. SCHEMA MIGRATIONS (Migration tracking)
--- NOTE: Migrations 001-006 are pre-applied in fresh installs: their schema changes
+-- NOTE: Migrations 001-007 are pre-applied in fresh installs: their schema changes
 -- are already reflected in the table definitions above and their data changes in
 -- seed.sql, so they are recorded here as applied to keep the migrator in sync.
 CREATE TABLE IF NOT EXISTS `schema_migrations` (
@@ -779,7 +791,8 @@ INSERT INTO `schema_migrations` (`migration`) VALUES
   ('003_dynamic_costing_and_price_history.sql'),
   ('004_add_batch_selling_prices.sql'),
   ('005_customer_opening_debt_settlement.sql'),
-  ('006_payment_reversal.sql')
+  ('006_payment_reversal.sql'),
+  ('007_security_hardening.sql')
 ON DUPLICATE KEY UPDATE `migration` = `migration`;
 
 SET FOREIGN_KEY_CHECKS = 1;

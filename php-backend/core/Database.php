@@ -33,9 +33,10 @@ class Database
                     $config['options']
                 );
             } catch (PDOException $e) {
+                error_log('Database connection failed: ' . $e->getMessage());
                 Response::json([
                     'success' => false,
-                    'message' => 'Database connection failed: ' . $e->getMessage(),
+                    'message' => 'Database connection failed. Please contact the administrator.',
                 ], 500);
                 exit;
             }

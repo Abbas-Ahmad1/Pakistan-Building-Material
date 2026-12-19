@@ -221,6 +221,7 @@ class SuppliersController
     public function recordPayment(Request $request, array $params = []): void
     {
         $session = Auth::requireAuth($request);
+        Auth::requireAdmin($session);
         $id = (int)($params['id'] ?? 0);
         $amount = (float)$request->body('amount', 0);
         $method = trim((string)$request->body('payment_method', 'Bank Transfer'));

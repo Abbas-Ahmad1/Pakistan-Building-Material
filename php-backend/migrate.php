@@ -8,6 +8,14 @@ declare(strict_types=1);
 
 namespace App;
 
+// CLI ONLY: this one-time SQLite->MySQL script truncates tables and must
+// never be reachable over the web, regardless of server configuration.
+if (php_sapi_name() !== 'cli') {
+    http_response_code(403);
+    echo 'Forbidden: this migration script runs from the command line only.';
+    exit;
+}
+
 use PDO;
 use PDOException;
 

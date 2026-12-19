@@ -93,7 +93,11 @@ class SalesController
             $bindings[':cust_id'] = (int)$customerId;
         }
 
-        if ($branchId && $branchId !== 'all') {
+        if (!$isAdmin) {
+            // Cashiers only ever see their session branch.
+            $query .= " AND s.branch_id = :branch_id";
+            $bindings[':branch_id'] = (int)$session['branchId'];
+        } elseif ($branchId && $branchId !== 'all') {
             $query .= " AND s.branch_id = :branch_id";
             $bindings[':branch_id'] = (int)$branchId;
         }
@@ -150,9 +154,9 @@ class SalesController
                 COALESCE(SUM(returned_amount), 0) as total_returned,
                 " . ($isAdmin ? "COALESCE(SUM(gross_profit), 0) as total_profit" : "0 as total_profit") . "
             FROM sales s
-            WHERE 1=1
+            WHERE 1=1" . ($isAdmin ? "" : " AND s.branch_id = :summary_branch_id") . "
         ");
-        $summaryStmt->execute();
+        $summaryStmt->execute($isAdmin ? [] : [':summary_branch_id' => (int)$session['branchId']]);
         $summary = $summaryStmt->fetch(PDO::FETCH_ASSOC);
 
         Response::success($sales, '', 200, ['summary' => $summary]);
@@ -189,6 +193,11 @@ class SalesController
         $sale = $stmt->fetch(PDO::FETCH_ASSOC);
 
         if (!$sale) {
+            Response::error('Sale invoice not found.', 404);
+            return;
+        }
+
+        if (!$isAdmin && (int)($sale['branch_id'] ?? 0) !== (int)$session['branchId']) {
             Response::error('Sale invoice not found.', 404);
             return;
         }
@@ -277,7 +286,14 @@ class SalesController
     {
         $session = Auth::requireAuth($request);
         $userId = $session['userId'];
-        $branchId = (int)($request->body('branch_id') ?: $session['branchId']);
+        // Sale branch is always the session branch. A conflicting body
+        // branch_id is rejected rather than silently honoured.
+        $branchId = (int)$session['branchId'];
+        $requestedBranchId = $request->body('branch_id');
+        if ($requestedBranchId !== null && (int)$requestedBranchId !== $branchId) {
+            Response::error('Sale branch must match your active branch. Switch branch first (ADMIN only).', 422);
+            return;
+        }
 
         $items = $request->body('items', []);
         if (empty($items) || !is_array($items)) {
@@ -285,26 +301,19 @@ class SalesController
             return;
         }
 
-        $subtotal = (float)$request->body('subtotal', 0);
-        $taxAmount = (float)$request->body('tax_amount', 0);
-        $discountAmount = (float)$request->body('discount_amount', 0);
-        $loadingFee = (float)$request->body('loading_fee', 0);
-        $paidAmount = (float)$request->body('paid_amount', 0);
+        // Client-sent subtotal is ignored: totals are recalculated on the
+        // server from database product prices (see item processing below).
+        $taxAmount = round((float)$request->body('tax_amount', 0), 2);
+        $discountAmount = round((float)$request->body('discount_amount', 0), 2);
+        $loadingFee = round((float)$request->body('loading_fee', 0), 2);
+        $paidAmount = round((float)$request->body('paid_amount', 0), 2);
         $paymentMethod = trim((string)$request->body('payment_method', 'Cash'));
         $deliveryStatus = trim((string)$request->body('delivery_status', 'DELIVERED'));
         $shiftId = $request->body('shift_id') ? (int)$request->body('shift_id') : null;
 
-        $grandTotal = round($subtotal + $taxAmount - $discountAmount + $loadingFee, 2);
-        if ($grandTotal < 0) {
-            $grandTotal = 0.00;
-        }
-
-        $dueAmount = round(max(0.00, $grandTotal - $paidAmount), 2);
-        $paymentStatus = 'PAID';
-        if ($dueAmount > 0 && $paidAmount > 0) {
-            $paymentStatus = 'PARTIAL';
-        } elseif ($dueAmount > 0 && $paidAmount <= 0) {
-            $paymentStatus = 'DUE';
+        if ($taxAmount < 0 || $discountAmount < 0 || $loadingFee < 0 || $paidAmount < 0) {
+            Response::error('Tax, discount, loading fee and paid amount cannot be negative.', 422);
+            return;
         }
 
         $pdo = Database::getConnection();
@@ -358,6 +367,20 @@ class SalesController
             }
             $isWalkInCustomer = (int)$lockedCustomer['is_walk_in'] === 1;
 
+            // A supplied shift must be the cashier's own OPEN shift in the
+            // session branch.
+            if ($shiftId) {
+                $shiftStmt = $pdo->prepare(
+                    "SELECT id FROM cash_drawer_shifts
+                     WHERE id = ? AND cashier_id = ? AND branch_id = ? AND status = 'OPEN'
+                     FOR UPDATE"
+                );
+                $shiftStmt->execute([$shiftId, $userId, $branchId]);
+                if (!$shiftStmt->fetchColumn()) {
+                    throw new \Exception('Invalid shift: shift must be your own open shift in the active branch.');
+                }
+            }
+
             // 2. Generate Sequential Unique Invoice Number via unified InvoiceHelper
             $invoiceNumber = InvoiceHelper::generateInvoiceNumber($pdo);
 
@@ -370,7 +393,7 @@ class SalesController
             $processedItems = [];
 
             $prodStmt = $pdo->prepare("
-                SELECT id, name, sku, unit, purchase_price, selling_price, current_stock
+                SELECT id, name, sku, unit, purchase_price, selling_price, wholesale_price, current_stock
                 FROM products WHERE id = ? FOR UPDATE
             ");
 
@@ -379,14 +402,12 @@ class SalesController
             ");
 
             foreach ($items as $item) {
-                $pId = (int)$item['product_id'];
-                $qty = (float)$item['quantity'];
-                $unitPrice = (float)$item['unit_price'];
-                $discount = (float)($item['discount'] ?? 0);
-                $lineTotal = round(($qty * $unitPrice) - $discount, 2);
+                $pId = (int)($item['product_id'] ?? 0);
+                $qty = (float)($item['quantity'] ?? 0);
+                $discount = round((float)($item['discount'] ?? 0), 2);
 
-                if ($qty <= 0) {
-                    continue;
+                if ($pId <= 0 || $qty <= 0) {
+                    throw new \Exception('Each sale item needs a valid product and positive quantity.');
                 }
 
                 $prodStmt->execute([$pId]);
@@ -409,10 +430,28 @@ class SalesController
                     }
                 }
 
-                $unitCost = (float)($item['unit_cost'] ?? $prod['purchase_price']);
+                // Server-side price: the client price is accepted only if
+                // it matches the database selling or wholesale price tier.
+                $sellingPrice = round((float)$prod['selling_price'], 2);
+                $wholesalePrice = round((float)($prod['wholesale_price'] ?? 0), 2);
+                $clientPrice = isset($item['unit_price']) ? round((float)$item['unit_price'], 2) : $sellingPrice;
+                if (abs($clientPrice - $sellingPrice) <= 0.01) {
+                    $unitPrice = $sellingPrice;
+                } elseif ($wholesalePrice > 0 && abs($clientPrice - $wholesalePrice) <= 0.01) {
+                    $unitPrice = $wholesalePrice;
+                } else {
+                    throw new \Exception("Price mismatch for '{$prod['name']}': price must match the catalog selling or wholesale price.");
+                }
+                if ($discount < 0 || $discount > round($qty * $unitPrice, 2)) {
+                    throw new \Exception("Invalid discount for '{$prod['name']}'.");
+                }
+                $lineTotal = round(($qty * $unitPrice) - $discount, 2);
+                $subtotal = round(($subtotal ?? 0) + round($qty * $unitPrice, 2), 2);
+
+                // Client-sent unit_cost is ignored.
+                $unitCost = (float)$prod['purchase_price'];
                 $lineCost = round($qty * $unitCost, 2);
                 $lineProfit = round($lineTotal - $lineCost, 2);
-                $cogsTotal += $lineCost;
 
                 $processedItems[] = [
                     'product_id'          => $pId,
@@ -431,6 +470,33 @@ class SalesController
                 ];
             }
 
+            // Server-calculated totals. Discount is recorded as entered
+            // but cannot exceed the subtotal; tax cannot exceed subtotal.
+            $subtotal = round($subtotal ?? 0, 2);
+            if ($discountAmount > $subtotal) {
+                throw new \Exception('Discount cannot exceed the subtotal.');
+            }
+            if ($taxAmount > $subtotal) {
+                throw new \Exception('Tax amount cannot exceed the subtotal.');
+            }
+            $itemDiscountTotal = 0.00;
+            foreach ($processedItems as $piCheck) {
+                $itemDiscountTotal += (float)$piCheck['discount'];
+            }
+            $grandTotal = round($subtotal - $itemDiscountTotal + $taxAmount - $discountAmount + $loadingFee, 2);
+            if ($grandTotal < 0) {
+                throw new \Exception('Sale total cannot be negative.');
+            }
+            if ($paidAmount > $grandTotal + 0.01) {
+                throw new \Exception('Paid amount cannot exceed the sale total.');
+            }
+            $dueAmount = round(max(0.00, $grandTotal - $paidAmount), 2);
+            $paymentStatus = 'PAID';
+            if ($dueAmount > 0 && $paidAmount > 0) {
+                $paymentStatus = 'PARTIAL';
+            } elseif ($dueAmount > 0 && $paidAmount <= 0) {
+                $paymentStatus = 'DUE';
+            }
             $grossProfit = round($grandTotal - $cogsTotal, 2);
 
             // 4. Insert Sale Master Record (with placeholder cogs, updated after precise batch consumption)
@@ -626,8 +692,18 @@ class SalesController
         } catch (\Throwable $e) {
             Database::rollBack();
             $msg = $e->getMessage();
-            $statusCode = str_contains($msg, 'Insufficient stock') ? 400 : 500;
-            Response::error($msg, $statusCode);
+            $known = ['Insufficient stock', 'Price mismatch', 'Invalid discount',
+                      'Invalid shift', 'Discount cannot', 'Tax amount cannot',
+                      'Paid amount cannot', 'Sale total cannot', 'valid product',
+                      'not found in catalog', 'not found.'];
+            foreach ($known as $needle) {
+                if (str_contains($msg, $needle)) {
+                    Response::error($msg, 422);
+                    return;
+                }
+            }
+            error_log('Failed to create sale: ' . $msg);
+            Response::error('Failed to create sale. Please try again.', 500);
         }
     }
 
@@ -637,6 +713,7 @@ class SalesController
     public function returns(Request $request, array $params = []): void
     {
         $session = Auth::requireAuth($request);
+        Auth::requireAdmin($session);
         $saleId = (int)($params['id'] ?? 0);
         $userId = $session['userId'];
 
@@ -860,7 +937,8 @@ class SalesController
             ], "Return #{$returnNumber} processed successfully!", 201);
         } catch (\Throwable $e) {
             Database::rollBack();
-            Response::error('Failed to process return: ' . $e->getMessage(), 500);
+            error_log('Failed to process return: ' . $e->getMessage());
+            Response::error('Failed to process return. Please try again.', 500);
         }
     }
 
@@ -938,6 +1016,11 @@ class SalesController
             return;
         }
 
+        if (!$isAdmin && (int)($sale['branch_id'] ?? 0) !== (int)$session['branchId']) {
+            Response::error('Sale invoice not found.', 404);
+            return;
+        }
+
         Database::beginTransaction();
 
         try {
@@ -1011,7 +1094,8 @@ class SalesController
             ], 'Delivery updated successfully');
         } catch (\Throwable $e) {
             Database::rollBack();
-            Response::error('Failed to update delivery: ' . $e->getMessage(), 500);
+            error_log('Failed to update delivery: ' . $e->getMessage());
+            Response::error('Failed to update delivery. Please try again.', 500);
         }
     }
 
@@ -1020,7 +1104,8 @@ class SalesController
      */
     public function updateLoadingFee(Request $request, array $params = []): void
     {
-        Auth::requireAuth($request);
+        $session = Auth::requireAuth($request);
+        Auth::requireAdmin($session);
         $saleId = (int)($params['id'] ?? 0);
         $newFee = max(0.0, round((float)$request->body('loading_fee', 0), 2));
 
@@ -1085,7 +1170,8 @@ class SalesController
             ], 'Loading fee updated successfully.');
         } catch (\Throwable $e) {
             Database::rollBack();
-            Response::error('Failed to update loading fee: ' . $e->getMessage(), 500);
+            error_log('Failed to update loading fee: ' . $e->getMessage());
+            Response::error('Failed to update loading fee. Please try again.', 500);
         }
     }
 }

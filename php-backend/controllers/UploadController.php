@@ -14,11 +14,17 @@ class UploadController
      */
     public function upload(Request $request, array $params = []): void
     {
-        Auth::requireAuth($request);
+        $session = Auth::requireAuth($request);
+        Auth::requireAdmin($session);
 
-        // Check if image URL was sent in JSON
+        // Check if image URL was sent in JSON (http/https only)
         $imageUrl = $request->body('image_url');
         if ($imageUrl) {
+            $scheme = strtolower((string)parse_url((string)$imageUrl, PHP_URL_SCHEME));
+            if (!in_array($scheme, ['http', 'https'], true) || !filter_var($imageUrl, FILTER_VALIDATE_URL)) {
+                Response::error('Image URL must be a valid http(s) URL.', 422);
+                return;
+            }
             Response::success(['url' => (string)$imageUrl], 'Image URL saved');
             return;
         }

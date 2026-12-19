@@ -11,6 +11,26 @@ declare(strict_types=1);
 
 namespace App;
 
+// Load .env (same rules as index.php) so MIGRATION_KEY and DB settings
+// configured for cPanel actually apply here too.
+$envFile = __DIR__ . '/.env';
+if (file_exists($envFile) && is_readable($envFile)) {
+    foreach (file($envFile, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) as $line) {
+        $line = trim($line);
+        if ($line === '' || str_starts_with($line, '#') || !str_contains($line, '=')) {
+            continue;
+        }
+        [$k, $v] = explode('=', $line, 2);
+        $k = trim($k);
+        $v = trim($v, " \t\n\r\0\x0B\"'");
+        if (getenv($k) === false) {
+            putenv("{$k}={$v}");
+            $_ENV[$k] = $v;
+            $_SERVER[$k] = $v;
+        }
+    }
+}
+
 require_once __DIR__ . '/config/config.php';
 require_once __DIR__ . '/core/Database.php';
 require_once __DIR__ . '/core/Migrator.php';
@@ -39,10 +59,11 @@ if (!$isCli) {
         }
     }
 
-    // Check Secret Key
-    $secretKey = getenv('MIGRATION_KEY') ?: 'hs_migrate_secret_key_2026';
-    $providedKey = $_GET['key'] ?? $_POST['key'] ?? '';
-    if (!empty($providedKey) && hash_equals($secretKey, (string)$providedKey)) {
+    // Check Secret Key: header only, and only when a key is configured.
+    // There is no default secret; unset MIGRATION_KEY disables this path.
+    $secretKey = getenv('MIGRATION_KEY') ?: null;
+    $providedKey = $_SERVER['HTTP_X_MIGRATION_KEY'] ?? '';
+    if ($secretKey !== null && $providedKey !== '' && hash_equals($secretKey, (string)$providedKey)) {
         $authorized = true;
     }
 
@@ -50,7 +71,7 @@ if (!$isCli) {
         http_response_code(403);
         echo json_encode([
             'success' => false,
-            'message' => 'Unauthorized access to database migration runner. Please provide an Admin Bearer token or valid migration secret key.',
+            'message' => 'Unauthorized access to database migration runner.',
         ], JSON_PRETTY_PRINT);
         exit;
     }
@@ -125,7 +146,6 @@ try {
         echo json_encode([
             'success' => false,
             'message' => 'Database connection or query failure.',
-            'error' => $e->getMessage(),
         ]);
     }
     exit(1);
@@ -136,7 +156,7 @@ try {
         http_response_code(500);
         echo json_encode([
             'success' => false,
-            'message' => 'Migration runner error: ' . $t->getMessage(),
+            'message' => 'Migration runner error.',
         ]);
     }
     exit(1);

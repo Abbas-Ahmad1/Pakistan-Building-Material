@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { useAuth } from '../../context/AuthContext';
 import { useSettings } from '../../context/SettingsContext';
+import { apiRequest } from '../../services/api';
 import {
   LogOut,
   ShieldCheck,
@@ -12,6 +13,8 @@ import {
   Globe,
   Menu,
   PanelLeftClose,
+  KeyRound,
+  X,
 } from 'lucide-react';
 
 interface NavbarProps {
@@ -27,9 +30,41 @@ export const Navbar: React.FC<NavbarProps> = ({
   onToggleSidebar,
   isSidebarOpen,
 }) => {
-  const { user, logout, switchUserRole } = useAuth();
+  const { user, logout } = useAuth();
   const { settings } = useSettings();
   const [time, setTime] = useState<string>('');
+  const [showPasswordModal, setShowPasswordModal] = useState(false);
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [passwordFeedback, setPasswordFeedback] = useState<string | null>(null);
+  const [passwordSubmitting, setPasswordSubmitting] = useState(false);
+
+  const handleChangePassword = async () => {
+    setPasswordFeedback(null);
+    if (newPassword.length < 8) {
+      setPasswordFeedback('New password must be at least 8 characters.');
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      setPasswordFeedback('New passwords do not match.');
+      return;
+    }
+    setPasswordSubmitting(true);
+    const res = await apiRequest('/api/auth/change-password', {
+      method: 'POST',
+      body: JSON.stringify({ current_password: currentPassword, new_password: newPassword }),
+    });
+    setPasswordSubmitting(false);
+    if (res.success) {
+      setCurrentPassword('');
+      setNewPassword('');
+      setConfirmPassword('');
+      setShowPasswordModal(false);
+    } else {
+      setPasswordFeedback(res.message || 'Password change failed.');
+    }
+  };
 
   useEffect(() => {
     const updateTime = () => {
@@ -95,32 +130,6 @@ export const Navbar: React.FC<NavbarProps> = ({
           <span>{time}</span>
         </div>
 
-        {/* Quick Role Tester (Convenience for evaluating Admin vs Cashier permissions) */}
-        <div className="hidden lg:flex items-center space-x-1 bg-stone-100 p-1 rounded-lg text-xs">
-          <button
-            type="button"
-            onClick={() => switchUserRole('ADMIN')}
-            className={`px-2.5 py-1 rounded font-medium transition-all ${
-              user?.role === 'ADMIN'
-                ? 'bg-amber-800 text-white shadow-xs'
-                : 'text-stone-600 hover:text-stone-900'
-            }`}
-          >
-            Admin View
-          </button>
-          <button
-            type="button"
-            onClick={() => switchUserRole('CASHIER')}
-            className={`px-2.5 py-1 rounded font-medium transition-all ${
-              user?.role === 'CASHIER'
-                ? 'bg-blue-700 text-white shadow-xs'
-                : 'text-stone-600 hover:text-stone-900'
-            }`}
-          >
-            Cashier View
-          </button>
-        </div>
-
         {/* View Public Customer Website Button (Admin only, hidden on POS billing screen) */}
         {onViewWebsite && activeView !== 'pos' && user?.role === 'ADMIN' && (
           <button
@@ -151,6 +160,15 @@ export const Navbar: React.FC<NavbarProps> = ({
 
           <button
             type="button"
+            onClick={() => setShowPasswordModal(true)}
+            title="Change password"
+            className="p-2 text-stone-400 hover:text-amber-800 hover:bg-amber-50 rounded-lg transition-colors"
+          >
+            <KeyRound className="w-4 h-4" />
+          </button>
+
+          <button
+            type="button"
             onClick={logout}
             title="Sign out"
             className="p-2 text-stone-400 hover:text-red-700 hover:bg-red-50 rounded-lg transition-colors"
@@ -159,6 +177,33 @@ export const Navbar: React.FC<NavbarProps> = ({
           </button>
         </div>
       </div>
+
+      {showPasswordModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 px-4">
+          <div className="w-full max-w-sm rounded-2xl bg-white p-6 shadow-xl">
+            <div className="mb-4 flex items-center justify-between">
+              <h3 className="text-sm font-bold text-stone-900">Change Password</h3>
+              <button type="button" onClick={() => setShowPasswordModal(false)} className="text-stone-400 hover:text-stone-700">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            {passwordFeedback && (
+              <div className="mb-3 rounded-lg border border-red-300 bg-red-50 p-3 text-xs font-medium text-red-800">
+                {passwordFeedback}
+              </div>
+            )}
+            <div className="space-y-3">
+              <input type="password" value={currentPassword} onChange={(e) => setCurrentPassword(e.target.value)} placeholder="Current password" autoComplete="current-password" className="w-full rounded-lg border border-stone-300 px-3 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-amber-600" />
+              <input type="password" value={newPassword} onChange={(e) => setNewPassword(e.target.value)} placeholder="New password (min 8 characters)" autoComplete="new-password" className="w-full rounded-lg border border-stone-300 px-3 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-amber-600" />
+              <input type="password" value={confirmPassword} onChange={(e) => setConfirmPassword(e.target.value)} placeholder="Confirm new password" autoComplete="new-password" className="w-full rounded-lg border border-stone-300 px-3 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-amber-600" />
+            </div>
+            <button type="button" disabled={passwordSubmitting} onClick={handleChangePassword} className="mt-4 w-full rounded-lg bg-amber-800 py-2.5 text-sm font-semibold text-white hover:bg-amber-900 disabled:opacity-50">
+              {passwordSubmitting ? 'Changing...' : 'Change Password'}
+            </button>
+            <p className="mt-2 text-center text-[11px] text-stone-500">Other signed-in sessions will be signed out.</p>
+          </div>
+        </div>
+      )}
     </header>
   );
 };

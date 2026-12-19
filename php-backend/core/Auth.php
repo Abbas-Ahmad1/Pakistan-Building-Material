@@ -36,17 +36,17 @@ class Auth
             INNER JOIN users u ON s.user_id = u.id
             INNER JOIN roles r ON u.role_id = r.id
             LEFT JOIN branches b ON s.branch_id = b.id
-            WHERE s.token = :token AND s.expires_at > NOW() AND u.status = 'active'
+            WHERE s.token = :token_hash AND s.expires_at > NOW() AND u.status = 'active'
             LIMIT 1
         ";
 
         $stmt = $pdo->prepare($sql);
-        $stmt->execute([':token' => $token]);
+        $stmt->execute([':token_hash' => hash('sha256', $token)]);
         $session = $stmt->fetch(PDO::FETCH_ASSOC);
 
         if ($session) {
             return [
-                'token'       => $session['token'],
+                'token'       => $token,
                 'userId'      => (int)$session['userId'],
                 'username'    => $session['username'],
                 'name'        => $session['name'],
@@ -96,7 +96,7 @@ class Auth
         $pdo = Database::getConnection();
         $token = bin2hex(random_bytes(32)); // 64-char cryptographically secure token
         $config = require __DIR__ . '/../config/config.php';
-        $lifetime = (int)($config['session_lifetime'] ?? 604800);
+        $lifetime = (int)($config['session_lifetime'] ?? 86400);
         $expiresAt = date('Y-m-d H:i:s', time() + $lifetime);
 
         $stmt = $pdo->prepare("
@@ -105,7 +105,7 @@ class Auth
         ");
 
         $stmt->execute([
-            ':token'      => $token,
+            ':token'      => hash('sha256', $token), // Only the SHA-256 hash is stored
             ':user_id'    => $userId,
             ':branch_id'  => $branchId,
             ':ip'         => $ip,
@@ -123,7 +123,7 @@ class Auth
     {
         $pdo = Database::getConnection();
         $stmt = $pdo->prepare("DELETE FROM user_sessions WHERE token = :token");
-        return $stmt->execute([':token' => $token]);
+        return $stmt->execute([':token' => hash('sha256', $token)]);
     }
 
     /**
@@ -133,7 +133,27 @@ class Auth
     {
         $pdo = Database::getConnection();
         $stmt = $pdo->prepare("UPDATE user_sessions SET branch_id = :branch_id WHERE token = :token");
-        return $stmt->execute([':branch_id' => $branchId, ':token' => $token]);
+        return $stmt->execute([':branch_id' => $branchId, ':token' => hash('sha256', $token)]);
+    }
+
+    /**
+     * Revoke every session of a user except the current one (password change).
+     */
+    public static function revokeOtherSessions(int $userId, string $currentToken): void
+    {
+        $pdo = Database::getConnection();
+        $stmt = $pdo->prepare("DELETE FROM user_sessions WHERE user_id = :user_id AND token <> :token");
+        $stmt->execute([':user_id' => $userId, ':token' => hash('sha256', $currentToken)]);
+    }
+
+    /**
+     * Revoke all sessions of a user (deactivation / admin password reset).
+     */
+    public static function revokeAllSessions(int $userId): void
+    {
+        $pdo = Database::getConnection();
+        $stmt = $pdo->prepare("DELETE FROM user_sessions WHERE user_id = :user_id");
+        $stmt->execute([':user_id' => $userId]);
     }
 
     /**

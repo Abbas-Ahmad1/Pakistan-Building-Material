@@ -18,6 +18,7 @@
     RewriteRule ^database\.sql$ - [F,L]
     RewriteRule ^seed\.sql$ - [F,L]
     RewriteRule ^migrate\.php$ - [F,L]
+    RewriteRule ^migrate_schema\.php$ - [F,L]
 
     # Serve existing static files in uploads directly
     RewriteCond %{REQUEST_FILENAME} -f

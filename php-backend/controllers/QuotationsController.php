@@ -189,7 +189,8 @@ class QuotationsController
             Response::success(['id' => $quoteId, 'quotation_number' => $quoteNumber, 'grand_total' => $grandTotal], 'Quotation created successfully', 201);
         } catch (\Throwable $e) {
             Database::rollBack();
-            Response::error('Failed to create quotation: ' . $e->getMessage(), 500);
+            error_log('Failed to create quotation: ' . $e->getMessage());
+            Response::error('Failed to create quotation. Please try again.', 500);
         }
     }
 
@@ -222,7 +223,7 @@ class QuotationsController
         $session = Auth::requireAuth($request);
         $id = (int)($params['id'] ?? 0);
         $paymentMethod = trim((string)$request->body('payment_method', 'Cash'));
-        $branchId = (int)($request->body('branch_id') ?: $session['branchId'] ?: 1);
+        $branchId = (int)$session['branchId']; // Session branch only
 
         $pdo = Database::getConnection();
 
@@ -284,6 +285,9 @@ class QuotationsController
             $grandTotal = round((float)$quote['grand_total'], 2);
             $reqPaid = $request->body('paid_amount');
             $actualPaid = $reqPaid !== null ? round((float)$reqPaid, 2) : $grandTotal;
+            if ($actualPaid < 0 || $actualPaid > $grandTotal + 0.01) {
+                throw new \Exception('Paid amount cannot exceed the quotation total.');
+            }
             $dueAmount = max(0, round($grandTotal - $actualPaid, 2));
             $paymentStatus = $dueAmount <= 0.01 ? 'PAID' : ($actualPaid > 0 ? 'PARTIAL' : 'DUE');
             $grossProfit = round($grandTotal - $totalCogs, 2);
@@ -431,6 +435,7 @@ class QuotationsController
     public function destroy(Request $request, array $params = []): void
     {
         $session = Auth::requireAuth($request);
+        Auth::requireAdmin($session);
         $id = (int)($params['id'] ?? 0);
 
         $pdo = Database::getConnection();

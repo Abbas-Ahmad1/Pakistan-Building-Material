@@ -23,7 +23,7 @@ class ProductsController
         $categoryId = $request->query('category_id');
         $status = $request->query('status');
         $stockStatus = $request->query('stock_status');
-        $branchId = (int)($request->query('branch_id') ?: $session['branchId']);
+        $branchId = $isAdmin ? (int)($request->query('branch_id') ?: $session['branchId']) : (int)$session['branchId'];
 
         $pdo = Database::getConnection();
 
@@ -127,8 +127,9 @@ class ProductsController
     public function search(Request $request, array $params = []): void
     {
         $session = Auth::requireAuth($request);
+        $isAdmin = ($session['role'] ?? '') === 'ADMIN';
         $term = trim((string)$request->query('q', ''));
-        $branchId = (int)($request->query('branch_id') ?: $session['branchId']);
+        $branchId = $isAdmin ? (int)($request->query('branch_id') ?: $session['branchId']) : (int)$session['branchId'];
 
         if ($term === '') {
             Response::success([]);
@@ -143,7 +144,7 @@ class ProductsController
                 p.barcode,
                 p.name,
                 p.unit,
-                p.purchase_price,
+                " . ($isAdmin ? "p.purchase_price," : "0 as purchase_price,") . "
                 p.selling_price,
                 p.wholesale_price,
                 COALESCE(bs.current_stock, p.current_stock) as current_stock,
@@ -154,19 +155,23 @@ class ProductsController
             LEFT JOIN categories c ON p.category_id = c.id
             LEFT JOIN branch_stocks bs ON p.id = bs.product_id AND bs.branch_id = :branch_id
             WHERE p.status = 'active'
-              AND (p.barcode = :exact_term OR p.sku = :exact_term OR p.name LIKE :like_term OR p.sku LIKE :like_term)
+              AND (p.barcode = :exact_term_1 OR p.sku = :exact_term_2 OR p.name LIKE :like_term_1 OR p.sku LIKE :like_term_2)
             ORDER BY 
-              CASE WHEN p.barcode = :exact_term THEN 0
-                   WHEN p.sku = :exact_term THEN 1
+              CASE WHEN p.barcode = :exact_term_3 THEN 0
+                   WHEN p.sku = :exact_term_4 THEN 1
                    ELSE 2 END,
               p.name ASC
             LIMIT 25
         ");
 
         $stmt->execute([
-            ':branch_id'  => $branchId,
-            ':exact_term' => $term,
-            ':like_term'  => "%{$term}%"
+            ':branch_id'    => $branchId,
+            ':exact_term_1' => $term,
+            ':exact_term_2' => $term,
+            ':exact_term_3' => $term,
+            ':exact_term_4' => $term,
+            ':like_term_1'  => "%{$term}%",
+            ':like_term_2'  => "%{$term}%"
         ]);
         $results = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
@@ -214,6 +219,8 @@ class ProductsController
 
         if (!$isAdmin) {
             $product['purchase_price'] = 0.00;
+            if (isset($product['previous_cost'])) $product['previous_cost'] = 0.00;
+            if (isset($product['weighted_avg_cost'])) $product['weighted_avg_cost'] = 0.00;
         }
 
         // Fetch branch stocks breakdown
@@ -548,7 +555,8 @@ class ProductsController
      */
     public function priceHistory(Request $request, array $params = []): void
     {
-        Auth::requireAuth($request);
+        $session = Auth::requireAuth($request);
+        Auth::requireAdmin($session);
         $id = (int)($params['id'] ?? 0);
         $pdo = Database::getConnection();
 
@@ -585,7 +593,8 @@ class ProductsController
      */
     public function batches(Request $request, array $params = []): void
     {
-        Auth::requireAuth($request);
+        $session = Auth::requireAuth($request);
+        Auth::requireAdmin($session);
         $id = (int)($params['id'] ?? 0);
         $branchId = $request->query('branch_id');
         $pdo = Database::getConnection();

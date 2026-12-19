@@ -1,6 +1,7 @@
 -- ============================================================================
 -- Hardware Store POS & ERP - Initial Seed Data for MySQL 8+
--- Default Admin: admin / admin123 | Default Cashier: cashier / cashier123
+-- No default users are seeded. Create the first administrator via the
+-- one-time setup screen (POST /api/auth/setup) after importing this seed.
 -- ============================================================================
 
 SET NAMES utf8mb4;
@@ -20,10 +21,8 @@ INSERT INTO `branches` (`id`, `name`, `code`, `address`, `phone`, `manager_name`
 INSERT INTO `branches` (`id`, `name`, `code`, `address`, `phone`, `manager_name`, `is_main`, `status`, `created_at`) VALUES (3, 'Branch 3 - Highway Industrial Depot', 'BR-03', 'Plot 28, Bypass Road, Chakdara Zone', '+92 300 1234567', 'Tariq Khan', 0, 'ACTIVE', '2026-09-09 09:39:10') ON DUPLICATE KEY UPDATE `id`=`id`;
 
 -- ----------------------------------------------------------------------------
--- Table: users (2 rows)
+-- Table: users (none seeded; first ADMIN is created via one-time setup)
 -- ----------------------------------------------------------------------------
-INSERT INTO `users` (`id`, `name`, `username`, `email`, `password_hash`, `role_id`, `status`, `created_at`, `updated_at`, `branch_id`) VALUES (1, 'Imtayaz Ali (Owner)', 'admin', 'imtayazautos@gmail.com', '$2b$10$tbzQTWAjapFfd6DQyZt7meJ.D.NUZBn2Jk5j7Q6uRua1fVpLNUquK', 1, 'active', '2026-09-05 06:14:28', '2026-09-05 06:14:28', 1) ON DUPLICATE KEY UPDATE `id`=`id`;
-INSERT INTO `users` (`id`, `name`, `username`, `email`, `password_hash`, `role_id`, `status`, `created_at`, `updated_at`, `branch_id`) VALUES (2, 'Majid Mashwani (Cashier)', 'cashier', 'majid@pakistanmaterials.pk', '$2b$10$5lmWn6O64NCthMlZkCDUy.8PWL1f9hxP6WQT6.JHg8hVS7i.Dfx76', 2, 'active', '2026-09-05 06:14:28', '2026-09-05 06:14:28', 1) ON DUPLICATE KEY UPDATE `id`=`id`;
 
 -- ----------------------------------------------------------------------------
 -- Table: categories (7 rows)

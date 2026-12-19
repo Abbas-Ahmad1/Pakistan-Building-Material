@@ -9,9 +9,8 @@ interface AuthContextType {
   currentBranch: Branch | null;
   isAuthenticated: boolean;
   isLoading: boolean;
-  login: (username: string, password: string, branch_id?: number) => Promise<{ success: boolean; message?: string }>;
+  login: (username: string, password: string) => Promise<{ success: boolean; message?: string }>;
   logout: () => Promise<void>;
-  switchUserRole: (role: 'ADMIN' | 'CASHIER') => Promise<void>;
   switchBranch: (branchId: number) => Promise<boolean>;
   refreshBranches: () => Promise<void>;
 }
@@ -26,7 +25,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const fetchBranches = async () => {
     try {
-      const res = await apiRequest<Branch[]>('/api/auth/branches');
+      const res = await apiRequest<Branch[]>('/api/branches');
       if (res.success && res.data) {
         setBranches(res.data);
       }
@@ -38,17 +37,17 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   // Check existing session on mount
   useEffect(() => {
     async function verifyUserSession() {
-      fetchBranches();
       const savedToken = localStorage.getItem(TOKEN_KEY);
       if (!savedToken) {
         setIsLoading(false);
         return;
       }
 
-      const res = await apiRequest<{ user: User }>('/api/auth/me');
-      if (res.success && res.data?.user) {
-        setUser(res.data.user);
+      const res = await apiRequest<User>('/api/auth/me');
+      if (res.success && res.data) {
+        setUser(res.data);
         setToken(savedToken);
+        fetchBranches();
       } else {
         localStorage.removeItem(TOKEN_KEY);
         setToken(null);
@@ -60,17 +59,18 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     verifyUserSession();
   }, []);
 
-  const login = async (username: string, password: string, branch_id?: number) => {
+  const login = async (username: string, password: string) => {
     setIsLoading(true);
     const res = await apiRequest<{ token: string; user: User }>('/api/auth/login', {
       method: 'POST',
-      body: JSON.stringify({ username, password, branch_id }),
+      body: JSON.stringify({ username, password }),
     });
 
     if (res.success && res.data) {
       localStorage.setItem(TOKEN_KEY, res.data.token);
       setToken(res.data.token);
       setUser(res.data.user);
+      fetchBranches();
       setIsLoading(false);
       return { success: true, message: res.message || 'Login successful. Welcome back!' };
     }
@@ -108,15 +108,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
-  // Helper for quick testing between Admin and Cashier accounts
-  const switchUserRole = async (role: 'ADMIN' | 'CASHIER') => {
-    if (role === 'ADMIN') {
-      await login('admin', 'admin123');
-    } else {
-      await login('cashier', 'cashier123');
-    }
-  };
-
   const currentBranch = branches.find((b) => b.id === user?.branch_id) || (user?.branch_id ? {
     id: user.branch_id,
     name: user.branch_name || 'Current Branch',
@@ -136,7 +127,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         isLoading,
         login,
         logout,
-        switchUserRole,
         switchBranch,
         refreshBranches: fetchBranches,
       }}

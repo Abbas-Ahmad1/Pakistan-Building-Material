@@ -4,8 +4,18 @@ import time
 import urllib.request
 import urllib.parse
 import sys
+import os
 
-BASE_URL = "http://127.0.0.1:8080"
+BASE_URL = os.environ.get("TEST_BASE_URL", "http://127.0.0.1:8080")
+# No default credentials: create accounts via one-time setup / Users
+# Management in a disposable database, then pass them via environment.
+ADMIN_USERNAME = os.environ.get("TEST_ADMIN_USERNAME", "")
+ADMIN_PASSWORD = os.environ.get("TEST_ADMIN_PASSWORD", "")
+CASHIER_USERNAME = os.environ.get("TEST_CASHIER_USERNAME", "")
+CASHIER_PASSWORD = os.environ.get("TEST_CASHIER_PASSWORD", "")
+if not (ADMIN_USERNAME and ADMIN_PASSWORD and CASHIER_USERNAME and CASHIER_PASSWORD):
+    print("Set TEST_ADMIN_USERNAME/PASSWORD and TEST_CASHIER_USERNAME/PASSWORD for a disposable test database.")
+    sys.exit(2)
 
 test_results = {
     "passed": [],
@@ -55,18 +65,18 @@ cashier_token = None
 # 1. Login/Logout
 print("\n--- 1. Testing Login & Logout ---")
 try:
-    st, res = api_call("POST", "/api/auth/login", {"username": "admin", "password": "wrongpassword"})
+    st, res = api_call("POST", "/api/auth/login", {"username": ADMIN_USERNAME, "password": "wrongpassword"})
     assert st == 401 and res.get("success") == False, f"Expected 401 on wrong password, got {st}"
     record_pass("Login rejection with invalid credentials")
 
-    st, res = api_call("POST", "/api/auth/login", {"username": "admin", "password": "admin123"})
+    st, res = api_call("POST", "/api/auth/login", {"username": ADMIN_USERNAME, "password": ADMIN_PASSWORD})
     assert st == 200 and res.get("success") == True, f"Admin login failed: {res}"
     admin_token = res["data"]["token"]
     assert admin_token, "Admin token missing"
     assert res["data"]["user"]["role"] == "ADMIN", "Role should be ADMIN"
     record_pass("Admin login successful", f"Token acquired, role={res['data']['user']['role']}")
 
-    st, res = api_call("POST", "/api/auth/login", {"username": "cashier", "password": "cashier123"})
+    st, res = api_call("POST", "/api/auth/login", {"username": CASHIER_USERNAME, "password": CASHIER_PASSWORD})
     assert st == 200 and res.get("success") == True, f"Cashier login failed: {res}"
     cashier_token = res["data"]["token"]
     assert cashier_token, "Cashier token missing"

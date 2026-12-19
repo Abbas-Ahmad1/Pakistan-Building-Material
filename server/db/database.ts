@@ -1090,14 +1090,21 @@ function seedInitialData() {
   insertRole.run(1, 'ADMIN', 'Store Owner / General Administrator with full access');
   insertRole.run(2, 'CASHIER', 'Point of Sale Cashier with sales and billing access');
 
-  // 2. Users (admin / admin123, cashier / cashier123)
-  const salt = bcrypt.genSaltSync(10);
-  const adminHash = bcrypt.hashSync('admin123', salt);
-  const cashierHash = bcrypt.hashSync('cashier123', salt);
-
-  const insertUser = db.prepare('INSERT INTO users (name, username, email, password_hash, role_id, status) VALUES (?, ?, ?, ?, ?, ?)');
-  insertUser.run('Imtayaz Ali (Owner)', 'admin', 'imtayazautos@gmail.com', adminHash, 1, 'active');
-  insertUser.run('Majid Mashwani (Cashier)', 'cashier', 'majid@pakistanmaterials.pk', cashierHash, 2, 'active');
+  // 2. Users: NO default credentials. Legacy seed users are created only
+  // when passwords are explicitly provided via environment variables.
+  // The legacy Node server must not be deployed to production; the PHP
+  // backend's one-time setup is the supported first-admin flow.
+  const legacyAdminPassword = process.env.LEGACY_ADMIN_PASSWORD;
+  const legacyCashierPassword = process.env.LEGACY_CASHIER_PASSWORD;
+  if (legacyAdminPassword && legacyAdminPassword.length >= 8 &&
+      legacyCashierPassword && legacyCashierPassword.length >= 8) {
+    const salt = bcrypt.genSaltSync(10);
+    const insertUser = db.prepare('INSERT INTO users (name, username, email, password_hash, role_id, status) VALUES (?, ?, ?, ?, ?, ?)');
+    insertUser.run('Imtayaz Ali (Owner)', 'admin', 'imtayazautos@gmail.com', bcrypt.hashSync(legacyAdminPassword, salt), 1, 'active');
+    insertUser.run('Majid Mashwani (Cashier)', 'cashier', 'majid@pakistanmaterials.pk', bcrypt.hashSync(legacyCashierPassword, salt), 2, 'active');
+  } else {
+    console.warn('Legacy seed users skipped: set LEGACY_ADMIN_PASSWORD and LEGACY_CASHIER_PASSWORD (min 8 chars) to create them.');
+  }
 
   // 3. Settings
   const insertSetting = db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)');

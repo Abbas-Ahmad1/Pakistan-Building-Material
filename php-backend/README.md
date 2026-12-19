@@ -36,15 +36,19 @@ php-backend/
 ├── uploads/                # Permanent storage for uploaded product images
 ├── .htaccess               # Apache URL rewrite rules & security headers
 ├── database.sql            # MySQL 8+ table definitions & foreign keys
-├── seed.sql                # Default initial data (users, roles, categories)
-├── migrate.php             # Automated SQLite to MySQL migration script
+├── seed.sql                # Initial data (roles, branches, categories; NO users)
+├── migrate.php             # One-time SQLite to MySQL script (CLI only, never deploy web-accessible)
 └── index.php               # Single entry point for all API requests
 ```
 
 ## Setup Instructions
 1. Import `database.sql` into your MySQL 8+ database.
 2. Import `seed.sql` for initial configuration and sample data.
-3. Verify the fresh install: `cd php-backend && php migrate_schema.php --status` — migrations 001–006 are pre-applied by `database.sql`/`seed.sql` and should show as applied with 0 pending.
-4. Configure `config/database.php` with your database credentials.
-5. If migrating from SQLite, run `php migrate.php` via command line.
-6. See `DEPLOYMENT_CPANEL.md` in the project root for full deployment details.
+3. Verify the fresh install: `cd php-backend && php migrate_schema.php --status` — migrations 001–007 are pre-applied by `database.sql`/`seed.sql` and should show as applied with 0 pending.
+4. Configure database credentials in `.env` (see `.env.example`); with
+   `APP_ENV=production`, `DB_NAME`, `DB_USER` and `DB_PASS` are required.
+5. Open the app and create the first administrator via the one-time setup
+   form. There are no default credentials; setup disables itself once any
+   user exists. Create cashier accounts afterwards from Users Management.
+6. If migrating from SQLite (CLI only; never expose migrate.php on the web), run `php migrate.php` via command line.
+7. See `DEPLOYMENT_CPANEL.md` in the project root for full deployment details.
