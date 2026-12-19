@@ -54,6 +54,12 @@ class CustomerPaymentException extends \RuntimeException
  *   the same key with a different request is a 409 conflict.
  * - Lock order is customer, branch, shift, then targets. This matches the
  *   Stage 2B opening-receivable lock order (customer first).
+ *
+ * Stage 2E adds full payment reversal (reversePayment): ADMIN only,
+ * mandatory reason, REVERSAL allocation rows reopen every target the
+ * payment settled (including targets its advance was later consumed by),
+ * and cash is paid back out of the current OPEN shift so a closed
+ * original shift report never changes.
  */
 class CustomerPaymentService
 {
@@ -421,6 +427,354 @@ class CustomerPaymentService
         ];
     }
 
+
+    /**
+     * Stage 2E: reverse a whole customer payment.
+     *
+     * ADMIN only (enforced by the controller and re-checked here),
+     * mandatory reason, full reversal only. The original payment and its
+     * ALLOCATION rows are preserved; one REVERSAL row is created per net
+     * allocation, reopening every target the payment settled — including
+     * a later sale/opening receivable that consumed this payment's
+     * advance, because those allocations also carry this payment_id.
+     *
+     * Money: total_paid falls by the full payment amount,
+     * outstanding_balance rises by the net allocated amount, and the
+     * payment's advance (amount minus net allocations) disappears because
+     * advance calculations only count COMPLETED payments. If total_paid
+     * would go negative the data is already inconsistent, so the reversal
+     * is rejected for manual review instead of silently clamping.
+     *
+     * Branch: the ADMIN must be signed in to the payment's branch, for
+     * cash and non-cash alike, so branch accountability and the drawer
+     * cash-out stay in the branch that received the money. Legacy and
+     * checkout payments have branch_id NULL (checkout money paid its own
+     * invoice and is represented by the sale in the drawer); they cannot
+     * be reversed here and need the sale return/correction process.
+     *
+     * Cash: the ADMIN's own current OPEN shift in that branch is locked
+     * and recorded as reversal_shift_id. CashDrawerController counts the
+     * cash-out in that shift; the original receiving shift, open or
+     * closed, is never rewritten. Non-cash reversal needs no shift.
+     *
+     * Lock order: customer, payment, branch, shift, targets — the same
+     * customer-first order as Stage 2B/2C/2D. A second reversal (or a
+     * double-submit) finds status REVERSED under lock and gets 409.
+     *
+     * @throws CustomerPaymentException Expected validation/state failure.
+     */
+    public static function reversePayment(
+        array $session,
+        int $customerId,
+        int $paymentId,
+        mixed $reasonInput,
+        string $ip
+    ): array {
+        if (($session['role'] ?? '') !== 'ADMIN') {
+            throw new CustomerPaymentException(
+                'Forbidden: Administrator privileges required for this action.',
+                403
+            );
+        }
+        $reason = self::optionalText($reasonInput, 255);
+        if ($reason === false || $reason === null) {
+            throw new CustomerPaymentException(
+                'A reason is required to reverse a payment (at most 255 characters).'
+            );
+        }
+        $branchId = self::sessionBranchId($session);
+        $userId = (int)($session['userId'] ?? 0);
+
+        $pdo = Database::getConnection();
+        Database::beginTransaction();
+        try {
+            $customer = self::lockCustomer($pdo, $customerId);
+
+            $paymentStmt = $pdo->prepare(
+                'SELECT id, customer_id, branch_id, shift_id, sale_id, amount,
+                        payment_method, status, reference_no
+                 FROM customer_payments WHERE id = ? FOR UPDATE'
+            );
+            $paymentStmt->execute([$paymentId]);
+            $payment = $paymentStmt->fetch(PDO::FETCH_ASSOC);
+            if (!$payment || (int)$payment['customer_id'] !== $customerId) {
+                throw new CustomerPaymentException('Payment not found for this customer.', 404);
+            }
+            if (($payment['status'] ?? '') === 'REVERSED') {
+                throw new CustomerPaymentException('This payment has already been reversed.', 409);
+            }
+            if (($payment['status'] ?? '') !== 'COMPLETED') {
+                throw new CustomerPaymentException('Only a completed payment can be reversed.', 409);
+            }
+            if ($payment['branch_id'] === null) {
+                throw new CustomerPaymentException(
+                    'This is a checkout or legacy payment with no branch recorded, so it cannot be reversed here. '
+                    . 'Use the sale return or correction process for checkout money.'
+                );
+            }
+            if ((int)$payment['branch_id'] !== $branchId) {
+                throw new CustomerPaymentException(
+                    'Forbidden: This payment belongs to another branch. Switch to that branch to reverse it.',
+                    403
+                );
+            }
+
+            self::lockActiveBranch($pdo, $branchId);
+            $method = (string)$payment['payment_method'];
+            $reversalShiftId = self::lockCashShiftIfNeeded(
+                $pdo, $method, $branchId, $userId, 'reversing a cash payment'
+            );
+
+            $amountCents = self::decimalToCents((string)$payment['amount']);
+            $totalPaidCents = self::decimalToCents((string)$customer['total_paid']);
+            if ($totalPaidCents < $amountCents) {
+                throw new CustomerPaymentException(
+                    'Customer total paid is less than this payment amount, so the ledger is inconsistent. '
+                    . 'Please review the customer ledger manually before reversing.',
+                    409
+                );
+            }
+
+            // Net allocations of this payment: ALLOCATION rows with no
+            // REVERSAL row yet. This includes advance-consumption
+            // allocations created later against new debt.
+            $allocStmt = $pdo->prepare(
+                "SELECT a.id, a.sale_id, a.opening_receivable_id, a.amount
+                 FROM customer_payment_allocations a
+                 LEFT JOIN customer_payment_allocations r
+                        ON r.reversal_of_allocation_id = a.id
+                 WHERE a.payment_id = ? AND a.entry_type = 'ALLOCATION' AND r.id IS NULL
+                 ORDER BY a.id ASC"
+            );
+            $allocStmt->execute([$paymentId]);
+            $allocations = $allocStmt->fetchAll(PDO::FETCH_ASSOC);
+
+            // Lock targets in a stable order (opening receivables by id,
+            // then sales by id) before changing any of them.
+            $openingIds = [];
+            $saleIds = [];
+            foreach ($allocations as $allocation) {
+                if ($allocation['opening_receivable_id'] !== null) {
+                    $openingIds[(int)$allocation['opening_receivable_id']] = true;
+                }
+                if ($allocation['sale_id'] !== null) {
+                    $saleIds[(int)$allocation['sale_id']] = true;
+                }
+            }
+            $openingRows = [];
+            if ($openingIds !== []) {
+                $ids = array_keys($openingIds);
+                sort($ids);
+                $placeholders = implode(',', array_fill(0, count($ids), '?'));
+                $stmt = $pdo->prepare(
+                    "SELECT id, amount, settled_amount, status
+                     FROM customer_opening_receivables
+                     WHERE id IN ({$placeholders}) ORDER BY id ASC FOR UPDATE"
+                );
+                $stmt->execute($ids);
+                foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+                    $openingRows[(int)$row['id']] = $row;
+                }
+            }
+            $saleRows = [];
+            if ($saleIds !== []) {
+                $ids = array_keys($saleIds);
+                sort($ids);
+                $placeholders = implode(',', array_fill(0, count($ids), '?'));
+                $stmt = $pdo->prepare(
+                    "SELECT id, invoice_number, grand_total, paid_amount, due_amount, payment_status
+                     FROM sales
+                     WHERE id IN ({$placeholders}) ORDER BY id ASC FOR UPDATE"
+                );
+                $stmt->execute($ids);
+                foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+                    $saleRows[(int)$row['id']] = $row;
+                }
+            }
+
+            // Validate every target can reopen before writing anything.
+            $allocatedCents = 0;
+            foreach ($allocations as $allocation) {
+                $cents = self::decimalToCents((string)$allocation['amount']);
+                $allocatedCents += $cents;
+                if ($allocation['opening_receivable_id'] !== null) {
+                    $row = $openingRows[(int)$allocation['opening_receivable_id']] ?? null;
+                    if (!$row || ($row['status'] ?? '') === 'VOID'
+                        || self::decimalToCents((string)$row['settled_amount']) < $cents) {
+                        throw new CustomerPaymentException(
+                            'An opening receivable settled by this payment cannot be reopened safely. '
+                            . 'Please review the customer ledger manually.',
+                            409
+                        );
+                    }
+                    $openingRows[(int)$row['id']]['settled_amount'] =
+                        self::centsToDecimal(self::decimalToCents((string)$row['settled_amount']) - $cents);
+                } else {
+                    $row = $saleRows[(int)$allocation['sale_id']] ?? null;
+                    if (!$row
+                        || self::decimalToCents((string)$row['paid_amount']) < $cents
+                        || self::decimalToCents((string)$row['due_amount']) + $cents
+                            > self::decimalToCents((string)$row['grand_total'])) {
+                        throw new CustomerPaymentException(
+                            'An invoice settled by this payment cannot be reopened safely '
+                            . '(it may have returns or corrections). Please review the customer ledger manually.',
+                            409
+                        );
+                    }
+                    $saleRows[(int)$row['id']]['paid_amount'] =
+                        self::centsToDecimal(self::decimalToCents((string)$row['paid_amount']) - $cents);
+                    $saleRows[(int)$row['id']]['due_amount'] =
+                        self::centsToDecimal(self::decimalToCents((string)$row['due_amount']) + $cents);
+                }
+            }
+            if ($allocatedCents > $amountCents) {
+                throw new CustomerPaymentException(
+                    'Allocations exceed the payment amount, so the ledger is inconsistent. '
+                    . 'Please review the customer ledger manually before reversing.',
+                    409
+                );
+            }
+            $advanceRemovedCents = $amountCents - $allocatedCents;
+
+            // Create REVERSAL rows and reopen targets.
+            $reversedAllocations = [];
+            foreach ($allocations as $allocation) {
+                $cents = self::decimalToCents((string)$allocation['amount']);
+                $isSale = $allocation['sale_id'] !== null;
+                $pdo->prepare(
+                    'INSERT INTO customer_payment_allocations (
+                        payment_id, customer_id, branch_id, sale_id, opening_receivable_id,
+                        entry_type, amount, reversal_of_allocation_id, reversal_reason, created_by
+                     ) VALUES (?, ?, ?, ?, ?, \'REVERSAL\', ?, ?, ?, ?)'
+                )->execute([
+                    $paymentId,
+                    $customerId,
+                    $branchId,
+                    $isSale ? (int)$allocation['sale_id'] : null,
+                    $isSale ? null : (int)$allocation['opening_receivable_id'],
+                    self::centsToDecimal($cents),
+                    (int)$allocation['id'],
+                    $reason,
+                    $userId,
+                ]);
+                $reversalAllocationId = (int)$pdo->lastInsertId();
+
+                if ($isSale) {
+                    $row = $saleRows[(int)$allocation['sale_id']];
+                    $paidAfterCents = self::decimalToCents((string)$row['paid_amount']);
+                    $dueAfterCents = self::decimalToCents((string)$row['due_amount']);
+                    $statusAfter = $dueAfterCents === 0 ? 'PAID' : ($paidAfterCents > 0 ? 'PARTIAL' : 'DUE');
+                    $pdo->prepare(
+                        'UPDATE sales SET paid_amount = ?, due_amount = ?, payment_status = ? WHERE id = ?'
+                    )->execute([
+                        self::centsToDecimal($paidAfterCents),
+                        self::centsToDecimal($dueAfterCents),
+                        $statusAfter,
+                        (int)$allocation['sale_id'],
+                    ]);
+                    $reversedAllocations[] = [
+                        'reversal_allocation_id' => $reversalAllocationId,
+                        'reversal_of_allocation_id' => (int)$allocation['id'],
+                        'target_type' => 'sale',
+                        'sale_id' => (int)$allocation['sale_id'],
+                        'invoice_number' => (string)$row['invoice_number'],
+                        'opening_receivable_id' => null,
+                        'amount' => $cents / 100,
+                        'paid_amount_after' => $paidAfterCents / 100,
+                        'due_amount_after' => $dueAfterCents / 100,
+                        'status_after' => $statusAfter,
+                    ];
+                } else {
+                    $row = $openingRows[(int)$allocation['opening_receivable_id']];
+                    $settledAfterCents = self::decimalToCents((string)$row['settled_amount']);
+                    $remainingAfterCents = self::decimalToCents((string)$row['amount']) - $settledAfterCents;
+                    $statusAfter = $settledAfterCents === 0 ? 'OPEN' : 'PARTIAL';
+                    $pdo->prepare(
+                        'UPDATE customer_opening_receivables SET settled_amount = ?, status = ? WHERE id = ?'
+                    )->execute([
+                        self::centsToDecimal($settledAfterCents),
+                        $statusAfter,
+                        (int)$allocation['opening_receivable_id'],
+                    ]);
+                    $reversedAllocations[] = [
+                        'reversal_allocation_id' => $reversalAllocationId,
+                        'reversal_of_allocation_id' => (int)$allocation['id'],
+                        'target_type' => 'opening_receivable',
+                        'sale_id' => null,
+                        'invoice_number' => null,
+                        'opening_receivable_id' => (int)$allocation['opening_receivable_id'],
+                        'amount' => $cents / 100,
+                        'settled_amount_after' => $settledAfterCents / 100,
+                        'remaining_amount_after' => $remainingAfterCents / 100,
+                        'status_after' => $statusAfter,
+                    ];
+                }
+            }
+
+            $newTotalPaidCents = $totalPaidCents - $amountCents;
+            $newBalanceCents = self::decimalToCents((string)$customer['outstanding_balance'])
+                + $allocatedCents;
+            $pdo->prepare(
+                'UPDATE customers SET total_paid = ?, outstanding_balance = ? WHERE id = ?'
+            )->execute([
+                self::centsToDecimal($newTotalPaidCents),
+                self::centsToDecimal($newBalanceCents),
+                $customerId,
+            ]);
+
+            $pdo->prepare(
+                "UPDATE customer_payments
+                 SET status = 'REVERSED', reversed_at = NOW(), reversal_reason = ?,
+                     reversed_by = ?, reversal_shift_id = ?
+                 WHERE id = ?"
+            )->execute([$reason, $userId, $reversalShiftId, $paymentId]);
+
+            self::insertAudit(
+                $pdo,
+                $userId,
+                'REVERSE_CUSTOMER_PAYMENT',
+                'Customers',
+                $customerId,
+                sprintf(
+                    'Reversed payment #%d of Rs. %s from customer #%d (%s) via %s at branch #%d%s. '
+                    . 'Udhaar reopened Rs. %s, advance removed Rs. %s. Reason: %s',
+                    $paymentId,
+                    self::formatCents($amountCents),
+                    $customerId,
+                    (string)$customer['name'],
+                    $method,
+                    $branchId,
+                    $reversalShiftId !== null ? ' reversal shift #' . $reversalShiftId : '',
+                    self::formatCents($allocatedCents),
+                    self::formatCents($advanceRemovedCents),
+                    $reason
+                ),
+                $ip
+            );
+
+            Database::commit();
+
+            return [
+                'payment_id' => $paymentId,
+                'customer_id' => $customerId,
+                'branch_id' => $branchId,
+                'amount' => $amountCents / 100,
+                'payment_method' => $method,
+                'status' => 'REVERSED',
+                'allocated_reopened' => $allocatedCents / 100,
+                'advance_removed' => $advanceRemovedCents / 100,
+                'new_balance' => $newBalanceCents / 100,
+                'total_paid' => $newTotalPaidCents / 100,
+                'reversal_shift_id' => $reversalShiftId,
+                'reversal_reason' => $reason,
+                'allocations' => $reversedAllocations,
+            ];
+        } catch (\Throwable $e) {
+            Database::rollBack();
+            throw $e;
+        }
+    }
+
     /**
      * Run a payment, converting a lost idempotency race (unique key) into
      * a replay/conflict answer instead of a duplicate payment.
@@ -577,7 +931,13 @@ class CustomerPaymentService
      * Another cashier's shift is not used, so drawer accountability stays
      * with the cashier who received the cash.
      */
-    private static function lockCashShiftIfNeeded(PDO $pdo, string $method, int $branchId, int $userId): ?int
+    private static function lockCashShiftIfNeeded(
+        PDO $pdo,
+        string $method,
+        int $branchId,
+        int $userId,
+        string $action = 'recording a cash payment'
+    ): ?int
     {
         if ($method !== 'Cash') {
             return null;
@@ -593,7 +953,7 @@ class CustomerPaymentService
         $shiftId = $stmt->fetchColumn();
         if ($shiftId === false) {
             throw new CustomerPaymentException(
-                'No open cash drawer shift found for your branch. Please open a shift before recording a cash payment.',
+                'No open cash drawer shift found for your branch. Please open a shift before ' . $action . '.',
                 409
             );
         }

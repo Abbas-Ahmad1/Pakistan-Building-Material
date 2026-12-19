@@ -71,6 +71,13 @@ export const CustomersView: React.FC = () => {
   const [ledgerError, setLedgerError] = useState('');
   const [isLoadingLedger, setIsLoadingLedger] = useState(false);
 
+  // Payment Reversal (ADMIN) Modal
+  const [reversalEntry, setReversalEntry] = useState<CustomerLedgerEntry | null>(null);
+  const [reversalReason, setReversalReason] = useState('');
+  const [reversalError, setReversalError] = useState('');
+  const [reversalResult, setReversalResult] = useState('');
+  const [isReversing, setIsReversing] = useState(false);
+
   const fetchCustomers = async () => {
     setIsLoading(true);
     try {
@@ -277,6 +284,58 @@ export const CustomersView: React.FC = () => {
       setOpeningError('Opening udhaar could not be added. Please try again.');
     } finally {
       setIsSavingOpening(false);
+    }
+  };
+
+
+  // Reverse Payment (ADMIN only, Stage 2E)
+  const openReversalModal = (entry: CustomerLedgerEntry) => {
+    setReversalEntry(entry);
+    setReversalReason('');
+    setReversalError('');
+    setReversalResult('');
+  };
+
+  const handleReversalSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!ledgerCustomer || !reversalEntry?.payment_id || !reversalReason.trim()) return;
+
+    setIsReversing(true);
+    setReversalError('');
+    setReversalResult('');
+    try {
+      const res = await apiRequest<any>(
+        `/api/customers/${ledgerCustomer.id}/payments/${reversalEntry.payment_id}/reverse`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ reason: reversalReason.trim() }),
+        }
+      );
+
+      if (res.success && res.data) {
+        setReversalResult(
+          `Payment reversed. Udhaar reopened: Rs. ${Number(res.data.allocated_reopened || 0).toLocaleString()}` +
+            (Number(res.data.advance_removed || 0) > 0
+              ? `, advance removed: Rs. ${Number(res.data.advance_removed).toLocaleString()}`
+              : '') +
+            `. New balance: Rs. ${Number(res.data.new_balance || 0).toLocaleString()}.`
+        );
+        setReversalReason('');
+        setLedgerCustomer({
+          ...ledgerCustomer,
+          outstanding_balance: Number(res.data.new_balance || 0),
+          total_paid: Number(res.data.total_paid ?? ledgerCustomer.total_paid),
+        });
+        fetchCustomers();
+        openLedger(ledgerCustomer);
+      } else {
+        setReversalError(res.message || 'Payment could not be reversed. Please try again.');
+      }
+    } catch (err) {
+      console.error('Error reversing payment:', err);
+      setReversalError('Payment could not be reversed. Please try again.');
+    } finally {
+      setIsReversing(false);
     }
   };
 
@@ -832,6 +891,82 @@ export const CustomersView: React.FC = () => {
         </div>
       )}
 
+
+      {/* ================= MODAL: REVERSE PAYMENT (ADMIN) ================= */}
+      {reversalEntry && isAdmin && ledgerCustomer && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-stone-900/60 backdrop-blur-xs p-4">
+          <div className="bg-white rounded-xl shadow-2xl max-w-md w-full p-6 space-y-4">
+            <div className="flex justify-between items-start border-b border-stone-100 pb-3">
+              <div>
+                <h3 className="text-base font-bold text-stone-900">Reverse Payment</h3>
+                <p className="text-xs text-stone-500 mt-0.5">
+                  {ledgerCustomer.name} - {reversalEntry.reference} - Rs.{' '}
+                  {reversalEntry.credit.toLocaleString()} ({reversalEntry.payment_method || 'Cash'})
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setReversalEntry(null)}
+                className="text-stone-400 hover:text-stone-700"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <p className="text-xs text-stone-600">
+              Poori payment reverse hogi. Jin udhaar/invoices par ye lagi thi woh dobara due ho
+              jayenge, advance khatam ho jayega, aur asal record ledger mein reversed nazar aayega.
+              Cash payment ke liye aap ki OPEN drawer shift lazmi hai.
+            </p>
+
+            {reversalError && (
+              <div className="p-3 bg-rose-50 rounded-lg border border-rose-200 text-xs text-rose-800">
+                {reversalError}
+              </div>
+            )}
+            {reversalResult && (
+              <div className="p-3 bg-emerald-50 rounded-lg border border-emerald-200 text-xs text-emerald-800">
+                {reversalResult}
+              </div>
+            )}
+
+            <form onSubmit={handleReversalSubmit} className="space-y-3">
+              <div>
+                <label className="block text-xs font-semibold text-stone-700 mb-1">
+                  Reason *
+                </label>
+                <input
+                  type="text"
+                  required
+                  maxLength={255}
+                  placeholder="e.g. Ghalat amount likha gaya tha"
+                  value={reversalReason}
+                  onChange={(e) => setReversalReason(e.target.value)}
+                  className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs"
+                />
+              </div>
+
+              <div className="flex justify-end space-x-2 pt-3 border-t border-stone-100">
+                <button
+                  type="button"
+                  onClick={() => setReversalEntry(null)}
+                  className="px-4 py-2 border border-stone-300 text-stone-700 rounded-lg text-xs font-semibold hover:bg-stone-50"
+                >
+                  Close
+                </button>
+                <button
+                  type="submit"
+                  disabled={isReversing || !reversalReason.trim()}
+                  className="px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-xs font-bold transition-colors"
+                >
+                  {isReversing ? 'Reversing...' : 'Reverse Payment'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
       {/* ================= MODAL: CUSTOMER STATEMENT / KHATA LEDGER ================= */}
       {ledgerCustomer && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/60 backdrop-blur-xs p-4">
@@ -932,11 +1067,24 @@ export const CustomersView: React.FC = () => {
                               {entry.allocations
                                 .map(
                                   (a) =>
-                                    `${a.target_type === 'sale' ? a.invoice_number || `Invoice #${a.sale_id}` : `Opening Udhaar #${a.opening_receivable_id}`} Rs. ${a.amount.toLocaleString()}`
+                                    `${a.entry_type === 'REVERSAL' ? 'Reversal: ' : ''}${a.target_type === 'sale' ? a.invoice_number || `Invoice #${a.sale_id}` : `Opening Udhaar #${a.opening_receivable_id}`} Rs. ${a.amount.toLocaleString()}`
                                 )
                                 .join(', ')}
                             </span>
                           )}
+                          {isAdmin &&
+                            entry.type === 'PAYMENT' &&
+                            entry.can_reverse &&
+                            entry.payment_id && (
+                              <button
+                                type="button"
+                                onClick={() => openReversalModal(entry)}
+                                className="mt-1 px-2 py-0.5 bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 rounded text-[10px] font-bold"
+                                title="Reverse this payment (Admin)"
+                              >
+                                Reverse Payment
+                              </button>
+                            )}
                         </td>
                         <td className="py-2 text-right font-medium text-stone-900">
                           {entry.debit > 0 ? `Rs. ${entry.debit.toLocaleString()}` : '-'}

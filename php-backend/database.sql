@@ -289,15 +289,20 @@ CREATE TABLE `customer_payments` (
   `idempotency_request_hash` CHAR(64) NULL,
   `reversed_at` DATETIME NULL,
   `reversal_reason` VARCHAR(255) NULL,
+  `reversed_by` INT NULL,
+  `reversal_shift_id` INT NULL,
   UNIQUE KEY `uq_cust_payments_idempotency` (`idempotency_key`),
   INDEX `idx_cust_payments_customer` (`customer_id`),
   INDEX `idx_cust_payments_sale` (`sale_id`),
   INDEX `idx_cust_payments_branch_date` (`branch_id`, `payment_date`, `id`),
   INDEX `idx_cust_payments_shift` (`shift_id`),
+  INDEX `idx_cust_payments_reversal_shift` (`reversal_shift_id`),
   INDEX `idx_cust_payments_status` (`status`),
   CONSTRAINT `fk_cust_payments_customer` FOREIGN KEY (`customer_id`) REFERENCES `customers` (`id`),
   CONSTRAINT `fk_cust_payments_branch` FOREIGN KEY (`branch_id`) REFERENCES `branches` (`id`),
   CONSTRAINT `fk_cust_payments_shift` FOREIGN KEY (`shift_id`) REFERENCES `cash_drawer_shifts` (`id`),
+  CONSTRAINT `fk_cust_payments_reversed_by` FOREIGN KEY (`reversed_by`) REFERENCES `users` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `fk_cust_payments_reversal_shift` FOREIGN KEY (`reversal_shift_id`) REFERENCES `cash_drawer_shifts` (`id`),
   CONSTRAINT `fk_cust_payments_user` FOREIGN KEY (`received_by`) REFERENCES `users` (`id`) ON DELETE SET NULL,
   CONSTRAINT `chk_cust_payments_idempotency_hash` CHECK (`idempotency_request_hash` IS NULL OR CHAR_LENGTH(`idempotency_request_hash`) = 64),
   CONSTRAINT `chk_cust_payments_reversal` CHECK (
@@ -759,7 +764,7 @@ FOR EACH ROW
 SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Customer payment allocations are immutable';
 
 -- 33. SCHEMA MIGRATIONS (Migration tracking)
--- NOTE: Migrations 001-005 are pre-applied in fresh installs: their schema changes
+-- NOTE: Migrations 001-006 are pre-applied in fresh installs: their schema changes
 -- are already reflected in the table definitions above and their data changes in
 -- seed.sql, so they are recorded here as applied to keep the migrator in sync.
 CREATE TABLE IF NOT EXISTS `schema_migrations` (
@@ -773,7 +778,8 @@ INSERT INTO `schema_migrations` (`migration`) VALUES
   ('002_add_allow_negative_stock_setting.sql'),
   ('003_dynamic_costing_and_price_history.sql'),
   ('004_add_batch_selling_prices.sql'),
-  ('005_customer_opening_debt_settlement.sql')
+  ('005_customer_opening_debt_settlement.sql'),
+  ('006_payment_reversal.sql')
 ON DUPLICATE KEY UPDATE `migration` = `migration`;
 
 SET FOREIGN_KEY_CHECKS = 1;

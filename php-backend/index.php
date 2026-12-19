@@ -175,6 +175,7 @@ $router->post('/api/customers', [CustomersController::class, 'store']);
 $router->put('/api/customers/{id}', [CustomersController::class, 'update']);
 $router->delete('/api/customers/{id}', [CustomersController::class, 'destroy']);
 $router->post('/api/customers/{id}/payments', [CustomersController::class, 'recordPayment']);
+$router->post('/api/customers/{id}/payments/{paymentId}/reverse', [CustomersController::class, 'reversePayment']);
 $router->get('/api/customers/{id}/ledger', [CustomersController::class, 'ledger']);
 $router->get('/api/customers/{id}/opening-receivables', [OpeningReceivablesController::class, 'index']);
 $router->post('/api/customers/{id}/opening-receivables', [OpeningReceivablesController::class, 'store']);

@@ -84,6 +84,7 @@ class CashDrawerController
                 'cash_refunds_amount'    => $liveRefunds,
                 'drawer_expenses_amount' => $liveExpenses,
                 'customer_cash_payments_amount' => $metrics['customer_cash_payments_amount'],
+                'reversal_cash_out_amount' => $metrics['reversal_cash_out_amount'],
                 'settlement_allocations_on_cash_sales_amount' => $metrics['settlement_allocations_on_cash_sales_amount'],
                 'expected_closing_cash'  => $expectedCash,
                 'expenses_list'          => $expenses,
@@ -327,6 +328,7 @@ class CashDrawerController
                 'cash_refunds_amount'   => $finalRefunds,
                 'drawer_expenses_amount'=> $finalExpenses,
                 'customer_cash_payments_amount' => $metrics['customer_cash_payments_amount'],
+                'reversal_cash_out_amount' => $metrics['reversal_cash_out_amount'],
                 'settlement_allocations_on_cash_sales_amount' => $metrics['settlement_allocations_on_cash_sales_amount'],
                 'expected_closing_cash' => $expectedCash,
                 'actual_closing_cash'   => $actualClosingCash,
@@ -350,9 +352,24 @@ class CashDrawerController
      *   - net settlement allocations on those Cash-method sales
      *     (that paid_amount growth was not checkout cash in this shift;
      *      it may have been non-cash, or cash received in another shift)
-     *   + completed Cash customer payments received in this shift
+     *   + Cash customer payments received in this shift
      *     (opening-debt, invoice and advance cash alike)
+     *   - Cash payment reversals paid back out in this shift
      *   - cash refunds - drawer expenses
+     *
+     * Stage 2E reversal cases:
+     * - Same shift: a payment received and reversed in this shift nets to
+     *   zero. It is excluded from cash-in (status REVERSED with
+     *   reversal_shift_id = this shift) and is not subtracted again as
+     *   cash-out, because the cash never left this drawer's count.
+     * - Later shift: cash-in stays counted in the receiving shift even
+     *   after reversal, so a closed shift report never changes, and the
+     *   cash-out is subtracted in the reversal shift that physically
+     *   returns the money.
+     * - Non-cash reversal has reversal_shift_id NULL and no drawer effect.
+     * Settlement allocations are net of REVERSAL rows, and reopening a
+     * Cash invoice restores paid_amount by the same amount, so that pair
+     * also nets to zero in whichever shift the invoice belongs to.
      *
      * So a cash settlement of a Cash invoice from this same shift counts
      * once (paid_amount growth is removed, the payment itself is added),
@@ -377,11 +394,27 @@ class CashDrawerController
         );
         $otherSalesStmt->execute([$shiftId]);
 
+        // Cash received in this shift. A payment reversed in a LATER
+        // shift still counts here (the cash really was in this drawer,
+        // and a closed report must not change); only a payment reversed
+        // in this same shift is excluded, netting it to zero.
         $customerCashStmt = $pdo->prepare(
             "SELECT COALESCE(SUM(amount), 0) FROM customer_payments
-             WHERE shift_id = ? AND payment_method = 'Cash' AND status = 'COMPLETED'"
+             WHERE shift_id = ? AND payment_method = 'Cash'
+               AND (status = 'COMPLETED' OR reversal_shift_id IS NULL OR reversal_shift_id <> ?)"
         );
-        $customerCashStmt->execute([$shiftId]);
+        $customerCashStmt->execute([$shiftId, $shiftId]);
+
+        // Cash paid back out in this shift for payments received in an
+        // earlier shift. Same-shift reversals are already netted above
+        // and must not be subtracted a second time.
+        $reversalCashOutStmt = $pdo->prepare(
+            "SELECT COALESCE(SUM(amount), 0) FROM customer_payments
+             WHERE reversal_shift_id = ? AND payment_method = 'Cash'
+               AND status = 'REVERSED'
+               AND (shift_id IS NULL OR shift_id <> ?)"
+        );
+        $reversalCashOutStmt->execute([$shiftId, $shiftId]);
 
         $settlementStmt = $pdo->prepare(
             "SELECT COALESCE(SUM(
@@ -410,6 +443,7 @@ class CashDrawerController
             'cash_sales_amount' => self::decimalToCents((string)$cashSalesStmt->fetchColumn()) / 100,
             'other_sales_amount' => self::decimalToCents((string)$otherSalesStmt->fetchColumn()) / 100,
             'customer_cash_payments_amount' => self::decimalToCents((string)$customerCashStmt->fetchColumn()) / 100,
+            'reversal_cash_out_amount' => self::decimalToCents((string)$reversalCashOutStmt->fetchColumn()) / 100,
             'settlement_allocations_on_cash_sales_amount' => self::decimalToCents((string)$settlementStmt->fetchColumn()) / 100,
             'drawer_expenses_amount' => self::decimalToCents((string)$expStmt->fetchColumn()) / 100,
             'cash_refunds_amount' => self::decimalToCents((string)$refStmt->fetchColumn()) / 100,
@@ -422,6 +456,7 @@ class CashDrawerController
             + (int)round($metrics['cash_sales_amount'] * 100)
             - (int)round($metrics['settlement_allocations_on_cash_sales_amount'] * 100)
             + (int)round($metrics['customer_cash_payments_amount'] * 100)
+            - (int)round(($metrics['reversal_cash_out_amount'] ?? 0) * 100)
             - (int)round($metrics['cash_refunds_amount'] * 100)
             - (int)round($metrics['drawer_expenses_amount'] * 100);
         return $cents / 100;

@@ -527,6 +527,11 @@ export interface CustomerLedgerEntry {
   branch_id?: number | null;
   branch_name?: string | null;
   allocations?: CustomerLedgerAllocation[];
+  // Stage 2E: payment reversal fields (PAYMENT entries only).
+  payment_id?: number | null;
+  reversal_reason?: string | null;
+  reversed_at?: string | null;
+  can_reverse?: boolean;
 }
 
 export interface CustomerLedgerSummary {

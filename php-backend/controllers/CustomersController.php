@@ -485,7 +485,8 @@ class CustomersController
 
         // Payments.
         $paymentSql = 'SELECT cp.id, cp.sale_id, cp.branch_id, b.name AS branch_name, cp.amount,
-                              cp.payment_method, cp.payment_date, cp.reference_no, cp.notes, cp.status
+                              cp.payment_method, cp.payment_date, cp.reference_no, cp.notes, cp.status,
+                              cp.reversed_at, cp.reversal_reason
                        FROM customer_payments cp
                        LEFT JOIN branches b ON b.id = cp.branch_id
                        WHERE cp.customer_id = ?';
@@ -521,8 +522,18 @@ class CustomersController
                 'due_amount' => null,
                 'payment_status' => (string)($row['status'] ?? 'COMPLETED'),
                 'payment_method' => (string)$row['payment_method'],
-                'notes' => trim(($isReversed ? 'Reversed payment. ' : '') . (string)($row['notes'] ?? '')),
+                'notes' => trim(($isReversed
+                        ? 'Reversed payment' . ($row['reversal_reason'] ? ': ' . $row['reversal_reason'] : '') . '. '
+                        : '')
+                    . (string)($row['notes'] ?? '')),
                 'type' => 'PAYMENT',
+                'payment_id' => (int)$row['id'],
+                'reversal_reason' => $row['reversal_reason'] ?? null,
+                'reversed_at' => $row['reversed_at'] ?? null,
+                // Checkout/legacy payments (branch NULL) are not reversible
+                // through the khata reversal endpoint; the UI hides the
+                // Reverse button for them and the service rejects them.
+                'can_reverse' => !$isReversed && $row['branch_id'] !== null,
                 'branch_id' => $row['branch_id'] !== null ? (int)$row['branch_id'] : null,
                 'branch_name' => $row['branch_name'],
                 'allocations' => $allocationsByPayment[(int)$row['id']] ?? [],
@@ -559,6 +570,10 @@ class CustomersController
                 'branch_id' => $entry['branch_id'],
                 'branch_name' => $entry['branch_name'],
                 'allocations' => $entry['allocations'],
+                'payment_id' => $entry['payment_id'] ?? null,
+                'reversal_reason' => $entry['reversal_reason'] ?? null,
+                'reversed_at' => $entry['reversed_at'] ?? null,
+                'can_reverse' => $entry['can_reverse'] ?? false,
             ];
         }
 
@@ -657,5 +672,43 @@ class CustomersController
                 : 'Khata payment recorded and allocated successfully!',
             $result['idempotent_replay'] ? 200 : 201
         );
+    }
+
+    /**
+     * POST /api/customers/{id}/payments/{paymentId}/reverse (Stage 2E)
+     *
+     * ADMIN only, mandatory reason, full reversal only. Allocation,
+     * drawer, branch and money rules live in CustomerPaymentService,
+     * shared with the payment recording endpoints.
+     */
+    public function reversePayment(Request $request, array $params = []): void
+    {
+        $session = Auth::requireAuth($request);
+        Auth::requireAdmin($session);
+        $id = (int)($params['id'] ?? 0);
+        $paymentId = (int)($params['paymentId'] ?? 0);
+        if ($id <= 0 || $paymentId <= 0) {
+            Response::error('Invalid customer or payment ID.', 422);
+            return;
+        }
+
+        try {
+            $result = CustomerPaymentService::reversePayment(
+                $session,
+                $id,
+                $paymentId,
+                $request->body('reason'),
+                $request->getClientIp()
+            );
+        } catch (CustomerPaymentException $e) {
+            Response::error($e->getMessage(), $e->status());
+            return;
+        } catch (\Throwable $e) {
+            error_log('Failed to reverse customer payment: ' . $e->getMessage());
+            Response::error('Unable to reverse customer payment. Please check details and try again.', 500);
+            return;
+        }
+
+        Response::success($result, 'Payment reversed successfully. Udhaar has been reopened.');
     }
 }
