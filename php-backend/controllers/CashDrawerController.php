@@ -54,52 +54,14 @@ class CashDrawerController
 
         $shiftId = (int)$shift['id'];
 
-        // Live calculation of cash sales from sales table
-        $cashSalesStmt = $pdo->prepare("
-            SELECT 
-                COALESCE(SUM(paid_amount), 0) as cash_total,
-                COUNT(*) as cash_transactions_count
-            FROM sales
-            WHERE shift_id = ? AND payment_method = 'Cash'
-        ");
-        $cashSalesStmt->execute([$shiftId]);
-        $cashSalesData = $cashSalesStmt->fetch(PDO::FETCH_ASSOC);
-        $liveCashSales = (float)$cashSalesData['cash_total'];
-
-        // Non-cash sales (Card, Bank, Khata)
-        $otherSalesStmt = $pdo->prepare("
-            SELECT 
-                COALESCE(SUM(paid_amount), 0) as other_total,
-                COUNT(*) as other_transactions_count
-            FROM sales
-            WHERE shift_id = ? AND payment_method != 'Cash'
-        ");
-        $otherSalesStmt->execute([$shiftId]);
-        $otherSalesData = $otherSalesStmt->fetch(PDO::FETCH_ASSOC);
-        $liveOtherSales = (float)$otherSalesData['other_total'];
-
-        // Drawer petty expenses
-        $expStmt = $pdo->prepare("
-            SELECT COALESCE(SUM(amount), 0) as total_expenses, COUNT(*) as count
-            FROM drawer_expenses
-            WHERE shift_id = ?
-        ");
-        $expStmt->execute([$shiftId]);
-        $expData = $expStmt->fetch(PDO::FETCH_ASSOC);
-        $liveExpenses = (float)$expData['total_expenses'];
-
-        // Cash refunds
-        $refStmt = $pdo->prepare("
-            SELECT COALESCE(SUM(sr.cash_refund_amount), 0) as total_refunds
-            FROM sales_returns sr
-            INNER JOIN sales s ON sr.sale_id = s.id
-            WHERE s.shift_id = ?
-        ");
-        $refStmt->execute([$shiftId]);
-        $liveRefunds = (float)$refStmt->fetchColumn();
+        $metrics = self::drawerCashMetrics($pdo, $shiftId);
+        $liveCashSales = $metrics['cash_sales_amount'];
+        $liveOtherSales = $metrics['other_sales_amount'];
+        $liveExpenses = $metrics['drawer_expenses_amount'];
+        $liveRefunds = $metrics['cash_refunds_amount'];
 
         $openingFloat = (float)$shift['opening_balance'];
-        $expectedCash = round($openingFloat + $liveCashSales - $liveRefunds - $liveExpenses, 2);
+        $expectedCash = self::expectedCash($openingFloat, $metrics);
 
         // Fetch recent drawer expenses
         $recExpStmt = $pdo->prepare("
@@ -121,6 +83,8 @@ class CashDrawerController
                 'total_sales_amount'     => $liveCashSales + $liveOtherSales,
                 'cash_refunds_amount'    => $liveRefunds,
                 'drawer_expenses_amount' => $liveExpenses,
+                'customer_cash_payments_amount' => $metrics['customer_cash_payments_amount'],
+                'settlement_allocations_on_cash_sales_amount' => $metrics['settlement_allocations_on_cash_sales_amount'],
                 'expected_closing_cash'  => $expectedCash,
                 'expenses_list'          => $expenses,
             ],
@@ -293,45 +257,31 @@ class CashDrawerController
             $shiftId = (int)$shiftQuery->fetchColumn();
         }
 
-        $stmt = $pdo->prepare("SELECT * FROM cash_drawer_shifts WHERE id = ?");
-        $stmt->execute([$shiftId]);
-        $shift = $stmt->fetch(PDO::FETCH_ASSOC);
-
-        if (!$shift || $shift['status'] !== 'OPEN') {
-            Response::error('Active shift not found or already closed.', 404);
-            return;
-        }
-
         Database::beginTransaction();
 
         try {
-            // Aggregate final cash sales
-            $csStmt = $pdo->prepare("SELECT COALESCE(SUM(paid_amount), 0) FROM sales WHERE shift_id = ? AND payment_method = 'Cash'");
-            $csStmt->execute([$shiftId]);
-            $finalCashSales = (float)$csStmt->fetchColumn();
+            // Lock the shift row before aggregating. A cash khata payment
+            // locks the same row, so payment and close cannot interleave:
+            // either the payment commits first and is included below, or
+            // close commits first and the payment then sees CLOSED.
+            $stmt = $pdo->prepare("SELECT * FROM cash_drawer_shifts WHERE id = ? FOR UPDATE");
+            $stmt->execute([$shiftId]);
+            $shift = $stmt->fetch(PDO::FETCH_ASSOC);
 
-            // Non-cash sales
-            $osStmt = $pdo->prepare("SELECT COALESCE(SUM(paid_amount), 0) FROM sales WHERE shift_id = ? AND payment_method != 'Cash'");
-            $osStmt->execute([$shiftId]);
-            $finalOtherSales = (float)$osStmt->fetchColumn();
+            if (!$shift || $shift['status'] !== 'OPEN') {
+                Database::rollBack();
+                Response::error('Active shift not found or already closed.', 404);
+                return;
+            }
 
-            // Cash refunds
-            $rfStmt = $pdo->prepare("
-                SELECT COALESCE(SUM(sr.cash_refund_amount), 0)
-                FROM sales_returns sr
-                INNER JOIN sales s ON sr.sale_id = s.id
-                WHERE s.shift_id = ?
-            ");
-            $rfStmt->execute([$shiftId]);
-            $finalRefunds = (float)$rfStmt->fetchColumn();
-
-            // Drawer expenses
-            $expStmt = $pdo->prepare("SELECT COALESCE(SUM(amount), 0) FROM drawer_expenses WHERE shift_id = ?");
-            $expStmt->execute([$shiftId]);
-            $finalExpenses = (float)$expStmt->fetchColumn();
+            $metrics = self::drawerCashMetrics($pdo, $shiftId);
+            $finalCashSales = $metrics['cash_sales_amount'];
+            $finalOtherSales = $metrics['other_sales_amount'];
+            $finalRefunds = $metrics['cash_refunds_amount'];
+            $finalExpenses = $metrics['drawer_expenses_amount'];
 
             $opening = (float)$shift['opening_balance'];
-            $expectedCash = round($opening + $finalCashSales - $finalRefunds - $finalExpenses, 2);
+            $expectedCash = self::expectedCash($opening, $metrics);
             $difference = round($actualClosingCash - $expectedCash, 2);
 
             $update = $pdo->prepare("
@@ -376,6 +326,8 @@ class CashDrawerController
                 'total_sales'           => $finalCashSales + $finalOtherSales,
                 'cash_refunds_amount'   => $finalRefunds,
                 'drawer_expenses_amount'=> $finalExpenses,
+                'customer_cash_payments_amount' => $metrics['customer_cash_payments_amount'],
+                'settlement_allocations_on_cash_sales_amount' => $metrics['settlement_allocations_on_cash_sales_amount'],
                 'expected_closing_cash' => $expectedCash,
                 'actual_closing_cash'   => $actualClosingCash,
                 'cash_difference'       => $difference,
@@ -385,6 +337,110 @@ class CashDrawerController
             error_log("Failed to close cash drawer: " . $e->getMessage());
             Response::error('Unable to close cash drawer. Please check values and try again.', 400);
         }
+    }
+
+    /**
+     * Drawer cash metrics without double-counting khata settlements.
+     *
+     * sales.paid_amount grows both at checkout and when a later settlement
+     * allocation pays part of the invoice. Physical cash in this shift is:
+     *
+     *   opening
+     *   + Cash-method sales paid_amount for this shift
+     *   - net settlement allocations on those Cash-method sales
+     *     (that paid_amount growth was not checkout cash in this shift;
+     *      it may have been non-cash, or cash received in another shift)
+     *   + completed Cash customer payments received in this shift
+     *     (opening-debt, invoice and advance cash alike)
+     *   - cash refunds - drawer expenses
+     *
+     * So a cash settlement of a Cash invoice from this same shift counts
+     * once (paid_amount growth is removed, the payment itself is added),
+     * cash for opening debt or a Credit/Bank invoice counts once through
+     * the payment, and a non-cash settlement of a Cash invoice adds no
+     * drawer cash. Initial checkout payments keep shift_id NULL and are
+     * represented by the sale itself, never by customer_payments.
+     * Legacy settlements recorded before allocations existed have no
+     * allocation row and remain counted through paid_amount, as before.
+     */
+    private static function drawerCashMetrics(PDO $pdo, int $shiftId): array
+    {
+        $cashSalesStmt = $pdo->prepare(
+            "SELECT COALESCE(SUM(paid_amount), 0) FROM sales
+             WHERE shift_id = ? AND payment_method = 'Cash'"
+        );
+        $cashSalesStmt->execute([$shiftId]);
+
+        $otherSalesStmt = $pdo->prepare(
+            "SELECT COALESCE(SUM(paid_amount), 0) FROM sales
+             WHERE shift_id = ? AND payment_method != 'Cash'"
+        );
+        $otherSalesStmt->execute([$shiftId]);
+
+        $customerCashStmt = $pdo->prepare(
+            "SELECT COALESCE(SUM(amount), 0) FROM customer_payments
+             WHERE shift_id = ? AND payment_method = 'Cash' AND status = 'COMPLETED'"
+        );
+        $customerCashStmt->execute([$shiftId]);
+
+        $settlementStmt = $pdo->prepare(
+            "SELECT COALESCE(SUM(
+                        CASE WHEN a.entry_type = 'REVERSAL' THEN -a.amount ELSE a.amount END
+                    ), 0)
+             FROM customer_payment_allocations a
+             INNER JOIN sales s ON s.id = a.sale_id
+             WHERE s.shift_id = ? AND s.payment_method = 'Cash'"
+        );
+        $settlementStmt->execute([$shiftId]);
+
+        $expStmt = $pdo->prepare(
+            'SELECT COALESCE(SUM(amount), 0) FROM drawer_expenses WHERE shift_id = ?'
+        );
+        $expStmt->execute([$shiftId]);
+
+        $refStmt = $pdo->prepare(
+            'SELECT COALESCE(SUM(sr.cash_refund_amount), 0)
+             FROM sales_returns sr
+             INNER JOIN sales s ON sr.sale_id = s.id
+             WHERE s.shift_id = ?'
+        );
+        $refStmt->execute([$shiftId]);
+
+        return [
+            'cash_sales_amount' => self::decimalToCents((string)$cashSalesStmt->fetchColumn()) / 100,
+            'other_sales_amount' => self::decimalToCents((string)$otherSalesStmt->fetchColumn()) / 100,
+            'customer_cash_payments_amount' => self::decimalToCents((string)$customerCashStmt->fetchColumn()) / 100,
+            'settlement_allocations_on_cash_sales_amount' => self::decimalToCents((string)$settlementStmt->fetchColumn()) / 100,
+            'drawer_expenses_amount' => self::decimalToCents((string)$expStmt->fetchColumn()) / 100,
+            'cash_refunds_amount' => self::decimalToCents((string)$refStmt->fetchColumn()) / 100,
+        ];
+    }
+
+    private static function expectedCash(float $openingFloat, array $metrics): float
+    {
+        $cents = self::decimalToCents(number_format($openingFloat, 2, '.', ''))
+            + (int)round($metrics['cash_sales_amount'] * 100)
+            - (int)round($metrics['settlement_allocations_on_cash_sales_amount'] * 100)
+            + (int)round($metrics['customer_cash_payments_amount'] * 100)
+            - (int)round($metrics['cash_refunds_amount'] * 100)
+            - (int)round($metrics['drawer_expenses_amount'] * 100);
+        return $cents / 100;
+    }
+
+    /** Parse a signed DECIMAL string from MySQL into integer cents. */
+    private static function decimalToCents(string $value): int
+    {
+        $value = trim($value);
+        $negative = str_starts_with($value, '-');
+        if ($negative || str_starts_with($value, '+')) {
+            $value = substr($value, 1);
+        }
+        $parts = explode('.', $value, 2);
+        $cents = ((int)($parts[0] === '' ? '0' : $parts[0])) * 100;
+        if (isset($parts[1])) {
+            $cents += (int)str_pad(substr($parts[1], 0, 2), 2, '0');
+        }
+        return $negative ? -$cents : $cents;
     }
 
     /**

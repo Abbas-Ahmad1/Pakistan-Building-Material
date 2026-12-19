@@ -4,6 +4,8 @@ declare(strict_types=1);
 namespace App\Controllers;
 
 use App\Core\Auth;
+use App\Core\CustomerPaymentException;
+use App\Core\CustomerPaymentService;
 use App\Core\Database;
 use App\Core\Request;
 use App\Core\Response;
@@ -343,6 +345,19 @@ class SalesController
                 $customerId = (int)$customerId;
             }
 
+            // Stage 2D: lock the customer row first (Stage 2B/2C lock
+            // order) so advance consumption at the end of this sale cannot
+            // race a concurrent khata payment for the same customer.
+            $customerLockStmt = $pdo->prepare(
+                'SELECT id, is_walk_in FROM customers WHERE id = ? FOR UPDATE'
+            );
+            $customerLockStmt->execute([$customerId]);
+            $lockedCustomer = $customerLockStmt->fetch(PDO::FETCH_ASSOC);
+            if (!$lockedCustomer) {
+                throw new \Exception("Customer ID #{$customerId} not found.");
+            }
+            $isWalkInCustomer = (int)$lockedCustomer['is_walk_in'] === 1;
+
             // 2. Generate Sequential Unique Invoice Number via unified InvoiceHelper
             $invoiceNumber = InvoiceHelper::generateInvoiceNumber($pdo);
 
@@ -509,30 +524,62 @@ class SalesController
                 UPDATE sales SET cogs_total = ?, gross_profit = ? WHERE id = ?
             ")->execute([$cogsTotal, $grossProfit, $saleId]);
 
-            // 6. Update Customer Ledger Balance (Khata)
+            // 6. Stage 2D: consume existing advance (same branch only,
+            // never walk-in) against the due portion. Advance allocation
+            // raises sales.paid_amount and lowers due_amount, but it is not
+            // new cash and was already counted in total_paid when received,
+            // so only the uncovered due increases outstanding_balance.
+            $advanceApplied = 0.00;
+            $advanceRemaining = 0.00;
+            if ($dueAmount > 0 && !$isWalkInCustomer) {
+                $advance = CustomerPaymentService::consumeAdvance($pdo, $customerId, $branchId, [
+                    'type' => 'sale',
+                    'id' => $saleId,
+                    'invoice_number' => $invoiceNumber,
+                    'paid_cents' => (int)round($paidAmount * 100),
+                    'remaining_cents' => (int)round($dueAmount * 100),
+                ], $userId);
+                $advanceApplied = (float)$advance['advance_applied'];
+                $advanceRemaining = (float)$advance['advance_remaining'];
+                if ($advanceApplied > 0) {
+                    $paidAmount = round($paidAmount + $advanceApplied, 2);
+                    $dueAmount = round($dueAmount - $advanceApplied, 2);
+                    $paymentStatus = $dueAmount > 0 ? 'PARTIAL' : 'PAID';
+                }
+            }
+
+            // 7. Update Customer Ledger Balance (Khata). total_paid grows
+            // only by money received at checkout, not by advance applied.
+            $checkoutPaidAmount = round($paidAmount - $advanceApplied, 2);
             $custUpdate = $pdo->prepare("
-                UPDATE customers SET 
+                UPDATE customers SET
                     total_purchases = total_purchases + ?,
                     total_paid = total_paid + ?,
                     outstanding_balance = outstanding_balance + ?
                 WHERE id = ?
             ");
-            $custUpdate->execute([$grandTotal, $paidAmount, $dueAmount, $customerId]);
+            $custUpdate->execute([$grandTotal, $checkoutPaidAmount, $dueAmount, $customerId]);
 
-            // If cash/card received, record in customer_payments
-            if ($paidAmount > 0) {
+            // If cash/card received at checkout, record in
+            // customer_payments. Advance applied is not a new payment row;
+            // it already exists as the original advance payment.
+            if ($checkoutPaidAmount > 0) {
                 $payInsert = $pdo->prepare("
                     INSERT INTO customer_payments (
                         customer_id, sale_id, amount, payment_method, reference_no, notes, received_by
                     ) VALUES (?, ?, ?, ?, ?, ?, ?)
                 ");
                 $payInsert->execute([
-                    $customerId, $saleId, $paidAmount, $paymentMethod, $invoiceNumber,
+                    $customerId, $saleId, $checkoutPaidAmount, $paymentMethod, $invoiceNumber,
                     "Payment received at checkout for invoice {$invoiceNumber}", $userId
                 ]);
             }
 
-            // 7. Update Cash Drawer Shift metrics if active
+            // 8. Update Cash Drawer Shift metrics if active, by checkout
+            // money only. Advance applied is not cash received in this
+            // shift; the Stage 2C drawer formula already counts the
+            // original advance cash payment in its receiving shift and
+            // subtracts this settlement allocation on Cash sales.
             if ($shiftId) {
                 if ($paymentMethod === 'Cash') {
                     $pdo->prepare("
@@ -540,24 +587,27 @@ class SalesController
                             cash_sales_amount = cash_sales_amount + ?,
                             total_sales_amount = total_sales_amount + ?
                         WHERE id = ?
-                    ")->execute([$paidAmount, $paidAmount, $shiftId]);
+                    ")->execute([$checkoutPaidAmount, $checkoutPaidAmount, $shiftId]);
                 } else {
                     $pdo->prepare("
                         UPDATE cash_drawer_shifts SET
                             other_sales_amount = other_sales_amount + ?,
                             total_sales_amount = total_sales_amount + ?
                         WHERE id = ?
-                    ")->execute([$paidAmount, $paidAmount, $shiftId]);
+                    ")->execute([$checkoutPaidAmount, $checkoutPaidAmount, $shiftId]);
                 }
             }
 
-            // 8. Audit Log
+            // 9. Audit Log
             Auth::logAudit(
                 $userId,
                 'CREATE_SALE',
                 'Sales',
                 $saleId,
-                "Generated invoice #{$invoiceNumber} for Rs. " . number_format($grandTotal, 2) . " ({$paymentStatus})",
+                "Generated invoice #{$invoiceNumber} for Rs. " . number_format($grandTotal, 2) . " ({$paymentStatus})"
+                    . ($advanceApplied > 0
+                        ? ". Existing advance Rs. " . number_format($advanceApplied, 2) . " applied."
+                        : ''),
                 $request->getClientIp()
             );
 
@@ -570,6 +620,8 @@ class SalesController
                 'paid_amount'    => $paidAmount,
                 'due_amount'     => $dueAmount,
                 'payment_status' => $paymentStatus,
+                'advance_applied' => $advanceApplied,
+                'advance_remaining' => $advanceRemaining,
             ], "Invoice #{$invoiceNumber} created successfully!", 201);
         } catch (\Throwable $e) {
             Database::rollBack();
@@ -814,93 +866,50 @@ class SalesController
 
     /**
      * POST /api/sales/{id}/payments (Khata Payment Settlement against Invoice)
+     *
+     * Stage 2C: shared CustomerPaymentService allocation. Excess over the
+     * invoice due is rejected with 422 instead of being silently capped.
      */
     public function payments(Request $request, array $params = []): void
     {
         $session = Auth::requireAuth($request);
         $saleId = (int)($params['id'] ?? 0);
-        $amount = (float)$request->body('amount', 0);
-        $method = trim((string)$request->body('payment_method', 'Cash'));
-        $reference = trim((string)$request->body('reference_no', ''));
-        $notes = trim((string)$request->body('notes', ''));
-
-        if ($amount <= 0) {
-            Response::error('Payment amount must be greater than zero.', 400);
+        if ($saleId <= 0) {
+            Response::error('Invalid invoice ID.', 422);
             return;
         }
 
-        $pdo = Database::getConnection();
-
-        $saleStmt = $pdo->prepare("SELECT * FROM sales WHERE id = ?");
-        $saleStmt->execute([$saleId]);
-        $sale = $saleStmt->fetch(PDO::FETCH_ASSOC);
-
-        if (!$sale) {
-            Response::error('Invoice not found.', 404);
+        $headerKey = $request->header('idempotency-key');
+        $bodyKey = $request->body('idempotency_key');
+        if ($headerKey !== null && $bodyKey !== null
+            && (!is_string($bodyKey) || trim($headerKey) !== trim($bodyKey))) {
+            Response::error('Idempotency-Key header and idempotency_key field do not match.', 422);
             return;
         }
-
-        $due = (float)$sale['due_amount'];
-        if ($due <= 0) {
-            Response::error('This invoice has already been fully paid.', 400);
-            return;
-        }
-
-        Database::beginTransaction();
 
         try {
-            $paymentAmount = min($amount, $due);
-            $newPaid = (float)$sale['paid_amount'] + $paymentAmount;
-            $newDue = (float)$sale['due_amount'] - $paymentAmount;
-            $newStatus = ($newDue <= 0.01) ? 'PAID' : 'PARTIAL';
-
-            // 1. Update Sale
-            $pdo->prepare("
-                UPDATE sales SET 
-                    paid_amount = ?, due_amount = ?, payment_status = ?
-                WHERE id = ?
-            ")->execute([$newPaid, $newDue, $newStatus, $saleId]);
-
-            // 2. Insert Customer Payment Log
-            $pdo->prepare("
-                INSERT INTO customer_payments (
-                    customer_id, sale_id, amount, payment_method, reference_no, notes, received_by
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
-            ")->execute([
-                $sale['customer_id'], $saleId, $paymentAmount, $method,
-                $reference ?: $sale['invoice_number'], $notes ?: "Settlement against invoice {$sale['invoice_number']}",
-                $session['userId']
-            ]);
-
-            // 3. Update Customer Khata Ledger
-            $pdo->prepare("
-                UPDATE customers SET 
-                    total_paid = total_paid + ?,
-                    outstanding_balance = outstanding_balance - ?
-                WHERE id = ?
-            ")->execute([$paymentAmount, $paymentAmount, $sale['customer_id']]);
-
-            Auth::logAudit(
-                $session['userId'],
-                'RECORD_PAYMENT',
-                'Sales',
-                $saleId,
-                "Received Rs. " . number_format($paymentAmount, 2) . " against invoice #{$sale['invoice_number']}",
-                $request->getClientIp()
-            );
-
-            Database::commit();
-
-            Response::success([
-                'sale_id'        => $saleId,
-                'paid_amount'    => $newPaid,
-                'due_amount'     => $newDue,
-                'payment_status' => $newStatus,
-            ], 'Payment recorded successfully');
+            $result = CustomerPaymentService::recordInvoicePayment($session, $saleId, [
+                'amount' => $request->body('amount'),
+                'payment_method' => $request->body('payment_method', 'Cash'),
+                'reference_no' => $request->body('reference_no'),
+                'notes' => $request->body('notes'),
+                'idempotency_key' => $headerKey ?? $bodyKey,
+            ], $request->getClientIp());
+        } catch (CustomerPaymentException $e) {
+            Response::error($e->getMessage(), $e->status());
+            return;
         } catch (\Throwable $e) {
-            Database::rollBack();
-            Response::error('Failed to record payment: ' . $e->getMessage(), 500);
+            error_log('Failed to record invoice payment: ' . $e->getMessage());
+            Response::error('Unable to record payment. Please check details and try again.', 500);
+            return;
         }
+
+        Response::success(
+            $result,
+            $result['idempotent_replay']
+                ? 'Payment already recorded. Returning the original payment.'
+                : 'Payment recorded successfully'
+        );
     }
 
     /**

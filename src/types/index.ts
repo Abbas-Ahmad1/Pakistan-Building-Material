@@ -501,18 +501,44 @@ export interface CustomerPayment {
   received_by?: number;
 }
 
+export interface CustomerLedgerAllocation {
+  allocation_id: number;
+  target_type: 'sale' | 'opening_receivable';
+  sale_id?: number | null;
+  invoice_number?: string | null;
+  opening_receivable_id?: number | null;
+  entry_type: 'ALLOCATION' | 'REVERSAL';
+  amount: number;
+}
+
 export interface CustomerLedgerEntry {
   id: number;
   reference: string;
   date: string;
+  original_date_unknown?: boolean;
   debit: number;
   credit: number;
-  due_amount?: number;
+  due_amount?: number | null;
   running_balance: number;
   payment_status?: string;
-  payment_method?: string;
-  notes?: string;
-  type: 'INVOICE' | 'PAYMENT';
+  payment_method?: string | null;
+  notes?: string | null;
+  type: 'INVOICE' | 'PAYMENT' | 'OPENING_RECEIVABLE';
+  branch_id?: number | null;
+  branch_name?: string | null;
+  allocations?: CustomerLedgerAllocation[];
+}
+
+export interface CustomerLedgerSummary {
+  branch_id: number | null;
+  branch_scope: 'ALL_BRANCHES' | 'BRANCH';
+  outstanding_balance: number;
+  stored_outstanding_balance: number;
+  advance_amount: number;
+  total_debit: number;
+  total_credit: number;
+  ledger_net: number;
+  reconciliation_difference: number;
 }
 
 export interface DrawerExpense {

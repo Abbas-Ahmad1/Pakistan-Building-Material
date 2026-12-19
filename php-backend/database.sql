@@ -275,17 +275,35 @@ DROP TABLE IF EXISTS `customer_payments`;
 CREATE TABLE `customer_payments` (
   `id` INT AUTO_INCREMENT PRIMARY KEY,
   `customer_id` INT NOT NULL,
+  `branch_id` INT NULL,
+  `shift_id` INT NULL,
   `sale_id` INT DEFAULT NULL,
   `amount` DECIMAL(12,2) NOT NULL,
   `payment_method` VARCHAR(50) NOT NULL,
+  `status` ENUM('COMPLETED', 'REVERSED') NOT NULL DEFAULT 'COMPLETED',
   `payment_date` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   `reference_no` VARCHAR(100) DEFAULT NULL,
   `notes` TEXT DEFAULT NULL,
   `received_by` INT DEFAULT NULL,
+  `idempotency_key` VARCHAR(128) NULL,
+  `idempotency_request_hash` CHAR(64) NULL,
+  `reversed_at` DATETIME NULL,
+  `reversal_reason` VARCHAR(255) NULL,
+  UNIQUE KEY `uq_cust_payments_idempotency` (`idempotency_key`),
   INDEX `idx_cust_payments_customer` (`customer_id`),
   INDEX `idx_cust_payments_sale` (`sale_id`),
+  INDEX `idx_cust_payments_branch_date` (`branch_id`, `payment_date`, `id`),
+  INDEX `idx_cust_payments_shift` (`shift_id`),
+  INDEX `idx_cust_payments_status` (`status`),
   CONSTRAINT `fk_cust_payments_customer` FOREIGN KEY (`customer_id`) REFERENCES `customers` (`id`),
-  CONSTRAINT `fk_cust_payments_user` FOREIGN KEY (`received_by`) REFERENCES `users` (`id`) ON DELETE SET NULL
+  CONSTRAINT `fk_cust_payments_branch` FOREIGN KEY (`branch_id`) REFERENCES `branches` (`id`),
+  CONSTRAINT `fk_cust_payments_shift` FOREIGN KEY (`shift_id`) REFERENCES `cash_drawer_shifts` (`id`),
+  CONSTRAINT `fk_cust_payments_user` FOREIGN KEY (`received_by`) REFERENCES `users` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `chk_cust_payments_idempotency_hash` CHECK (`idempotency_request_hash` IS NULL OR CHAR_LENGTH(`idempotency_request_hash`) = 64),
+  CONSTRAINT `chk_cust_payments_reversal` CHECK (
+    (`status` = 'COMPLETED' AND `reversed_at` IS NULL AND `reversal_reason` IS NULL)
+    OR (`status` = 'REVERSED' AND `reversed_at` IS NOT NULL AND `reversal_reason` IS NOT NULL AND TRIM(`reversal_reason`) <> '')
+  )
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- 16. PURCHASES (Stock Inwards)
@@ -652,5 +670,110 @@ CREATE TABLE `audit_logs` (
   INDEX `idx_audit_date` (`created_at`),
   CONSTRAINT `fk_audit_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- 31. CUSTOMER OPENING RECEIVABLES (Pre-system / manually entered khata debt)
+-- NOTE: No opening balances are seeded or backfilled. original_debt_date
+-- stays NULL when the real date is unknown. ordering_date is only the FIFO
+-- ordering or cutoff date and must never be shown as the original date.
+DROP TABLE IF EXISTS `customer_opening_receivables`;
+CREATE TABLE `customer_opening_receivables` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `customer_id` INT NOT NULL,
+  `branch_id` INT NOT NULL,
+  `amount` DECIMAL(14,2) NOT NULL,
+  `settled_amount` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+  `remaining_amount` DECIMAL(14,2) GENERATED ALWAYS AS (CASE WHEN `status` = 'VOID' THEN 0.00 ELSE `amount` - `settled_amount` END) STORED,
+  `status` ENUM('OPEN', 'PARTIAL', 'SETTLED', 'VOID') NOT NULL DEFAULT 'OPEN',
+  `original_debt_date` DATE NULL,
+  `ordering_date` DATE NOT NULL,
+  `source_reference` VARCHAR(255) NULL,
+  `notes` TEXT NULL,
+  `created_by` INT NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  INDEX `idx_opening_recv_customer_status` (`customer_id`, `status`, `ordering_date`, `id`),
+  INDEX `idx_opening_recv_branch_status` (`branch_id`, `status`, `ordering_date`, `id`),
+  INDEX `idx_opening_recv_ordering_date` (`ordering_date`),
+  CONSTRAINT `fk_opening_recv_customer` FOREIGN KEY (`customer_id`) REFERENCES `customers` (`id`),
+  CONSTRAINT `fk_opening_recv_branch` FOREIGN KEY (`branch_id`) REFERENCES `branches` (`id`),
+  CONSTRAINT `fk_opening_recv_created_by` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `chk_opening_recv_amount` CHECK (`amount` > 0),
+  CONSTRAINT `chk_opening_recv_settled` CHECK (`settled_amount` >= 0 AND `settled_amount` <= `amount`),
+  CONSTRAINT `chk_opening_recv_status` CHECK (
+    (`status` = 'OPEN' AND `settled_amount` = 0)
+    OR (`status` = 'PARTIAL' AND `settled_amount` > 0 AND `settled_amount` < `amount`)
+    OR (`status` = 'SETTLED' AND `settled_amount` = `amount`)
+    OR (`status` = 'VOID' AND `settled_amount` = 0)
+  )
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- 32. CUSTOMER PAYMENT ALLOCATIONS (Immutable settlement records)
+-- Each row targets exactly one sale invoice or one opening receivable.
+-- Corrections are REVERSAL rows. Advance is calculated as payment amount
+-- minus net allocations, so there is no separate advances table.
+DROP TABLE IF EXISTS `customer_payment_allocations`;
+CREATE TABLE `customer_payment_allocations` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `payment_id` INT NOT NULL,
+  `customer_id` INT NOT NULL,
+  `branch_id` INT NOT NULL,
+  `sale_id` INT NULL,
+  `opening_receivable_id` INT NULL,
+  `entry_type` ENUM('ALLOCATION', 'REVERSAL') NOT NULL DEFAULT 'ALLOCATION',
+  `amount` DECIMAL(14,2) NOT NULL,
+  `reversal_of_allocation_id` INT NULL,
+  `reversal_reason` VARCHAR(255) NULL,
+  `created_by` INT NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE KEY `uq_payment_alloc_reversal_of` (`reversal_of_allocation_id`),
+  INDEX `idx_payment_alloc_payment` (`payment_id`),
+  INDEX `idx_payment_alloc_customer` (`customer_id`, `branch_id`, `created_at`, `id`),
+  INDEX `idx_payment_alloc_branch` (`branch_id`, `created_at`, `id`),
+  INDEX `idx_payment_alloc_sale` (`sale_id`),
+  INDEX `idx_payment_alloc_opening` (`opening_receivable_id`),
+  CONSTRAINT `fk_payment_alloc_payment` FOREIGN KEY (`payment_id`) REFERENCES `customer_payments` (`id`),
+  CONSTRAINT `fk_payment_alloc_customer` FOREIGN KEY (`customer_id`) REFERENCES `customers` (`id`),
+  CONSTRAINT `fk_payment_alloc_branch` FOREIGN KEY (`branch_id`) REFERENCES `branches` (`id`),
+  CONSTRAINT `fk_payment_alloc_sale` FOREIGN KEY (`sale_id`) REFERENCES `sales` (`id`),
+  CONSTRAINT `fk_payment_alloc_opening` FOREIGN KEY (`opening_receivable_id`) REFERENCES `customer_opening_receivables` (`id`),
+  CONSTRAINT `fk_payment_alloc_reversal_of` FOREIGN KEY (`reversal_of_allocation_id`) REFERENCES `customer_payment_allocations` (`id`),
+  CONSTRAINT `fk_payment_alloc_created_by` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `chk_payment_alloc_amount` CHECK (`amount` > 0),
+  CONSTRAINT `chk_payment_alloc_target` CHECK ((`sale_id` IS NOT NULL) + (`opening_receivable_id` IS NOT NULL) = 1),
+  CONSTRAINT `chk_payment_alloc_entry` CHECK (
+    (`entry_type` = 'ALLOCATION' AND `reversal_of_allocation_id` IS NULL AND `reversal_reason` IS NULL)
+    OR (`entry_type` = 'REVERSAL' AND `reversal_of_allocation_id` IS NOT NULL AND `reversal_reason` IS NOT NULL AND TRIM(`reversal_reason`) <> '')
+  )
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+DROP TRIGGER IF EXISTS `trg_payment_alloc_no_update`;
+CREATE TRIGGER `trg_payment_alloc_no_update`
+BEFORE UPDATE ON `customer_payment_allocations`
+FOR EACH ROW
+SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Customer payment allocations are immutable';
+
+DROP TRIGGER IF EXISTS `trg_payment_alloc_no_delete`;
+CREATE TRIGGER `trg_payment_alloc_no_delete`
+BEFORE DELETE ON `customer_payment_allocations`
+FOR EACH ROW
+SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Customer payment allocations are immutable';
+
+-- 33. SCHEMA MIGRATIONS (Migration tracking)
+-- NOTE: Migrations 001-005 are pre-applied in fresh installs: their schema changes
+-- are already reflected in the table definitions above and their data changes in
+-- seed.sql, so they are recorded here as applied to keep the migrator in sync.
+CREATE TABLE IF NOT EXISTS `schema_migrations` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `migration` VARCHAR(255) NOT NULL UNIQUE,
+  `applied_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+INSERT INTO `schema_migrations` (`migration`) VALUES
+  ('001_create_schema_migrations.sql'),
+  ('002_add_allow_negative_stock_setting.sql'),
+  ('003_dynamic_costing_and_price_history.sql'),
+  ('004_add_batch_selling_prices.sql'),
+  ('005_customer_opening_debt_settlement.sql')
+ON DUPLICATE KEY UPDATE `migration` = `migration`;
 
 SET FOREIGN_KEY_CHECKS = 1;

@@ -4,6 +4,8 @@ declare(strict_types=1);
 namespace App\Controllers;
 
 use App\Core\Auth;
+use App\Core\CustomerPaymentException;
+use App\Core\CustomerPaymentService;
 use App\Core\Database;
 use App\Core\Request;
 use App\Core\Response;
@@ -137,7 +139,22 @@ class CustomersController
         $email = trim((string)$request->body('email', '')) ?: null;
         $address = trim((string)$request->body('address', '')) ?: null;
         $creditLimit = (float)$request->body('credit_limit', 0);
-        $openingBalance = (float)$request->body('opening_balance', 0);
+
+        // Stage 2C: opening debt must be a branch-tracked opening
+        // receivable created by an ADMIN after the customer exists. The
+        // old direct opening_balance path wrote outstanding_balance and
+        // total_purchases with no receivable, branch or audit record.
+        // The existing frontend always sends this field (0 when blank),
+        // so zero/absent stays valid and only a real amount is rejected.
+        $openingBalance = $request->body('opening_balance', 0);
+        if ($openingBalance !== null && $openingBalance !== ''
+            && (!is_numeric($openingBalance) || (float)$openingBalance != 0.0)) {
+            Response::error(
+                'Opening balance cannot be set while creating a customer. Create the customer first, then an ADMIN can add the opening receivable with its branch.',
+                422
+            );
+            return;
+        }
 
         if ($name === '') {
             Response::error('Customer name is required.', 400);
@@ -157,9 +174,9 @@ class CustomersController
 
         $stmt = $pdo->prepare("
             INSERT INTO customers (name, phone, email, address, credit_limit, outstanding_balance, total_purchases)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, 0, 0)
         ");
-        $stmt->execute([$name, $phone, $email, $address, $creditLimit, $openingBalance, $openingBalance]);
+        $stmt->execute([$name, $phone, $email, $address, $creditLimit]);
         $id = (int)$pdo->lastInsertId();
 
         Auth::logAudit($session['userId'], 'CREATE_CUSTOMER', 'Customers', $id, "Created customer: {$name}", $request->getClientIp());
@@ -221,121 +238,424 @@ class CustomersController
         $id = (int)($params['id'] ?? 0);
 
         $pdo = Database::getConnection();
+        Database::beginTransaction();
 
-        $salesCheck = $pdo->prepare("SELECT COUNT(*) FROM sales WHERE customer_id = ?");
-        $salesCheck->execute([$id]);
-        if ((int)$salesCheck->fetchColumn() > 0) {
-            Response::error('Cannot delete customer with existing sales history. You can update their profile instead.', 400);
-            return;
+        try {
+            // Stage 2D: lock first, then refuse deletion when any financial
+            // history exists. Payments are never deleted to make a customer
+            // deletable, and no raw FK error reaches the user.
+            $customerStmt = $pdo->prepare(
+                'SELECT id, name, is_walk_in FROM customers WHERE id = ? FOR UPDATE'
+            );
+            $customerStmt->execute([$id]);
+            $customer = $customerStmt->fetch(PDO::FETCH_ASSOC);
+            if (!$customer) {
+                Database::rollBack();
+                Response::error('Customer not found.', 404);
+                return;
+            }
+            if ((int)$customer['is_walk_in'] === 1) {
+                Database::rollBack();
+                Response::error('The walk-in customer cannot be deleted.', 409);
+                return;
+            }
+
+            $historyCounts = [];
+            foreach ([
+                'sales' => 'sales invoices',
+                'customer_payments' => 'payments',
+                'customer_opening_receivables' => 'opening receivables',
+                'customer_payment_allocations' => 'payment allocations',
+            ] as $table => $label) {
+                $check = $pdo->prepare("SELECT COUNT(*) FROM {$table} WHERE customer_id = ?");
+                $check->execute([$id]);
+                $count = (int)$check->fetchColumn();
+                if ($count > 0) {
+                    $historyCounts[] = "{$count} {$label}";
+                }
+            }
+            if ($historyCounts !== []) {
+                Database::rollBack();
+                Response::error(
+                    'Cannot delete this customer because financial history exists ('
+                        . implode(', ', $historyCounts)
+                        . '). You can update their profile instead.',
+                    409
+                );
+                return;
+            }
+
+            $pdo->prepare('DELETE FROM customers WHERE id = ?')->execute([$id]);
+            $pdo->prepare(
+                'INSERT INTO audit_logs (user_id, action, module, record_id, details, ip_address)
+                 VALUES (?, ?, ?, ?, ?, ?)'
+            )->execute([
+                (int)$session['userId'],
+                'DELETE_CUSTOMER',
+                'Customers',
+                $id,
+                "Deleted empty customer ID: {$id} ({$customer['name']})",
+                substr($request->getClientIp(), 0, 45),
+            ]);
+
+            Database::commit();
+            Response::success(null, 'Customer deleted successfully');
+        } catch (\Throwable $e) {
+            Database::rollBack();
+            error_log('Failed to delete customer: ' . $e->getMessage());
+            Response::error('Unable to delete customer. Please check details and try again.', 500);
         }
-
-        $pdo->prepare("DELETE FROM customer_payments WHERE customer_id = ?")->execute([$id]);
-        $pdo->prepare("DELETE FROM customers WHERE id = ?")->execute([$id]);
-
-        Auth::logAudit($session['userId'], 'DELETE_CUSTOMER', 'Customers', $id, "Deleted customer ID: {$id}", $request->getClientIp());
-
-        Response::success(null, 'Customer deleted successfully');
     }
 
     /**
-     * POST /api/customers/{id}/payments (Khata Ledger Settlement)
+     * GET /api/customers/{id}/ledger (Stage 2D)
+     *
+     * Unified khata statement: opening receivables (debit), invoices
+     * (debit grand_total) and payments (credit) in date order, with
+     * allocation detail nested under each payment so allocations never
+     * double-count the running balance. Cashier sees only the session
+     * branch; ADMIN sees all branches or one ?branch_id= filter. Legacy
+     * NULL-branch invoices/payments are visible to ADMIN in the all-branch
+     * view (money is never hidden from the owner) but not to a cashier.
+     * A NULL-branch checkout payment linked to a branch invoice is shown
+     * in that branch, because it paid that invoice. VOID opening
+     * receivables and REVERSED payments are shown with zero effect.
+     *
+     * Reconciliation: total_debit - total_credit (ledger_net) should equal
+     * outstanding_balance - advance_amount. Any difference (legacy folded
+     * balances, returns/refunds recorded outside this ledger) is reported
+     * as reconciliation_difference instead of being hidden.
      */
-    public function recordPayment(Request $request, array $params = []): void
+    public function ledger(Request $request, array $params = []): void
     {
         $session = Auth::requireAuth($request);
         $id = (int)($params['id'] ?? 0);
-        $amount = (float)$request->body('amount', 0);
-        $method = trim((string)$request->body('payment_method', 'Cash'));
-        $reference = trim((string)$request->body('reference_no', ''));
-        $notes = trim((string)$request->body('notes', 'Khata settlement'));
-
-        if ($amount <= 0) {
-            Response::error('Payment amount must be greater than zero.', 400);
+        if ($id <= 0) {
+            Response::error('Invalid customer ID.', 422);
             return;
         }
 
-        $pdo = Database::getConnection();
-        $stmt = $pdo->prepare("SELECT * FROM customers WHERE id = ?");
-        $stmt->execute([$id]);
-        $customer = $stmt->fetch(PDO::FETCH_ASSOC);
+        $isAdmin = (($session['role'] ?? '') === 'ADMIN');
+        $requestedBranch = $request->query('branch_id');
+        $branchScope = null;
+        if ($requestedBranch !== null && $requestedBranch !== '') {
+            if (!is_string($requestedBranch) && !is_int($requestedBranch)) {
+                Response::error('Branch ID must be a positive integer.', 422);
+                return;
+            }
+            $branchScope = (int)$requestedBranch;
+            if ($branchScope <= 0 || (string)$branchScope !== trim((string)$requestedBranch)) {
+                Response::error('Branch ID must be a positive integer.', 422);
+                return;
+            }
+        }
+        if (!$isAdmin) {
+            $sessionBranchId = (int)($session['branchId'] ?? 0);
+            if ($branchScope !== null && $branchScope !== $sessionBranchId) {
+                Response::error('Forbidden: You can only view the ledger for your branch.', 403);
+                return;
+            }
+            $branchScope = $sessionBranchId;
+        }
 
+        $pdo = Database::getConnection();
+        $customerStmt = $pdo->prepare(
+            'SELECT id, name, phone, total_purchases, total_paid, outstanding_balance, is_walk_in
+             FROM customers WHERE id = ?'
+        );
+        $customerStmt->execute([$id]);
+        $customer = $customerStmt->fetch(PDO::FETCH_ASSOC);
         if (!$customer) {
             Response::error('Customer not found.', 404);
             return;
         }
 
-        Database::beginTransaction();
+        $entries = [];
+
+        // Opening receivables.
+        $openingSql = 'SELECT r.id, r.branch_id, b.name AS branch_name, r.amount, r.settled_amount,
+                              r.remaining_amount, r.status, r.original_debt_date, r.ordering_date,
+                              r.source_reference, r.notes, r.created_at
+                       FROM customer_opening_receivables r
+                       INNER JOIN branches b ON b.id = r.branch_id
+                       WHERE r.customer_id = ?';
+        $openingBindings = [$id];
+        if ($branchScope !== null) {
+            $openingSql .= ' AND r.branch_id = ?';
+            $openingBindings[] = $branchScope;
+        }
+        $openingStmt = $pdo->prepare($openingSql);
+        $openingStmt->execute($openingBindings);
+        $branchOpeningRemainingCents = 0;
+        foreach ($openingStmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $isVoid = ($row['status'] ?? '') === 'VOID';
+            if (!$isVoid) {
+                $branchOpeningRemainingCents += self::decimalToCents((string)$row['remaining_amount']);
+            }
+            $unknownDate = $row['original_debt_date'] === null;
+            $entries[] = [
+                'id' => (int)$row['id'],
+                'reference' => 'Opening Udhaar #' . (int)$row['id']
+                    . ($row['source_reference'] ? ' (' . $row['source_reference'] . ')' : ''),
+                // Ordering date is only the entry/FIFO date when the real
+                // date is unknown; the flag stops it being shown as original.
+                'date' => $unknownDate ? (string)$row['ordering_date'] : (string)$row['original_debt_date'],
+                'original_date_unknown' => $unknownDate,
+                'debit_cents' => $isVoid ? 0 : self::decimalToCents((string)$row['amount']),
+                'credit_cents' => 0,
+                'due_amount' => self::decimalToCents((string)$row['remaining_amount']) / 100,
+                'payment_status' => (string)$row['status'],
+                'payment_method' => null,
+                'notes' => trim(($unknownDate ? 'Original date unknown. ' : '')
+                    . ($isVoid ? 'Voided. ' : '') . (string)($row['notes'] ?? '')),
+                'type' => 'OPENING_RECEIVABLE',
+                'branch_id' => (int)$row['branch_id'],
+                'branch_name' => $row['branch_name'],
+                'allocations' => [],
+                'type_order' => 0,
+            ];
+        }
+
+        // Invoices.
+        $saleSql = 'SELECT s.id, s.invoice_number, s.sale_date, s.grand_total, s.paid_amount,
+                           s.due_amount, s.payment_status, s.payment_method, s.branch_id,
+                           b.name AS branch_name
+                    FROM sales s
+                    LEFT JOIN branches b ON b.id = s.branch_id
+                    WHERE s.customer_id = ?';
+        $saleBindings = [$id];
+        if ($branchScope !== null) {
+            $saleSql .= ' AND s.branch_id = ?';
+            $saleBindings[] = $branchScope;
+        }
+        $saleStmt = $pdo->prepare($saleSql);
+        $saleStmt->execute($saleBindings);
+        $branchInvoiceDueCents = 0;
+        foreach ($saleStmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $branchInvoiceDueCents += self::decimalToCents((string)$row['due_amount']);
+            $entries[] = [
+                'id' => (int)$row['id'],
+                'reference' => (string)$row['invoice_number'],
+                'date' => substr((string)$row['sale_date'], 0, 10),
+                'original_date_unknown' => false,
+                'debit_cents' => self::decimalToCents((string)$row['grand_total']),
+                'credit_cents' => 0,
+                'due_amount' => self::decimalToCents((string)$row['due_amount']) / 100,
+                'payment_status' => (string)$row['payment_status'],
+                'payment_method' => (string)$row['payment_method'],
+                'notes' => $row['branch_id'] === null ? 'Legacy invoice: branch not recorded.' : null,
+                'type' => 'INVOICE',
+                'branch_id' => $row['branch_id'] !== null ? (int)$row['branch_id'] : null,
+                'branch_name' => $row['branch_name'],
+                'allocations' => [],
+                'type_order' => 1,
+            ];
+        }
+
+        // Allocations, nested under payments (detail only, no running effect).
+        $allocSql = 'SELECT a.id, a.payment_id, a.sale_id, a.opening_receivable_id,
+                            a.entry_type, a.amount, a.branch_id, s.invoice_number
+                     FROM customer_payment_allocations a
+                     LEFT JOIN sales s ON s.id = a.sale_id
+                     WHERE a.customer_id = ?';
+        $allocBindings = [$id];
+        if ($branchScope !== null) {
+            $allocSql .= ' AND a.branch_id = ?';
+            $allocBindings[] = $branchScope;
+        }
+        $allocSql .= ' ORDER BY a.id ASC';
+        $allocStmt = $pdo->prepare($allocSql);
+        $allocStmt->execute($allocBindings);
+        $allocationsByPayment = [];
+        $netAllocatedCents = 0;
+        foreach ($allocStmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $cents = self::decimalToCents((string)$row['amount']);
+            $netAllocatedCents += ($row['entry_type'] ?? '') === 'REVERSAL' ? -$cents : $cents;
+            $allocationsByPayment[(int)$row['payment_id']][] = [
+                'allocation_id' => (int)$row['id'],
+                'target_type' => $row['sale_id'] !== null ? 'sale' : 'opening_receivable',
+                'sale_id' => $row['sale_id'] !== null ? (int)$row['sale_id'] : null,
+                'invoice_number' => $row['invoice_number'],
+                'opening_receivable_id' => $row['opening_receivable_id'] !== null
+                    ? (int)$row['opening_receivable_id'] : null,
+                'entry_type' => (string)$row['entry_type'],
+                'amount' => $cents / 100,
+            ];
+        }
+
+        // Payments.
+        $paymentSql = 'SELECT cp.id, cp.sale_id, cp.branch_id, b.name AS branch_name, cp.amount,
+                              cp.payment_method, cp.payment_date, cp.reference_no, cp.notes, cp.status
+                       FROM customer_payments cp
+                       LEFT JOIN branches b ON b.id = cp.branch_id
+                       WHERE cp.customer_id = ?';
+        $paymentBindings = [$id];
+        if ($branchScope !== null) {
+            // Branch payments, plus NULL-branch checkout payments that paid
+            // an invoice of this branch.
+            $paymentSql .= ' AND (cp.branch_id = ? OR (cp.branch_id IS NULL AND cp.sale_id IN
+                                (SELECT id FROM sales WHERE customer_id = ? AND branch_id = ?)))';
+            $paymentBindings[] = $branchScope;
+            $paymentBindings[] = $id;
+            $paymentBindings[] = $branchScope;
+        }
+        $paymentStmt = $pdo->prepare($paymentSql);
+        $paymentStmt->execute($paymentBindings);
+        $branchPaymentCents = 0;
+        foreach ($paymentStmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $isReversed = ($row['status'] ?? 'COMPLETED') === 'REVERSED';
+            $amountCents = self::decimalToCents((string)$row['amount']);
+            // Advance is branch settlement money only: NULL-branch checkout
+            // payments paid their own invoice and are never advance.
+            if (!$isReversed && $row['branch_id'] !== null) {
+                $branchPaymentCents += $amountCents;
+            }
+            $entries[] = [
+                'id' => (int)$row['id'],
+                'reference' => $row['reference_no'] !== null && $row['reference_no'] !== ''
+                    ? (string)$row['reference_no'] : 'Payment #' . (int)$row['id'],
+                'date' => substr((string)$row['payment_date'], 0, 10),
+                'original_date_unknown' => false,
+                'debit_cents' => 0,
+                'credit_cents' => $isReversed ? 0 : $amountCents,
+                'due_amount' => null,
+                'payment_status' => (string)($row['status'] ?? 'COMPLETED'),
+                'payment_method' => (string)$row['payment_method'],
+                'notes' => trim(($isReversed ? 'Reversed payment. ' : '') . (string)($row['notes'] ?? '')),
+                'type' => 'PAYMENT',
+                'branch_id' => $row['branch_id'] !== null ? (int)$row['branch_id'] : null,
+                'branch_name' => $row['branch_name'],
+                'allocations' => $allocationsByPayment[(int)$row['id']] ?? [],
+                'type_order' => 2,
+            ];
+        }
+
+        usort($entries, static function (array $a, array $b): int {
+            return [$a['date'], $a['type_order'], $a['id']]
+                <=> [$b['date'], $b['type_order'], $b['id']];
+        });
+
+        $runningCents = 0;
+        $totalDebitCents = 0;
+        $totalCreditCents = 0;
+        $ledger = [];
+        foreach ($entries as $entry) {
+            $runningCents += $entry['debit_cents'] - $entry['credit_cents'];
+            $totalDebitCents += $entry['debit_cents'];
+            $totalCreditCents += $entry['credit_cents'];
+            $ledger[] = [
+                'id' => $entry['id'],
+                'reference' => $entry['reference'],
+                'date' => $entry['date'],
+                'original_date_unknown' => $entry['original_date_unknown'],
+                'debit' => $entry['debit_cents'] / 100,
+                'credit' => $entry['credit_cents'] / 100,
+                'due_amount' => $entry['due_amount'],
+                'running_balance' => $runningCents / 100,
+                'payment_status' => $entry['payment_status'],
+                'payment_method' => $entry['payment_method'],
+                'notes' => $entry['notes'] !== '' ? $entry['notes'] : null,
+                'type' => $entry['type'],
+                'branch_id' => $entry['branch_id'],
+                'branch_name' => $entry['branch_name'],
+                'allocations' => $entry['allocations'],
+            ];
+        }
+
+        $advanceCents = max(0, $branchPaymentCents - $netAllocatedCents);
+        $storedBalanceCents = self::decimalToCents((string)$customer['outstanding_balance']);
+        $scopeOutstandingCents = $branchScope === null
+            ? $storedBalanceCents
+            : $branchOpeningRemainingCents + $branchInvoiceDueCents;
+        $ledgerNetCents = $totalDebitCents - $totalCreditCents;
+
+        Response::success([
+            'customer' => [
+                'id' => (int)$customer['id'],
+                'name' => (string)$customer['name'],
+                'total_purchases' => self::decimalToCents((string)$customer['total_purchases']) / 100,
+                'total_paid' => self::decimalToCents((string)$customer['total_paid']) / 100,
+                'outstanding_balance' => $storedBalanceCents / 100,
+            ],
+            'ledger' => $ledger,
+            'summary' => [
+                'branch_id' => $branchScope,
+                'branch_scope' => $branchScope === null ? 'ALL_BRANCHES' : 'BRANCH',
+                'outstanding_balance' => $scopeOutstandingCents / 100,
+                'stored_outstanding_balance' => $storedBalanceCents / 100,
+                'advance_amount' => $advanceCents / 100,
+                'total_debit' => $totalDebitCents / 100,
+                'total_credit' => $totalCreditCents / 100,
+                'ledger_net' => $ledgerNetCents / 100,
+                'reconciliation_difference' =>
+                    ($ledgerNetCents - ($scopeOutstandingCents - $advanceCents)) / 100,
+            ],
+        ]);
+    }
+
+    /** Parse a signed DECIMAL string from MySQL into integer cents. */
+    private static function decimalToCents(string $value): int
+    {
+        $value = trim($value);
+        $negative = str_starts_with($value, '-');
+        if ($negative || str_starts_with($value, '+')) {
+            $value = substr($value, 1);
+        }
+        $parts = explode('.', $value, 2);
+        $cents = ((int)($parts[0] === '' ? '0' : $parts[0])) * 100;
+        if (isset($parts[1])) {
+            $cents += (int)str_pad(substr($parts[1], 0, 2), 2, '0');
+        }
+        return $negative ? -$cents : $cents;
+    }
+
+    /**
+     * POST /api/customers/{id}/payments (Khata Ledger Settlement)
+     *
+     * Stage 2C: allocation, branch isolation, cash-shift, advance and
+     * idempotency rules live in CustomerPaymentService, shared with the
+     * invoice-specific payment endpoint.
+     */
+    public function recordPayment(Request $request, array $params = []): void
+    {
+        $session = Auth::requireAuth($request);
+        $id = (int)($params['id'] ?? 0);
+        if ($id <= 0) {
+            Response::error('Invalid customer ID.', 422);
+            return;
+        }
+
+        $headerKey = $request->header('idempotency-key');
+        $bodyKey = $request->body('idempotency_key');
+        if ($headerKey !== null && $bodyKey !== null
+            && (!is_string($bodyKey) || trim($headerKey) !== trim($bodyKey))) {
+            Response::error('Idempotency-Key header and idempotency_key field do not match.', 422);
+            return;
+        }
 
         try {
-            // 1. Insert customer payment
-            $ins = $pdo->prepare("
-                INSERT INTO customer_payments (
-                    customer_id, sale_id, amount, payment_method, reference_no, notes, received_by
-                ) VALUES (?, NULL, ?, ?, ?, ?, ?)
-            ");
-            $ins->execute([$id, $amount, $method, $reference ?: null, $notes, $session['userId']]);
-            $paymentId = (int)$pdo->lastInsertId();
-
-            // 2. Update customer ledger
-            $upd = $pdo->prepare("
-                UPDATE customers SET
-                    total_paid = total_paid + ?,
-                    outstanding_balance = outstanding_balance - ?
-                WHERE id = ?
-            ");
-            $upd->execute([$amount, $amount, $id]);
-
-            // 3. FIFO auto-settle unpaid invoices for this customer
-            $unpaidStmt = $pdo->prepare("
-                SELECT id, due_amount, paid_amount FROM sales
-                WHERE customer_id = ? AND due_amount > 0
-                ORDER BY sale_date ASC, id ASC
-            ");
-            $unpaidStmt->execute([$id]);
-            $unpaidInvoices = $unpaidStmt->fetchAll(PDO::FETCH_ASSOC);
-
-            $remainingSettlement = $amount;
-            $updateSaleStmt = $pdo->prepare("
-                UPDATE sales SET paid_amount = ?, due_amount = ?, payment_status = ? WHERE id = ?
-            ");
-
-            foreach ($unpaidInvoices as $inv) {
-                if ($remainingSettlement <= 0) {
-                    break;
-                }
-
-                $invDue = (float)$inv['due_amount'];
-                $settle = min($remainingSettlement, $invDue);
-
-                $newPaid = (float)$inv['paid_amount'] + $settle;
-                $newDue = $invDue - $settle;
-                $newStatus = ($newDue <= 0.01) ? 'PAID' : 'PARTIAL';
-
-                $updateSaleStmt->execute([$newPaid, $newDue, $newStatus, $inv['id']]);
-                $remainingSettlement -= $settle;
-            }
-
-            Auth::logAudit(
-                $session['userId'],
-                'CUSTOMER_KHATA_PAYMENT',
-                'Customers',
-                $id,
-                "Received Rs. " . number_format($amount, 2) . " from {$customer['name']} via {$method}",
-                $request->getClientIp()
-            );
-
-            Database::commit();
-
-            Response::success([
-                'payment_id'          => $paymentId,
-                'customer_id'         => $id,
-                'amount'              => $amount,
-                'new_balance'         => (float)$customer['outstanding_balance'] - $amount,
-            ], 'Khata payment recorded and invoices settled successfully!', 201);
+            $result = CustomerPaymentService::recordGeneralPayment($session, $id, [
+                'amount' => $request->body('amount'),
+                'payment_method' => $request->body('payment_method', 'Cash'),
+                'reference_no' => $request->body('reference_no'),
+                'notes' => $request->body('notes'),
+                'idempotency_key' => $headerKey ?? $bodyKey,
+            ], $request->getClientIp());
+        } catch (CustomerPaymentException $e) {
+            Response::error($e->getMessage(), $e->status());
+            return;
         } catch (\Throwable $e) {
-            Database::rollBack();
-            error_log("Failed to record customer payment: " . $e->getMessage());
-            Response::error('Unable to record customer payment. Please check details and try again.', 400);
+            error_log('Failed to record customer payment: ' . $e->getMessage());
+            Response::error('Unable to record customer payment. Please check details and try again.', 500);
+            return;
         }
+
+        Response::success(
+            $result,
+            $result['idempotent_replay']
+                ? 'Payment already recorded. Returning the original payment.'
+                : 'Khata payment recorded and allocated successfully!',
+            $result['idempotent_replay'] ? 200 : 201
+        );
     }
 }

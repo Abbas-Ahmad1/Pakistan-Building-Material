@@ -63,6 +63,7 @@ use App\Controllers\AuthController;
 use App\Controllers\ProductsController;
 use App\Controllers\SalesController;
 use App\Controllers\CustomersController;
+use App\Controllers\OpeningReceivablesController;
 use App\Controllers\SuppliersController;
 use App\Controllers\PurchasesController;
 use App\Controllers\CashDrawerController;
@@ -112,7 +113,7 @@ if ($isAllowedOrigin && $requestOrigin !== '') {
 }
 
 header("Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS");
-header("Access-Control-Allow-Headers: Content-Type, Authorization, X-Requested-With, Accept, Origin");
+header("Access-Control-Allow-Headers: Content-Type, Authorization, X-Requested-With, Accept, Origin, Idempotency-Key");
 header("Access-Control-Max-Age: 86400");
 
 // Respond to OPTIONS preflight immediately
@@ -174,6 +175,10 @@ $router->post('/api/customers', [CustomersController::class, 'store']);
 $router->put('/api/customers/{id}', [CustomersController::class, 'update']);
 $router->delete('/api/customers/{id}', [CustomersController::class, 'destroy']);
 $router->post('/api/customers/{id}/payments', [CustomersController::class, 'recordPayment']);
+$router->get('/api/customers/{id}/ledger', [CustomersController::class, 'ledger']);
+$router->get('/api/customers/{id}/opening-receivables', [OpeningReceivablesController::class, 'index']);
+$router->post('/api/customers/{id}/opening-receivables', [OpeningReceivablesController::class, 'store']);
+$router->post('/api/customers/{id}/opening-receivables/{receivableId}/void', [OpeningReceivablesController::class, 'void']);
 
 // Suppliers & Inward Purchasing Routes
 $router->get('/api/suppliers', [SuppliersController::class, 'index']);

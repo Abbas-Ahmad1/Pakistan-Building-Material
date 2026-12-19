@@ -44,6 +44,7 @@ php-backend/
 ## Setup Instructions
 1. Import `database.sql` into your MySQL 8+ database.
 2. Import `seed.sql` for initial configuration and sample data.
-3. Configure `config/database.php` with your database credentials.
-4. If migrating from SQLite, run `php migrate.php` via command line.
-5. See `DEPLOYMENT_CPANEL.md` in the project root for full deployment details.
+3. Verify the fresh install: `cd php-backend && php migrate_schema.php --status` — migrations 001–005 are pre-applied by `database.sql`/`seed.sql` and should show as applied with 0 pending.
+4. Configure `config/database.php` with your database credentials.
+5. If migrating from SQLite, run `php migrate.php` via command line.
+6. See `DEPLOYMENT_CPANEL.md` in the project root for full deployment details.

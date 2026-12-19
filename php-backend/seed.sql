@@ -202,6 +202,46 @@ INSERT INTO `branch_stocks` (`id`, `branch_id`, `product_id`, `current_stock`, `
 INSERT INTO `branch_stocks` (`id`, `branch_id`, `product_id`, `current_stock`, `minimum_stock`, `updated_at`) VALUES (147, 3, 27, 0, 5, '2026-09-12 18:19:09') ON DUPLICATE KEY UPDATE `id`=`id`;
 
 -- ----------------------------------------------------------------------------
+-- Migrations 003-004 data (pre-applied in fresh installs; mirrors
+-- migrations/003_dynamic_costing_and_price_history.sql and
+-- migrations/004_add_batch_selling_prices.sql so a fresh install matches a
+-- database migrated from an older schema)
+-- ----------------------------------------------------------------------------
+-- 003: Initialize previous_cost and weighted_avg_cost to current purchase_price
+UPDATE `products` SET `previous_cost` = `purchase_price`, `weighted_avg_cost` = `purchase_price` WHERE `purchase_price` > 0;
+
+-- 003: Create legacy opening batches for existing stock so existing inventory works seamlessly with FIFO
+-- NOTE: The NOT EXISTS guard below is a deliberate deviation from migration 003:
+-- it makes seed.sql re-runnable by skipping BATCH-INIT rows that already exist.
+INSERT INTO `inventory_batches` (
+  `product_id`, `branch_id`, `supplier_id`, `purchase_id`, `batch_number`,
+  `unit_cost`, `initial_quantity`, `remaining_quantity`, `received_date`, `notes`
+)
+SELECT 
+  bs.`product_id`,
+  bs.`branch_id`,
+  p.`supplier_id`,
+  NULL,
+  CONCAT('BATCH-INIT-', bs.`branch_id`, '-', bs.`product_id`),
+  p.`purchase_price`,
+  bs.`current_stock`,
+  bs.`current_stock`,
+  NOW(),
+  'Initial opening stock layer from system migration'
+FROM `branch_stocks` bs
+INNER JOIN `products` p ON bs.`product_id` = p.`id`
+WHERE bs.`current_stock` > 0
+  AND NOT EXISTS (SELECT 1 FROM `inventory_batches` x WHERE x.`batch_number` = CONCAT('BATCH-INIT-', bs.`branch_id`, '-', bs.`product_id`));
+
+-- 004: Initialize batch selling prices from products table for any existing batches
+UPDATE `inventory_batches` ib
+JOIN `products` p ON ib.product_id = p.id
+SET 
+  ib.retail_selling_price = p.selling_price,
+  ib.wholesale_selling_price = COALESCE(p.wholesale_price, p.selling_price)
+WHERE ib.retail_selling_price = 0.00;
+
+-- ----------------------------------------------------------------------------
 -- Table: customers (5 rows)
 -- ----------------------------------------------------------------------------
 INSERT INTO `customers` (`id`, `name`, `phone`, `email`, `address`, `credit_limit`, `total_purchases`, `total_paid`, `outstanding_balance`, `is_walk_in`, `created_at`, `updated_at`) VALUES (1, 'Walk-in Customer (General Counter)', '0000-0000000', '', 'Over the counter', 0, 245790, 245790, 0, 1, '2026-09-05 06:14:28', '2026-09-09 09:57:27') ON DUPLICATE KEY UPDATE `id`=`id`;
@@ -211,7 +251,7 @@ INSERT INTO `customers` (`id`, `name`, `phone`, `email`, `address`, `credit_limi
 INSERT INTO `customers` (`id`, `name`, `phone`, `email`, `address`, `credit_limit`, `total_purchases`, `total_paid`, `outstanding_balance`, `is_walk_in`, `created_at`, `updated_at`) VALUES (5, 'Khan', '2345', '', 'Lal Qilla', 0, 11200, 5600, 0, 0, '2026-09-09 09:46:25', '2026-09-09 10:29:21') ON DUPLICATE KEY UPDATE `id`=`id`;
 
 -- ----------------------------------------------------------------------------
--- Table: settings (14 rows)
+-- Table: settings (16 rows)
 -- ----------------------------------------------------------------------------
 INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('store_name', 'Pakistan Building Materials & paint store', '2026-09-05 06:14:28') ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);
 INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('currency', 'Rs.', '2026-09-05 06:14:28') ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);
@@ -227,5 +267,7 @@ INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('address', 'Kumber
 INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('phone', '+92 300 5936652 / +92 300 1801818', '2026-09-12 18:19:09') ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);
 INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('phone_primary', '+92 300 5936652', '2026-09-12 18:19:09') ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);
 INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('phone_secondary', '+92 300 1801818', '2026-09-12 18:19:09') ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);
+INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('allow_negative_stock', 'false', '2026-09-12 18:19:09') ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);
+INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('inventory_costing_method', 'FIFO', '2026-09-12 18:19:09') ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);
 
 SET FOREIGN_KEY_CHECKS = 1;

@@ -18,9 +18,13 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import { apiRequest } from '../services/api';
-import { Customer, CustomerLedgerEntry } from '../types';
+import { Branch, Customer, CustomerLedgerEntry, CustomerLedgerSummary } from '../types';
+import { useAuth } from '../context/AuthContext';
 
 export const CustomersView: React.FC = () => {
+  const { user, currentBranch } = useAuth();
+  const [branchOptions, setBranchOptions] = useState<Branch[]>([]);
+  const isAdmin = user?.role === 'ADMIN';
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [search, setSearch] = useState('');
@@ -34,7 +38,6 @@ export const CustomersView: React.FC = () => {
     email: '',
     address: '',
     credit_limit: '',
-    opening_balance: '',
   });
 
   // Payment (Vasooli) Modal
@@ -44,10 +47,28 @@ export const CustomersView: React.FC = () => {
   const [paymentNotes, setPaymentNotes] = useState('');
   const [paymentRef, setPaymentRef] = useState('');
   const [isProcessingPayment, setIsProcessingPayment] = useState(false);
+  const [paymentError, setPaymentError] = useState('');
+  const [paymentResult, setPaymentResult] = useState('');
+  const [createError, setCreateError] = useState('');
+
+  // Opening Udhaar (ADMIN) Modal
+  const [openingCustomer, setOpeningCustomer] = useState<Customer | null>(null);
+  const [openingForm, setOpeningForm] = useState({
+    amount: '',
+    branch_id: '',
+    original_debt_date: '',
+    source_reference: '',
+    notes: '',
+  });
+  const [openingError, setOpeningError] = useState('');
+  const [openingResult, setOpeningResult] = useState('');
+  const [isSavingOpening, setIsSavingOpening] = useState(false);
 
   // Khata Ledger Modal
   const [ledgerCustomer, setLedgerCustomer] = useState<Customer | null>(null);
   const [ledgerData, setLedgerData] = useState<CustomerLedgerEntry[]>([]);
+  const [ledgerSummary, setLedgerSummary] = useState<CustomerLedgerSummary | null>(null);
+  const [ledgerError, setLedgerError] = useState('');
   const [isLoadingLedger, setIsLoadingLedger] = useState(false);
 
   const fetchCustomers = async () => {
@@ -80,6 +101,7 @@ export const CustomersView: React.FC = () => {
     e.preventDefault();
     if (!newCustomer.name.trim()) return;
 
+    setCreateError('');
     try {
       const res = await apiRequest<{ success: boolean; data: Customer }>('/api/customers', {
         method: 'POST',
@@ -89,7 +111,6 @@ export const CustomersView: React.FC = () => {
           email: newCustomer.email.trim(),
           address: newCustomer.address.trim(),
           credit_limit: Number(newCustomer.credit_limit) || 0,
-          opening_balance: Number(newCustomer.opening_balance) || 0,
         }),
       });
 
@@ -101,12 +122,14 @@ export const CustomersView: React.FC = () => {
           email: '',
           address: '',
           credit_limit: '',
-          opening_balance: '',
         });
         fetchCustomers();
+      } else {
+        setCreateError(res.message || 'Customer could not be created. Please try again.');
       }
     } catch (err) {
       console.error('Error creating customer:', err);
+      setCreateError('Customer could not be created. Please try again.');
     }
   };
 
@@ -116,11 +139,18 @@ export const CustomersView: React.FC = () => {
     if (!paymentCustomer || !paymentAmount) return;
 
     setIsProcessingPayment(true);
+    setPaymentError('');
+    setPaymentResult('');
     try {
-      const res = await apiRequest<{ success: boolean; message: string }>(
-        `/api/customers/${paymentCustomer.id}/payment`,
+      const idempotencyKey =
+        typeof crypto !== 'undefined' && 'randomUUID' in crypto
+          ? crypto.randomUUID()
+          : `khata-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      const res = await apiRequest<any>(
+        `/api/customers/${paymentCustomer.id}/payments`,
         {
           method: 'POST',
+          headers: { 'Idempotency-Key': idempotencyKey },
           body: JSON.stringify({
             amount: Number(paymentAmount),
             payment_method: paymentMethod,
@@ -130,15 +160,25 @@ export const CustomersView: React.FC = () => {
         }
       );
 
-      if (res.success) {
-        setPaymentCustomer(null);
+      if (res.success && res.data) {
+        const allocated = Number(res.data.allocated_amount || 0);
+        const advance = Number(res.data.advance_amount || 0);
+        const newBalance = Number(res.data.new_balance || 0);
+        setPaymentResult(
+          `Payment recorded. Allocated to udhaar: Rs. ${allocated.toLocaleString()}` +
+            (advance > 0 ? `, advance: Rs. ${advance.toLocaleString()}` : '') +
+            `. New balance: Rs. ${newBalance.toLocaleString()}.`
+        );
         setPaymentAmount('');
         setPaymentNotes('');
         setPaymentRef('');
         fetchCustomers();
+      } else {
+        setPaymentError(res.message || 'Payment could not be recorded. Please try again.');
       }
     } catch (err) {
       console.error('Error recording payment:', err);
+      setPaymentError('Payment could not be recorded. Please try again.');
     } finally {
       setIsProcessingPayment(false);
     }
@@ -147,19 +187,96 @@ export const CustomersView: React.FC = () => {
   // View Ledger
   const openLedger = async (customer: Customer) => {
     setLedgerCustomer(customer);
+    setLedgerData([]);
+    setLedgerSummary(null);
+    setLedgerError('');
     setIsLoadingLedger(true);
     try {
-      const res = await apiRequest<{ ledger: CustomerLedgerEntry[] }>(
-        `/api/customers/${customer.id}/ledger`
-      );
+      const res = await apiRequest<{
+        ledger: CustomerLedgerEntry[];
+        summary: CustomerLedgerSummary;
+      }>(`/api/customers/${customer.id}/ledger`);
 
       if (res.success && res.data) {
-        setLedgerData(res.data.ledger);
+        setLedgerData(res.data.ledger || []);
+        setLedgerSummary(res.data.summary || null);
+      } else {
+        setLedgerError(res.message || 'Ledger could not be loaded. Please try again.');
       }
     } catch (err) {
       console.error('Error fetching ledger:', err);
+      setLedgerError('Ledger could not be loaded. Please try again.');
     } finally {
       setIsLoadingLedger(false);
+    }
+  };
+
+  // Opening Udhaar (ADMIN only)
+  const openOpeningModal = async (customer: Customer) => {
+    // AuthContext branches come from a route the PHP backend does not
+    // expose, so load the real branch list for the ADMIN form here.
+    if (branchOptions.length === 0) {
+      const res = await apiRequest<Branch[]>('/api/branches');
+      if (res.success && res.data) {
+        setBranchOptions(res.data);
+      }
+    }
+    setOpeningCustomer(customer);
+    setOpeningError('');
+    setOpeningResult('');
+    setOpeningForm({
+      amount: '',
+      branch_id: currentBranch?.id ? String(currentBranch.id) : '',
+      original_debt_date: '',
+      source_reference: '',
+      notes: '',
+    });
+  };
+
+  const handleOpeningSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!openingCustomer || !openingForm.amount || !openingForm.branch_id) return;
+
+    setIsSavingOpening(true);
+    setOpeningError('');
+    setOpeningResult('');
+    try {
+      const res = await apiRequest<any>(
+        `/api/customers/${openingCustomer.id}/opening-receivables`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            amount: Number(openingForm.amount),
+            branch_id: Number(openingForm.branch_id),
+            original_debt_date: openingForm.original_debt_date || undefined,
+            source_reference: openingForm.source_reference.trim() || undefined,
+            notes: openingForm.notes.trim() || undefined,
+          }),
+        }
+      );
+
+      if (res.success && res.data) {
+        const applied = Number(res.data.advance_applied || 0);
+        setOpeningResult(
+          'Opening udhaar added.' +
+            (applied > 0
+              ? ` Existing advance Rs. ${applied.toLocaleString()} applied immediately.`
+              : '') +
+            ` New balance: Rs. ${Number(res.data.new_balance || 0).toLocaleString()}.`
+        );
+        setOpeningForm({ ...openingForm, amount: '', source_reference: '', notes: '' });
+        fetchCustomers();
+        if (ledgerCustomer?.id === openingCustomer.id) {
+          openLedger(openingCustomer);
+        }
+      } else {
+        setOpeningError(res.message || 'Opening udhaar could not be added. Please try again.');
+      }
+    } catch (err) {
+      console.error('Error adding opening receivable:', err);
+      setOpeningError('Opening udhaar could not be added. Please try again.');
+    } finally {
+      setIsSavingOpening(false);
     }
   };
 
@@ -343,6 +460,8 @@ export const CustomersView: React.FC = () => {
                           <button
                             type="button"
                             onClick={() => {
+                              setPaymentError('');
+                              setPaymentResult('');
                               setPaymentCustomer(c);
                               setPaymentAmount(c.outstanding_balance > 0 ? c.outstanding_balance.toString() : '');
                             }}
@@ -350,6 +469,17 @@ export const CustomersView: React.FC = () => {
                             title="Collect Vasooli"
                           >
                             Receive Cash
+                          </button>
+                        )}
+
+                        {isAdmin && !c.is_walk_in && (
+                          <button
+                            type="button"
+                            onClick={() => openOpeningModal(c)}
+                            className="px-2.5 py-1 bg-amber-600 hover:bg-amber-700 text-white font-bold rounded-lg text-[10px] transition-colors shadow-xs"
+                            title="Add Opening Udhaar (Admin)"
+                          >
+                            Opening Udhaar
                           </button>
                         )}
 
@@ -395,6 +525,17 @@ export const CustomersView: React.FC = () => {
                 Rs. {paymentCustomer.outstanding_balance?.toLocaleString()}
               </span>
             </div>
+
+            {paymentError && (
+              <div className="p-3 bg-rose-50 rounded-lg border border-rose-200 text-xs text-rose-800">
+                {paymentError}
+              </div>
+            )}
+            {paymentResult && (
+              <div className="p-3 bg-emerald-50 rounded-lg border border-emerald-200 text-xs text-emerald-800">
+                {paymentResult}
+              </div>
+            )}
 
             <form onSubmit={handlePaymentSubmit} className="space-y-3">
               <div>
@@ -531,17 +672,15 @@ export const CustomersView: React.FC = () => {
                 />
               </div>
 
-              <div>
-                <label className="block text-xs font-semibold text-stone-700 mb-1">Opening Udhaar Balance (Rs.)</label>
-                <input
-                  type="number"
-                  placeholder="0"
-                  value={newCustomer.opening_balance}
-                  onChange={(e) => setNewCustomer({ ...newCustomer, opening_balance: e.target.value })}
-                  className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs"
-                />
-                <span className="text-[10px] text-stone-500">If there is any previous balance from old register</span>
-              </div>
+              <p className="text-[11px] text-stone-500">
+                Purana register udhaar customer banne ke baad ADMIN &quot;Opening Udhaar&quot; button se
+                branch ke saath add karega.
+              </p>
+              {createError && (
+                <div className="p-3 bg-rose-50 rounded-lg border border-rose-200 text-xs text-rose-800">
+                  {createError}
+                </div>
+              )}
 
               <div className="flex justify-end space-x-2 pt-3 border-t border-stone-100">
                 <button
@@ -556,6 +695,136 @@ export const CustomersView: React.FC = () => {
                   className="px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-xs font-bold"
                 >
                   Save Contractor
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+
+      {/* ================= MODAL: OPENING UDHAAR (ADMIN) ================= */}
+      {openingCustomer && isAdmin && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/60 backdrop-blur-xs p-4">
+          <div className="bg-white rounded-xl shadow-2xl max-w-md w-full p-6 space-y-4">
+            <div className="flex justify-between items-start border-b border-stone-100 pb-3">
+              <div>
+                <h3 className="text-base font-bold text-stone-900">Add Opening Udhaar</h3>
+                <p className="text-xs text-stone-500 mt-0.5">{openingCustomer.name}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setOpeningCustomer(null)}
+                className="text-stone-400 hover:text-stone-700"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {openingError && (
+              <div className="p-3 bg-rose-50 rounded-lg border border-rose-200 text-xs text-rose-800">
+                {openingError}
+              </div>
+            )}
+            {openingResult && (
+              <div className="p-3 bg-emerald-50 rounded-lg border border-emerald-200 text-xs text-emerald-800">
+                {openingResult}
+              </div>
+            )}
+
+            <form onSubmit={handleOpeningSubmit} className="space-y-3">
+              <div>
+                <label className="block text-xs font-semibold text-stone-700 mb-1">
+                  Opening Udhaar Amount (Rs.) *
+                </label>
+                <input
+                  type="number"
+                  min="1"
+                  step="0.01"
+                  required
+                  placeholder="Enter amount"
+                  value={openingForm.amount}
+                  onChange={(e) => setOpeningForm({ ...openingForm, amount: e.target.value })}
+                  className="w-full px-3 py-2 border border-stone-300 rounded-lg text-sm font-bold text-stone-900 focus:ring-1 focus:ring-amber-500"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-stone-700 mb-1">Branch *</label>
+                <select
+                  required
+                  value={openingForm.branch_id}
+                  onChange={(e) => setOpeningForm({ ...openingForm, branch_id: e.target.value })}
+                  className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs"
+                >
+                  <option value="">Select branch</option>
+                  {branchOptions
+                    .filter((b) => b.status === 'ACTIVE')
+                    .map((b) => (
+                      <option key={b.id} value={b.id}>
+                        {b.name} ({b.code})
+                      </option>
+                    ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-stone-700 mb-1">
+                  Original Debt Date (optional)
+                </label>
+                <input
+                  type="date"
+                  value={openingForm.original_debt_date}
+                  onChange={(e) =>
+                    setOpeningForm({ ...openingForm, original_debt_date: e.target.value })
+                  }
+                  className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs"
+                />
+                <span className="text-[10px] text-stone-500">
+                  Agar asal date maloom nahi to khali chhor dein, koi date invent nahi hogi.
+                </span>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-stone-700 mb-1">
+                  Source Reference (optional)
+                </label>
+                <input
+                  type="text"
+                  placeholder="e.g. Old register page 42"
+                  value={openingForm.source_reference}
+                  onChange={(e) =>
+                    setOpeningForm({ ...openingForm, source_reference: e.target.value })
+                  }
+                  className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-stone-700 mb-1">Notes</label>
+                <input
+                  type="text"
+                  placeholder="Optional note"
+                  value={openingForm.notes}
+                  onChange={(e) => setOpeningForm({ ...openingForm, notes: e.target.value })}
+                  className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs"
+                />
+              </div>
+
+              <div className="flex justify-end space-x-2 pt-3 border-t border-stone-100">
+                <button
+                  type="button"
+                  onClick={() => setOpeningCustomer(null)}
+                  className="px-4 py-2 border border-stone-300 text-stone-700 rounded-lg text-xs font-semibold hover:bg-stone-50"
+                >
+                  Close
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSavingOpening}
+                  className="px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-xs font-bold transition-colors"
+                >
+                  {isSavingOpening ? 'Saving...' : 'Add Opening Udhaar'}
                 </button>
               </div>
             </form>
@@ -593,7 +862,22 @@ export const CustomersView: React.FC = () => {
               <div>
                 <span className="text-stone-500 block">Current Outstanding Balance:</span>
                 <span className="font-black text-rose-700 text-sm">
-                  Rs. {ledgerCustomer.outstanding_balance?.toLocaleString()}
+                  Rs.{' '}
+                  {(ledgerSummary?.outstanding_balance ??
+                    ledgerCustomer.outstanding_balance)?.toLocaleString()}
+                </span>
+                {ledgerSummary && (
+                  <span className="block text-[10px] text-stone-500">
+                    {ledgerSummary.branch_scope === 'ALL_BRANCHES'
+                      ? 'All branches'
+                      : 'Your branch only'}
+                  </span>
+                )}
+              </div>
+              <div>
+                <span className="text-stone-500 block">Advance:</span>
+                <span className="font-bold text-emerald-700">
+                  Rs. {(ledgerSummary?.advance_amount ?? 0).toLocaleString()}
                 </span>
               </div>
             </div>
@@ -604,6 +888,8 @@ export const CustomersView: React.FC = () => {
                   <RefreshCw className="w-6 h-6 animate-spin mx-auto mb-2 text-amber-600" />
                   Loading customer statement...
                 </div>
+              ) : ledgerError ? (
+                <div className="py-12 text-center text-rose-700 text-xs">{ledgerError}</div>
               ) : ledgerData.length === 0 ? (
                 <div className="py-12 text-center text-stone-400 text-xs">
                   No billing or payment entries on record yet.
@@ -623,13 +909,34 @@ export const CustomersView: React.FC = () => {
                     {ledgerData.map((entry, idx) => (
                       <tr key={idx} className="hover:bg-stone-50">
                         <td className="py-2 text-stone-600 whitespace-nowrap">
-                          {new Date(entry.date).toLocaleDateString('en-PK')}
+                          {entry.original_date_unknown
+                            ? 'Date unknown'
+                            : new Date(entry.date).toLocaleDateString('en-PK')}
                         </td>
                         <td className="py-2">
                           <span className="font-mono font-semibold text-stone-800">{entry.reference}</span>
                           <span className="block text-[10px] text-stone-500">
-                            {entry.type === 'INVOICE' ? 'Sales Invoice' : `Payment (${entry.payment_method || 'Cash'})`}
+                            {entry.type === 'INVOICE'
+                              ? 'Sales Invoice'
+                              : entry.type === 'OPENING_RECEIVABLE'
+                                ? `Opening Udhaar${entry.payment_status === 'VOID' ? ' (Void)' : ''}`
+                                : `Payment (${entry.payment_method || 'Cash'})${entry.payment_status === 'REVERSED' ? ' (Reversed)' : ''}`}
+                            {entry.branch_name ? ` - ${entry.branch_name}` : ''}
                           </span>
+                          {entry.notes && (
+                            <span className="block text-[10px] text-stone-400">{entry.notes}</span>
+                          )}
+                          {entry.allocations && entry.allocations.length > 0 && (
+                            <span className="block text-[10px] text-emerald-700">
+                              Allocated:{' '}
+                              {entry.allocations
+                                .map(
+                                  (a) =>
+                                    `${a.target_type === 'sale' ? a.invoice_number || `Invoice #${a.sale_id}` : `Opening Udhaar #${a.opening_receivable_id}`} Rs. ${a.amount.toLocaleString()}`
+                                )
+                                .join(', ')}
+                            </span>
+                          )}
                         </td>
                         <td className="py-2 text-right font-medium text-stone-900">
                           {entry.debit > 0 ? `Rs. ${entry.debit.toLocaleString()}` : '-'}
