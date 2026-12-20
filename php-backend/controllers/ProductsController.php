@@ -16,6 +16,13 @@ class ProductsController
      */
     public function index(Request $request, array $params = []): void
     {
+        // Public storefront: no token at all => safe read-only catalog.
+        // A token that is present but invalid/expired still gets 401 so
+        // staff screens never silently fall back to the public payload.
+        if (!$request->getBearerToken()) {
+            $this->publicIndex($request);
+            return;
+        }
         $session = Auth::requireAuth($request);
         $isAdmin = ($session['role'] ?? '') === 'ADMIN';
 
@@ -131,6 +138,66 @@ class ProductsController
                 $prod['supplier_name'] = null;
             }
             $prod['minimum_stock'] = (float)$prod['minimum_stock'];
+        }
+
+        Response::success($products);
+    }
+
+    /**
+     * Public catalog for the storefront (no login). Minimal safe fields:
+     * never purchase/cost/wholesale price, supplier or branch stock detail.
+     * selling_price is kept because the inquiry quotation saved from the
+     * storefront uses it as unit_price internally (not displayed).
+     */
+    private function publicIndex(Request $request): void
+    {
+        $search = trim((string)$request->query('search', ''));
+        $categoryId = $request->query('category_id');
+
+        $pdo = Database::getConnection();
+        $query = "
+            SELECT
+                p.id,
+                p.sku,
+                p.name,
+                p.category_id,
+                c.name as category_name,
+                p.brand,
+                p.description,
+                p.unit,
+                p.selling_price,
+                p.current_stock,
+                p.image_url,
+                p.status
+            FROM products p
+            LEFT JOIN categories c ON p.category_id = c.id
+            WHERE p.status = 'active'
+        ";
+        $bindings = [];
+
+        if ($search !== '') {
+            $query .= " AND (p.name LIKE :search_1 OR p.sku LIKE :search_2 OR p.brand LIKE :search_3)";
+            $bindings[':search_1'] = "%{$search}%";
+            $bindings[':search_2'] = "%{$search}%";
+            $bindings[':search_3'] = "%{$search}%";
+        }
+        if ($categoryId && $categoryId !== 'all') {
+            $query .= " AND p.category_id = :cat_id";
+            $bindings[':cat_id'] = (int)$categoryId;
+        }
+
+        $query .= " ORDER BY p.name ASC LIMIT 1000";
+
+        $stmt = $pdo->prepare($query);
+        $stmt->execute($bindings);
+        $products = $stmt->fetchAll(PDO::FETCH_ASSOC);
+
+        foreach ($products as &$prod) {
+            $prod['id'] = (int)$prod['id'];
+            $prod['category_id'] = (int)$prod['category_id'];
+            $prod['selling_price'] = (float)$prod['selling_price'];
+            $prod['current_stock'] = (float)$prod['current_stock'];
+            $prod['in_stock'] = $prod['current_stock'] > 0;
         }
 
         Response::success($products);

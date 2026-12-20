@@ -29,6 +29,7 @@ import {
   CheckCircle2,
   ShieldAlert,
   UserCheck,
+  FileText,
 } from 'lucide-react';
 import { apiRequest } from '../services/api';
 import { Product, Customer, CartItem, Sale, Category, CashDrawerShift } from '../types';
@@ -88,6 +89,15 @@ export const PosTerminal: React.FC = () => {
   const [paidAmount, setPaidAmount] = useState<string>('');
   const [creditOverrideReason, setCreditOverrideReason] = useState<string>('');
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [isCreatingEstimate, setIsCreatingEstimate] = useState(false);
+  const [estimateSuccess, setEstimateSuccess] = useState<{
+    id: number;
+    quotation_number: string;
+    grand_total: number;
+    customer_name: string;
+    customer_phone: string;
+    items: { name: string; unit: string; quantity: number; unit_price: number; line_total: number }[];
+  } | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   // Completed Invoice Modal
@@ -710,6 +720,149 @@ export const PosTerminal: React.FC = () => {
     } finally {
       setIsSubmitting(false);
     }
+  };
+
+
+  // Estimate (kaccha bill) from the same cart: creates a quotation
+  // instead of a sale. No stock deduction, no payment, no shift needed.
+  // Customer mobile is optional for an estimate; a matched customer is
+  // linked by id, a new name/number is stored on the quotation only
+  // (no khata is created until an actual bill is made).
+  const handleCreateEstimate = async () => {
+    setErrorMsg(null);
+
+    if (cart.length === 0) {
+      setErrorMsg('Cart is empty. Please select products.');
+      return;
+    }
+
+    if (customerMobile.trim() !== '' && !canonicalMobile) {
+      setErrorMsg('Mobile number durust likhein, maslan 03001234567, ya khaali chhor dein.');
+      return;
+    }
+
+    setIsCreatingEstimate(true);
+    try {
+      const activeBranchId = user?.branch_id || currentBranch?.id || 1;
+      const customerName = matchedCustomer
+        ? matchedCustomer.name
+        : customerNameInput.trim() || 'Walk-in / Project Estimate';
+      const payload = {
+        branch_id: activeBranchId,
+        customer_id: matchedCustomer?.id ?? null,
+        customer_name: customerName,
+        customer_phone: canonicalMobile || '',
+        project_title: 'POS Estimate',
+        // Cart line totals already include item discounts; order
+        // discount lowers the estimate, loading fee raises it, so the
+        // estimate total matches the cart grand total exactly.
+        subtotal: cartSubtotal,
+        discount_amount: (Number(orderDiscount) || 0) - (Number(loadingFee) || 0),
+        notes: Number(loadingFee) > 0 ? `Loading fee Rs. ${Number(loadingFee).toLocaleString()} included in total.` : '',
+        items: cart.map((item) => ({
+          product_id: item.product.id,
+          quantity: item.quantity,
+          unit_price: item.unitPrice,
+        })),
+      };
+
+      const res = await apiRequest<{
+        id: number;
+        quotation_number: string;
+        grand_total: number;
+      }>('/api/quotations', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+
+      if (res.success && res.data) {
+        setEstimateSuccess({
+          id: res.data.id,
+          quotation_number: res.data.quotation_number,
+          grand_total: Number(res.data.grand_total || grandTotal),
+          customer_name: customerName,
+          customer_phone: canonicalMobile || '',
+          items: cart.map((item) => ({
+            name: item.product.name,
+            unit: item.product.unit,
+            quantity: item.quantity,
+            unit_price: item.unitPrice,
+            line_total: item.lineTotal,
+          })),
+        });
+        // Estimate saved: clear cart for the next customer. Stock and
+        // khata are untouched; convert later from Quotations page.
+        setCart([]);
+        setCustomerMobile('');
+        setCustomerNameInput('');
+        setCreditOverrideReason('');
+        setOrderDiscount(0);
+        setLoadingFee(0);
+        setIsMobileCartOpen(false);
+      } else {
+        setErrorMsg(res.message || 'Estimate could not be created. Please try again.');
+      }
+    } catch (err: any) {
+      setErrorMsg(err.message || 'Estimate could not be created. Please try again.');
+    } finally {
+      setIsCreatingEstimate(false);
+    }
+  };
+
+  const handlePrintEstimate = () => {
+    if (!estimateSuccess) return;
+    const rows = estimateSuccess.items
+      .map(
+        (it, i) =>
+          `<tr><td>${i + 1}</td><td>${it.name}</td><td>${it.quantity} ${it.unit}</td><td style="text-align:right">Rs. ${it.unit_price.toLocaleString()}</td><td style="text-align:right">Rs. ${it.line_total.toLocaleString()}</td></tr>`
+      )
+      .join('');
+    const win = window.open('', '_blank');
+    if (!win) return;
+    win.document.write(`<!DOCTYPE html><html><head><title>Estimate ${estimateSuccess.quotation_number}</title>
+      <style>body{font-family:Arial,sans-serif;padding:24px;color:#1c1917}table{width:100%;border-collapse:collapse;margin-top:16px}th,td{border:1px solid #d6d3d1;padding:8px;font-size:13px;text-align:left}th{background:#f5f5f4}</style></head><body>
+      <h2>${settings.store_name || 'Building Materials Store'}</h2>
+      <p><strong>Estimate / Quotation:</strong> ${estimateSuccess.quotation_number}<br/>
+      <strong>Customer:</strong> ${estimateSuccess.customer_name}${estimateSuccess.customer_phone ? ` (${estimateSuccess.customer_phone})` : ''}<br/>
+      <strong>Date:</strong> ${new Date().toLocaleDateString('en-PK')}</p>
+      <table><thead><tr><th>#</th><th>Item</th><th>Qty</th><th style="text-align:right">Rate</th><th style="text-align:right">Amount</th></tr></thead>
+      <tbody>${rows}</tbody></table>
+      <h3 style="text-align:right">Grand Total: Rs. ${estimateSuccess.grand_total.toLocaleString()}</h3>
+      <p style="font-size:12px;color:#57534e">This is an estimate only, not a bill. Prices and stock will be confirmed at the time of order.</p>
+      </body></html>`);
+    win.document.close();
+    win.focus();
+    win.print();
+  };
+
+  const getEstimateWhatsAppUrl = () => {
+    if (!estimateSuccess) return 'https://wa.me/';
+    const itemLines = estimateSuccess.items
+      .map(
+        (it, i) =>
+          `${i + 1}. ${it.name} — ${it.quantity} ${it.unit} x Rs. ${it.unit_price.toLocaleString()} = Rs. ${it.line_total.toLocaleString()}`
+      )
+      .join('\n');
+    const message = [
+      `Assalam-o-Alaikum ${estimateSuccess.customer_name}, your estimate ${estimateSuccess.quotation_number} is ready.`,
+      '',
+      itemLines,
+      '',
+      `Grand Total: Rs. ${estimateSuccess.grand_total.toLocaleString()}`,
+      'This is an estimate only, not a bill. Prices and stock will be confirmed at the time of order.',
+    ].join('\n');
+    const digits = (estimateSuccess.customer_phone || '').replace(/\D/g, '');
+    const intlNumber = digits.startsWith('92')
+      ? digits
+      : digits.startsWith('0')
+        ? `92${digits.slice(1)}`
+        : digits.startsWith('3')
+          ? `92${digits}`
+          : '';
+    // No customer number: wa.me without a number opens WhatsApp's contact picker.
+    return intlNumber
+      ? `https://wa.me/${intlNumber}?text=${encodeURIComponent(message)}`
+      : `https://wa.me/?text=${encodeURIComponent(message)}`;
   };
 
   // Mandatory customer mobile identity fields (desktop + mobile cart).
@@ -1731,7 +1884,22 @@ export const PosTerminal: React.FC = () => {
 
           <button
             type="button"
-            disabled={cart.length === 0 || isSubmitting}
+            disabled={cart.length === 0 || isSubmitting || isCreatingEstimate}
+            onClick={handleCreateEstimate}
+            className="px-3 py-3 bg-amber-50 hover:bg-amber-100 border border-amber-300 disabled:opacity-40 text-amber-900 font-bold rounded-xl text-xs transition-colors shrink-0 flex flex-col items-center justify-center min-w-[64px] min-h-[56px]"
+            title="Create estimate (kaccha bill) instead of a sale"
+          >
+            {isCreatingEstimate ? (
+              <RefreshCw className="w-4 h-4 mb-0.5 animate-spin" />
+            ) : (
+              <FileText className="w-4 h-4 mb-0.5" />
+            )}
+            <span className="text-[10px] uppercase tracking-wider font-bold">Estimate</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={cart.length === 0 || isSubmitting || isCreatingEstimate}
             onClick={handleCheckout}
             className="flex-1 min-h-[56px] py-3 px-4 bg-stone-900 hover:bg-stone-800 active:scale-[0.99] disabled:bg-stone-200 disabled:text-stone-400 disabled:cursor-not-allowed text-white font-bold rounded-xl text-xs md:text-sm flex items-center justify-between shadow-sm border border-stone-900 disabled:border-stone-200 transition-colors focus:outline-none focus:ring-2 focus:ring-amber-500 focus:ring-offset-2 group"
           >
@@ -2159,12 +2327,12 @@ export const PosTerminal: React.FC = () => {
             </div>
 
             {/* Mobile Drawer Sticky Checkout Button */}
-            <div className="sticky bottom-0 z-30 bg-white p-3.5 sm:p-4 border-t border-stone-200 shadow-[0_-2px_10px_rgba(0,0,0,0.06)] shrink-0 flex items-center space-x-2.5">
+            <div className="sticky bottom-0 z-30 bg-white p-2.5 sm:p-4 border-t border-stone-200 shadow-[0_-2px_10px_rgba(0,0,0,0.06)] shrink-0 flex items-center gap-2">
               <button
                 type="button"
                 disabled={cart.length === 0}
                 onClick={() => setCart([])}
-                className="px-3 py-3 bg-stone-100 hover:bg-rose-50 hover:text-rose-700 hover:border-rose-200 border border-stone-200 disabled:opacity-40 disabled:hover:bg-stone-100 disabled:hover:text-stone-400 text-stone-600 font-bold rounded-xl text-xs transition-colors shrink-0 flex flex-col items-center justify-center min-w-[56px] min-h-[56px]"
+                className="px-2 py-3 bg-stone-100 hover:bg-rose-50 hover:text-rose-700 hover:border-rose-200 border border-stone-200 disabled:opacity-40 disabled:hover:bg-stone-100 disabled:hover:text-stone-400 text-stone-600 font-bold rounded-xl text-xs transition-colors shrink-0 flex flex-col items-center justify-center min-w-[48px] min-h-[56px]"
                 title="Clear Cart"
               >
                 <Trash2 className="w-4 h-4 mb-0.5" />
@@ -2173,33 +2341,102 @@ export const PosTerminal: React.FC = () => {
 
               <button
                 type="button"
-                disabled={cart.length === 0 || isSubmitting}
-                onClick={handleCheckout}
-                className="flex-1 min-h-[56px] py-3 px-4 bg-stone-900 hover:bg-stone-800 active:scale-[0.99] disabled:bg-stone-200 disabled:text-stone-400 disabled:cursor-not-allowed text-white font-bold rounded-xl text-xs sm:text-sm flex items-center justify-between shadow-sm border border-stone-900 disabled:border-stone-200 transition-colors focus:outline-none focus:ring-2 focus:ring-amber-500 focus:ring-offset-2 group"
+                disabled={cart.length === 0 || isSubmitting || isCreatingEstimate}
+                onClick={handleCreateEstimate}
+                className="px-2 py-3 bg-amber-50 hover:bg-amber-100 border border-amber-300 disabled:opacity-40 text-amber-900 font-bold rounded-xl text-xs transition-colors shrink-0 flex flex-col items-center justify-center min-w-[56px] min-h-[56px]"
+                title="Create estimate (kaccha bill) instead of a sale"
               >
-                <div className="flex items-center space-x-2.5 min-w-0">
-                  <div className="w-8 h-8 rounded-lg bg-white/10 flex items-center justify-center shrink-0">
+                {isCreatingEstimate ? (
+                  <RefreshCw className="w-4 h-4 mb-0.5 animate-spin" />
+                ) : (
+                  <FileText className="w-4 h-4 mb-0.5" />
+                )}
+                <span className="text-[9px] uppercase tracking-wide font-bold">Estimate</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={cart.length === 0 || isSubmitting || isCreatingEstimate}
+                onClick={handleCheckout}
+                className="flex-1 min-w-0 min-h-[56px] py-3 px-2.5 bg-stone-900 hover:bg-stone-800 active:scale-[0.99] disabled:bg-stone-200 disabled:text-stone-400 disabled:cursor-not-allowed text-white font-bold rounded-xl text-xs sm:text-sm flex items-center justify-between shadow-sm border border-stone-900 disabled:border-stone-200 transition-colors focus:outline-none focus:ring-2 focus:ring-amber-500 focus:ring-offset-2 group"
+              >
+                <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                  <div className="w-7 h-7 rounded-lg bg-white/10 flex items-center justify-center shrink-0">
                     {isSubmitting ? (
                       <RefreshCw className="w-4 h-4 animate-spin text-white" />
                     ) : (
                       <Printer className="w-4 h-4 text-amber-400" />
                     )}
                   </div>
-                  <div className="text-left truncate">
-                    <div className="text-xs sm:text-sm font-bold tracking-wide leading-tight">
+                  <div className="text-left min-w-0 flex-1">
+                    <div className="text-[11px] sm:text-sm font-bold tracking-wide leading-tight truncate">
                       {isSubmitting ? 'Processing Bill...' : 'Payment / Confirm Order'}
                     </div>
-                    <div className="text-[10px] text-stone-300 font-medium leading-tight mt-0.5">
+                    <div className="text-[10px] text-stone-300 font-medium leading-tight mt-0.5 truncate">
                       {cart.length} {cart.length === 1 ? 'item' : 'items'} • {paymentMethod}
                     </div>
                   </div>
                 </div>
 
-                <div className="px-3 py-1.5 bg-amber-500 text-stone-950 rounded-lg font-black text-sm sm:text-base tracking-tight shrink-0 ml-2">
+                <div className="px-2 py-1.5 bg-amber-500 text-stone-950 rounded-lg font-black text-xs sm:text-base tracking-tight shrink-0 ml-1 whitespace-nowrap">
                   Rs. {grandTotal.toLocaleString()}
                 </div>
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* ================= MODAL: ESTIMATE CREATED ================= */}
+      {estimateSuccess && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-stone-900/60 backdrop-blur-xs p-4">
+          <div className="bg-white rounded-2xl shadow-2xl max-w-md w-full p-6 space-y-4">
+            <div className="flex items-start space-x-3">
+              <div className="w-10 h-10 rounded-xl bg-emerald-50 border border-emerald-200 flex items-center justify-center shrink-0">
+                <CheckCircle2 className="w-5 h-5 text-emerald-600" />
+              </div>
+              <div>
+                <h3 className="text-base font-bold text-stone-900">Estimate Created</h3>
+                <p className="text-xs text-stone-600 mt-0.5">
+                  Estimate <span className="font-black text-stone-900">{estimateSuccess.quotation_number}</span> for{' '}
+                  <span className="font-bold">{estimateSuccess.customer_name}</span> — Grand Total{' '}
+                  <span className="font-black text-stone-900">Rs. {estimateSuccess.grand_total.toLocaleString()}</span>
+                </p>
+                <p className="text-[11px] text-stone-500 mt-1">
+                  Stock was not deducted and no bill was created. If the customer agrees, convert this estimate to a bill from the Quotations page.
+                </p>
+              </div>
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={handlePrintEstimate}
+                className="py-2.5 px-3 bg-stone-900 hover:bg-stone-800 text-white font-bold rounded-xl text-xs flex items-center justify-center space-x-1.5 transition-colors"
+              >
+                <Printer className="w-3.5 h-3.5" />
+                <span>Print Estimate</span>
+              </button>
+              <a
+                href={getEstimateWhatsAppUrl()}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="py-2.5 px-3 bg-emerald-600 hover:bg-emerald-500 text-white font-bold rounded-xl text-xs flex items-center justify-center transition-colors"
+                title={
+                  estimateSuccess.customer_phone
+                    ? 'Send this estimate to the customer on WhatsApp'
+                    : 'Choose a contact in WhatsApp to send this estimate'
+                }
+              >
+                Send on WhatsApp
+              </a>
+            </div>
+            <button
+              type="button"
+              onClick={() => setEstimateSuccess(null)}
+              className="w-full py-2.5 px-3 bg-white hover:bg-stone-50 border border-stone-300 text-stone-800 font-bold rounded-xl text-xs transition-colors"
+            >
+              Done
+            </button>
           </div>
         </div>
       )}

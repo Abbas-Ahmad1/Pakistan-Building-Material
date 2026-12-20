@@ -16,7 +16,12 @@ class CategoriesController
      */
     public function index(Request $request, array $params = []): void
     {
-        Auth::requireAuth($request);
+        // Public storefront: no token at all => read-only category list.
+        // A present-but-invalid token still gets 401 (see ProductsController).
+        $isPublic = !$request->getBearerToken();
+        if (!$isPublic) {
+            Auth::requireAuth($request);
+        }
         $pdo = Database::getConnection();
 
         $stmt = $pdo->query("
@@ -52,6 +57,18 @@ class CategoriesController
             $c['id'] = (int)$c['id'];
             $c['products_count'] = (int)$c['products_count'];
             $c['subcategories'] = $subMap[$c['id']] ?? [];
+        }
+
+        if ($isPublic) {
+            // Minimal public shape: no timestamps/internal columns.
+            $categories = array_map(static fn(array $c): array => [
+                'id'             => $c['id'],
+                'name'           => $c['name'],
+                'code'           => $c['code'] ?? null,
+                'description'    => $c['description'] ?? null,
+                'products_count' => $c['products_count'],
+                'subcategories'  => $c['subcategories'],
+            ], $categories);
         }
 
         Response::success($categories);

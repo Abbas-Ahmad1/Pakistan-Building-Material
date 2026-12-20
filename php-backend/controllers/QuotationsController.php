@@ -122,7 +122,9 @@ class QuotationsController
             $bindings[':status'] = $status;
         }
 
-        $query .= " ORDER BY q.quotation_date DESC, q.id DESC LIMIT 100";
+        // quotations has no quotation_date column (schema: created_at);
+        // ordering by it made the list endpoint 500 on every load.
+        $query .= " ORDER BY q.created_at DESC, q.id DESC LIMIT 100";
 
         $stmt = $pdo->prepare($query);
         $stmt->execute($bindings);
