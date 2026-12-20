@@ -25,6 +25,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
   const [loadingFee, setLoadingFee] = useState<number>(Number(sale.loading_fee || 0));
   const [isSavingFee, setIsSavingFee] = useState(false);
   const [showCopiedToast, setShowCopiedToast] = useState(false);
+  const [isSharingWhatsApp, setIsSharingWhatsApp] = useState(false);
   const [pdfNotification, setPdfNotification] = useState<string | null>(null);
   const [downloadNotification, setDownloadNotification] = useState<{
     isOpen: boolean;
@@ -877,16 +878,74 @@ _${settings.invoice_footer || 'Goods once sold can be exchanged within 7 days.'}
 _Store Contact: ${storePhone}_`;
   };
 
-  // Instant, zero-crash WhatsApp share
-  const handleShareWhatsApp = async () => {
-    const message = generateWhatsAppMessage();
-
-    // Copy to clipboard for easy pasting
-    if (navigator.clipboard) {
-      navigator.clipboard.writeText(message).catch(() => {});
-      setShowCopiedToast(true);
-      setTimeout(() => setShowCopiedToast(false), 3000);
+  // Render the on-screen bill (thermal slip or A4, whichever is selected)
+  // to a real PDF File so it can be shared as an attachment. Uses the
+  // already-installed html2canvas + jspdf; loaded lazily so the POS
+  // screen does not pay for them until a bill is actually shared.
+  const generateBillPdfFile = async (): Promise<File> => {
+    const element = document.getElementById('invoice-container');
+    if (!element) {
+      throw new Error('Bill element not found');
     }
+    const [{ default: html2canvas }, { jsPDF }] = await Promise.all([
+      import('html2canvas'),
+      import('jspdf'),
+    ]);
+    const canvas = await html2canvas(element, {
+      scale: 2,
+      backgroundColor: '#ffffff',
+      useCORS: true,
+    });
+    const imgData = canvas.toDataURL('image/png');
+    // Thermal keeps the 80mm roll width with one long page; A4 uses
+    // standard 210mm width and paginates at 297mm like a printed bill.
+    const pageWidthMm = printFormat === 'a4' ? 210 : 80;
+    const imgHeightMm = (canvas.height * pageWidthMm) / canvas.width;
+    const maxPageHeightMm = printFormat === 'a4' ? 297 : imgHeightMm;
+    const pdf = new jsPDF({
+      orientation: 'portrait',
+      unit: 'mm',
+      format: [pageWidthMm, Math.min(imgHeightMm, maxPageHeightMm)],
+    });
+    let remainingMm = imgHeightMm;
+    let offsetMm = 0;
+    pdf.addImage(imgData, 'PNG', 0, 0, pageWidthMm, imgHeightMm);
+    remainingMm -= maxPageHeightMm;
+    while (remainingMm > 0) {
+      offsetMm -= maxPageHeightMm;
+      pdf.addPage([pageWidthMm, Math.min(remainingMm, maxPageHeightMm)]);
+      pdf.addImage(imgData, 'PNG', 0, offsetMm, pageWidthMm, imgHeightMm);
+      remainingMm -= maxPageHeightMm;
+    }
+    const blob = pdf.output('blob');
+    return new File([blob], `Invoice-${sale.invoice_number || 'receipt'}.pdf`, {
+      type: 'application/pdf',
+    });
+  };
+
+  const downloadBillFile = (file: File) => {
+    const blobUrl = URL.createObjectURL(file);
+    const link = document.createElement('a');
+    link.href = blobUrl;
+    link.download = file.name;
+    document.body.appendChild(link);
+    link.click();
+    setTimeout(() => {
+      document.body.removeChild(link);
+      URL.revokeObjectURL(blobUrl);
+    }, 1000);
+  };
+
+  // Share the bill itself (PDF file) on WhatsApp. The wa.me/api.whatsapp
+  // link can only carry text, so on mobile we use the Web Share API file
+  // sheet (user picks WhatsApp, bill goes as PDF attachment). Where file
+  // sharing is unsupported (most desktops), download the PDF and open the
+  // WhatsApp text link so the user can attach the downloaded bill there.
+  const handleShareWhatsApp = async () => {
+    if (isSharingWhatsApp) return;
+    setIsSharingWhatsApp(true);
+    const message = generateWhatsAppMessage();
+    const caption = `${settings.store_name || 'Store'} — Invoice #${sale.invoice_number}\nGrand Total: Rs. ${effectiveGrandTotal.toLocaleString()}${isVoidSale ? '\nStatus: VOID' : effectiveDueAmount > 0 ? `\nBalance Due: Rs. ${effectiveDueAmount.toLocaleString()}` : '\nFULL PAID'}`;
 
     let customerPhone = (sale.customer_phone || '').replace(/[^\d+]/g, '');
     if (customerPhone.startsWith('03')) {
@@ -894,29 +953,56 @@ _Store Contact: ${storePhone}_`;
     } else if (customerPhone.startsWith('+')) {
       customerPhone = customerPhone.substring(1);
     }
-
     const whatsappUrl = customerPhone.length >= 10
       ? `https://api.whatsapp.com/send?phone=${customerPhone}&text=${encodeURIComponent(message)}`
       : `https://api.whatsapp.com/send?text=${encodeURIComponent(message)}`;
 
-    // Try Web Share API (native sheet) if supported
-    if (typeof navigator !== 'undefined' && navigator.share && navigator.canShare && navigator.canShare({ text: message })) {
-      try {
-        await navigator.share({
-          title: `Invoice #${sale.invoice_number} - ${settings.store_name}`,
-          text: message,
-        });
-        setPdfNotification('✓ Shared to WhatsApp successfully!');
-        setTimeout(() => setPdfNotification(null), 3000);
-        return;
-      } catch (err: any) {
-        if (err.name === 'AbortError') return;
-      }
-    }
+    try {
+      const billFile = await generateBillPdfFile();
 
-    window.open(whatsappUrl, '_blank', 'noopener,noreferrer');
-    setPdfNotification('✓ WhatsApp opened with invoice details!');
-    setTimeout(() => setPdfNotification(null), 3000);
+      if (
+        typeof navigator !== 'undefined' &&
+        navigator.share &&
+        navigator.canShare &&
+        navigator.canShare({ files: [billFile] })
+      ) {
+        try {
+          await navigator.share({
+            files: [billFile],
+            title: `Invoice #${sale.invoice_number} - ${settings.store_name || 'Store'}`,
+            text: caption,
+          });
+          setPdfNotification('✓ Bill PDF shared!');
+          setTimeout(() => setPdfNotification(null), 3000);
+          return;
+        } catch (err: any) {
+          // User closed the share sheet — do nothing, no fallback spam.
+          if (err?.name === 'AbortError') return;
+          // Some browsers drop the user-gesture during PDF generation
+          // (NotAllowedError); fall through to download + WhatsApp link.
+          console.warn('File share failed, falling back to download:', err);
+        }
+      }
+
+      // Desktop / unsupported fallback: PDF downloads, WhatsApp opens
+      // with the text summary; attach the downloaded PDF in the chat.
+      downloadBillFile(billFile);
+      window.open(whatsappUrl, '_blank', 'noopener,noreferrer');
+      setPdfNotification(`✓ Bill PDF download ho gaya (${billFile.name}) — WhatsApp chat mein attach kar dein.`);
+      setTimeout(() => setPdfNotification(null), 6000);
+    } catch (err) {
+      // PDF generation itself failed — keep the old text-only behaviour
+      // so sharing never dead-ends.
+      console.warn('Bill PDF generation failed, sharing text only:', err);
+      if (navigator.clipboard) {
+        navigator.clipboard.writeText(message).catch(() => {});
+      }
+      window.open(whatsappUrl, '_blank', 'noopener,noreferrer');
+      setPdfNotification('Bill PDF nahi ban saka — WhatsApp text khul gaya hai.');
+      setTimeout(() => setPdfNotification(null), 5000);
+    } finally {
+      setIsSharingWhatsApp(false);
+    }
   };
 
   const handleCopyWhatsAppText = () => {
@@ -982,11 +1068,12 @@ _Store Contact: ${storePhone}_`;
             <button
               type="button"
               onClick={handleShareWhatsApp}
-              className="px-3 py-1.5 bg-[#25D366] hover:bg-[#20ba59] text-white rounded-lg text-xs font-semibold flex items-center space-x-1.5 shadow-sm transition-colors cursor-pointer"
-              title="Share invoice summary on WhatsApp"
+              disabled={isSharingWhatsApp}
+              className="px-3 py-1.5 bg-[#25D366] hover:bg-[#20ba59] text-white rounded-lg text-xs font-semibold flex items-center space-x-1.5 shadow-sm transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-wait"
+              title="Share bill PDF on WhatsApp"
             >
               <Share2 className="w-3.5 h-3.5 text-white" />
-              <span>WhatsApp Bill</span>
+              <span>{isSharingWhatsApp ? 'Preparing bill...' : 'WhatsApp Bill'}</span>
             </button>
 
             <button
@@ -1777,11 +1864,12 @@ _Store Contact: ${storePhone}_`;
             <button
               type="button"
               onClick={handleShareWhatsApp}
-              className="px-3.5 py-2 bg-[#25D366] hover:bg-[#20ba59] text-white rounded-xl text-xs font-bold flex items-center space-x-1.5 shadow-sm transition-all hover:scale-[1.02] active:scale-[0.98] cursor-pointer"
-              title="Share invoice summary on WhatsApp"
+              disabled={isSharingWhatsApp}
+              className="px-3.5 py-2 bg-[#25D366] hover:bg-[#20ba59] text-white rounded-xl text-xs font-bold flex items-center space-x-1.5 shadow-sm transition-all hover:scale-[1.02] active:scale-[0.98] cursor-pointer disabled:opacity-60 disabled:cursor-wait"
+              title="Share bill PDF on WhatsApp"
             >
               <Share2 className="w-4 h-4" />
-              <span>Share on WhatsApp</span>
+              <span>{isSharingWhatsApp ? 'Preparing bill...' : 'Share on WhatsApp'}</span>
             </button>
 
             {/* Copy WhatsApp Text */}
