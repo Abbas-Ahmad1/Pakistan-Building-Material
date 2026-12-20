@@ -18,7 +18,17 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import { apiRequest } from '../services/api';
-import { Branch, Customer, CustomerLedgerEntry, CustomerLedgerSummary } from '../types';
+import {
+  Branch,
+  Customer,
+  CustomerInvoice,
+  CustomerInvoicesResponse,
+  CustomerInvoicesSummary,
+  CustomerLedgerEntry,
+  CustomerLedgerSummary,
+  Sale,
+} from '../types';
+import { ReceiptModal } from '../components/pos/ReceiptModal';
 import { useAuth } from '../context/AuthContext';
 
 export const CustomersView: React.FC = () => {
@@ -71,6 +81,19 @@ export const CustomersView: React.FC = () => {
   const [ledgerSummary, setLedgerSummary] = useState<CustomerLedgerSummary | null>(null);
   const [ledgerError, setLedgerError] = useState('');
   const [isLoadingLedger, setIsLoadingLedger] = useState(false);
+
+  // Customer Invoices tab (all bills of one customer, by mobile number)
+  const [statementTab, setStatementTab] = useState<'ledger' | 'invoices'>('ledger');
+  const [customerInvoices, setCustomerInvoices] = useState<CustomerInvoice[]>([]);
+  const [invoicesSummary, setInvoicesSummary] = useState<CustomerInvoicesSummary | null>(null);
+  const [invoicesError, setInvoicesError] = useState('');
+  const [isLoadingInvoices, setIsLoadingInvoices] = useState(false);
+  const [invoiceSearch, setInvoiceSearch] = useState('');
+  const [invoiceStatusFilter, setInvoiceStatusFilter] = useState('ALL');
+  const [invoicesHasMore, setInvoicesHasMore] = useState(false);
+  const [invoicesFilteredCount, setInvoicesFilteredCount] = useState(0);
+  const [selectedInvoiceSale, setSelectedInvoiceSale] = useState<Sale | null>(null);
+  const [isLoadingInvoiceSale, setIsLoadingInvoiceSale] = useState(false);
 
   // Payment Reversal (ADMIN) Modal
   const [reversalEntry, setReversalEntry] = useState<CustomerLedgerEntry | null>(null);
@@ -197,9 +220,20 @@ export const CustomersView: React.FC = () => {
     }
   };
 
-  // View Ledger
-  const openLedger = async (customer: Customer) => {
+  // View Ledger / Invoices statement
+  const openLedger = async (customer: Customer, tab: 'ledger' | 'invoices' = 'ledger') => {
+    setStatementTab(tab);
+    setCustomerInvoices([]);
+    setInvoicesSummary(null);
+    setInvoicesError('');
+    setInvoiceSearch('');
+    setInvoiceStatusFilter('ALL');
+    setInvoicesHasMore(false);
+    setInvoicesFilteredCount(0);
     setLedgerCustomer(customer);
+    if (tab === 'invoices') {
+      fetchCustomerInvoices(customer.id, 0, '', 'ALL');
+    }
     setLedgerData([]);
     setLedgerSummary(null);
     setLedgerError('');
@@ -221,6 +255,65 @@ export const CustomersView: React.FC = () => {
       setLedgerError('Ledger could not be loaded. Please try again.');
     } finally {
       setIsLoadingLedger(false);
+    }
+  };
+
+  // All invoices of one customer (newest first, paginated 50 at a time)
+  const fetchCustomerInvoices = async (
+    customerId: number,
+    offset: number,
+    searchText: string,
+    statusFilter: string
+  ) => {
+    setIsLoadingInvoices(true);
+    setInvoicesError('');
+    try {
+      const params = new URLSearchParams({ limit: '50', offset: String(offset) });
+      if (searchText.trim()) params.set('search', searchText.trim());
+      if (statusFilter !== 'ALL') params.set('status', statusFilter);
+      const res = await apiRequest<CustomerInvoicesResponse>(
+        `/api/customers/${customerId}/invoices?${params.toString()}`
+      );
+      if (res.success && res.data) {
+        setCustomerInvoices((prev) =>
+          offset === 0 ? res.data!.invoices || [] : [...prev, ...(res.data!.invoices || [])]
+        );
+        setInvoicesSummary(res.data.summary || null);
+        setInvoicesHasMore(Boolean(res.data.pagination?.has_more));
+        setInvoicesFilteredCount(res.data.pagination?.filtered_count ?? 0);
+      } else {
+        setInvoicesError(res.message || 'Invoices could not be loaded. Please try again.');
+      }
+    } catch (err) {
+      console.error('Error fetching customer invoices:', err);
+      setInvoicesError('Invoices could not be loaded. Please try again.');
+    } finally {
+      setIsLoadingInvoices(false);
+    }
+  };
+
+  const switchStatementTab = (tab: 'ledger' | 'invoices') => {
+    setStatementTab(tab);
+    if (tab === 'invoices' && ledgerCustomer && customerInvoices.length === 0 && !invoicesSummary) {
+      fetchCustomerInvoices(ledgerCustomer.id, 0, invoiceSearch, invoiceStatusFilter);
+    }
+  };
+
+  // Open the full bill (existing ReceiptModal: print / share / void)
+  const openInvoiceReceipt = async (saleId: number) => {
+    setIsLoadingInvoiceSale(true);
+    try {
+      const res = await apiRequest<Sale>(`/api/sales/${saleId}`);
+      if (res.success && res.data) {
+        setSelectedInvoiceSale(res.data);
+      } else {
+        setInvoicesError(res.message || 'Bill could not be loaded. Please try again.');
+      }
+    } catch (err) {
+      console.error('Error loading invoice bill:', err);
+      setInvoicesError('Bill could not be loaded. Please try again.');
+    } finally {
+      setIsLoadingInvoiceSale(false);
     }
   };
 
@@ -562,6 +655,15 @@ export const CustomersView: React.FC = () => {
                           title="View Statement / Khata"
                         >
                           Statement
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => openLedger(c, 'invoices')}
+                          className="px-2 py-1 bg-amber-100 hover:bg-amber-200 text-amber-800 font-semibold rounded-lg text-[10px] transition-colors"
+                          title="View all invoices of this customer"
+                        >
+                          Invoices
                         </button>
                       </div>
                     </td>
@@ -985,11 +1087,20 @@ export const CustomersView: React.FC = () => {
       {/* ================= MODAL: CUSTOMER STATEMENT / KHATA LEDGER ================= */}
       {ledgerCustomer && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/60 backdrop-blur-xs p-4">
-          <div className="bg-white rounded-xl shadow-2xl max-w-2xl w-full max-h-[85vh] flex flex-col overflow-hidden">
+          <div className="bg-white rounded-xl shadow-2xl max-w-3xl w-full max-h-[85vh] flex flex-col overflow-hidden">
             <div className="p-4 bg-stone-900 text-white flex justify-between items-center shrink-0">
               <div>
                 <h3 className="font-bold text-sm">Customer Statement / Khata Ledger</h3>
-                <p className="text-xs text-stone-300">{ledgerCustomer.name} (ID #{ledgerCustomer.id})</p>
+                <p className="text-xs text-stone-300">
+                  {ledgerCustomer.name}
+                  {ledgerCustomer.phone ? (
+                    <span className="ml-2 font-mono font-bold text-amber-300">
+                      📱 {ledgerCustomer.phone}
+                    </span>
+                  ) : (
+                    <span className="ml-2 text-stone-400">No mobile number recorded</span>
+                  )}
+                </p>
               </div>
               <button
                 type="button"
@@ -1032,8 +1143,222 @@ export const CustomersView: React.FC = () => {
               </div>
             </div>
 
+            {/* Statement tabs: Khata Ledger | All Invoices */}
+            <div className="flex gap-2 px-4 pt-3 shrink-0">
+              <button
+                type="button"
+                onClick={() => switchStatementTab('ledger')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors ${
+                  statementTab === 'ledger'
+                    ? 'bg-stone-900 text-white'
+                    : 'bg-stone-100 hover:bg-stone-200 text-stone-700'
+                }`}
+              >
+                Khata Ledger
+              </button>
+              <button
+                type="button"
+                onClick={() => switchStatementTab('invoices')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors ${
+                  statementTab === 'invoices'
+                    ? 'bg-stone-900 text-white'
+                    : 'bg-stone-100 hover:bg-stone-200 text-stone-700'
+                }`}
+              >
+                All Invoices
+                {invoicesSummary ? ` (${invoicesSummary.total_bills})` : ''}
+              </button>
+            </div>
+
             <div className="flex-1 overflow-y-auto p-4">
-              {isLoadingLedger ? (
+              {statementTab === 'invoices' ? (
+                <div>
+                  {/* Invoices summary cards */}
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 mb-3 text-center">
+                    <div className="bg-stone-50 border border-stone-200 rounded-lg p-2">
+                      <span className="block text-[10px] uppercase font-bold text-stone-500">Total Bills</span>
+                      <span className="font-black text-stone-900">
+                        {invoicesSummary?.total_bills ?? '-'}
+                        {invoicesSummary && invoicesSummary.void_bills > 0
+                          ? ` (+${invoicesSummary.void_bills} void)`
+                          : ''}
+                      </span>
+                    </div>
+                    <div className="bg-stone-50 border border-stone-200 rounded-lg p-2">
+                      <span className="block text-[10px] uppercase font-bold text-stone-500">Total Amount</span>
+                      <span className="font-black text-stone-900">
+                        Rs. {(invoicesSummary?.total_amount ?? 0).toLocaleString()}
+                      </span>
+                    </div>
+                    <div className="bg-stone-50 border border-stone-200 rounded-lg p-2">
+                      <span className="block text-[10px] uppercase font-bold text-stone-500">Paid on Bills</span>
+                      <span className="font-black text-emerald-700">
+                        Rs. {(invoicesSummary?.total_paid_invoices ?? 0).toLocaleString()}
+                      </span>
+                    </div>
+                    <div className="bg-stone-50 border border-stone-200 rounded-lg p-2">
+                      <span className="block text-[10px] uppercase font-bold text-stone-500">Due on Bills</span>
+                      <span className="font-black text-rose-700">
+                        Rs. {(invoicesSummary?.total_due ?? 0).toLocaleString()}
+                      </span>
+                    </div>
+                  </div>
+                  {invoicesSummary && (
+                    <p className="text-[10px] text-stone-500 mb-3">
+                      {invoicesSummary.branch_scope === 'ALL_BRANCHES'
+                        ? 'All branches'
+                        : 'Your branch only'}
+                      {invoicesSummary.advance_amount > 0
+                        ? ` • Advance: Rs. ${invoicesSummary.advance_amount.toLocaleString()}`
+                        : ''}
+                      {' • Bill par click karein, poora bill khul jayega.'}
+                    </p>
+                  )}
+
+                  {/* Invoice search / filter */}
+                  <form
+                    className="flex gap-2 mb-3"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      fetchCustomerInvoices(ledgerCustomer.id, 0, invoiceSearch, invoiceStatusFilter);
+                    }}
+                  >
+                    <input
+                      type="text"
+                      value={invoiceSearch}
+                      onChange={(e) => setInvoiceSearch(e.target.value)}
+                      placeholder="Search invoice number..."
+                      className="flex-1 border border-stone-300 rounded-lg px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-amber-600"
+                    />
+                    <select
+                      value={invoiceStatusFilter}
+                      onChange={(e) => {
+                        setInvoiceStatusFilter(e.target.value);
+                        fetchCustomerInvoices(ledgerCustomer.id, 0, invoiceSearch, e.target.value);
+                      }}
+                      className="border border-stone-300 rounded-lg px-2 py-1.5 text-xs bg-white"
+                    >
+                      <option value="ALL">All Bills</option>
+                      <option value="COMPLETED">Completed</option>
+                      <option value="VOID">Void</option>
+                    </select>
+                    <button
+                      type="submit"
+                      className="px-3 py-1.5 bg-stone-900 hover:bg-stone-800 text-white rounded-lg text-xs font-bold"
+                    >
+                      Search
+                    </button>
+                  </form>
+
+                  {invoicesError ? (
+                    <div className="py-12 text-center text-rose-700 text-xs">{invoicesError}</div>
+                  ) : isLoadingInvoices && customerInvoices.length === 0 ? (
+                    <div className="py-12 text-center text-stone-400">
+                      <RefreshCw className="w-6 h-6 animate-spin mx-auto mb-2 text-amber-600" />
+                      Loading invoices...
+                    </div>
+                  ) : customerInvoices.length === 0 ? (
+                    <div className="py-12 text-center text-stone-400 text-xs">
+                      Is customer ka koi bill nahi mila
+                      {invoiceSearch || invoiceStatusFilter !== 'ALL'
+                        ? ' (search/filter ki wajah se ho sakta hai).'
+                        : '.'}
+                    </div>
+                  ) : (
+                    <>
+                      <table className="w-full text-left text-xs border-collapse">
+                        <thead>
+                          <tr className="border-b border-stone-300 text-[10px] font-bold uppercase text-stone-600">
+                            <th className="pb-2">Bill Date</th>
+                            <th className="pb-2">Invoice</th>
+                            <th className="pb-2 text-right">Total</th>
+                            <th className="pb-2 text-right">Paid</th>
+                            <th className="pb-2 text-right">Due</th>
+                            <th className="pb-2 text-right">Status</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-stone-200">
+                          {customerInvoices.map((inv) => (
+                            <tr
+                              key={inv.id}
+                              onClick={() => openInvoiceReceipt(inv.id)}
+                              className="hover:bg-amber-50 cursor-pointer"
+                              title="Poora bill kholein"
+                            >
+                              <td className="py-2 text-stone-600 whitespace-nowrap">
+                                {new Date(inv.sale_date).toLocaleDateString('en-PK')}
+                              </td>
+                              <td className="py-2">
+                                <span className="font-mono font-semibold text-stone-800">
+                                  {inv.invoice_number}
+                                </span>
+                                <span className="block text-[10px] text-stone-500">
+                                  {inv.items_count} item{inv.items_count === 1 ? '' : 's'}
+                                  {inv.branch_name ? ` • ${inv.branch_name}` : ''}
+                                  {inv.cashier_name ? ` • ${inv.cashier_name}` : ''}
+                                </span>
+                              </td>
+                              <td className="py-2 text-right font-medium text-stone-900">
+                                Rs. {Number(inv.grand_total).toLocaleString()}
+                              </td>
+                              <td className="py-2 text-right font-semibold text-emerald-700">
+                                Rs. {Number(inv.paid_amount).toLocaleString()}
+                              </td>
+                              <td className="py-2 text-right font-semibold text-rose-700">
+                                {Number(inv.due_amount) > 0
+                                  ? `Rs. ${Number(inv.due_amount).toLocaleString()}`
+                                  : '-'}
+                              </td>
+                              <td className="py-2 text-right">
+                                {inv.status === 'VOID' ? (
+                                  <span className="px-1.5 py-0.5 bg-rose-700 text-white rounded text-[10px] font-black">
+                                    VOID
+                                  </span>
+                                ) : (
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                                      inv.payment_status === 'PAID'
+                                        ? 'bg-emerald-100 text-emerald-800'
+                                        : inv.payment_status === 'PARTIAL'
+                                          ? 'bg-amber-100 text-amber-800'
+                                          : 'bg-rose-100 text-rose-800'
+                                    }`}
+                                  >
+                                    {inv.payment_status}
+                                  </span>
+                                )}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                      <div className="flex items-center justify-between mt-3 text-[11px] text-stone-500">
+                        <span>
+                          Showing {customerInvoices.length} of {invoicesFilteredCount} bills
+                          {isLoadingInvoiceSale ? ' • Bill load ho raha hai...' : ''}
+                        </span>
+                        {invoicesHasMore && (
+                          <button
+                            type="button"
+                            disabled={isLoadingInvoices}
+                            onClick={() =>
+                              fetchCustomerInvoices(
+                                ledgerCustomer.id,
+                                customerInvoices.length,
+                                invoiceSearch,
+                                invoiceStatusFilter
+                              )
+                            }
+                            className="px-3 py-1.5 bg-stone-100 hover:bg-stone-200 text-stone-800 rounded-lg font-bold disabled:opacity-50"
+                          >
+                            {isLoadingInvoices ? 'Loading...' : 'Load More Bills'}
+                          </button>
+                        )}
+                      </div>
+                    </>
+                  )}
+                </div>
+              ) : isLoadingLedger ? (
                 <div className="py-12 text-center text-stone-400">
                   <RefreshCw className="w-6 h-6 animate-spin mx-auto mb-2 text-amber-600" />
                   Loading customer statement...
@@ -1118,6 +1443,20 @@ export const CustomersView: React.FC = () => {
             </div>
           </div>
         </div>
+      )}
+
+      {/* Full bill opened from customer invoices (print/share/void) */}
+      {selectedInvoiceSale && (
+        <ReceiptModal
+          sale={selectedInvoiceSale}
+          onClose={() => {
+            setSelectedInvoiceSale(null);
+            if (ledgerCustomer) {
+              // Refresh totals/list after print/share/void actions.
+              openLedger(ledgerCustomer, 'invoices');
+            }
+          }}
+        />
       )}
     </div>
   );

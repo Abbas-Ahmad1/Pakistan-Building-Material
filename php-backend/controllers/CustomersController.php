@@ -7,6 +7,7 @@ use App\Core\Auth;
 use App\Core\CustomerPaymentException;
 use App\Core\CustomerPaymentService;
 use App\Core\Database;
+use App\Core\PhoneNumber;
 use App\Core\Request;
 use App\Core\Response;
 use PDO;
@@ -398,7 +399,17 @@ class CustomersController
 
         $pdo = Database::getConnection();
 
-        if ($phone) {
+        // Mobile is the customer's unique khata identity: store the
+        // canonical 03xxxxxxxxx form and reject duplicates in any
+        // format (+92..., spaces, dashes) of the same number.
+        $canonicalPhone = $phone ? PhoneNumber::normalizePkMobile($phone) : null;
+        if ($canonicalPhone !== null) {
+            $phone = $canonicalPhone;
+            if (PhoneNumber::findCustomerIdByMobile($pdo, $canonicalPhone) !== null) {
+                Response::error('A customer with this phone number already exists.', 400);
+                return;
+            }
+        } elseif ($phone) {
             $exist = $pdo->prepare("SELECT id FROM customers WHERE phone = ?");
             $exist->execute([$phone]);
             if ($exist->fetch()) {
@@ -456,7 +467,14 @@ class CustomersController
             return;
         }
 
-        if ($phone) {
+        $canonicalPhone = $phone ? PhoneNumber::normalizePkMobile($phone) : null;
+        if ($canonicalPhone !== null) {
+            $phone = $canonicalPhone;
+            if (PhoneNumber::findCustomerIdByMobile($pdo, $canonicalPhone, $id) !== null) {
+                Response::error('Another customer with this phone number already exists.', 400);
+                return;
+            }
+        } elseif ($phone) {
             $check = $pdo->prepare("SELECT id FROM customers WHERE phone = ? AND id != ?");
             $check->execute([$phone, $id]);
             if ($check->fetch()) {
@@ -901,6 +919,212 @@ class CustomersController
                 'ledger_net' => $ledgerNetCents / 100,
                 'reconciliation_difference' =>
                     ($ledgerNetCents - ($scopeOutstandingCents - $advanceCents)) / 100,
+            ],
+        ]);
+    }
+
+
+    /**
+     * GET /api/customers/{id}/invoices
+     *
+     * All invoices of one customer in one place (customer found by
+     * unique mobile number), newest first. Branch security matches the
+     * ledger: a cashier only ever sees own-branch invoices and branch
+     * money figures; ADMIN sees all branches (or ?branch_id= for one).
+     * Summary totals exclude VOID invoices (voided count reported
+     * separately). Supports ?search= (invoice number), ?status=
+     * (COMPLETED|VOID), ?payment_status= (PAID|PARTIAL|DUE),
+     * ?limit= (default 50, max 200) and ?offset= for 50+ bill
+     * customers; summary always covers the full scoped history,
+     * not just the returned page or the active filter.
+     */
+    public function invoices(Request $request, array $params = []): void
+    {
+        $session = Auth::requireAuth($request);
+        $branchScope = self::readBranchScope($session, $request->query('branch_id'));
+        $id = (int)($params['id'] ?? 0);
+        if ($id <= 0) {
+            Response::error('Invalid customer ID.', 422);
+            return;
+        }
+
+        $limit = (int)($request->query('limit', 50));
+        $limit = max(1, min(200, $limit));
+        $offset = max(0, (int)($request->query('offset', 0)));
+        $search = trim((string)($request->query('search', '') ?? ''));
+        $status = strtoupper(trim((string)($request->query('status', '') ?? '')));
+        $paymentStatus = strtoupper(trim((string)($request->query('payment_status', '') ?? '')));
+        if ($status !== '' && $status !== 'ALL' && !in_array($status, ['COMPLETED', 'VOID'], true)) {
+            Response::error('Status must be COMPLETED or VOID.', 422);
+            return;
+        }
+        if ($paymentStatus !== '' && $paymentStatus !== 'ALL'
+            && !in_array($paymentStatus, ['PAID', 'PARTIAL', 'DUE'], true)) {
+            Response::error('Payment status must be PAID, PARTIAL or DUE.', 422);
+            return;
+        }
+
+        $pdo = Database::getConnection();
+        $customerStmt = $pdo->prepare(
+            'SELECT id, name, phone, email, address, credit_limit,
+                    total_purchases, total_paid, outstanding_balance, is_walk_in
+             FROM customers WHERE id = ?'
+        );
+        $customerStmt->execute([$id]);
+        $customer = $customerStmt->fetch(PDO::FETCH_ASSOC);
+        if (!$customer) {
+            Response::error('Customer not found.', 404);
+            return;
+        }
+
+        $scopeSql = ' FROM sales s WHERE s.customer_id = ?';
+        $scopeBindings = [$id];
+        if ($branchScope !== null) {
+            $scopeSql .= ' AND s.branch_id = ?';
+            $scopeBindings[] = $branchScope;
+        }
+
+        // Full-history summary for the scope (VOID excluded from money).
+        $summaryStmt = $pdo->prepare(
+            "SELECT
+                SUM(CASE WHEN s.status = 'COMPLETED' THEN 1 ELSE 0 END) AS bills_count,
+                SUM(CASE WHEN s.status = 'VOID' THEN 1 ELSE 0 END) AS void_count,
+                COALESCE(SUM(CASE WHEN s.status = 'COMPLETED' THEN s.grand_total ELSE 0 END), 0) AS total_amount,
+                COALESCE(SUM(CASE WHEN s.status = 'COMPLETED' THEN s.paid_amount ELSE 0 END), 0) AS total_paid_invoices,
+                COALESCE(SUM(CASE WHEN s.status = 'COMPLETED' THEN s.due_amount ELSE 0 END), 0) AS total_due,
+                MAX(CASE WHEN s.status = 'COMPLETED' THEN s.sale_date END) AS last_purchase_date"
+            . $scopeSql
+        );
+        $summaryStmt->execute($scopeBindings);
+        $agg = $summaryStmt->fetch(PDO::FETCH_ASSOC) ?: [];
+
+        // Customer money totals: branch figures for a scoped view,
+        // global stored totals only for ADMIN all-branch view.
+        $totalPurchases = self::decimalToCents((string)$customer['total_purchases']) / 100;
+        $totalPaid = self::decimalToCents((string)$customer['total_paid']) / 100;
+        $outstanding = self::decimalToCents((string)$customer['outstanding_balance']) / 100;
+        $advance = 0.0;
+        if ($branchScope !== null) {
+            $money = self::branchMoney($pdo, $branchScope, $id);
+            $m = $money[$id] ?? null;
+            if ($m !== null) {
+                $totalPurchases = $m['total_purchases'];
+                $totalPaid = $m['total_paid'];
+                $outstanding = $m['outstanding_balance'];
+                $advance = $m['advance_amount'];
+            }
+        } else {
+            // Global advance: completed khata payments minus net
+            // allocations (allocations to VOID sales excluded, same
+            // rule as the ledger), floored at zero.
+            $advanceStmt = $pdo->prepare(
+                "SELECT
+                    (SELECT COALESCE(SUM(cp.amount), 0) FROM customer_payments cp
+                      WHERE cp.customer_id = ? AND cp.branch_id IS NOT NULL
+                        AND cp.status = 'COMPLETED') AS payments,
+                    (SELECT COALESCE(SUM(CASE WHEN a.entry_type = 'REVERSAL' THEN -a.amount ELSE a.amount END), 0)
+                       FROM customer_payment_allocations a
+                      WHERE a.customer_id = ?
+                        AND NOT EXISTS (SELECT 1 FROM sales vs
+                                         WHERE vs.id = a.sale_id AND vs.status = 'VOID')) AS net_alloc"
+            );
+            $advanceStmt->execute([$id, $id]);
+            $adv = $advanceStmt->fetch(PDO::FETCH_ASSOC) ?: [];
+            $advance = max(0, self::decimalToCents((string)($adv['payments'] ?? '0'))
+                - self::decimalToCents((string)($adv['net_alloc'] ?? '0'))) / 100;
+        }
+
+        // Filtered page.
+        $filterSql = $scopeSql;
+        $filterBindings = $scopeBindings;
+        if ($search !== '') {
+            $filterSql .= ' AND s.invoice_number LIKE ?';
+            $filterBindings[] = '%' . $search . '%';
+        }
+        if ($status !== '' && $status !== 'ALL') {
+            $filterSql .= ' AND s.status = ?';
+            $filterBindings[] = $status;
+        }
+        if ($paymentStatus !== '' && $paymentStatus !== 'ALL') {
+            $filterSql .= ' AND s.payment_status = ?';
+            $filterBindings[] = $paymentStatus;
+        }
+
+        $countStmt = $pdo->prepare('SELECT COUNT(*)' . $filterSql);
+        $countStmt->execute($filterBindings);
+        $filteredCount = (int)$countStmt->fetchColumn();
+
+        $listStmt = $pdo->prepare(
+            'SELECT s.id, s.invoice_number, s.sale_date, s.grand_total,
+                    s.paid_amount, s.due_amount, s.payment_status,
+                    s.payment_method, s.delivery_status, s.status,
+                    s.branch_id, b.name AS branch_name,
+                    u.name AS cashier_name,
+                    (SELECT COUNT(*) FROM sale_items si WHERE si.sale_id = s.id) AS items_count'
+            . str_replace('FROM sales s', 'FROM sales s
+                    LEFT JOIN branches b ON b.id = s.branch_id
+                    LEFT JOIN users u ON u.id = s.cashier_id', $filterSql)
+            . ' ORDER BY s.sale_date DESC, s.id DESC LIMIT ? OFFSET ?'
+        );
+        $pos = 1;
+        foreach ($filterBindings as $binding) {
+            $listStmt->bindValue($pos++, $binding);
+        }
+        $listStmt->bindValue($pos++, $limit, PDO::PARAM_INT);
+        $listStmt->bindValue($pos, $offset, PDO::PARAM_INT);
+        $listStmt->execute();
+
+        $invoices = [];
+        foreach ($listStmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $invoices[] = [
+                'id' => (int)$row['id'],
+                'invoice_number' => (string)$row['invoice_number'],
+                'sale_date' => (string)$row['sale_date'],
+                'grand_total' => self::decimalToCents((string)$row['grand_total']) / 100,
+                'paid_amount' => self::decimalToCents((string)$row['paid_amount']) / 100,
+                'due_amount' => self::decimalToCents((string)$row['due_amount']) / 100,
+                'payment_status' => (string)$row['payment_status'],
+                'payment_method' => (string)$row['payment_method'],
+                'delivery_status' => $row['delivery_status'],
+                'status' => (string)($row['status'] ?? 'COMPLETED'),
+                'branch_id' => $row['branch_id'] !== null ? (int)$row['branch_id'] : null,
+                'branch_name' => $row['branch_name'],
+                'cashier_name' => $row['cashier_name'],
+                'items_count' => (int)$row['items_count'],
+            ];
+        }
+
+        Response::success([
+            'customer' => [
+                'id' => (int)$customer['id'],
+                'name' => (string)$customer['name'],
+                'phone' => $customer['phone'],
+                'email' => $customer['email'],
+                'address' => $customer['address'],
+                'is_walk_in' => (int)$customer['is_walk_in'],
+                'total_purchases' => $totalPurchases,
+                'total_paid' => $totalPaid,
+                'outstanding_balance' => $outstanding,
+                'advance_amount' => $advance,
+            ],
+            'summary' => [
+                'branch_id' => $branchScope,
+                'branch_scope' => $branchScope === null ? 'ALL_BRANCHES' : 'BRANCH',
+                'total_bills' => (int)($agg['bills_count'] ?? 0),
+                'void_bills' => (int)($agg['void_count'] ?? 0),
+                'total_amount' => self::decimalToCents((string)($agg['total_amount'] ?? '0')) / 100,
+                'total_paid_invoices' => self::decimalToCents((string)($agg['total_paid_invoices'] ?? '0')) / 100,
+                'total_due' => self::decimalToCents((string)($agg['total_due'] ?? '0')) / 100,
+                'outstanding_balance' => $outstanding,
+                'advance_amount' => $advance,
+                'last_purchase_date' => $agg['last_purchase_date'] ?? null,
+            ],
+            'invoices' => $invoices,
+            'pagination' => [
+                'limit' => $limit,
+                'offset' => $offset,
+                'filtered_count' => $filteredCount,
+                'has_more' => ($offset + count($invoices)) < $filteredCount,
             ],
         ]);
     }

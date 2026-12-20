@@ -39,6 +39,17 @@ import { BarcodeSvg } from '../components/common/BarcodeSvg';
 import { useAuth } from '../context/AuthContext';
 import { useSettings } from '../context/SettingsContext';
 
+// Customer mobile is the unique khata identity (Abbas, 2026-12-20).
+// Canonical form 03xxxxxxxxx; +92 / 0092 / spaces / dashes of the same
+// number must match the same customer, never create a duplicate.
+export function normalizePkMobile(raw: string): string | null {
+  let digits = (raw || '').replace(/\D+/g, '');
+  if (digits.startsWith('0092')) digits = '0' + digits.slice(4);
+  else if (digits.startsWith('92') && digits.length === 12) digits = '0' + digits.slice(2);
+  else if (digits.length === 10 && digits.startsWith('3')) digits = '0' + digits;
+  return /^03\d{9}$/.test(digits) ? digits : null;
+}
+
 export const PosTerminal: React.FC = () => {
   const { user, branches, currentBranch, switchBranch } = useAuth();
   const { settings } = useSettings();
@@ -63,6 +74,8 @@ export const PosTerminal: React.FC = () => {
   const [isContractorDropdownOpen, setIsContractorDropdownOpen] = useState(false);
   const [contractorSearchQuery, setContractorSearchQuery] = useState('');
   const [isMobileCartOpen, setIsMobileCartOpen] = useState(false);
+  const [customerMobile, setCustomerMobile] = useState('');
+  const [customerNameInput, setCustomerNameInput] = useState('');
   const [newCustomerForm, setNewCustomerForm] = useState({
     name: '',
     phone: '',
@@ -145,9 +158,8 @@ export const PosTerminal: React.FC = () => {
       if (catRes.success && catRes.data) setCategories(catRes.data);
       if (custRes.success && custRes.data) {
         setCustomers(custRes.data);
-        // Find walk-in customer id as default
-        const walkIn = custRes.data.find((c) => c.is_walk_in);
-        if (walkIn) setSelectedCustomerId(walkIn.id);
+        // No walk-in default: every bill needs a customer mobile.
+        // Keep an existing selection only if it is a real customer.
       }
 
       // Also fetch recent invoices for quick lookup chips
@@ -244,10 +256,32 @@ export const PosTerminal: React.FC = () => {
     });
   }, [products, selectedCategory, searchQuery]);
 
-  // Selected customer object
+  // Selected customer object (dropdown display / credit projection)
   const selectedCustomer = useMemo(() => {
     return customers.find((c) => c.id === selectedCustomerId) || customers[0];
   }, [customers, selectedCustomerId]);
+
+  // Mobile identity: typed number normalized, matched against the
+  // directory in any stored format (last-10-digit comparison).
+  const canonicalMobile = useMemo(() => normalizePkMobile(customerMobile), [customerMobile]);
+  const matchedCustomer = useMemo(() => {
+    if (!canonicalMobile) return null;
+    const key = canonicalMobile.slice(1);
+    return (
+      customers.find(
+        (c) => !c.is_walk_in && c.phone && c.phone.replace(/\D+/g, '').slice(-10) === key
+      ) || null
+    );
+  }, [customers, canonicalMobile]);
+  const isNewMobileCustomer = !!canonicalMobile && !matchedCustomer;
+
+  // Keep dropdown/credit projection in sync with the mobile match.
+  useEffect(() => {
+    if (matchedCustomer && matchedCustomer.id !== selectedCustomerId) {
+      setSelectedCustomerId(matchedCustomer.id);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [matchedCustomer?.id]);
 
   // Add product to cart
   const addToCart = (product: Product) => {
@@ -450,10 +484,12 @@ export const PosTerminal: React.FC = () => {
   const includedTax = settings.tax_rate > 0
     ? Math.round((grandTotal * settings.tax_rate / (100 + settings.tax_rate)) * 100) / 100
     : 0;
-  const creditLimit = selectedCustomer && !selectedCustomer.is_walk_in ? Number(selectedCustomer.credit_limit || 0) : 0;
-  const projectedBalance = selectedCustomer
-    ? Math.round((Number(selectedCustomer.outstanding_balance || 0) + remainingDue) * 100) / 100
-    : 0;
+  // Credit projection follows the mobile-matched customer only; a new
+  // number starts a fresh khata with no limit and no balance.
+  const creditLimit = matchedCustomer ? Number(matchedCustomer.credit_limit || 0) : 0;
+  const projectedBalance = matchedCustomer
+    ? Math.round((Number(matchedCustomer.outstanding_balance || 0) + remainingDue) * 100) / 100
+    : remainingDue;
   const creditLimitExceeded = creditLimit > 0 && remainingDue > 0 && projectedBalance > creditLimit;
 
   // Filtered Contractors for the Contractor & Khata section
@@ -472,13 +508,18 @@ export const PosTerminal: React.FC = () => {
   const handleCreateCustomer = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newCustomerForm.name.trim()) return;
+    const canonical = normalizePkMobile(newCustomerForm.phone);
+    if (!canonical) {
+      setErrorMsg('Customer ka mobile number lazmi hai aur durust likhein, maslan 03001234567.');
+      return;
+    }
 
     try {
       const res = await apiRequest<Customer>('/api/customers', {
         method: 'POST',
         body: JSON.stringify({
           name: newCustomerForm.name.trim(),
-          phone: newCustomerForm.phone.trim(),
+          phone: canonical,
           address: newCustomerForm.address.trim(),
           // Credit limit is ADMIN-only: cashiers do not send the field at all.
           ...(isAdmin ? { credit_limit: Number(newCustomerForm.credit_limit) || 0 } : {}),
@@ -488,6 +529,8 @@ export const PosTerminal: React.FC = () => {
       if (res.success && res.data) {
         setCustomers((prev) => [res.data!, ...prev]);
         setSelectedCustomerId(res.data.id);
+        setCustomerMobile(canonical);
+        setCustomerNameInput(newCustomerForm.name.trim());
         setShowAddCustomerModal(false);
         setNewCustomerForm({ name: '', phone: '', address: '', credit_limit: '' });
       } else {
@@ -507,8 +550,13 @@ export const PosTerminal: React.FC = () => {
       return;
     }
 
-    if (selectedCustomer?.is_walk_in && remainingDue > 0) {
-      setErrorMsg('Walk-in customers cannot take udhaar. Select or create a named customer for Khata, or collect the full bill.');
+    if (!canonicalMobile) {
+      setErrorMsg('Customer ka mobile number lazmi hai. Bill customer ke khate mein jayega. (Customer mobile number is required, e.g. 03001234567.)');
+      return;
+    }
+
+    if (isNewMobileCustomer && !customerNameInput.trim()) {
+      setErrorMsg('Ye number naya hai, customer ka naam bhi likhein taake khata ban jaye. (New number: customer name is required.)');
       return;
     }
 
@@ -528,7 +576,9 @@ export const PosTerminal: React.FC = () => {
       const activeBranchId = user?.branch_id || currentBranch?.id || 1;
       const payload = {
         branch_id: activeBranchId,
-        customer_id: selectedCustomerId,
+        customer_id: matchedCustomer?.id,
+        customer_phone: canonicalMobile,
+        customer_name: matchedCustomer ? matchedCustomer.name : customerNameInput.trim(),
         shift_id: activeShift?.id,
         items: cart.map((item) => ({
           product_id: item.product.id,
@@ -551,6 +601,10 @@ export const PosTerminal: React.FC = () => {
       // nested invoice/items/settings object.
       const res = await apiRequest<{
         sale_id: number;
+        customer_id?: number;
+        customer_name?: string;
+        customer_phone?: string;
+        customer_created?: boolean;
         invoice_number: string;
         grand_total: number;
         paid_amount: number;
@@ -594,9 +648,9 @@ export const PosTerminal: React.FC = () => {
           fullSale = {
             id: res.data.sale_id,
             invoice_number: res.data.invoice_number,
-            customer_id: selectedCustomerId,
-            customer_name: selectedCustomer?.name || 'Walk-in Customer',
-            customer_phone: selectedCustomer?.phone,
+            customer_id: res.data.customer_id || matchedCustomer?.id || selectedCustomerId,
+            customer_name: res.data.customer_name || matchedCustomer?.name || customerNameInput.trim(),
+            customer_phone: res.data.customer_phone || canonicalMobile || undefined,
             sale_date: new Date().toISOString(),
             subtotal: Math.max(
               0,
@@ -636,8 +690,10 @@ export const PosTerminal: React.FC = () => {
         // Open print modal
         setCompletedSale(fullSale);
 
-        // Reset cart
+        // Reset cart and customer identity for the next bill
         setCart([]);
+        setCustomerMobile('');
+        setCustomerNameInput('');
         setCreditOverrideReason('');
         setOrderDiscount(0);
         setLoadingFee(0);
@@ -655,6 +711,56 @@ export const PosTerminal: React.FC = () => {
       setIsSubmitting(false);
     }
   };
+
+  // Mandatory customer mobile identity fields (desktop + mobile cart).
+  const renderCustomerMobileFields = (idSuffix: string) => (
+    <div className="p-3 bg-amber-50 border border-amber-300 rounded-xl space-y-2">
+      <label htmlFor={`customer-mobile-${idSuffix}`} className="block text-[11px] font-black uppercase tracking-wide text-amber-900">
+        Customer Mobile Number * (lazmi)
+      </label>
+      <input
+        id={`customer-mobile-${idSuffix}`}
+        type="tel"
+        inputMode="tel"
+        autoComplete="tel"
+        placeholder="03001234567"
+        value={customerMobile}
+        onChange={(e) => setCustomerMobile(e.target.value)}
+        className="w-full px-3 py-2 bg-white border border-amber-300 rounded-lg text-sm font-bold text-stone-900 placeholder-stone-400 focus:outline-none focus:ring-2 focus:ring-amber-500"
+      />
+      {customerMobile.trim() !== '' && !canonicalMobile && (
+        <p className="text-[11px] font-semibold text-rose-700">
+          Mobile number durust likhein, maslan 03001234567.
+        </p>
+      )}
+      {matchedCustomer && (
+        <div className="text-[11px] font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg px-2.5 py-2 space-y-0.5">
+          <div>Customer mil gaya: <span className="font-black">{matchedCustomer.name}</span> — bill isi ke khate mein jayega.</div>
+          <div>
+            Khata due: Rs. {Number(matchedCustomer.outstanding_balance || 0).toLocaleString()}
+            {Number(matchedCustomer.advance_amount || 0) > 0 &&
+              ` • Advance: Rs. ${Number(matchedCustomer.advance_amount).toLocaleString()}`}
+          </div>
+        </div>
+      )}
+      {isNewMobileCustomer && (
+        <div className="space-y-1.5">
+          <p className="text-[11px] font-semibold text-amber-900">
+            Ye number naya hai — naam likhein, checkout par naya khata ban jayega.
+          </p>
+          <input
+            id={`customer-name-${idSuffix}`}
+            type="text"
+            autoComplete="name"
+            placeholder="Customer ka naam *"
+            value={customerNameInput}
+            onChange={(e) => setCustomerNameInput(e.target.value)}
+            className="w-full px-3 py-2 bg-white border border-amber-300 rounded-lg text-sm font-bold text-stone-900 placeholder-stone-400 focus:outline-none focus:ring-2 focus:ring-amber-500"
+          />
+        </div>
+      )}
+    </div>
+  );
 
   return (
     <div className="flex-1 flex flex-col min-h-[100dvh] md:min-h-0 md:h-full overflow-y-auto md:overflow-hidden bg-stone-100 touch-scroll">
@@ -1062,7 +1168,7 @@ export const PosTerminal: React.FC = () => {
                     Contractor & Khata Section
                   </h4>
                   <p className="text-[11px] text-stone-500">
-                    Select customer account for credit ledger or cash bill
+                    Mobile number lazmi hai — bill customer ke khate mein jayega
                   </p>
                 </div>
               </div>
@@ -1077,6 +1183,8 @@ export const PosTerminal: React.FC = () => {
                 <span>+ New Account</span>
               </button>
             </div>
+
+            {renderCustomerMobileFields('desktop')}
 
             {/* Dropdown / Selection Box */}
             <div className="relative">
@@ -1177,6 +1285,13 @@ export const PosTerminal: React.FC = () => {
                             type="button"
                             onClick={() => {
                               setSelectedCustomerId(cust.id);
+                              if (cust.is_walk_in) {
+                                setCustomerMobile('');
+                                setCustomerNameInput('');
+                              } else {
+                                setCustomerMobile(cust.phone || '');
+                                setCustomerNameInput(cust.name || '');
+                              }
                               setIsContractorDropdownOpen(false);
                               setContractorSearchQuery('');
                             }}
@@ -1936,6 +2051,7 @@ export const PosTerminal: React.FC = () => {
 
               {/* Checkout Breakdown (Mobile) */}
               <div className="p-4 bg-white space-y-3">
+                {renderCustomerMobileFields('mobile')}
                 <div className="space-y-1.5 text-xs text-stone-600 bg-stone-50 p-3 rounded-xl border border-stone-200">
                   <div className="flex justify-between">
                     <span>Subtotal:</span>

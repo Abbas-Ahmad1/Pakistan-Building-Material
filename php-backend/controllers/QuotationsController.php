@@ -5,6 +5,7 @@ namespace App\Controllers;
 
 use App\Core\Auth;
 use App\Core\Database;
+use App\Core\PhoneNumber;
 use App\Core\Request;
 use App\Core\Response;
 use App\Core\InvoiceHelper;
@@ -446,19 +447,23 @@ class QuotationsController
             }
             $grossProfit = round($grandTotal - $totalCogs, 2);
 
+            // Conversion inherits the quotation's customer. The POS
+            // mandatory-mobile rule applies at POS checkout; a
+            // quotation without a customer_id resolves by normalized
+            // mobile (same khata identity) or auto-creates as before,
+            // so existing quotations keep converting.
             $custId = $quote['customer_id'] ? (int)$quote['customer_id'] : null;
             if (!$custId) {
-                $existingCust = $pdo->prepare("SELECT id FROM customers WHERE phone = ? LIMIT 1");
-                $existingCust->execute([$quote['customer_phone'] ?: '']);
-                $cId = $existingCust->fetchColumn();
-                if ($cId) {
-                    $custId = (int)$cId;
-                } else {
+                $canonicalPhone = PhoneNumber::normalizePkMobile((string)($quote['customer_phone'] ?? ''));
+                $custId = $canonicalPhone !== null
+                    ? PhoneNumber::findCustomerIdByMobile($pdo, $canonicalPhone)
+                    : null;
+                if (!$custId) {
                     $insCust = $pdo->prepare("
                         INSERT INTO customers (name, phone, address, credit_limit, is_walk_in)
                         VALUES (?, ?, 'From Quotation', 50000, 0)
                     ");
-                    $insCust->execute([$quote['customer_name'], $quote['customer_phone'] ?: '']);
+                    $insCust->execute([$quote['customer_name'], $canonicalPhone ?? ($quote['customer_phone'] ?: '')]);
                     $custId = (int)$pdo->lastInsertId();
                 }
             }

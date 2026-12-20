@@ -192,6 +192,7 @@ $router->delete('/api/customers/{id}', [CustomersController::class, 'destroy']);
 $router->post('/api/customers/{id}/payments', [CustomersController::class, 'recordPayment']);
 $router->post('/api/customers/{id}/payments/{paymentId}/reverse', [CustomersController::class, 'reversePayment']);
 $router->get('/api/customers/{id}/ledger', [CustomersController::class, 'ledger']);
+$router->get('/api/customers/{id}/invoices', [CustomersController::class, 'invoices']);
 $router->get('/api/customers/{id}/opening-receivables', [OpeningReceivablesController::class, 'index']);
 $router->post('/api/customers/{id}/opening-receivables', [OpeningReceivablesController::class, 'store']);
 $router->post('/api/customers/{id}/opening-receivables/{receivableId}/void', [OpeningReceivablesController::class, 'void']);

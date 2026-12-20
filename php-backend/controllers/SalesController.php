@@ -11,6 +11,7 @@ use App\Core\Request;
 use App\Core\Response;
 use App\Core\InvoiceHelper;
 use App\Core\InventoryBatchHelper;
+use App\Core\PhoneNumber;
 use PDO;
 
 class SalesController
@@ -378,47 +379,84 @@ class SalesController
 
         $pdo = Database::getConnection();
 
+        // Mandatory customer mobile (Abbas, 2026-12-20): every POS bill
+        // belongs to a customer khata identified by his mobile number.
+        // The frontend sends customer_phone (+ customer_name for a new
+        // customer); the backend finds the customer by normalized
+        // number or auto-creates him, then attaches the bill. A bare
+        // customer_id is accepted only when that customer already has
+        // a valid mobile on file. Walk-in bills without a mobile are
+        // rejected. (Quotation conversion is a separate endpoint and
+        // keeps the quotation's customer; see QuotationsController.)
+        $rawPhone = trim((string)$request->body('customer_phone', ''));
+        $custName = trim((string)$request->body('customer_name', ''));
+        $requestedCustomerId = $request->body('customer_id') ? (int)$request->body('customer_id') : null;
+        $canonicalPhone = $rawPhone !== '' ? PhoneNumber::normalizePkMobile($rawPhone) : null;
+        if ($rawPhone !== '' && $canonicalPhone === null) {
+            Response::error('Mobile number durust likhein, maslan 03001234567. (Enter a valid Pakistani mobile number.)', 422);
+            return;
+        }
+        if ($canonicalPhone === null && $requestedCustomerId === null) {
+            Response::error('Customer ka mobile number lazmi hai. Bill customer ke khate mein jayega. (Customer mobile number is required.)', 422);
+            return;
+        }
+
+        $phoneLock = null;
+        $customerCreated = false;
+        $resolvedCustomerName = $custName;
+        $resolvedCustomerPhone = $canonicalPhone;
+
         Database::beginTransaction();
 
         try {
-            // 1. Resolve Customer
-            $customerId = $request->body('customer_id');
-            if (!$customerId) {
-                $custName = trim((string)$request->body('customer_name', ''));
-                $custPhone = trim((string)$request->body('customer_phone', ''));
-
-                if ($custPhone !== '') {
-                    $existCust = $pdo->prepare("SELECT id FROM customers WHERE phone = ? LIMIT 1");
-                    $existCust->execute([$custPhone]);
-                    $foundId = $existCust->fetchColumn();
-                    if ($foundId) {
-                        $customerId = (int)$foundId;
-                    }
+            // 1. Resolve Customer by mobile identity
+            $customerId = null;
+            if ($canonicalPhone !== null) {
+                // Serialize find-or-create for this number so two
+                // simultaneous bills cannot create duplicate customers
+                // (phone has no DB unique index; legacy formats vary).
+                // The lock is released after commit/rollback below, so
+                // a waiting bill sees the committed customer row.
+                $phoneLock = 'cust_mobile_' . PhoneNumber::matchKey($canonicalPhone);
+                $lockStmt = $pdo->prepare("SELECT GET_LOCK(?, 10)");
+                $lockStmt->execute([$phoneLock]);
+                if ((int)$lockStmt->fetchColumn() !== 1) {
+                    throw new \Exception('MOBILE_LOCK: Customer lookup is busy, please try again.');
                 }
-
-                if (!$customerId) {
-                    if ($custName === '' && $custPhone === '') {
-                        // Default to walk-in customer
-                        $walkIn = $pdo->query("SELECT id FROM customers WHERE is_walk_in = 1 LIMIT 1")->fetchColumn();
-                        $customerId = $walkIn ? (int)$walkIn : 1;
-                    } else {
-                        $insCust = $pdo->prepare("
-                            INSERT INTO customers (name, phone, is_walk_in)
-                            VALUES (?, ?, 0)
-                        ");
-                        $insCust->execute([$custName ?: 'Cash Customer', $custPhone ?: null]);
-                        $customerId = (int)$pdo->lastInsertId();
+                $customerId = PhoneNumber::findCustomerIdByMobile($pdo, $canonicalPhone);
+                if ($customerId === null) {
+                    if ($custName === '') {
+                        throw new \Exception('CUSTOMER_NAME_REQUIRED: Ye number naya hai, customer ka naam bhi likhein taake khata ban jaye. (New number: customer name is required.)');
                     }
+                    $insCust = $pdo->prepare("
+                        INSERT INTO customers (name, phone, is_walk_in)
+                        VALUES (?, ?, 0)
+                    ");
+                    $insCust->execute([$custName, $canonicalPhone]);
+                    $customerId = (int)$pdo->lastInsertId();
+                    $customerCreated = true;
                 }
             } else {
-                $customerId = (int)$customerId;
+                // customer_id only: valid only with a mobile on file.
+                $idStmt = $pdo->prepare("SELECT name, phone, is_walk_in FROM customers WHERE id = ?");
+                $idStmt->execute([$requestedCustomerId]);
+                $byId = $idStmt->fetch(PDO::FETCH_ASSOC);
+                if (!$byId) {
+                    throw new \Exception("Customer ID #{$requestedCustomerId} not found.");
+                }
+                $resolvedCustomerPhone = PhoneNumber::normalizePkMobile((string)($byId['phone'] ?? ''));
+                if ((int)$byId['is_walk_in'] === 1 || $resolvedCustomerPhone === null) {
+                    throw new \Exception('MOBILE_REQUIRED: Customer ka mobile number lazmi hai. Bill customer ke khate mein jayega. (Customer mobile number is required.)');
+                }
+                $customerId = $requestedCustomerId;
+                $resolvedCustomerName = (string)$byId['name'];
             }
 
             // Stage 2D: lock the customer row first (Stage 2B/2C lock
             // order) so advance consumption at the end of this sale cannot
             // race a concurrent khata payment for the same customer.
             $customerLockStmt = $pdo->prepare(
-                'SELECT id, is_walk_in, outstanding_balance, credit_limit FROM customers WHERE id = ? FOR UPDATE'
+                'SELECT id, name, phone, is_walk_in, outstanding_balance, credit_limit FROM customers WHERE id = ? FOR UPDATE'
             );
             $customerLockStmt->execute([$customerId]);
             $lockedCustomer = $customerLockStmt->fetch(PDO::FETCH_ASSOC);
@@ -426,6 +464,8 @@ class SalesController
                 throw new \Exception("Customer ID #{$customerId} not found.");
             }
             $isWalkInCustomer = (int)$lockedCustomer['is_walk_in'] === 1;
+            $resolvedCustomerName = (string)$lockedCustomer['name'];
+            $resolvedCustomerPhone = PhoneNumber::normalizePkMobile((string)($lockedCustomer['phone'] ?? '')) ?? $resolvedCustomerPhone;
 
             // Stage C shift linkage: a Cash sale with money received
             // requires the cashier's own OPEN shift in the session branch,
@@ -877,9 +917,17 @@ class SalesController
             }
 
             Database::commit();
+            if ($phoneLock !== null) {
+                $pdo->prepare("SELECT RELEASE_LOCK(?)")->execute([$phoneLock]);
+                $phoneLock = null;
+            }
 
             Response::success([
                 'sale_id'        => $saleId,
+                'customer_id'    => $customerId,
+                'customer_name'  => $resolvedCustomerName,
+                'customer_phone' => $resolvedCustomerPhone,
+                'customer_created' => $customerCreated,
                 'invoice_number' => $invoiceNumber,
                 'grand_total'    => $grandTotal,
                 'paid_amount'    => $paidAmount,
@@ -897,7 +945,24 @@ class SalesController
             ], "Invoice #{$invoiceNumber} created successfully!", 201);
         } catch (\Throwable $e) {
             Database::rollBack();
+            if ($phoneLock !== null) {
+                try {
+                    $pdo->prepare("SELECT RELEASE_LOCK(?)")->execute([$phoneLock]);
+                } catch (\Throwable $ignored) {
+                }
+                $phoneLock = null;
+            }
             $msg = $e->getMessage();
+            foreach (['MOBILE_REQUIRED:', 'CUSTOMER_NAME_REQUIRED:'] as $prefix) {
+                if (str_contains($msg, $prefix)) {
+                    Response::error(trim(str_replace($prefix, '', $msg)), 422);
+                    return;
+                }
+            }
+            if (str_contains($msg, 'MOBILE_LOCK:')) {
+                Response::error(trim(str_replace('MOBILE_LOCK:', '', $msg)), 409);
+                return;
+            }
             if (str_contains($msg, 'OPEN_SHIFT_REQUIRED:')) {
                 Response::error(trim(str_replace('OPEN_SHIFT_REQUIRED:', '', $msg)), 409);
                 return;

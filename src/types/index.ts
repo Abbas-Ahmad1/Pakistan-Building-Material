@@ -182,6 +182,7 @@ export interface Customer {
   total_purchases: number;
   total_paid: number;
   outstanding_balance: number;
+  advance_amount?: number;
   is_walk_in: boolean;
   created_at: string;
 }
@@ -629,6 +630,62 @@ export interface CustomerLedgerEntry {
   reversal_reason?: string | null;
   reversed_at?: string | null;
   can_reverse?: boolean;
+}
+
+// GET /api/customers/{id}/invoices — all invoices of one customer
+// (found by unique mobile number), newest first, branch-scoped for
+// cashiers. Summary excludes VOID bills from money totals.
+export interface CustomerInvoice {
+  id: number;
+  invoice_number: string;
+  sale_date: string;
+  grand_total: number;
+  paid_amount: number;
+  due_amount: number;
+  payment_status: 'PAID' | 'PARTIAL' | 'DUE' | string;
+  payment_method: string;
+  delivery_status?: string | null;
+  status: 'COMPLETED' | 'VOID' | string;
+  branch_id?: number | null;
+  branch_name?: string | null;
+  cashier_name?: string | null;
+  items_count: number;
+}
+
+export interface CustomerInvoicesSummary {
+  branch_id: number | null;
+  branch_scope: 'ALL_BRANCHES' | 'BRANCH';
+  total_bills: number;
+  void_bills: number;
+  total_amount: number;
+  total_paid_invoices: number;
+  total_due: number;
+  outstanding_balance: number;
+  advance_amount: number;
+  last_purchase_date?: string | null;
+}
+
+export interface CustomerInvoicesResponse {
+  customer: {
+    id: number;
+    name: string;
+    phone?: string | null;
+    email?: string | null;
+    address?: string | null;
+    is_walk_in?: number;
+    total_purchases: number;
+    total_paid: number;
+    outstanding_balance: number;
+    advance_amount: number;
+  };
+  summary: CustomerInvoicesSummary;
+  invoices: CustomerInvoice[];
+  pagination: {
+    limit: number;
+    offset: number;
+    filtered_count: number;
+    has_more: boolean;
+  };
 }
 
 export interface CustomerLedgerSummary {
