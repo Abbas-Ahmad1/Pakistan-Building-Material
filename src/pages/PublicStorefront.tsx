@@ -30,7 +30,21 @@ import {
   Building2,
   Send,
   HelpCircle,
+  BrickWall,
+  Droplets,
+  Hammer,
+  Bath,
+  Package,
 } from 'lucide-react';
+
+
+// Official WhatsApp glyph (white speech bubble with phone handset, tail
+// bottom-left) as inline SVG, so the button logo matches WhatsApp exactly.
+const WhatsAppIcon: React.FC<{ className?: string }> = ({ className }) => (
+  <svg viewBox="0 0 24 24" fill="currentColor" className={className} aria-hidden="true">
+    <path d="M17.472 14.382c-.297-.149-1.758-.867-2.03-.967-.273-.099-.471-.148-.67.15-.197.297-.767.966-.94 1.164-.173.199-.347.223-.644.075-.297-.15-1.255-.463-2.39-1.475-.883-.788-1.48-1.761-1.653-2.059-.173-.297-.018-.458.13-.606.134-.133.298-.347.446-.52.149-.174.198-.298.298-.497.099-.198.05-.371-.025-.52-.075-.149-.669-1.612-.916-2.207-.242-.579-.487-.5-.669-.51-.173-.008-.371-.01-.57-.01-.198 0-.52.074-.792.372-.272.297-1.04 1.016-1.04 2.479 0 1.462 1.065 2.875 1.213 3.074.149.198 2.096 2.8 5.077 4.487.709.306 1.262.489 1.694.625.712.227 1.36.107 1.871-.154.571-.255 1.758-.719 2.006-1.413.248-.694.248-1.289.173-1.413-.074-.124-.272-.198-.57-.347m-5.421 7.403h-.004a9.87 9.87 0 01-5.031-1.378l-.361-.214-3.741.982.998-3.648-.235-.374a9.86 9.86 0 01-1.51-5.26c.001-5.45 4.436-9.884 9.888-9.884 2.64 0 5.122 1.04 6.988 2.898a9.825 9.825 0 012.893 6.994c-.003 5.45-4.437 9.884-9.885 9.884m8.413-18.297A11.815 11.815 0 0012.05 0C5.495 0 .16 5.335.157 11.892c0 2.096.547 4.142 1.588 5.945L.057 24l6.305-1.654a11.819 11.819 0 015.683 1.448h.005c6.554 0 11.89-5.335 11.893-11.893a11.821 11.821 0 00-3.48-8.413Z" />
+  </svg>
+);
 
 interface PublicStorefrontProps {
   onOpenLogin: () => void;
@@ -41,6 +55,141 @@ interface CartItem {
   product: Product;
   quantity: number;
 }
+
+
+// Category visual used when a product has no photo yet. Elegant local
+// gradient + icon panel (no external hotlinks), replaced automatically
+// by product.image_url when the store adds a real photo.
+const categoryVisual = (product: Product) => {
+  const text = `${product.name} ${product.category_name || ''}`.toLowerCase();
+  if (/cement|bajri|rait|sand|crush|aggregate/.test(text))
+    return { Icon: Layers, classes: 'from-stone-700 via-stone-800 to-amber-950' };
+  if (/eint|brick/.test(text))
+    return { Icon: BrickWall, classes: 'from-amber-800 via-amber-900 to-stone-950' };
+  if (/sariya|steel|wire|iron/.test(text))
+    return { Icon: Building2, classes: 'from-stone-800 via-stone-900 to-black' };
+  if (/pipe|pvc|ppr|elbow|socket|tee|fitting/.test(text))
+    return { Icon: Droplets, classes: 'from-stone-700 via-amber-900 to-stone-950' };
+  if (/basin|commode|urinal|sanitary|ceramic/.test(text))
+    return { Icon: Bath, classes: 'from-stone-600 via-stone-800 to-amber-950' };
+  if (/tap|mixer|shower|faucet/.test(text))
+    return { Icon: Wrench, classes: 'from-amber-700 via-amber-900 to-stone-950' };
+  if (/tank|pump|water storage/.test(text))
+    return { Icon: Droplets, classes: 'from-stone-800 via-stone-900 to-amber-950' };
+  if (/paint|emulsion|weathercoat|enamel|primer|roller/.test(text))
+    return { Icon: Paintbrush, classes: 'from-amber-600 via-amber-800 to-stone-950' };
+  if (/keel|nail|screw|hinge|lock|handle|karni|trowel|hathora|hammer|tape|wheel|hardware|tool/.test(text))
+    return { Icon: Hammer, classes: 'from-stone-700 via-stone-900 to-black' };
+  return { Icon: Package, classes: 'from-stone-700 via-stone-800 to-amber-950' };
+};
+
+// Local product pictures (public/images/products) matched by SKU first,
+// then by name keywords, so every catalog item shows a real picture even
+// before the store uploads its own photos via product.image_url.
+const PRODUCT_PICTURES: Record<string, string> = {
+  'CEM-LUCKY': 'cement', 'CEM-CHERAT': 'cement', 'CEM-BESTWAY': 'cement',
+  'CEM-WHITE': 'white-cement',
+  'AGG-BAJRI': 'bajri', 'AGG-CRUSH34': 'bajri', 'AGG-RAIT': 'sand',
+  'BRK-AWWAL': 'bricks',
+  'STL-SARIYA-G60': 'sariya', 'STL-BINDING-WIRE': 'binding-wire',
+  'PIP-PVC-1': 'pvc-pipe', 'PIP-PVC-2': 'pvc-pipe', 'PIP-PVC-3': 'pvc-pipe', 'PIP-PVC-4': 'pvc-pipe',
+  'PIP-PPR-20': 'ppr-pipe', 'PIP-PPR-25': 'ppr-pipe',
+  'PIP-ELBOW-1': 'pipe-fittings', 'PIP-SOCKET-1': 'pipe-fittings', 'PIP-TEE-1': 'pipe-fittings',
+  'SAN-BASIN': 'wash-basin', 'SAN-COMMODE': 'commode', 'SAN-URINAL': 'urinal',
+  'BTH-TAP': 'bath-tap', 'BTH-MIXER': 'mixer', 'BTH-SHOWER': 'shower',
+  'BTH-KITCHEN-TAP': 'kitchen-tap',
+  'TNK-500': 'water-tank', 'TNK-300': 'water-tank', 'TNK-PUMP-1HP': 'water-pump',
+  'PNT-EMULSION': 'paint-emulsion', 'PNT-WEATHERCOAT': 'paint-weathercoat',
+  'PNT-ENAMEL': 'paint-enamel', 'PNT-PRIMER': 'paint-primer', 'PNT-ROLLER': 'paint-roller',
+  'HW-NAILS': 'nails', 'HW-SCREWS': 'screws', 'HW-HINGE': 'hinge',
+  'HW-LOCK': 'door-lock', 'HW-HANDLE': 'door-handle',
+  'HW-TROWEL': 'trowel', 'HW-HAMMER': 'hammer', 'HW-TAPE': 'measuring-tape',
+  'HW-WHEELBARROW': 'wheelbarrow',
+};
+
+const localProductPicture = (product: Product): string | null => {
+  const bySku = product.sku ? PRODUCT_PICTURES[product.sku.toUpperCase()] : undefined;
+  if (bySku) return `/images/products/${bySku}.jpg`;
+  const text = product.name.toLowerCase();
+  const rules: [RegExp, string][] = [
+    [/white cement/, 'white-cement'],
+    [/cement/, 'cement'],
+    [/bajri|crush/, 'bajri'],
+    [/rait|sand/, 'sand'],
+    [/eint|brick/, 'bricks'],
+    [/sariya|rebar|steel rod/, 'sariya'],
+    [/binding wire/, 'binding-wire'],
+    [/ppr/, 'ppr-pipe'],
+    [/elbow|socket|tee|fitting/, 'pipe-fittings'],
+    [/pvc|pipe/, 'pvc-pipe'],
+    [/basin/, 'wash-basin'],
+    [/commode|wc|toilet/, 'commode'],
+    [/urinal/, 'urinal'],
+    [/kitchen.*tap|sink tap/, 'kitchen-tap'],
+    [/mixer/, 'mixer'],
+    [/shower/, 'shower'],
+    [/tap|faucet/, 'bath-tap'],
+    [/tank/, 'water-tank'],
+    [/pump/, 'water-pump'],
+    [/roller/, 'paint-roller'],
+    [/emulsion/, 'paint-emulsion'],
+    [/weathercoat|weather coat/, 'paint-weathercoat'],
+    [/enamel/, 'paint-enamel'],
+    [/primer/, 'paint-primer'],
+    [/paint/, 'paint'],
+    [/keel|nail/, 'nails'],
+    [/screw/, 'screws'],
+    [/hinge/, 'hinge'],
+    [/lock/, 'door-lock'],
+    [/handle/, 'door-handle'],
+    [/karni|trowel/, 'trowel'],
+    [/hathora|hammer/, 'hammer'],
+    [/tape/, 'measuring-tape'],
+    [/wheel|thela|barrow/, 'wheelbarrow'],
+  ];
+  for (const [pattern, slug] of rules) {
+    if (pattern.test(text)) return `/images/products/${slug}.jpg`;
+  }
+  return null;
+};
+
+const ProductPicture: React.FC<{ product: Product }> = ({ product }) => {
+  const [imageFailed, setImageFailed] = useState(false);
+  const { Icon, classes } = categoryVisual(product);
+  const pictureSrc = product.image_url || localProductPicture(product);
+  if (pictureSrc && !imageFailed) {
+    return (
+      <img
+        src={pictureSrc}
+        alt={product.name}
+        loading="lazy"
+        onError={() => setImageFailed(true)}
+        className="h-full w-full object-cover transition-transform duration-500 group-hover:scale-105"
+      />
+    );
+  }
+  return (
+    <div className={`relative flex h-full w-full items-center justify-center bg-gradient-to-br ${classes}`}>
+      <div className="absolute inset-0 opacity-15 bg-[radial-gradient(#f59e0b_1px,transparent_1px)] [background-size:14px_14px]" />
+      <Icon className="relative h-20 w-20 text-amber-400/90 transition-transform duration-500 group-hover:scale-110" strokeWidth={1.1} />
+      <span className="absolute bottom-3 left-0 right-0 text-center text-[10px] font-bold uppercase tracking-[0.2em] text-amber-200/70">
+        {product.category_name || 'Building Materials'}
+      </span>
+    </div>
+  );
+};
+
+// Major department cards mapped to the real catalog categories (seed
+// names). A department may cover more than one category; selecting a
+// department filters by these category names/ids, never by the card id.
+const DEPARTMENTS = [
+  { id: 'paints', label: 'Paints & Finishes', icon: Paintbrush, color: 'text-rose-600 bg-rose-50 border-rose-200', categories: ['Paints & Wall Finishes'] },
+  { id: 'sanitary', label: 'Sanitary Ware', icon: Sparkles, color: 'text-blue-600 bg-blue-50 border-blue-200', categories: ['Sanitary Ware & Ceramics'] },
+  { id: 'pipes', label: 'Pipes & Fittings', icon: Layers, color: 'text-emerald-600 bg-emerald-50 border-emerald-200', categories: ['Pipes & Fittings'] },
+  { id: 'faucets', label: 'Faucets & Mixers', icon: Wrench, color: 'text-amber-600 bg-amber-50 border-amber-200', categories: ['Bath & Kitchen Fittings'] },
+  { id: 'hardware', label: 'Hardware & Tools', icon: Building2, color: 'text-stone-600 bg-stone-100 border-stone-300', categories: ['Hardware & Tools'] },
+  { id: 'building', label: 'Building Materials', icon: Store, color: 'text-purple-600 bg-purple-50 border-purple-200', categories: ['Cement & Aggregates', 'Water Storage & Pumps'] },
+];
 
 export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
   onOpenLogin,
@@ -104,18 +253,30 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
         (p.sku && p.sku.toLowerCase().includes(query)) ||
         (p.category_name && p.category_name.toLowerCase().includes(query));
 
-      // Category
-      const matchesCat =
-        selectedCategory === 'all' ||
-        p.category_id?.toString() === selectedCategory ||
-        p.category_name?.toLowerCase() === selectedCategory.toLowerCase();
+      // Category: 'all', a category id (pills), or 'dept:<id>'
+      // (department cards, mapped to real category names above).
+      let matchesCat = selectedCategory === 'all';
+      if (!matchesCat && selectedCategory.startsWith('dept:')) {
+        const dept = DEPARTMENTS.find((d) => `dept:${d.id}` === selectedCategory);
+        const names = (dept?.categories || []).map((n) => n.toLowerCase());
+        const deptCategoryIds = categories
+          .filter((c) => names.includes(c.name.toLowerCase()))
+          .map((c) => c.id.toString());
+        matchesCat =
+          (!!p.category_name && names.includes(p.category_name.toLowerCase())) ||
+          (!!p.category_id && deptCategoryIds.includes(p.category_id.toString()));
+      } else if (!matchesCat) {
+        matchesCat =
+          p.category_id?.toString() === selectedCategory ||
+          p.category_name?.toLowerCase() === selectedCategory.toLowerCase();
+      }
 
       // Stock
       const matchesStock = !onlyInStock || (p.current_stock && p.current_stock > 0);
 
       return matchesSearch && matchesCat && matchesStock;
     });
-  }, [products, searchQuery, selectedCategory, onlyInStock]);
+  }, [products, categories, searchQuery, selectedCategory, onlyInStock]);
 
   // Cart operations
   const addToCart = (product: Product) => {
@@ -150,13 +311,6 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
   const removeFromCart = (productId: number) => {
     setCart((prev) => prev.filter((item) => item.product.id !== productId));
   };
-
-  const totalCartAmount = useMemo(() => {
-    return cart.reduce(
-      (sum, item) => sum + (item.product.selling_price || 0) * item.quantity,
-      0
-    );
-  }, [cart]);
 
   const totalItemsCount = useMemo(() => {
     return cart.reduce((sum, item) => sum + item.quantity, 0);
@@ -237,21 +391,19 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
 
     cart.forEach((item, index) => {
       const p = item.product;
-      const subtotal = (p.selling_price || 0) * item.quantity;
       message += `${index + 1}. ${p.name} (${p.brand || 'Standard'})\n`;
-      message += `   Qty: ${item.quantity} ${p.unit || 'pcs'} × Rs. ${p.selling_price?.toLocaleString()} = *Rs. ${subtotal.toLocaleString()}*\n`;
+      message += `   Qty: ${item.quantity} ${p.unit || 'pcs'}\n`;
     });
 
     message += `----------------------------------------\n`;
-    message += `*Total Estimated Value:* Rs. ${totalCartAmount.toLocaleString()}\n\n`;
-    message += `Please confirm current stock availability, wholesale contractor discount, and delivery schedule. Thank you!`;
+    message += `Please share the price and confirm availability and delivery schedule. Thank you!`;
 
     const encoded = encodeURIComponent(message);
     window.open(`https://wa.me/${waNumber1}?text=${encoded}`, '_blank');
   };
 
   const sendSingleItemInquiry = (product: Product) => {
-    const text = `Assalam o Alaikum Imtayaz Ali Sahib! I am interested in: *${product.name}* (${product.brand || 'Product SKU: ' + product.sku}) priced at Rs. ${product.selling_price?.toLocaleString()} per ${product.unit || 'unit'}. Please confirm wholesale availability at Kumber Bazar store.`;
+    const text = `Assalam o Alaikum! I am interested in: *${product.name}*${product.brand ? ` (${product.brand})` : ''}. Please share price and availability.`;
     window.open(`https://wa.me/${waNumber1}?text=${encodeURIComponent(text)}`, '_blank');
   };
 
@@ -364,10 +516,14 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                 href={`https://wa.me/${waNumber1}?text=${encodeURIComponent('Assalam o Alaikum Imtayaz Ali Sahib! I want to inquire about building materials, sanitary and paint prices.')}`}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="hidden sm:flex items-center space-x-1.5 px-3 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold transition-colors shadow-xs"
+                className="flex items-center space-x-2 pl-1.5 pr-3 py-1.5 bg-white hover:bg-emerald-50 border border-stone-300 hover:border-emerald-600 text-stone-900 rounded-full text-xs font-bold transition-colors shadow-xs focus:outline-none focus:ring-2 focus:ring-emerald-600/30"
+                aria-label="Order on WhatsApp"
+                title="Order on WhatsApp"
               >
-                <MessageCircle className="w-4 h-4" />
-                <span>WhatsApp Order</span>
+                <span className="w-6 h-6 rounded-full bg-emerald-600 flex items-center justify-center shrink-0">
+                  <WhatsAppIcon className="w-3.5 h-3.5 text-white" />
+                </span>
+                <span className="hidden sm:inline">WhatsApp Order</span>
               </a>
 
               {/* Estimate / Inquiry Basket Button */}
@@ -527,7 +683,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
               Major Department Categories
             </h2>
             <p className="text-xs text-stone-600 mt-1">
-              Select a category to view in-stock products with live prices and wholesale rates
+              Select a category to browse our products
             </p>
           </div>
           <button
@@ -535,6 +691,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
             onClick={() => {
               setSelectedCategory('all');
               setSearchQuery('');
+              setOnlyInStock(false);
             }}
             className="text-xs text-amber-800 hover:text-amber-900 font-bold"
           >
@@ -544,22 +701,18 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
 
         {/* Categories Grid */}
         <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-3">
-          {[
-            { id: 'paints', label: 'Paints & Finishes', icon: Paintbrush, color: 'text-rose-600 bg-rose-50 border-rose-200' },
-            { id: 'sanitary', label: 'Sanitary Ware', icon: Sparkles, color: 'text-blue-600 bg-blue-50 border-blue-200' },
-            { id: 'pipes', label: 'Pipes & Fittings', icon: Layers, color: 'text-emerald-600 bg-emerald-50 border-emerald-200' },
-            { id: 'faucets', label: 'Faucets & Mixers', icon: Wrench, color: 'text-amber-600 bg-amber-50 border-amber-200' },
-            { id: 'hardware', label: 'Hardware & Tools', icon: Building2, color: 'text-stone-600 bg-stone-100 border-stone-300' },
-            { id: 'building', label: 'Building Materials', icon: Store, color: 'text-purple-600 bg-purple-50 border-purple-200' },
-          ].map((cat) => {
+          {DEPARTMENTS.map((cat) => {
             const Icon = cat.icon;
-            const isSelected = selectedCategory.toLowerCase().includes(cat.id);
+            const isSelected = selectedCategory === `dept:${cat.id}`;
             return (
               <button
                 key={cat.id}
                 type="button"
                 onClick={() => {
-                  setSelectedCategory(cat.id);
+                  // Clicking the active department again shows all items.
+                  setSelectedCategory(isSelected ? 'all' : `dept:${cat.id}`);
+                  setSearchQuery('');
+                  setOnlyInStock(false);
                   const catalogEl = document.getElementById('catalog');
                   if (catalogEl) catalogEl.scrollIntoView({ behavior: 'smooth' });
                 }}
@@ -599,20 +752,32 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
               >
                 All Products ({products.length})
               </button>
-              {categories.map((c) => (
+              {categories.map((c) => {
+                // Pill stays highlighted when its category is part of the
+                // selected department, so pills and cards stay in sync.
+                const activeDept = DEPARTMENTS.find(
+                  (d) => selectedCategory === `dept:${d.id}`
+                );
+                const isPillActive =
+                  selectedCategory === c.id.toString() ||
+                  !!activeDept?.categories.some(
+                    (n) => n.toLowerCase() === c.name.toLowerCase()
+                  );
+                return (
                 <button
                   key={c.id}
                   type="button"
                   onClick={() => setSelectedCategory(c.id.toString())}
                   className={`px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap transition-colors ${
-                    selectedCategory === c.id.toString()
+                    isPillActive
                       ? 'bg-stone-900 text-white'
                       : 'bg-stone-100 text-stone-700 hover:bg-stone-200'
                   }`}
                 >
                   {c.name}
                 </button>
-              ))}
+                );
+              })}
             </div>
 
             {/* In-stock toggle */}
@@ -673,109 +838,54 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
             </button>
           </div>
         ) : (
-          <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-5">
             {filteredProducts.map((product) => {
-              const inStock = (product.current_stock || 0) > 0;
               const cartItem = cart.find((i) => i.product.id === product.id);
-
               return (
-                <div
+                <article
                   key={product.id}
-                  className="bg-white rounded-xl border border-stone-200 p-4 flex flex-col justify-between hover:border-amber-600/60 hover:shadow-md transition-all group"
+                  className="group overflow-hidden rounded-2xl border border-stone-200 bg-white shadow-xs transition-all duration-300 hover:-translate-y-1 hover:border-amber-600/50 hover:shadow-xl"
                 >
-                  <div className="space-y-2.5">
-                    {/* Top Badges */}
-                    <div className="flex items-center justify-between text-[11px]">
-                      <span className="font-semibold px-2 py-0.5 rounded bg-stone-100 text-stone-700">
-                        {product.category_name || 'Hardware'}
+                  {/* Picture */}
+                  <div className="relative aspect-[4/3] overflow-hidden bg-stone-100">
+                    <ProductPicture product={product} />
+                    {product.category_name && (
+                      <span className="absolute left-3 top-3 rounded-full bg-stone-950/70 px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-amber-200 backdrop-blur-xs">
+                        {product.category_name}
                       </span>
-                      <span
-                        className={`font-bold px-2 py-0.5 rounded ${
-                          inStock
-                            ? 'bg-emerald-100 text-emerald-800'
-                            : 'bg-stone-100 text-stone-500'
-                        }`}
-                      >
-                        {inStock ? `In Stock (${product.current_stock} ${product.unit})` : 'Available on Order'}
-                      </span>
-                    </div>
-
-                    {/* Product Name & Brand */}
-                    <div>
-                      <h3 className="font-bold text-stone-900 text-sm leading-snug group-hover:text-amber-900 transition-colors">
-                        {product.name}
-                      </h3>
-                      <div className="flex items-center space-x-2 text-xs text-stone-500 mt-1">
-                        {product.brand && <span className="font-medium text-stone-700">{product.brand}</span>}
-                        {product.brand && <span>•</span>}
-                        <span className="font-mono text-[11px]">SKU: {product.sku}</span>
-                      </div>
-                    </div>
-
-                    {/* Description */}
-                    {product.description && (
-                      <p className="text-xs text-stone-600 line-clamp-2 leading-relaxed">
-                        {product.description}
-                      </p>
                     )}
                   </div>
 
-                  {/* Pricing and Action Area */}
-                  <div className="mt-4 pt-3 border-t border-stone-100 space-y-3">
-                    <div className="flex items-baseline justify-between">
-                      <div>
-                        <span className="text-[10px] uppercase font-bold text-stone-500 block">
-                          Selling Price
-                        </span>
-                        <div className="flex items-baseline space-x-1">
-                          <span className="text-base font-black text-stone-900">
-                            Rs. {product.selling_price?.toLocaleString()}
-                          </span>
-                          <span className="text-xs text-stone-500 font-medium">
-                            / {product.unit || 'pc'}
-                          </span>
-                        </div>
-                      </div>
-
-                      {product.wholesale_price && product.wholesale_price > 0 && (
-                        <div className="text-right">
-                          <span className="text-[10px] uppercase font-bold text-amber-700 block">
-                            Wholesale Rate
-                          </span>
-                          <span className="text-xs font-bold text-amber-900">
-                            Rs. {product.wholesale_price?.toLocaleString()}
-                          </span>
-                        </div>
-                      )}
-                    </div>
-
-                    {/* Action Buttons */}
+                  {/* Name + actions only */}
+                  <div className="space-y-3 p-4">
+                    <h3 className="min-h-[2.5rem] text-sm font-bold leading-snug text-stone-900 transition-colors group-hover:text-amber-900">
+                      {product.name}
+                    </h3>
                     <div className="grid grid-cols-2 gap-2">
                       <button
                         type="button"
                         onClick={() => addToCart(product)}
-                        className={`w-full py-2 px-2.5 rounded-lg text-xs font-bold transition-all flex items-center justify-center space-x-1 ${
+                        className={`flex w-full items-center justify-center space-x-1 rounded-lg px-2.5 py-2 text-xs font-bold transition-all ${
                           cartItem
-                            ? 'bg-amber-100 text-amber-900 border border-amber-300'
-                            : 'bg-stone-900 hover:bg-stone-800 text-white'
+                            ? 'border border-amber-300 bg-amber-100 text-amber-900'
+                            : 'bg-stone-900 text-white hover:bg-amber-800'
                         }`}
                       >
-                        <ShoppingCart className="w-3.5 h-3.5" />
+                        <ShoppingCart className="h-3.5 w-3.5" />
                         <span>{cartItem ? `In List (${cartItem.quantity})` : 'Add to List'}</span>
                       </button>
-
                       <button
                         type="button"
                         onClick={() => sendSingleItemInquiry(product)}
-                        className="w-full py-2 px-2 rounded-lg text-xs font-bold bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-300 transition-colors flex items-center justify-center space-x-1"
-                        title="Inquire directly on WhatsApp"
+                        className="flex w-full items-center justify-center space-x-1 rounded-lg border border-emerald-300 bg-emerald-50 px-2 py-2 text-xs font-bold text-emerald-800 transition-colors hover:bg-emerald-100"
+                        title="Ask price on WhatsApp"
                       >
-                        <MessageCircle className="w-3.5 h-3.5 text-emerald-600" />
+                        <MessageCircle className="h-3.5 w-3.5 text-emerald-600" />
                         <span>WhatsApp</span>
                       </button>
                     </div>
                   </div>
-                </div>
+                </article>
               );
             })}
           </div>
@@ -915,47 +1025,102 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
       </section>
 
       {/* 8. FOOTER */}
-      <footer className="bg-stone-900 text-stone-400 text-xs py-8 px-4 sm:px-6 lg:px-8 border-t border-stone-800 mt-auto">
-        <div className="max-w-7xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-4">
-          <div className="flex items-center space-x-3">
-            <Store className="w-5 h-5 text-amber-500" />
-            <span className="font-bold text-stone-200">
-              {settings.store_name}
-            </span>
-            <span className="text-stone-600">•</span>
-            <span>Proprietor: {settings.owner_name || 'Imtayaz Ali'}</span>
+      <footer className="bg-stone-900 text-white text-sm border-t border-stone-800 mt-auto">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-10">
+          <div className="flex flex-col md:flex-row items-center md:items-start justify-between gap-8 text-center md:text-left">
+            {/* Store identity */}
+            <div className="space-y-2 max-w-md">
+              <div className="flex items-center justify-center md:justify-start space-x-2.5">
+                <span className="w-9 h-9 rounded-xl bg-amber-600/15 border border-amber-500/30 flex items-center justify-center shrink-0">
+                  <Store className="w-5 h-5 text-amber-500" />
+                </span>
+                <span className="font-black text-stone-100 text-base tracking-tight">
+                  {settings.store_name}
+                </span>
+              </div>
+              <p className="text-white leading-relaxed">
+                Wholesale &amp; Retail Building Materials, Sanitary, Pipes &amp; Paint Dealer.
+              </p>
+              <p className="text-white">
+                Proprietor: <span className="font-bold text-white">{settings.owner_name || 'Imtayaz Ali'}</span>
+              </p>
+            </div>
+
+            {/* Staff access */}
+            <div className="space-y-2">
+              <p className="text-[11px] font-black uppercase tracking-widest text-white">Staff Access</p>
+              {isAuthenticated ? (
+                <button
+                  type="button"
+                  onClick={onGoToDashboard}
+                  className="inline-flex items-center space-x-1.5 px-4 py-2 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-bold transition-colors"
+                >
+                  <span>Back to POS / Management</span>
+                  <ArrowRight className="w-3.5 h-3.5" />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={onOpenLogin}
+                  className="inline-flex items-center space-x-1.5 px-4 py-2 rounded-lg border border-stone-700 hover:border-amber-500 hover:text-amber-400 text-stone-300 font-bold transition-colors"
+                >
+                  <Lock className="w-3.5 h-3.5" />
+                  <span>Staff Login Portal</span>
+                </button>
+              )}
+            </div>
           </div>
 
-          <div className="flex items-center space-x-4">
-            {isAuthenticated ? (
-              <button
-                type="button"
-                onClick={onGoToDashboard}
-                className="text-amber-400 hover:underline font-bold"
-              >
-                Back to POS / Management
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={onOpenLogin}
-                className="text-stone-400 hover:text-amber-400 flex items-center space-x-1"
-              >
-                <Lock className="w-3.5 h-3.5" />
-                <span>Staff Login Portal</span>
-              </button>
-            )}
+          {/* Bottom bar: copyright + developer credit */}
+          <div className="mt-8 pt-5 border-t border-stone-800 flex flex-col sm:flex-row items-center justify-between gap-3 text-center sm:text-left">
+            <p className="text-white text-xs font-medium">
+              © {new Date().getFullYear()} {settings.store_name}. All rights reserved.
+            </p>
+            <a
+              href="https://wa.me/923070070074"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center space-x-1.5 text-xs font-semibold text-white hover:text-emerald-300 transition-colors"
+              title="Chat with Abbas on WhatsApp"
+            >
+              <MessageCircle className="w-3.5 h-3.5 text-emerald-500" />
+              <span>Design and developed by <span className="font-bold text-white">Abbas</span></span>
+            </a>
           </div>
-        </div>
-        <div className="max-w-7xl mx-auto mt-4 pt-4 border-t border-stone-800/60 text-center sm:text-left text-stone-500 text-[11px]">
-          © 2026 {settings.store_name}. All rights reserved. Wholesale & Retail Building Materials, Sanitary, Pipes & Paint Dealer.
         </div>
       </footer>
 
+      {/* Floating WhatsApp button (bottom-right). z-40 keeps it below the
+          inquiry drawer (z-50) so it never covers drawer controls. */}
+      <a
+        href="https://wa.me/923005936652"
+        target="_blank"
+        rel="noopener noreferrer"
+        aria-label="Chat with us on WhatsApp"
+        title="Chat with us on WhatsApp"
+        className="group fixed bottom-5 right-5 sm:bottom-6 sm:right-6 z-40"
+      >
+        <span className="absolute inset-0 animate-ping rounded-full bg-emerald-400 opacity-25 [animation-duration:2.5s]" />
+        <span className="relative flex h-14 items-center overflow-hidden rounded-full bg-emerald-500 px-4 text-white shadow-xl ring-2 ring-white">
+          <WhatsAppIcon className="h-7 w-7 shrink-0 text-white" />
+          <span className="hidden max-w-0 overflow-hidden whitespace-nowrap text-sm font-bold opacity-0 transition-all duration-500 ease-in-out group-hover:ml-2.5 group-hover:max-w-[130px] group-hover:opacity-100 md:block">
+            Chat with us
+          </span>
+        </span>
+      </a>
+
       {/* 9. SLIDE-OUT INQUIRY & ESTIMATE DRAWER */}
       {isCartOpen && (
-        <div className="fixed inset-0 z-50 flex justify-end bg-black/50 backdrop-blur-xs transition-opacity animate-in fade-in">
-          <div className="w-full max-w-md bg-white h-full shadow-2xl flex flex-col animate-in slide-in-from-right duration-300">
+        <div className="fixed inset-0 z-50 flex justify-end">
+          {/* Very light overlay: page behind stays visible and readable.
+              Clicking outside the drawer closes it. */}
+          <button
+            type="button"
+            aria-label="Close inquiry list"
+            onClick={() => setIsCartOpen(false)}
+            className="absolute inset-0 bg-stone-900/10 cursor-default"
+          />
+          <div className="relative w-full max-w-md bg-white h-full shadow-2xl border-l border-stone-200 flex flex-col animate-in slide-in-from-right duration-300">
             {/* Drawer Header */}
             <div className="p-4 border-b border-stone-200 flex items-center justify-between bg-stone-900 text-white">
               <div className="flex items-center space-x-2">
@@ -988,7 +1153,6 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                   <div className="space-y-2.5">
                     {cart.map((item) => {
                       const p = item.product;
-                      const itemTotal = (p.selling_price || 0) * item.quantity;
                       return (
                         <div
                           key={p.id}
@@ -999,10 +1163,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                               {p.name}
                             </h4>
                             <p className="text-[11px] text-stone-500">
-                              Rs. {p.selling_price?.toLocaleString()} / {p.unit || 'unit'}
-                            </p>
-                            <p className="text-xs font-bold text-amber-900 mt-1">
-                              Subtotal: Rs. {itemTotal.toLocaleString()}
+                              Unit: {p.unit || 'unit'}
                             </p>
                           </div>
 
@@ -1106,12 +1267,9 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                   </div>
                 )}
 
-                <div className="flex items-baseline justify-between">
-                  <span className="text-xs font-bold text-stone-600">Total Estimate Value:</span>
-                  <span className="text-lg font-black text-stone-900">
-                    Rs. {totalCartAmount.toLocaleString()}
-                  </span>
-                </div>
+                <p className="text-xs font-semibold text-stone-600">
+                  Prices will be confirmed by the shop on WhatsApp.
+                </p>
 
                 <button
                   type="button"

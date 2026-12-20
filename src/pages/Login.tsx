@@ -61,11 +61,19 @@ export const Login: React.FC<LoginProps> = ({ onBackToWebsite }) => {
 
     setIsSubmitting(true);
     try {
-      const res = await login(username, password);
+      const res = await login(username.trim(), password);
       if (res.success) {
         setFeedback({ type: 'success', text: res.message || 'Login successful. Welcome back!' });
       } else {
-        setFeedback({ type: 'error', text: res.message || 'Username or password is incorrect. Please try again.' });
+        const text =
+          res.http_status === 401
+            ? 'Invalid username or password. Please try again.'
+            : res.http_status === 429
+              ? res.message || 'Too many failed login attempts. Please wait a few minutes and try again.'
+              : res.http_status === 0 || !res.http_status
+                ? 'Unable to connect to the server. Please check your connection and try again.'
+                : res.message || 'Login failed. Please try again.';
+        setFeedback({ type: 'error', text });
         setPassword('');
         setIsSubmitting(false);
       }
@@ -115,6 +123,7 @@ export const Login: React.FC<LoginProps> = ({ onBackToWebsite }) => {
         <div className="bg-white py-7 px-6 shadow-sm border border-stone-200 sm:rounded-2xl sm:px-9">
           {feedback && (
             <div
+              role="alert"
               className={`mb-5 rounded-xl p-4 border-2 shadow-xs transition-all ${
                 feedback.type === 'success'
                   ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
@@ -182,7 +191,7 @@ export const Login: React.FC<LoginProps> = ({ onBackToWebsite }) => {
                   <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-stone-400">
                     <UserIcon className="w-4 h-4" />
                   </div>
-                  <input type="text" required disabled={isSubmitting} value={username} onChange={(e) => setUsername(e.target.value)} placeholder="Your username" autoComplete="username" className={inputClass} />
+                  <input type="text" required disabled={isSubmitting} value={username} onChange={(e) => { setUsername(e.target.value); if (feedback?.type === 'error') setFeedback(null); }} placeholder="Your username" autoComplete="username" className={inputClass} />
                 </div>
               </div>
 
@@ -199,7 +208,7 @@ export const Login: React.FC<LoginProps> = ({ onBackToWebsite }) => {
                     required
                     disabled={isSubmitting}
                     value={password}
-                    onChange={(e) => setPassword(e.target.value)}
+                    onChange={(e) => { setPassword(e.target.value); if (feedback?.type === 'error') setFeedback(null); }}
                     placeholder="••••••••"
                     autoComplete={setupRequired ? 'new-password' : 'current-password'}
                     className={`${inputClass} pr-10`}
