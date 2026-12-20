@@ -50,6 +50,7 @@ export const CustomersView: React.FC = () => {
   const [paymentError, setPaymentError] = useState('');
   const [paymentResult, setPaymentResult] = useState('');
   const [createError, setCreateError] = useState('');
+  const [listError, setListError] = useState('');
 
   // Opening Udhaar (ADMIN) Modal
   const [openingCustomer, setOpeningCustomer] = useState<Customer | null>(null);
@@ -86,9 +87,13 @@ export const CustomersView: React.FC = () => {
       const res = await apiRequest<Customer[]>(url);
       if (res.success && res.data) {
         setCustomers(res.data);
+        setListError('');
+      } else {
+        setListError(res.message || 'Customers could not be loaded. Please try again.');
       }
     } catch (err) {
       console.error('Error fetching customers:', err);
+      setListError('Customers could not be loaded. Please try again.');
     } finally {
       setIsLoading(false);
     }
@@ -117,7 +122,8 @@ export const CustomersView: React.FC = () => {
           phone: newCustomer.phone.trim(),
           email: newCustomer.email.trim(),
           address: newCustomer.address.trim(),
-          credit_limit: Number(newCustomer.credit_limit) || 0,
+          // Credit limit is ADMIN-only: cashiers do not send the field at all.
+          ...(isAdmin ? { credit_limit: Number(newCustomer.credit_limit) || 0 } : {}),
         }),
       });
 
@@ -368,6 +374,13 @@ export const CustomersView: React.FC = () => {
         </div>
       </div>
 
+      {listError && (
+        <div className="p-3.5 rounded-lg bg-red-50 border border-red-200 text-red-800 text-xs font-semibold flex items-center space-x-2">
+          <AlertCircle className="w-4 h-4 shrink-0" />
+          <span>{listError}</span>
+        </div>
+      )}
+
       {/* KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
         <div className="p-4 bg-white rounded-xl border border-stone-200 shadow-xs">
@@ -492,21 +505,21 @@ export const CustomersView: React.FC = () => {
                     </td>
 
                     <td className="py-3 px-4 text-right font-medium text-stone-600">
-                      {c.credit_limit > 0 ? `Rs. ${c.credit_limit.toLocaleString()}` : 'No Limit'}
+                      {Number(c.credit_limit) > 0 ? `Rs. ${Number(c.credit_limit).toLocaleString()}` : 'No Limit'}
                     </td>
 
                     <td className="py-3 px-4 text-right font-semibold text-stone-900">
-                      Rs. {c.total_purchases.toLocaleString()}
+                      Rs. {(Number(c.total_purchases) || 0).toLocaleString()}
                     </td>
 
                     <td className="py-3 px-4 text-right font-semibold text-emerald-700">
-                      Rs. {c.total_paid.toLocaleString()}
+                      Rs. {(Number(c.total_paid) || 0).toLocaleString()}
                     </td>
 
                     <td className="py-3 px-4 text-right font-black">
                       {c.outstanding_balance > 0 ? (
                         <span className="text-rose-700 bg-rose-50 px-2 py-0.5 rounded border border-rose-200">
-                          Rs. {c.outstanding_balance.toLocaleString()}
+                          Rs. {(Number(c.outstanding_balance) || 0).toLocaleString()}
                         </span>
                       ) : (
                         <span className="text-emerald-700">Rs. 0 (Clear)</span>
@@ -708,16 +721,18 @@ export const CustomersView: React.FC = () => {
                     className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs"
                   />
                 </div>
-                <div>
-                  <label className="block text-xs font-semibold text-stone-700 mb-1">Credit Limit (Rs.)</label>
-                  <input
-                    type="number"
-                    placeholder="e.g. 200000"
-                    value={newCustomer.credit_limit}
-                    onChange={(e) => setNewCustomer({ ...newCustomer, credit_limit: e.target.value })}
-                    className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs"
-                  />
-                </div>
+                {isAdmin && (
+                  <div>
+                    <label className="block text-xs font-semibold text-stone-700 mb-1">Credit Limit (Rs.)</label>
+                    <input
+                      type="number"
+                      placeholder="e.g. 200000"
+                      value={newCustomer.credit_limit}
+                      onChange={(e) => setNewCustomer({ ...newCustomer, credit_limit: e.target.value })}
+                      className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs"
+                    />
+                  </div>
+                )}
               </div>
 
               <div>

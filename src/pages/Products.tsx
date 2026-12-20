@@ -69,9 +69,13 @@ export const Products: React.FC<ProductsProps> = ({ onNavigate }) => {
   // Load auxiliary meta. There is no products brands-meta route, so the
   // brand list is derived from the product catalog itself.
   const fetchMetadata = async () => {
+    // Suppliers are ADMIN-only on the backend (403 for cashiers) and only
+    // feed the admin product/bulk-price modals, so cashiers never call it.
     const [catRes, supRes, prodRes] = await Promise.all([
       apiRequest<Category[]>('/api/categories'),
-      apiRequest<Supplier[]>('/api/suppliers'),
+      isAdmin
+        ? apiRequest<Supplier[]>('/api/suppliers')
+        : Promise.resolve({ success: false, data: undefined }),
       apiRequest<Product[]>('/api/products'),
     ]);
 
@@ -111,6 +115,9 @@ export const Products: React.FC<ProductsProps> = ({ onNavigate }) => {
               (p) => (p.brand || '').trim().toLowerCase() === selectedBrand.trim().toLowerCase()
             )
       );
+    } else {
+      // e.g. a 403: show the reason instead of a misleading empty catalog.
+      setAlertMessage({ type: 'error', text: res.message || 'Failed to load products.' });
     }
     setIsLoading(false);
   };

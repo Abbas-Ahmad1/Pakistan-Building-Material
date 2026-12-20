@@ -865,8 +865,8 @@ class SalesController
                 'payment_status' => $paymentStatus,
                 'advance_applied' => $advanceApplied,
                 'advance_remaining' => $advanceRemaining,
-                'cogs_total'     => round($cogsTotal, 2),
-                'gross_profit'   => $grossProfit,
+                'cogs_total'     => (($session['role'] ?? '') === 'ADMIN') ? round($cogsTotal, 2) : 0.0,
+                'gross_profit'   => (($session['role'] ?? '') === 'ADMIN') ? $grossProfit : 0.0,
                 'items'          => $saleItemSummaries,
             ], "Invoice #{$invoiceNumber} created successfully!", 201);
         } catch (\Throwable $e) {

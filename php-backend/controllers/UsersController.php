@@ -124,6 +124,12 @@ class UsersController
             Response::error('Invalid role or status.', 422);
             return;
         }
+        $branchCheck = $pdo->prepare("SELECT status FROM branches WHERE id = ?");
+        $branchCheck->execute([$branchId]);
+        if ($branchCheck->fetchColumn() !== 'ACTIVE') {
+            Response::error('Assigned branch must exist and be active.', 422);
+            return;
+        }
         if ($password !== '' && strlen($password) < 8) {
             Response::error('Password must be at least 8 characters.', 422);
             return;
@@ -161,7 +167,7 @@ class UsersController
             $stmt->execute([$name, $email, $roleId, $branchId, $status, $id]);
         }
 
-        if ($password !== '' || $status !== $existing['status'] || $roleId !== (int)$existing['role_id']) {
+        if ($password !== '' || $status !== $existing['status'] || $roleId !== (int)$existing['role_id'] || $branchId !== (int)$existing['branch_id']) {
             Auth::revokeAllSessions($id);
         }
 

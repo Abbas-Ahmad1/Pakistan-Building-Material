@@ -36,6 +36,7 @@ export const QuotationsView: React.FC = () => {
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [pageError, setPageError] = useState<string | null>(null);
 
   const [selectedCustomerId, setSelectedCustomerId] = useState<string>('');
   const [customerName, setCustomerName] = useState('');
@@ -72,9 +73,13 @@ export const QuotationsView: React.FC = () => {
       const res = await apiRequest<any[]>(url);
       if (res.success && res.data) {
         setQuotations(res.data);
+        setPageError(null);
+      } else {
+        setPageError(res.message || 'Quotations could not be loaded. Please try again.');
       }
     } catch (err) {
       console.error('Error loading quotations:', err);
+      setPageError('Quotations could not be loaded. Please try again.');
     } finally {
       setIsLoading(false);
     }
@@ -209,9 +214,13 @@ export const QuotationsView: React.FC = () => {
       const res = await apiRequest<any>(`/api/quotations/${id}`);
       if (res.success && res.data) {
         setViewingQuotation(res.data);
+        setPageError(null);
+      } else {
+        setPageError(res.message || 'Quotation could not be loaded. Please try again.');
       }
     } catch (err) {
       console.error('Error fetching quotation details:', err);
+      setPageError('Quotation could not be loaded. Please try again.');
     }
   };
 
@@ -220,9 +229,13 @@ export const QuotationsView: React.FC = () => {
       const res = await apiRequest<any>(`/api/quotations/${id}`);
       if (res.success && res.data) {
         handlePrintQuotation(res.data);
+        setPageError(null);
+      } else {
+        setPageError(res.message || 'Quotation could not be loaded for printing.');
       }
     } catch (err) {
       console.error('Error fetching quotation for print:', err);
+      setPageError('Quotation could not be loaded for printing.');
     }
   };
 
@@ -482,10 +495,14 @@ export const QuotationsView: React.FC = () => {
     try {
       const res = await apiRequest(`/api/quotations/${id}`, { method: 'DELETE' });
       if (res.success) {
+        setPageError(null);
         fetchQuotations();
+      } else {
+        setPageError(res.message || 'Quotation could not be deleted.');
       }
     } catch (err) {
       console.error('Error deleting quotation:', err);
+      setPageError('Quotation could not be deleted.');
     }
   };
 
@@ -523,6 +540,13 @@ export const QuotationsView: React.FC = () => {
           <span>New Quotation / Kaccha Bill</span>
         </button>
       </div>
+
+      {pageError && (
+        <div className="p-3.5 rounded-lg bg-red-50 border border-red-200 text-red-800 text-xs font-semibold flex items-center space-x-2">
+          <AlertCircle className="w-4 h-4 shrink-0" />
+          <span>{pageError}</span>
+        </div>
+      )}
 
       {/* Filter and Search Bar */}
       <div className="bg-white p-4 rounded-xl border border-stone-200 shadow-xs flex flex-col sm:flex-row gap-3 items-center justify-between">

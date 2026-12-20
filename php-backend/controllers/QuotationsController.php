@@ -13,12 +13,73 @@ use PDO;
 
 class QuotationsController
 {
+    // Stage 1 cashier branch security (migration 013 adds
+    // quotations.branch_id, nullable; legacy rows stay NULL and are never
+    // backfilled). A non-admin's effective branch is the session branch:
+    // list/detail/status/convert see only that branch, legacy NULL and
+    // other-branch quotations are 404, a mismatched client branch_id is
+    // 403 on reads and 422 on writes. ADMIN sees all branches including
+    // legacy NULL, may create for an explicit branch, and converting a
+    // quotation of another branch converts it in the QUOTATION's branch
+    // (stock, batches, branch stock and the sale all use that branch, so
+    // the sale never lands in a different branch than the estimate);
+    // a legacy NULL quotation converts in the admin's session branch.
+
+    private static function isAdmin(array $session): bool
+    {
+        return (($session['role'] ?? '') === 'ADMIN');
+    }
+
+    /** Parse a client branch_id: null = absent, -1 = 'all'/invalid. */
+    private static function requestedBranchId(mixed $value): ?int
+    {
+        if ($value === null || $value === '') {
+            return null;
+        }
+        if (is_int($value) || (is_string($value) && preg_match('/^-?\d+$/', trim($value)))) {
+            return (int)$value;
+        }
+        return -1;
+    }
+
+    /** Read guard: effective branch scope (null = all, ADMIN only). */
+    private static function readBranchScope(array $session, mixed $requested): ?int
+    {
+        $branchId = self::requestedBranchId($requested);
+        if (!self::isAdmin($session)) {
+            if ($branchId !== null && $branchId !== (int)$session['branchId']) {
+                Response::error('Forbidden: You can only view quotations for your branch.', 403);
+            }
+            return (int)$session['branchId'];
+        }
+        return ($branchId !== null && $branchId > 0) ? $branchId : null;
+    }
+
+    /** Write guard for a body branch_id (422 on non-admin mismatch). */
+    private static function assertWriteBranch(array $session, mixed $requested): void
+    {
+        $branchId = self::requestedBranchId($requested);
+        if (!self::isAdmin($session)
+            && $branchId !== null && $branchId !== (int)$session['branchId']) {
+            Response::error('Branch mismatch: you can only act in your session branch.', 422);
+        }
+    }
+
+    /** True when a non-admin may not touch this quotation row. */
+    private static function hiddenFromCashier(array $session, array $quote): bool
+    {
+        return !self::isAdmin($session)
+            && (($quote['branch_id'] ?? null) === null
+                || (int)$quote['branch_id'] !== (int)$session['branchId']);
+    }
+
     /**
      * GET /api/quotations
      */
     public function index(Request $request, array $params = []): void
     {
-        Auth::requireAuth($request);
+        $session = Auth::requireAuth($request);
+        $branchScope = self::readBranchScope($session, $request->query('branch_id'));
 
         $search = trim((string)$request->query('search', ''));
         $status = $request->query('status');
@@ -31,14 +92,22 @@ class QuotationsController
                 c.name as customer_name,
                 c.phone as customer_phone,
                 u.name as creator_name,
+                b.name as branch_name,
                 (SELECT COUNT(*) FROM quotation_items WHERE quotation_id = q.id) as items_count
             FROM quotations q
             LEFT JOIN customers c ON q.customer_id = c.id
             LEFT JOIN users u ON q.created_by = u.id
+            LEFT JOIN branches b ON q.branch_id = b.id
             WHERE 1=1
         ";
 
         $bindings = [];
+
+        if ($branchScope !== null) {
+            // Cashier scope also hides legacy NULL-branch quotations.
+            $query .= " AND q.branch_id = :branch_id";
+            $bindings[':branch_id'] = $branchScope;
+        }
 
         if ($search !== '') {
             $query .= " AND (q.quotation_number LIKE :search_1 OR c.name LIKE :search_2 OR c.phone LIKE :search_3)";
@@ -62,6 +131,7 @@ class QuotationsController
             $q['id'] = (int)$q['id'];
             $q['grand_total'] = (float)$q['grand_total'];
             $q['items_count'] = (int)$q['items_count'];
+            $q['branch_id'] = $q['branch_id'] !== null ? (int)$q['branch_id'] : null;
         }
 
         Response::success($quotes);
@@ -72,24 +142,27 @@ class QuotationsController
      */
     public function show(Request $request, array $params = []): void
     {
-        Auth::requireAuth($request);
+        $session = Auth::requireAuth($request);
+        self::readBranchScope($session, $request->query('branch_id'));
         $id = (int)($params['id'] ?? 0);
 
         $pdo = Database::getConnection();
         $stmt = $pdo->prepare("
-            SELECT q.*, c.name as customer_name, c.phone as customer_phone, c.address as customer_address, u.name as creator_name
+            SELECT q.*, c.name as customer_name, c.phone as customer_phone, c.address as customer_address, u.name as creator_name, b.name as branch_name
             FROM quotations q
             LEFT JOIN customers c ON q.customer_id = c.id
             LEFT JOIN users u ON q.created_by = u.id
+            LEFT JOIN branches b ON q.branch_id = b.id
             WHERE q.id = ?
         ");
         $stmt->execute([$id]);
         $quote = $stmt->fetch(PDO::FETCH_ASSOC);
 
-        if (!$quote) {
+        if (!$quote || self::hiddenFromCashier($session, $quote)) {
             Response::error('Quotation not found.', 404);
             return;
         }
+        $quote['branch_id'] = $quote['branch_id'] !== null ? (int)$quote['branch_id'] : null;
 
         $itemsStmt = $pdo->prepare("
             SELECT qi.*, p.name as product_name, p.sku, p.unit, p.current_stock
@@ -110,6 +183,13 @@ class QuotationsController
     public function store(Request $request, array $params = []): void
     {
         $session = Auth::requireAuth($request);
+        self::assertWriteBranch($session, $request->body('branch_id'));
+        // New quotations belong to the session branch; an ADMIN may name
+        // another branch explicitly (validated below).
+        $requestedBranch = self::requestedBranchId($request->body('branch_id'));
+        $branchId = (self::isAdmin($session) && $requestedBranch !== null && $requestedBranch > 0)
+            ? $requestedBranch
+            : (int)$session['branchId'];
 
         $customerId = $request->body('customer_id') ? (int)$request->body('customer_id') : null;
         $customerName = trim((string)$request->body('customer_name', ''));
@@ -127,6 +207,15 @@ class QuotationsController
         }
 
         $pdo = Database::getConnection();
+
+        if ($branchId !== (int)$session['branchId']) {
+            $branchStmt = $pdo->prepare('SELECT id FROM branches WHERE id = ?');
+            $branchStmt->execute([$branchId]);
+            if (!$branchStmt->fetch()) {
+                Response::error('Selected branch does not exist.', 422);
+                return;
+            }
+        }
 
         if ($customerName === '' && $customerId) {
             $custStmt = $pdo->prepare("SELECT name, phone FROM customers WHERE id = ?");
@@ -159,13 +248,13 @@ class QuotationsController
                 INSERT INTO quotations (
                     quotation_number, customer_id, customer_name, customer_phone,
                     project_title, valid_until, subtotal, discount_amount, grand_total,
-                    status, notes, created_by
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'SENT', ?, ?)
+                    status, notes, created_by, branch_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'SENT', ?, ?, ?)
             ");
             $stmt->execute([
                 $quoteNumber, $customerId, $customerName, $customerPhone,
                 $projectTitle, $validUntil, $subtotal, $discountAmount, $grandTotal,
-                $notes ?: null, $session['userId']
+                $notes ?: null, $session['userId'], $branchId
             ]);
             $quoteId = (int)$pdo->lastInsertId();
 
@@ -189,7 +278,7 @@ class QuotationsController
 
             Database::commit();
 
-            Response::success(['id' => $quoteId, 'quotation_number' => $quoteNumber, 'grand_total' => $grandTotal], 'Quotation created successfully', 201);
+            Response::success(['id' => $quoteId, 'quotation_number' => $quoteNumber, 'grand_total' => $grandTotal, 'branch_id' => $branchId], 'Quotation created successfully', 201);
         } catch (\Throwable $e) {
             Database::rollBack();
             error_log('Failed to create quotation: ' . $e->getMessage());
@@ -203,6 +292,7 @@ class QuotationsController
     public function updateStatus(Request $request, array $params = []): void
     {
         $session = Auth::requireAuth($request);
+        self::assertWriteBranch($session, $request->body('branch_id'));
         $id = (int)($params['id'] ?? 0);
         $status = strtoupper(trim((string)$request->body('status', '')));
 
@@ -213,6 +303,13 @@ class QuotationsController
         }
 
         $pdo = Database::getConnection();
+        $stmt = $pdo->prepare('SELECT id, branch_id FROM quotations WHERE id = ?');
+        $stmt->execute([$id]);
+        $quote = $stmt->fetch(PDO::FETCH_ASSOC);
+        if (!$quote || self::hiddenFromCashier($session, $quote)) {
+            Response::error('Quotation not found.', 404);
+            return;
+        }
         $pdo->prepare("UPDATE quotations SET status = ? WHERE id = ?")->execute([$status, $id]);
 
         Response::success(null, "Quotation status updated to {$status}");
@@ -224,44 +321,60 @@ class QuotationsController
     public function convertToSale(Request $request, array $params = []): void
     {
         $session = Auth::requireAuth($request);
+        self::assertWriteBranch($session, $request->body('branch_id'));
         $id = (int)($params['id'] ?? 0);
         $paymentMethod = trim((string)$request->body('payment_method', 'Cash'));
-        $branchId = (int)$session['branchId']; // Session branch only
 
         $pdo = Database::getConnection();
-
-        $quoteStmt = $pdo->prepare("SELECT * FROM quotations WHERE id = ?");
-        $quoteStmt->execute([$id]);
-        $quote = $quoteStmt->fetch(PDO::FETCH_ASSOC);
-
-        if (!$quote) {
-            Response::error('Quotation not found.', 404);
-            return;
-        }
-
-        if ($quote['status'] === 'CONVERTED') {
-            Response::error('This quotation has already been converted into a sale.', 400);
-            return;
-        }
-
-        // Fetch quotation items
-        $itemsStmt = $pdo->prepare("
-            SELECT qi.*, p.purchase_price, p.current_stock
-            FROM quotation_items qi
-            JOIN products p ON qi.product_id = p.id
-            WHERE qi.quotation_id = ?
-        ");
-        $itemsStmt->execute([$id]);
-        $items = $itemsStmt->fetchAll(PDO::FETCH_ASSOC);
-
-        if (empty($items)) {
-            Response::error('Quotation has no items to convert.', 400);
-            return;
-        }
 
         Database::beginTransaction();
 
         try {
+            // Lock the quotation row so two conversions cannot both pass
+            // the CONVERTED check and create two sales.
+            $quoteStmt = $pdo->prepare("SELECT * FROM quotations WHERE id = ? FOR UPDATE");
+            $quoteStmt->execute([$id]);
+            $quote = $quoteStmt->fetch(PDO::FETCH_ASSOC);
+
+            if (!$quote || self::hiddenFromCashier($session, $quote)) {
+                Database::rollBack();
+                Response::error('Quotation not found.', 404);
+                return;
+            }
+
+            if ($quote['status'] === 'CONVERTED') {
+                Database::rollBack();
+                Response::error('This quotation has already been converted into a sale.', 400);
+                return;
+            }
+
+            // Conversion branch: a cashier converts only own-branch
+            // quotations, in the session branch. An ADMIN converting
+            // another branch's quotation converts in that quotation's
+            // branch (stock checks, batch consumption, branch stock,
+            // inventory transactions and the sale all use it); a legacy
+            // NULL-branch quotation converts in the admin's session
+            // branch. The quotation row itself keeps its branch.
+            $branchId = ($quote['branch_id'] !== null)
+                ? (int)$quote['branch_id']
+                : (int)$session['branchId'];
+
+            // Fetch quotation items
+            $itemsStmt = $pdo->prepare("
+                SELECT qi.*, p.purchase_price, p.current_stock
+                FROM quotation_items qi
+                JOIN products p ON qi.product_id = p.id
+                WHERE qi.quotation_id = ?
+            ");
+            $itemsStmt->execute([$id]);
+            $items = $itemsStmt->fetchAll(PDO::FETCH_ASSOC);
+
+            if (empty($items)) {
+                Database::rollBack();
+                Response::error('Quotation has no items to convert.', 400);
+                return;
+            }
+
             // Unified Invoice Number generation via InvoiceHelper
             $invoiceNumber = InvoiceHelper::generateInvoiceNumber($pdo);
 
@@ -451,6 +564,7 @@ class QuotationsController
 
             Response::success([
                 'sale_id'        => $saleId,
+                'branch_id'      => $branchId,
                 'invoice_number' => $invoiceNumber,
                 'cogs_total'     => round($totalCogs, 2),
                 'gross_profit'   => $grossProfit,

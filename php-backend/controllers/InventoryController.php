@@ -18,7 +18,12 @@ class InventoryController
     {
         $session = Auth::requireAuth($request);
         $isAdmin = ($session['role'] ?? '') === 'ADMIN';
-        $branchId = (int)($request->query('branch_id') ?: $session['branchId']);
+        $requestedBranch = $request->query('branch_id');
+        if (!$isAdmin && $requestedBranch !== null && $requestedBranch !== '' && (int)$requestedBranch !== (int)$session['branchId']) {
+            Response::error('Forbidden: cashiers can only view their own branch.', 403);
+            return;
+        }
+        $branchId = $isAdmin ? (int)($requestedBranch ?: $session['branchId']) : (int)$session['branchId'];
 
         $pdo = Database::getConnection();
 
@@ -26,11 +31,11 @@ class InventoryController
         $stmt = $pdo->prepare("
             SELECT 
                 COUNT(DISTINCT p.id) as total_products,
-                COALESCE(SUM(COALESCE(bs.current_stock, p.current_stock)), 0) as total_units,
-                " . ($isAdmin ? "COALESCE(SUM(COALESCE(bs.current_stock, p.current_stock) * p.purchase_price), 0) as total_cost_value," : "0 as total_cost_value,") . "
-                COALESCE(SUM(COALESCE(bs.current_stock, p.current_stock) * p.selling_price), 0) as total_retail_value,
-                SUM(CASE WHEN COALESCE(bs.current_stock, p.current_stock) <= 0 THEN 1 ELSE 0 END) as out_of_stock_count,
-                SUM(CASE WHEN COALESCE(bs.current_stock, p.current_stock) > 0 AND COALESCE(bs.current_stock, p.current_stock) <= COALESCE(bs.minimum_stock, p.minimum_stock) THEN 1 ELSE 0 END) as low_stock_count
+                COALESCE(SUM(COALESCE(bs.current_stock, 0)), 0) as total_units,
+                " . ($isAdmin ? "COALESCE(SUM(COALESCE(bs.current_stock, 0) * p.purchase_price), 0) as total_cost_value," : "0 as total_cost_value,") . "
+                COALESCE(SUM(COALESCE(bs.current_stock, 0) * p.selling_price), 0) as total_retail_value,
+                SUM(CASE WHEN COALESCE(bs.current_stock, 0) <= 0 THEN 1 ELSE 0 END) as out_of_stock_count,
+                SUM(CASE WHEN COALESCE(bs.current_stock, 0) > 0 AND COALESCE(bs.current_stock, 0) <= COALESCE(bs.minimum_stock, p.minimum_stock) THEN 1 ELSE 0 END) as low_stock_count
             FROM products p
             LEFT JOIN branch_stocks bs ON p.id = bs.product_id AND bs.branch_id = ?
             WHERE p.status = 'active'
@@ -77,8 +82,8 @@ class InventoryController
             ? round((float)$batchVal['batch_cost'] + (float)$fallbackVal['fallback_cost'], 2)
             : 0.0;
         $retailVal = round((float)$batchVal['batch_retail'] + (float)$fallbackVal['fallback_retail'], 2);
-        $potentialProfit = round($retailVal - $costVal, 2);
-        $marginPct = ($retailVal > 0) ? round(($potentialProfit / $retailVal) * 100, 2) : 0.00;
+        $potentialProfit = $isAdmin ? round($retailVal - $costVal, 2) : 0.0;
+        $marginPct = ($isAdmin && $retailVal > 0) ? round(($potentialProfit / $retailVal) * 100, 2) : 0.00;
 
         Response::success([
             'total_products'     => (int)$summary['total_products'],
@@ -97,7 +102,8 @@ class InventoryController
      */
     public function transactions(Request $request, array $params = []): void
     {
-        Auth::requireAuth($request);
+        $session = Auth::requireAuth($request);
+        Auth::requireAdmin($session);
 
         $productId = $request->query('product_id');
         $type = $request->query('transaction_type');

@@ -13,12 +13,24 @@ use PDO;
 
 class SuppliersController
 {
+    // Stage 1 cashier branch security: suppliers are ADMIN-only in full
+    // (list, detail and ledger included; create/update/delete/payments
+    // already were). Decision after grepping src: the Suppliers,
+    // Purchases and Business Reports views are ADMIN-gated, and the only
+    // cashier-reachable caller of GET /api/suppliers is the Products
+    // page metadata load, whose supplier dropdowns live in admin-gated
+    // product modals. apiRequest() returns {success:false} on 403
+    // instead of throwing, so the cashier Products page still loads
+    // with an empty supplier list. No cashier flow needs supplier
+    // names, payables or payment history, so nothing is shared.
+
     /**
      * GET /api/suppliers
      */
     public function index(Request $request, array $params = []): void
     {
-        Auth::requireAuth($request);
+        $session = Auth::requireAuth($request);
+        Auth::requireAdmin($session);
         $search = trim((string)$request->query('search', ''));
         $status = $request->query('status');
 
@@ -86,7 +98,8 @@ class SuppliersController
      */
     public function show(Request $request, array $params = []): void
     {
-        Auth::requireAuth($request);
+        $session = Auth::requireAuth($request);
+        Auth::requireAdmin($session);
         $id = (int)($params['id'] ?? 0);
 
         $pdo = Database::getConnection();
@@ -320,10 +333,13 @@ class SuppliersController
      * Credit = we owe more (opening payable, purchase bill).
      * Debit = we owe less (payment, purchase return).
      * Running balance is payable-positive. Allocations are nested detail.
+     * ADMIN only (Stage 1); the branch-scope code below now serves the
+     * admin's optional ?branch_id= filter.
      */
     public function ledger(Request $request, array $params = []): void
     {
         $session = Auth::requireAuth($request);
+        Auth::requireAdmin($session);
         $id = (int)($params['id'] ?? 0);
         if ($id <= 0) {
             Response::error('Invalid supplier ID.', 422);

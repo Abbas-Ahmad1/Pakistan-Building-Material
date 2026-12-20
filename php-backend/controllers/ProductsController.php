@@ -23,7 +23,12 @@ class ProductsController
         $categoryId = $request->query('category_id');
         $status = $request->query('status');
         $stockStatus = $request->query('stock_status');
-        $branchId = $isAdmin ? (int)($request->query('branch_id') ?: $session['branchId']) : (int)$session['branchId'];
+        $requestedBranch = $request->query('branch_id');
+        if (!$isAdmin && $requestedBranch !== null && $requestedBranch !== '' && (int)$requestedBranch !== (int)$session['branchId']) {
+            Response::error('Forbidden: cashiers can only view their own branch.', 403);
+            return;
+        }
+        $branchId = $isAdmin ? (int)($requestedBranch ?: $session['branchId']) : (int)$session['branchId'];
 
         $pdo = Database::getConnection();
 
@@ -49,8 +54,8 @@ class ProductsController
                 p.margin_percentage,
                 p.auto_price_update,
                 p.last_cost_update,
-                COALESCE(bs.current_stock, p.current_stock) as current_stock,
-                p.current_stock as global_stock,
+                COALESCE(bs.current_stock, 0) as current_stock,
+                " . ($isAdmin ? "p.current_stock as global_stock," : "0 as global_stock,") . "
                 COALESCE(bs.minimum_stock, p.minimum_stock) as minimum_stock,
                 p.supplier_id,
                 s.company as supplier_name,
@@ -89,9 +94,9 @@ class ProductsController
         }
 
         if ($stockStatus === 'out_of_stock') {
-            $query .= " AND COALESCE(bs.current_stock, p.current_stock) <= 0";
+            $query .= " AND COALESCE(bs.current_stock, 0) <= 0";
         } elseif ($stockStatus === 'low_stock') {
-            $query .= " AND COALESCE(bs.current_stock, p.current_stock) > 0 AND COALESCE(bs.current_stock, p.current_stock) <= COALESCE(bs.minimum_stock, p.minimum_stock)";
+            $query .= " AND COALESCE(bs.current_stock, 0) > 0 AND COALESCE(bs.current_stock, 0) <= COALESCE(bs.minimum_stock, p.minimum_stock)";
         }
 
         $query .= " ORDER BY p.name ASC";
@@ -117,7 +122,14 @@ class ProductsController
             $prod['margin_percentage'] = (float)($prod['margin_percentage'] ?? 0);
             $prod['auto_price_update'] = (bool)($prod['auto_price_update'] ?? 0);
             $prod['current_stock'] = (float)$prod['current_stock'];
-            $prod['global_stock'] = (float)$prod['global_stock'];
+            $prod['global_stock'] = $isAdmin ? (float)$prod['global_stock'] : 0.0;
+            if (!$isAdmin) {
+                $prod['cost_change_percent'] = 0.0;
+                $prod['markup_percentage'] = 0.0;
+                $prod['margin_percentage'] = 0.0;
+                $prod['supplier_id'] = null;
+                $prod['supplier_name'] = null;
+            }
             $prod['minimum_stock'] = (float)$prod['minimum_stock'];
         }
 
@@ -132,7 +144,12 @@ class ProductsController
         $session = Auth::requireAuth($request);
         $isAdmin = ($session['role'] ?? '') === 'ADMIN';
         $term = trim((string)$request->query('q', ''));
-        $branchId = $isAdmin ? (int)($request->query('branch_id') ?: $session['branchId']) : (int)$session['branchId'];
+        $requestedBranch = $request->query('branch_id');
+        if (!$isAdmin && $requestedBranch !== null && $requestedBranch !== '' && (int)$requestedBranch !== (int)$session['branchId']) {
+            Response::error('Forbidden: cashiers can only view their own branch.', 403);
+            return;
+        }
+        $branchId = $isAdmin ? (int)($requestedBranch ?: $session['branchId']) : (int)$session['branchId'];
 
         if ($term === '') {
             Response::success([]);
@@ -150,7 +167,7 @@ class ProductsController
                 " . ($isAdmin ? "p.purchase_price," : "0 as purchase_price,") . "
                 p.selling_price,
                 p.wholesale_price,
-                COALESCE(bs.current_stock, p.current_stock) as current_stock,
+                COALESCE(bs.current_stock, 0) as current_stock,
                 COALESCE(bs.minimum_stock, p.minimum_stock) as minimum_stock,
                 c.name as category_name,
                 p.image_url
@@ -224,6 +241,11 @@ class ProductsController
             $product['purchase_price'] = 0.00;
             if (isset($product['previous_cost'])) $product['previous_cost'] = 0.00;
             if (isset($product['weighted_avg_cost'])) $product['weighted_avg_cost'] = 0.00;
+            $product['cost_change_percent'] = 0.00;
+            $product['markup_percentage'] = 0.00;
+            $product['margin_percentage'] = 0.00;
+            $product['supplier_id'] = null;
+            $product['supplier_name'] = null;
         }
 
         // Fetch branch stocks breakdown
@@ -231,11 +253,16 @@ class ProductsController
             SELECT bs.branch_id, b.name as branch_name, b.code as branch_code, bs.current_stock, bs.minimum_stock
             FROM branch_stocks bs
             INNER JOIN branches b ON bs.branch_id = b.id
-            WHERE bs.product_id = ?
+            WHERE bs.product_id = ?" . ($isAdmin ? "" : " AND bs.branch_id = ?") . "
             ORDER BY b.id ASC
         ");
-        $bsStmt->execute([$id]);
+        $bsStmt->execute($isAdmin ? [$id] : [$id, (int)$session['branchId']]);
         $product['branch_stocks'] = $bsStmt->fetchAll(PDO::FETCH_ASSOC);
+        if (!$isAdmin) {
+            $product['current_stock'] = isset($product['branch_stocks'][0])
+                ? (float)$product['branch_stocks'][0]['current_stock'] : 0.0;
+            $product['global_stock'] = 0.0;
+        }
 
         Response::success($product);
     }

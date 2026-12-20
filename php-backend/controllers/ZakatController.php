@@ -16,7 +16,8 @@ class ZakatController
      */
     public function calculate(Request $request, array $params = []): void
     {
-        Auth::requireAuth($request);
+        $session = Auth::requireAuth($request);
+        Auth::requireAdmin($session);
         $pdo = Database::getConnection();
 
         // 1. Inventory value at cost (Stage G batch-based):
@@ -87,7 +88,8 @@ class ZakatController
      */
     public function history(Request $request, array $params = []): void
     {
-        Auth::requireAuth($request);
+        $session = Auth::requireAuth($request);
+        Auth::requireAdmin($session);
         $pdo = Database::getConnection();
 
         $stmt = $pdo->query("

@@ -17,12 +17,22 @@ class DashboardController
     public function metrics(Request $request, array $params = []): void
     {
         $session = Auth::requireAuth($request);
-        $isCashier = ($session['role'] === 'CASHIER');
+        $isCashier = (($session['role'] ?? '') !== 'ADMIN');
         $range = (string)$request->query('range', '7days');
         // Branch scope (Stage E): cashier always own branch; ADMIN all
         // branches or ?branch_id= filter.
         $scopeBranchId = null;
         if ($isCashier) {
+            $requestedBranch = $request->query('branch_id');
+            if ($requestedBranch !== null && $requestedBranch !== '' && $requestedBranch !== 'all'
+                && (int)$requestedBranch !== (int)$session['branchId']) {
+                Response::error('Forbidden: cashiers can only view their own branch.', 403);
+                return;
+            }
+            if ($requestedBranch === 'all') {
+                Response::error('Forbidden: cashiers can only view their own branch.', 403);
+                return;
+            }
             $scopeBranchId = (int)$session['branchId'];
         } elseif ($request->query('branch_id') && $request->query('branch_id') !== 'all') {
             $scopeBranchId = (int)$request->query('branch_id');
@@ -67,14 +77,27 @@ class DashboardController
         // retail price), scoped to the branch when one is selected.
         // Stock beyond batch cover (legacy) falls back to product
         // purchase/selling price. Product counts stay catalog-wide.
-        $invStmt = $pdo->query("
-            SELECT
-                COUNT(*) as totalProducts,
-                SUM(CASE WHEN current_stock <= minimum_stock AND current_stock > 0 THEN 1 ELSE 0 END) as lowStockCount,
-                SUM(CASE WHEN current_stock <= 0 THEN 1 ELSE 0 END) as outOfStockCount
-            FROM products
-            WHERE status = 'active'
-        ");
+        if ($scopeBranchId !== null) {
+            $invStmt = $pdo->prepare("
+                SELECT
+                    COUNT(*) as totalProducts,
+                    SUM(CASE WHEN COALESCE(bs.current_stock,0) <= COALESCE(bs.minimum_stock,p.minimum_stock) AND COALESCE(bs.current_stock,0) > 0 THEN 1 ELSE 0 END) as lowStockCount,
+                    SUM(CASE WHEN COALESCE(bs.current_stock,0) <= 0 THEN 1 ELSE 0 END) as outOfStockCount
+                FROM products p
+                LEFT JOIN branch_stocks bs ON bs.product_id = p.id AND bs.branch_id = ?
+                WHERE p.status = 'active'
+            ");
+            $invStmt->execute([$scopeBranchId]);
+        } else {
+            $invStmt = $pdo->query("
+                SELECT
+                    COUNT(*) as totalProducts,
+                    SUM(CASE WHEN current_stock <= minimum_stock AND current_stock > 0 THEN 1 ELSE 0 END) as lowStockCount,
+                    SUM(CASE WHEN current_stock <= 0 THEN 1 ELSE 0 END) as outOfStockCount
+                FROM products
+                WHERE status = 'active'
+            ");
+        }
         $inventoryRow = $invStmt->fetch(PDO::FETCH_ASSOC);
 
         $batchWhere = $scopeBranchId !== null ? 'AND ib.branch_id = :branch_id' : '';
@@ -135,20 +158,36 @@ class DashboardController
             (float)$batchValRow['batch_retail'] + (float)$fallbackRow['fallback_retail'], 2);
 
         // 3. Customers & Suppliers Ledgers
-        $custStmt = $pdo->query("
-            SELECT 
-                COUNT(*) as totalCustomers,
-                COALESCE(SUM(outstanding_balance), 0) as customerOutstandingBalance
-            FROM customers
-        ");
+        if ($scopeBranchId !== null) {
+            $custStmt = $pdo->prepare("
+                SELECT
+                    (SELECT COUNT(*) FROM customers) as totalCustomers,
+                    COALESCE((SELECT SUM(due_amount) FROM sales WHERE branch_id = ?), 0)
+                    + COALESCE((SELECT SUM(remaining_amount) FROM customer_opening_receivables WHERE branch_id = ?), 0)
+                    as customerOutstandingBalance
+            ");
+            $custStmt->execute([$scopeBranchId, $scopeBranchId]);
+            $supStmt = $pdo->prepare("
+                SELECT
+                    (SELECT COUNT(*) FROM suppliers) as totalSuppliers,
+                    COALESCE((SELECT SUM(due_amount) FROM purchases WHERE branch_id = ?), 0)
+                    + COALESCE((SELECT SUM(remaining_amount) FROM supplier_opening_payables WHERE branch_id = ?), 0)
+                    as supplierPayableBalance
+            ");
+            $supStmt->execute([$scopeBranchId, $scopeBranchId]);
+        } else {
+            $custStmt = $pdo->query("
+                SELECT COUNT(*) as totalCustomers,
+                    COALESCE(SUM(outstanding_balance), 0) as customerOutstandingBalance
+                FROM customers
+            ");
+            $supStmt = $pdo->query("
+                SELECT COUNT(*) as totalSuppliers,
+                    COALESCE(SUM(payable_balance), 0) as supplierPayableBalance
+                FROM suppliers
+            ");
+        }
         $customerRow = $custStmt->fetch(PDO::FETCH_ASSOC);
-
-        $supStmt = $pdo->query("
-            SELECT 
-                COUNT(*) as totalSuppliers,
-                COALESCE(SUM(payable_balance), 0) as supplierPayableBalance
-            FROM suppliers
-        ");
         $supplierRow = $supStmt->fetch(PDO::FETCH_ASSOC);
 
         // 4. Sales Trends (Daily / Weekly / Monthly)
@@ -246,23 +285,34 @@ class DashboardController
         $recentSales = $recentStmt->fetchAll(PDO::FETCH_ASSOC);
 
         // 6. Low Stock Products
-        $lowStockStmt = $pdo->query("
-            SELECT 
-                p.id,
-                p.sku,
-                p.name,
-                c.name as category_name,
-                p.unit,
-                p.current_stock,
-                p.minimum_stock,
-                " . ($isCashier ? "0 as purchase_price," : "p.purchase_price,") . "
-                p.selling_price
-            FROM products p
-            JOIN categories c ON p.category_id = c.id
-            WHERE p.status = 'active' AND p.current_stock <= p.minimum_stock
-            ORDER BY p.current_stock ASC
-            LIMIT 10
-        ");
+        if ($scopeBranchId !== null) {
+            $lowStockStmt = $pdo->prepare("
+                SELECT p.id, p.sku, p.name, c.name as category_name, p.unit,
+                    COALESCE(bs.current_stock,0) as current_stock,
+                    COALESCE(bs.minimum_stock,p.minimum_stock) as minimum_stock,
+                    " . ($isCashier ? "0 as purchase_price," : "p.purchase_price,") . "
+                    p.selling_price
+                FROM products p
+                JOIN categories c ON p.category_id = c.id
+                LEFT JOIN branch_stocks bs ON bs.product_id = p.id AND bs.branch_id = ?
+                WHERE p.status = 'active'
+                  AND COALESCE(bs.current_stock,0) <= COALESCE(bs.minimum_stock,p.minimum_stock)
+                ORDER BY COALESCE(bs.current_stock,0) ASC
+                LIMIT 10
+            ");
+            $lowStockStmt->execute([$scopeBranchId]);
+        } else {
+            $lowStockStmt = $pdo->query("
+                SELECT p.id, p.sku, p.name, c.name as category_name, p.unit,
+                    p.current_stock, p.minimum_stock,
+                    p.purchase_price, p.selling_price
+                FROM products p
+                JOIN categories c ON p.category_id = c.id
+                WHERE p.status = 'active' AND p.current_stock <= p.minimum_stock
+                ORDER BY p.current_stock ASC
+                LIMIT 10
+            ");
+        }
         $lowStockProducts = $lowStockStmt->fetchAll(PDO::FETCH_ASSOC);
 
         // 7. Per-branch today/month sale + expense (Stage E). ADMIN sees

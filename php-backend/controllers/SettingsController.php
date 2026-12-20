@@ -16,10 +16,14 @@ class SettingsController
      */
     public function index(Request $request, array $params = []): void
     {
-        Auth::requireAuth($request);
+        $session = Auth::requireAuth($request);
         $pdo = Database::getConnection();
 
         $rows = $pdo->query("SELECT `key`, `value` FROM settings")->fetchAll(PDO::FETCH_ASSOC);
+        if (($session['role'] ?? '') !== 'ADMIN') {
+            $allowed = ['store_name','currency','invoice_prefix','tax_rate','default_discount','invoice_footer','address','phone','phone_primary','phone_secondary','allow_negative_stock'];
+            $rows = array_values(array_filter($rows, fn($r) => in_array($r['key'], $allowed, true)));
+        }
 
         $settings = [];
         foreach ($rows as $row) {

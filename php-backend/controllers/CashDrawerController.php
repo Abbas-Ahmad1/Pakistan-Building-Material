@@ -11,6 +11,59 @@ use PDO;
 
 class CashDrawerController
 {
+    // Stage 1 cashier branch security: a non-admin's effective branch is
+    // always the session branch. A client-supplied branch_id that differs
+    // is 403 on reads and 422 on writes; another cashier's / another
+    // branch's shift is 404 (existence is not revealed). ADMIN keeps
+    // all-branch oversight reads, but expense/close act only on the
+    // admin's own OPEN shift, same as a cashier.
+
+    private static function isAdmin(array $session): bool
+    {
+        return (($session['role'] ?? '') === 'ADMIN');
+    }
+
+    /** Parse a client branch_id: null = absent, -1 = 'all'/invalid. */
+    private static function requestedBranchId(mixed $value): ?int
+    {
+        if ($value === null || $value === '') {
+            return null;
+        }
+        if (is_int($value) || (is_string($value) && preg_match('/^-?\d+$/', trim($value)))) {
+            return (int)$value;
+        }
+        return -1;
+    }
+
+    /** Read guard: returns the effective branch (null = all, ADMIN only). */
+    private static function readBranchScope(array $session, mixed $requested, bool $allowAllForAdmin): ?int
+    {
+        $branchId = self::requestedBranchId($requested);
+        if (!self::isAdmin($session)) {
+            if ($branchId !== null && $branchId !== (int)$session['branchId']) {
+                Response::error('Forbidden: You can only view cash drawer data for your branch.', 403);
+            }
+            return (int)$session['branchId'];
+        }
+        if ($branchId === null || $branchId === -1) {
+            return $allowAllForAdmin ? null : (int)$session['branchId'];
+        }
+        return $branchId;
+    }
+
+    /** Write guard: returns the effective branch for the write. */
+    private static function writeBranch(array $session, mixed $requested): int
+    {
+        $branchId = self::requestedBranchId($requested);
+        if (!self::isAdmin($session)) {
+            if ($branchId !== null && $branchId !== (int)$session['branchId']) {
+                Response::error('Branch mismatch: you can only act in your session branch.', 422);
+            }
+            return (int)$session['branchId'];
+        }
+        return ($branchId !== null && $branchId > 0) ? $branchId : (int)$session['branchId'];
+    }
+
     /**
      * GET /api/cash-drawer/status
      */
@@ -18,7 +71,7 @@ class CashDrawerController
     {
         $session = Auth::requireAuth($request);
         $cashierId = $session['userId'];
-        $branchId = (int)($request->query('branch_id') ?: $session['branchId']);
+        $branchId = self::readBranchScope($session, $request->query('branch_id'), false);
 
         $pdo = Database::getConnection();
 
@@ -101,7 +154,7 @@ class CashDrawerController
     {
         $session = Auth::requireAuth($request);
         $cashierId = $session['userId'];
-        $branchId = (int)($request->body('branch_id') ?: $session['branchId']);
+        $branchId = self::writeBranch($session, $request->body('branch_id'));
         $openingFloat = (float)$request->body('opening_balance', 0);
 
         if ($openingFloat < 0) {
@@ -155,6 +208,7 @@ class CashDrawerController
     public function expense(Request $request, array $params = []): void
     {
         $session = Auth::requireAuth($request);
+        self::writeBranch($session, $request->body('branch_id'));
         $amount = (float)$request->body('amount', 0);
         $category = trim((string)$request->body('category', 'Miscellaneous'));
         $note = trim((string)($request->body('note') ?? $request->body('notes') ?? $request->body('title') ?? $request->body('description') ?? ''));
@@ -174,12 +228,24 @@ class CashDrawerController
         $pdo = Database::getConnection();
 
         if ($shiftId <= 0) {
-            $shiftQuery = $pdo->prepare("
-                SELECT id FROM cash_drawer_shifts 
-                WHERE status = 'OPEN' AND (cashier_id = ? OR branch_id = ?)
-                ORDER BY id DESC LIMIT 1
-            ");
-            $shiftQuery->execute([$session['userId'], $session['branchId']]);
+            // Own OPEN shift only. The old fallback also matched any other
+            // cashier's open shift in the branch, letting a cashier spend
+            // from a colleague's drawer.
+            if (self::isAdmin($session)) {
+                $shiftQuery = $pdo->prepare("
+                    SELECT id FROM cash_drawer_shifts
+                    WHERE status = 'OPEN' AND cashier_id = ?
+                    ORDER BY id DESC LIMIT 1
+                ");
+                $shiftQuery->execute([$session['userId']]);
+            } else {
+                $shiftQuery = $pdo->prepare("
+                    SELECT id FROM cash_drawer_shifts
+                    WHERE status = 'OPEN' AND cashier_id = ? AND branch_id = ?
+                    ORDER BY id DESC LIMIT 1
+                ");
+                $shiftQuery->execute([$session['userId'], $session['branchId']]);
+            }
             $shiftId = (int)$shiftQuery->fetchColumn();
         }
 
@@ -191,13 +257,31 @@ class CashDrawerController
         Database::beginTransaction();
 
         try {
+            // Lock and verify ownership inside the transaction so the
+            // shift cannot be closed/swapped between check and insert.
+            // Another cashier's shift, another branch's shift (non-admin)
+            // and a closed shift are all the same 404.
+            $shiftStmt = $pdo->prepare(
+                'SELECT id, branch_id, cashier_id, status FROM cash_drawer_shifts WHERE id = ? FOR UPDATE'
+            );
+            $shiftStmt->execute([$shiftId]);
+            $shift = $shiftStmt->fetch(PDO::FETCH_ASSOC);
+            if (!$shift || $shift['status'] !== 'OPEN'
+                || (int)$shift['cashier_id'] !== (int)$session['userId']
+                || (!self::isAdmin($session) && (int)$shift['branch_id'] !== (int)$session['branchId'])) {
+                Database::rollBack();
+                Response::error('Active shift not found.', 404);
+                return;
+            }
+            $shiftBranchId = (int)$shift['branch_id'];
+
             $ins = $pdo->prepare("
                 INSERT INTO drawer_expenses (
                     shift_id, branch_id, cashier_id, cashier_name, category, amount, note, paid_to
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             ");
             $ins->execute([
-                $shiftId, $session['branchId'], $session['userId'], $session['name'],
+                $shiftId, $shiftBranchId, $session['userId'], $session['name'],
                 $category, $amount, $note, $paidTo
             ]);
             $expenseId = (int)$pdo->lastInsertId();
@@ -212,7 +296,7 @@ class CashDrawerController
                 INSERT INTO expenses (title, category, amount, expense_date, payment_method, description, recorded_by, branch_id)
                 VALUES (?, ?, ?, NOW(), 'Cash', ?, ?, ?)
             ")->execute([
-                "Petty Cash: {$note}", $category, $amount, "From Drawer Shift #{$shiftId} (Paid to: " . ($paidTo ?: 'N/A') . ")", $session['userId'], $session['branchId']
+                "Petty Cash: {$note}", $category, $amount, "From Drawer Shift #{$shiftId} (Paid to: " . ($paidTo ?: 'N/A') . ")", $session['userId'], $shiftBranchId
             ]);
 
             Auth::logAudit(
@@ -244,6 +328,7 @@ class CashDrawerController
     public function close(Request $request, array $params = []): void
     {
         $session = Auth::requireAuth($request);
+        self::writeBranch($session, $request->body('branch_id'));
         $shiftId = (int)$request->body('shift_id', 0);
         $actualClosingCash = (float)$request->body('actual_closing_cash', 0);
         $closingNotes = trim((string)$request->body('closing_notes', ''));
@@ -251,12 +336,23 @@ class CashDrawerController
         $pdo = Database::getConnection();
 
         if ($shiftId <= 0) {
-            $shiftQuery = $pdo->prepare("
-                SELECT id FROM cash_drawer_shifts 
-                WHERE status = 'OPEN' AND cashier_id = ? 
-                ORDER BY id DESC LIMIT 1
-            ");
-            $shiftQuery->execute([$session['userId']]);
+            // Own OPEN shift; a non-admin's must also be in the session
+            // branch (an ADMIN may close their own shift in any branch).
+            if (self::isAdmin($session)) {
+                $shiftQuery = $pdo->prepare("
+                    SELECT id FROM cash_drawer_shifts
+                    WHERE status = 'OPEN' AND cashier_id = ?
+                    ORDER BY id DESC LIMIT 1
+                ");
+                $shiftQuery->execute([$session['userId']]);
+            } else {
+                $shiftQuery = $pdo->prepare("
+                    SELECT id FROM cash_drawer_shifts
+                    WHERE status = 'OPEN' AND cashier_id = ? AND branch_id = ?
+                    ORDER BY id DESC LIMIT 1
+                ");
+                $shiftQuery->execute([$session['userId'], $session['branchId']]);
+            }
             $shiftId = (int)$shiftQuery->fetchColumn();
         }
 
@@ -271,7 +367,11 @@ class CashDrawerController
             $stmt->execute([$shiftId]);
             $shift = $stmt->fetch(PDO::FETCH_ASSOC);
 
-            if (!$shift || $shift['status'] !== 'OPEN') {
+            // Only the shift's own cashier may close it (ADMIN included);
+            // another cashier's / another branch's shift is a plain 404.
+            if (!$shift || $shift['status'] !== 'OPEN'
+                || (int)$shift['cashier_id'] !== (int)$session['userId']
+                || (!self::isAdmin($session) && (int)$shift['branch_id'] !== (int)$session['branchId'])) {
                 Database::rollBack();
                 Response::error('Active shift not found or already closed.', 404);
                 return;
@@ -517,8 +617,10 @@ class CashDrawerController
      */
     public function shifts(Request $request, array $params = []): void
     {
-        Auth::requireAuth($request);
-        $branchId = $request->query('branch_id');
+        $session = Auth::requireAuth($request);
+        // Cashier: own shifts in the session branch only (a mismatched or
+        // 'all' branch_id is 403). ADMIN: all branches, optional filter.
+        $branchScope = self::readBranchScope($session, $request->query('branch_id'), true);
         $dateFrom = $request->query('date_from');
         $dateTo = $request->query('date_to');
 
@@ -537,9 +639,14 @@ class CashDrawerController
 
         $bindings = [];
 
-        if ($branchId && $branchId !== 'all') {
+        if ($branchScope !== null) {
             $query .= " AND cds.branch_id = :b_id";
-            $bindings[':b_id'] = (int)$branchId;
+            $bindings[':b_id'] = $branchScope;
+        }
+
+        if (!self::isAdmin($session)) {
+            $query .= " AND cds.cashier_id = :cashier_id";
+            $bindings[':cashier_id'] = (int)$session['userId'];
         }
 
         if ($dateFrom) {
@@ -583,7 +690,9 @@ class CashDrawerController
             Response::error('Shift not found.', 404);
             return;
         }
-        if (($session['role'] ?? '') !== 'ADMIN' && (int)$shift['cashier_id'] !== (int)$session['userId']) {
+        if (!self::isAdmin($session)
+            && ((int)$shift['cashier_id'] !== (int)$session['userId']
+                || (int)$shift['branch_id'] !== (int)$session['branchId'])) {
             Response::error('Shift not found.', 404);
             return;
         }

@@ -91,9 +91,13 @@ const MainLayout: React.FC = () => {
 
   // View Switcher
   const renderCurrentView = () => {
-    // Admin Only Gated Views
-    if (user?.role === 'CASHIER') {
-      const allowedCashierViews = ['dashboard', 'pos', 'products', 'sales', 'customers', 'quotations'];
+    // Admin Only Gated Views: every non-ADMIN role (cashier) is limited to
+    // the daily counter flow. Admin screens (suppliers, purchases,
+    // inventory, branches/transfers, reports, profit-loss, best sellers,
+    // zakat, users, audit logs, settings, categories, barcodes) are never
+    // rendered for them, matching the backend 403s.
+    if (user?.role !== 'ADMIN') {
+      const allowedCashierViews = ['dashboard', 'pos', 'products', 'sales', 'customers', 'quotations', 'expenses'];
       if (!allowedCashierViews.includes(currentView)) {
         return <Dashboard onNavigate={setCurrentView} />;
       }

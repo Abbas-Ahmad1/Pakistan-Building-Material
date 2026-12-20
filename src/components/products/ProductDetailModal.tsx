@@ -50,13 +50,17 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
   const [isLoading, setIsLoading] = useState(false);
   const [isLoadingHistory, setIsLoadingHistory] = useState(false);
   const [isLoadingBatches, setIsLoadingBatches] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   useEffect(() => {
     if (productId && isOpen) {
       setIsLoading(true);
+      setLoadError(null);
       apiRequest<Product & { transactions?: any[] }>(`/api/products/${productId}`).then((res) => {
         if (res.success && res.data) {
           setProduct(res.data);
+        } else {
+          setLoadError(res.message || 'Product details could not be loaded.');
         }
         setIsLoading(false);
       });
@@ -187,8 +191,12 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
 
         {/* Content Body */}
         <div className="flex-1 overflow-y-auto p-6 space-y-6">
-          {isLoading || !product ? (
+          {isLoading ? (
             <div className="py-12 text-center text-xs text-stone-500">Loading product information...</div>
+          ) : !product ? (
+            <div className="py-12 text-center text-xs text-red-700">
+              {loadError || 'Product details could not be loaded.'}
+            </div>
           ) : activeTab === 'overview' ? (
             <>
               {/* Top Overview Cards */}
@@ -334,10 +342,12 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
                     <span className="text-stone-400 block text-[11px]">Brand / Line</span>
                     <span className="font-semibold text-stone-800">{product.brand || '—'}</span>
                   </div>
-                  <div>
-                    <span className="text-stone-400 block text-[11px]">Primary Supplier</span>
-                    <span className="font-semibold text-stone-800">{product.supplier_name || '—'}</span>
-                  </div>
+                  {isAdmin && (
+                    <div>
+                      <span className="text-stone-400 block text-[11px]">Primary Supplier</span>
+                      <span className="font-semibold text-stone-800">{product.supplier_name || '—'}</span>
+                    </div>
+                  )}
                   <div>
                     <span className="text-stone-400 block text-[11px]">Safety Min Stock</span>
                     <span className="font-semibold text-stone-800">

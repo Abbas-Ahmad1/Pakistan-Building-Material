@@ -16,8 +16,15 @@ class BranchesController
      */
     public function index(Request $request, array $params = []): void
     {
-        Auth::requireAuth($request);
+        $session = Auth::requireAuth($request);
         $pdo = Database::getConnection();
+
+        if (($session['role'] ?? '') !== 'ADMIN') {
+            $stmt = $pdo->prepare("SELECT id, name, code, status FROM branches WHERE id = ?");
+            $stmt->execute([(int)$session['branchId']]);
+            Response::success($stmt->fetchAll(PDO::FETCH_ASSOC));
+            return;
+        }
 
         $stmt = $pdo->query("
             SELECT 
@@ -37,8 +44,12 @@ class BranchesController
      */
     public function show(Request $request, array $params = []): void
     {
-        Auth::requireAuth($request);
+        $session = Auth::requireAuth($request);
         $id = (int)($params['id'] ?? 0);
+        if (($session['role'] ?? '') !== 'ADMIN' && $id !== (int)$session['branchId']) {
+            Response::error('Branch not found.', 404);
+            return;
+        }
 
         $pdo = Database::getConnection();
         $stmt = $pdo->prepare("SELECT * FROM branches WHERE id = ?");
@@ -193,7 +204,8 @@ class BranchesController
      */
     public function stockMatrix(Request $request, array $params = []): void
     {
-        Auth::requireAuth($request);
+        $session = Auth::requireAuth($request);
+        Auth::requireAdmin($session);
         $pdo = Database::getConnection();
 
         // Fetch all active branches
@@ -485,7 +497,8 @@ class BranchesController
      */
     public function transfersList(Request $request, array $params = []): void
     {
-        Auth::requireAuth($request);
+        $session = Auth::requireAuth($request);
+        Auth::requireAdmin($session);
         $pdo = Database::getConnection();
 
         $stmt = $pdo->query("

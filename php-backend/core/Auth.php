@@ -35,7 +35,7 @@ class Auth
             FROM user_sessions s
             INNER JOIN users u ON s.user_id = u.id
             INNER JOIN roles r ON u.role_id = r.id
-            LEFT JOIN branches b ON s.branch_id = b.id
+            INNER JOIN branches b ON s.branch_id = b.id AND b.status = 'ACTIVE'
             WHERE s.token = :token_hash AND s.expires_at > NOW() AND u.status = 'active'
             LIMIT 1
         ";
@@ -52,9 +52,9 @@ class Auth
                 'name'        => $session['name'],
                 'email'       => $session['email'],
                 'role'        => strtoupper($session['role']),
-                'branchId'    => (int)($session['branchId'] ?? 1),
-                'branch_name' => $session['branch_name'] ?? 'Main Branch',
-                'branch_code' => $session['branch_code'] ?? 'MB-01',
+                'branchId'    => (int)$session['branchId'],
+                'branch_name' => $session['branch_name'],
+                'branch_code' => $session['branch_code'],
             ];
         }
 

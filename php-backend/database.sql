@@ -645,11 +645,14 @@ CREATE TABLE `quotations` (
   `status` ENUM('DRAFT', 'SENT', 'ACCEPTED', 'CONVERTED', 'EXPIRED') NOT NULL DEFAULT 'SENT',
   `notes` TEXT DEFAULT NULL,
   `created_by` INT DEFAULT NULL,
+  `branch_id` INT DEFAULT NULL,
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   INDEX `idx_quotations_status` (`status`),
   INDEX `idx_quotations_customer` (`customer_id`),
+  INDEX `idx_quotations_branch` (`branch_id`),
   CONSTRAINT `fk_quotations_customer` FOREIGN KEY (`customer_id`) REFERENCES `customers` (`id`) ON DELETE SET NULL,
-  CONSTRAINT `fk_quotations_user` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`) ON DELETE SET NULL
+  CONSTRAINT `fk_quotations_user` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `fk_quotations_branch` FOREIGN KEY (`branch_id`) REFERENCES `branches` (`id`) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- 27. QUOTATION ITEMS
@@ -960,7 +963,7 @@ CREATE TABLE `opening_balances` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- 33. SCHEMA MIGRATIONS (Migration tracking)
--- NOTE: Migrations 001-012 are pre-applied in fresh installs: their schema changes
+-- NOTE: Migrations 001-013 are pre-applied in fresh installs: their schema changes
 -- are already reflected in the table definitions above and their data changes in
 -- seed.sql, so they are recorded here as applied to keep the migrator in sync.
 CREATE TABLE IF NOT EXISTS `schema_migrations` (
@@ -981,7 +984,8 @@ INSERT INTO `schema_migrations` (`migration`) VALUES
   ('009_supplier_ledger_purchase_returns.sql'),
   ('010_expenses_branch.sql'),
   ('011_opening_balances.sql'),
-  ('012_batch_sale_allocations.sql')
+  ('012_batch_sale_allocations.sql'),
+  ('013_quotations_branch.sql')
 ON DUPLICATE KEY UPDATE `migration` = `migration`;
 
 SET FOREIGN_KEY_CHECKS = 1;

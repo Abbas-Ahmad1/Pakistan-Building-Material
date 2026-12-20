@@ -73,7 +73,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     { id: 'customers', label: 'Customers & Credit', icon: Users, role: 'ALL' },
     { id: 'quotations', label: 'Estimates / Quotations', icon: FileCheck, role: 'ALL' },
     { id: 'sales', label: 'Sales & Invoices', icon: Receipt, role: 'ALL' },
-    { id: 'expenses', label: 'Expenses', icon: Wallet, role: 'ADMIN' },
+    { id: 'expenses', label: 'Expenses', icon: Wallet, role: 'ALL' },
     { id: 'profit-loss', label: 'Profit & Loss', icon: TrendingUp, role: 'ADMIN' },
     { id: 'reports', label: 'Business Reports', icon: FileText, role: 'ADMIN' },
     { id: 'bestsellers', label: 'Best Sellers', icon: Flame, role: 'ADMIN' },
@@ -151,7 +151,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             </div>
           </div>
 
-          {onViewWebsite && (
+          {onViewWebsite && isAdmin && (
             <button
               type="button"
               onClick={() => {

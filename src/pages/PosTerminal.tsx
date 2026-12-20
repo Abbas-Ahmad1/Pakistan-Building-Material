@@ -141,6 +141,7 @@ export const PosTerminal: React.FC = () => {
       ]);
 
       if (prodRes.success && prodRes.data) setProducts(prodRes.data);
+      else if (!prodRes.success) setErrorMsg(prodRes.message || 'Products could not be loaded.');
       if (catRes.success && catRes.data) setCategories(catRes.data);
       if (custRes.success && custRes.data) {
         setCustomers(custRes.data);
@@ -479,7 +480,8 @@ export const PosTerminal: React.FC = () => {
           name: newCustomerForm.name.trim(),
           phone: newCustomerForm.phone.trim(),
           address: newCustomerForm.address.trim(),
-          credit_limit: Number(newCustomerForm.credit_limit) || 0,
+          // Credit limit is ADMIN-only: cashiers do not send the field at all.
+          ...(isAdmin ? { credit_limit: Number(newCustomerForm.credit_limit) || 0 } : {}),
         }),
       });
 
@@ -488,6 +490,8 @@ export const PosTerminal: React.FC = () => {
         setSelectedCustomerId(res.data.id);
         setShowAddCustomerModal(false);
         setNewCustomerForm({ name: '', phone: '', address: '', credit_limit: '' });
+      } else {
+        setErrorMsg(res.message || 'Failed to create customer');
       }
     } catch (err: any) {
       setErrorMsg(err.message || 'Failed to create customer');
@@ -654,6 +658,13 @@ export const PosTerminal: React.FC = () => {
 
   return (
     <div className="flex-1 flex flex-col min-h-[100dvh] md:min-h-0 md:h-full overflow-y-auto md:overflow-hidden bg-stone-100 touch-scroll">
+      {/* Mobile error banner (desktop shows errorMsg inside the cart column) */}
+      {errorMsg && (
+        <div className="md:hidden p-3 bg-rose-50 border-b border-rose-200 text-rose-800 text-xs flex items-center space-x-2 shrink-0">
+          <AlertCircle className="w-4 h-4 shrink-0 text-rose-600" />
+          <span className="flex-1">{errorMsg}</span>
+        </div>
+      )}
       {/* ================= TOP SCANNER & BILL VERIFICATION BAR ================= */}
       <div className="bg-stone-900 text-white px-3 sm:px-4 py-2 sm:py-2.5 flex flex-wrap items-center justify-between gap-2 sm:gap-3 border-b border-stone-800 shrink-0 shadow-md">
         {/* Left: Barcode Gun / Input Field */}
@@ -724,26 +735,41 @@ export const PosTerminal: React.FC = () => {
             <Building2 className="w-3.5 h-3.5 text-amber-400 shrink-0" />
             <div className="flex flex-col text-left">
               <span className="text-[9px] uppercase font-bold text-stone-400 leading-tight">Terminal Branch</span>
-              <select
-                value={user?.branch_id || currentBranch?.id || 1}
-                onChange={async (e) => {
-                  const bId = Number(e.target.value);
-                  await switchBranch(bId);
-                  fetchData();
-                  fetchShiftData();
-                }}
-                className="bg-stone-800 text-amber-300 font-bold text-xs focus:outline-none cursor-pointer rounded border-none p-0 pr-1 max-w-[140px] truncate"
-              >
-                {branches && branches.length > 0 ? (
-                  branches.map((b) => (
-                    <option key={b.id} value={b.id} className="bg-stone-900 text-white">
-                      {b.name} ({b.code})
+              {isAdmin ? (
+                <select
+                  value={user?.branch_id || currentBranch?.id || 1}
+                  onChange={async (e) => {
+                    const bId = Number(e.target.value);
+                    await switchBranch(bId);
+                    fetchData();
+                    fetchShiftData();
+                  }}
+                  className="bg-stone-800 text-amber-300 font-bold text-xs focus:outline-none cursor-pointer rounded border-none p-0 pr-1 max-w-[140px] truncate"
+                >
+                  {branches && branches.length > 0 ? (
+                    branches.map((b) => (
+                      <option key={b.id} value={b.id} className="bg-stone-900 text-white">
+                        {b.name} ({b.code})
+                      </option>
+                    ))
+                  ) : (
+                    <option value={user?.branch_id || currentBranch?.id || 1}>
+                      {currentBranch?.name || user?.branch_name || 'Current Branch'}
+                      {currentBranch?.code || user?.branch_code
+                        ? ` (${currentBranch?.code || user?.branch_code})`
+                        : ''}
                     </option>
-                  ))
-                ) : (
-                  <option value={1}>Branch 1 (BR-01)</option>
-                )}
-              </select>
+                  )}
+                </select>
+              ) : (
+                // Cashiers are fixed to their own branch: no branch switching.
+                <span className="text-amber-300 font-bold text-xs max-w-[140px] truncate">
+                  {currentBranch?.name || user?.branch_name || 'Your Branch'}
+                  {currentBranch?.code || user?.branch_code
+                    ? ` (${currentBranch?.code || user?.branch_code})`
+                    : ''}
+                </span>
+              )}
             </div>
             <div className="w-px h-5 bg-stone-700 mx-0.5" />
             <div className="flex flex-col text-left">
@@ -2103,16 +2129,18 @@ export const PosTerminal: React.FC = () => {
                 />
               </div>
 
-              <div>
-                <label className="block text-xs font-semibold text-stone-700 mb-1">Credit Limit (Rs.)</label>
-                <input
-                  type="number"
-                  placeholder="e.g. 100000"
-                  value={newCustomerForm.credit_limit}
-                  onChange={(e) => setNewCustomerForm({ ...newCustomerForm, credit_limit: e.target.value })}
-                  className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs"
-                />
-              </div>
+              {isAdmin && (
+                <div>
+                  <label className="block text-xs font-semibold text-stone-700 mb-1">Credit Limit (Rs.)</label>
+                  <input
+                    type="number"
+                    placeholder="e.g. 100000"
+                    value={newCustomerForm.credit_limit}
+                    onChange={(e) => setNewCustomerForm({ ...newCustomerForm, credit_limit: e.target.value })}
+                    className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs"
+                  />
+                </div>
+              )}
 
               <div className="flex justify-end space-x-2 pt-3">
                 <button

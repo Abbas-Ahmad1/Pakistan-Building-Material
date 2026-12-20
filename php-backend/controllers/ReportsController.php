@@ -154,6 +154,12 @@ class ReportsController
         // Branch scope: cashier own branch only; ADMIN all or ?branch_id=
         $summaryBranchId = null;
         if (!$isAdmin) {
+            $requestedBranch = $request->query('branch_id');
+            if ($requestedBranch !== null && $requestedBranch !== ''
+                && ($requestedBranch === 'all' || (int)$requestedBranch !== (int)$session['branchId'])) {
+                Response::error('Forbidden: cashiers can only view their own branch.', 403);
+                return;
+            }
             $summaryBranchId = (int)$session['branchId'];
         } elseif ($request->query('branch_id') && $request->query('branch_id') !== 'all') {
             $summaryBranchId = (int)$request->query('branch_id');
@@ -185,18 +191,47 @@ class ReportsController
         $monthStmt->execute(array_merge([$thisMonth], $branchParams));
         $monthData = $monthStmt->fetch(PDO::FETCH_ASSOC);
 
-        // Outstanding Receivables & Payables
-        $custDue = (float)$pdo->query("SELECT COALESCE(SUM(outstanding_balance), 0) FROM customers")->fetchColumn();
-        $supDue = (float)$pdo->query("SELECT COALESCE(SUM(payable_balance), 0) FROM suppliers")->fetchColumn();
-
-        // Stock alerts
-        $alerts = $pdo->query("
-            SELECT 
-                SUM(CASE WHEN current_stock <= 0 THEN 1 ELSE 0 END) as out_of_stock,
-                SUM(CASE WHEN current_stock > 0 AND current_stock <= minimum_stock THEN 1 ELSE 0 END) as low_stock,
-                COUNT(*) as total_items
-            FROM products WHERE status = 'active'
-        ")->fetch(PDO::FETCH_ASSOC);
+        // Outstanding Receivables & Payables (branch-derived when scoped;
+        // supplier payables are ADMIN-only information for cashiers)
+        if ($summaryBranchId !== null) {
+            $dueStmt = $pdo->prepare("
+                SELECT COALESCE((SELECT SUM(due_amount) FROM sales WHERE branch_id = ?),0)
+                     + COALESCE((SELECT SUM(remaining_amount) FROM customer_opening_receivables WHERE branch_id = ?),0)
+            ");
+            $dueStmt->execute([$summaryBranchId, $summaryBranchId]);
+            $custDue = (float)$dueStmt->fetchColumn();
+            if ($isAdmin) {
+                $supStmt = $pdo->prepare("
+                    SELECT COALESCE((SELECT SUM(due_amount) FROM purchases WHERE branch_id = ?),0)
+                         + COALESCE((SELECT SUM(remaining_amount) FROM supplier_opening_payables WHERE branch_id = ?),0)
+                ");
+                $supStmt->execute([$summaryBranchId, $summaryBranchId]);
+                $supDue = (float)$supStmt->fetchColumn();
+            } else {
+                $supDue = 0.0;
+            }
+            $alertStmt = $pdo->prepare("
+                SELECT
+                    SUM(CASE WHEN COALESCE(bs.current_stock,0) <= 0 THEN 1 ELSE 0 END) as out_of_stock,
+                    SUM(CASE WHEN COALESCE(bs.current_stock,0) > 0 AND COALESCE(bs.current_stock,0) <= COALESCE(bs.minimum_stock,p.minimum_stock) THEN 1 ELSE 0 END) as low_stock,
+                    COUNT(*) as total_items
+                FROM products p
+                LEFT JOIN branch_stocks bs ON bs.product_id = p.id AND bs.branch_id = ?
+                WHERE p.status = 'active'
+            ");
+            $alertStmt->execute([$summaryBranchId]);
+            $alerts = $alertStmt->fetch(PDO::FETCH_ASSOC);
+        } else {
+            $custDue = (float)$pdo->query("SELECT COALESCE(SUM(outstanding_balance), 0) FROM customers")->fetchColumn();
+            $supDue = (float)$pdo->query("SELECT COALESCE(SUM(payable_balance), 0) FROM suppliers")->fetchColumn();
+            $alerts = $pdo->query("
+                SELECT
+                    SUM(CASE WHEN current_stock <= 0 THEN 1 ELSE 0 END) as out_of_stock,
+                    SUM(CASE WHEN current_stock > 0 AND current_stock <= minimum_stock THEN 1 ELSE 0 END) as low_stock,
+                    COUNT(*) as total_items
+                FROM products WHERE status = 'active'
+            ")->fetch(PDO::FETCH_ASSOC);
+        }
 
         Response::success([
             'today' => [

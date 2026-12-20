@@ -13,19 +13,149 @@ use PDO;
 
 class CustomersController
 {
+    // Stage 1 cashier branch security. The customer DIRECTORY (name,
+    // phone, email, address) stays shared so POS can find any customer,
+    // but money is branch-scoped for a non-admin: outstanding_balance,
+    // total_purchases and total_paid are derived from the session
+    // branch only (branch invoice dues + branch opening-receivable
+    // remainders; branch sales; checkout paid + branch khata payments
+    // net of sale allocations), and the summary aggregates match that
+    // scope. Global stored balances are never sent to a cashier.
+    // credit_limit stays READABLE by cashiers because POS displays it
+    // and warns before a credit sale, but only an ADMIN may set or
+    // change it (create with a non-zero limit, or an update that
+    // changes the value, is 403 for a cashier; resubmitting the same
+    // value is allowed). A mismatched client branch_id is 403 on reads
+    // and 422 on writes. ADMIN defaults to the global view and may pass
+    // ?branch_id= for one branch's figures.
+
+    private static function isAdmin(array $session): bool
+    {
+        return (($session['role'] ?? '') === 'ADMIN');
+    }
+
+    /** Parse a client branch_id: null = absent, -1 = 'all'/invalid. */
+    private static function requestedBranchId(mixed $value): ?int
+    {
+        if ($value === null || $value === '') {
+            return null;
+        }
+        if (is_int($value) || (is_string($value) && preg_match('/^-?\d+$/', trim($value)))) {
+            return (int)$value;
+        }
+        return -1;
+    }
+
+    /** Read guard: effective money scope (null = global, ADMIN only). */
+    private static function readBranchScope(array $session, mixed $requested): ?int
+    {
+        $branchId = self::requestedBranchId($requested);
+        if (!self::isAdmin($session)) {
+            if ($branchId !== null && $branchId !== (int)$session['branchId']) {
+                Response::error('Forbidden: You can only view customer balances for your branch.', 403);
+            }
+            return (int)$session['branchId'];
+        }
+        return ($branchId !== null && $branchId > 0) ? $branchId : null;
+    }
+
+    /** Write guard for a body branch_id (422 on non-admin mismatch). */
+    private static function assertWriteBranch(array $session, mixed $requested): void
+    {
+        $branchId = self::requestedBranchId($requested);
+        if (!self::isAdmin($session)
+            && $branchId !== null && $branchId !== (int)$session['branchId']) {
+            Response::error('Branch mismatch: you can only act in your session branch.', 422);
+        }
+    }
+
+    /**
+     * Branch-derived money per customer, keyed by customer id.
+     * outstanding = branch invoice dues + branch opening-receivable
+     * remainders (VOID remainders are generated as 0), matching the
+     * ledger's branch outstanding. total_paid = branch sales
+     * paid_amount (checkout + settlement growth) minus net allocations
+     * to branch sales (that growth) plus completed branch khata
+     * payments, so a settlement counts once and advance counts when
+     * received. advance = branch payments minus all net branch
+     * allocations, floored at zero (same rule as the ledger).
+     */
+    private static function branchMoney(PDO $pdo, int $branchId, ?int $customerId = null): array
+    {
+        $sql = "SELECT c.id,
+                (SELECT COALESCE(SUM(s.due_amount), 0) FROM sales s
+                  WHERE s.customer_id = c.id AND s.branch_id = ?) AS due_sales,
+                (SELECT COALESCE(SUM(r.remaining_amount), 0) FROM customer_opening_receivables r
+                  WHERE r.customer_id = c.id AND r.branch_id = ?) AS due_opening,
+                (SELECT COALESCE(SUM(s.grand_total), 0) FROM sales s
+                  WHERE s.customer_id = c.id AND s.branch_id = ?) AS purchases,
+                (SELECT COALESCE(SUM(s.paid_amount), 0) FROM sales s
+                  WHERE s.customer_id = c.id AND s.branch_id = ?) AS paid_sales,
+                (SELECT COALESCE(SUM(CASE WHEN a.entry_type = 'REVERSAL' THEN -a.amount ELSE a.amount END), 0)
+                   FROM customer_payment_allocations a
+                  WHERE a.customer_id = c.id AND a.branch_id = ? AND a.sale_id IS NOT NULL) AS net_sale_alloc,
+                (SELECT COALESCE(SUM(CASE WHEN a.entry_type = 'REVERSAL' THEN -a.amount ELSE a.amount END), 0)
+                   FROM customer_payment_allocations a
+                  WHERE a.customer_id = c.id AND a.branch_id = ?) AS net_alloc,
+                (SELECT COALESCE(SUM(cp.amount), 0) FROM customer_payments cp
+                  WHERE cp.customer_id = c.id AND cp.branch_id = ? AND cp.status = 'COMPLETED') AS branch_payments,
+                (SELECT COUNT(*) FROM sales s
+                  WHERE s.customer_id = c.id AND s.branch_id = ?) AS invoices_count,
+                (SELECT MAX(s.sale_date) FROM sales s
+                  WHERE s.customer_id = c.id AND s.branch_id = ?) AS last_purchase_date
+                FROM customers c";
+        $bindings = array_fill(0, 9, $branchId);
+        if ($customerId !== null) {
+            $sql .= ' WHERE c.id = ?';
+            $bindings[] = $customerId;
+        }
+        $stmt = $pdo->prepare($sql);
+        $stmt->execute($bindings);
+        $money = [];
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $branchPaymentsCents = self::decimalToCents((string)$row['branch_payments']);
+            $money[(int)$row['id']] = [
+                'outstanding_balance' => (self::decimalToCents((string)$row['due_sales'])
+                    + self::decimalToCents((string)$row['due_opening'])) / 100,
+                'total_purchases' => self::decimalToCents((string)$row['purchases']) / 100,
+                'total_paid' => (self::decimalToCents((string)$row['paid_sales'])
+                    - self::decimalToCents((string)$row['net_sale_alloc'])
+                    + $branchPaymentsCents) / 100,
+                'advance_amount' => max(0, $branchPaymentsCents
+                    - self::decimalToCents((string)$row['net_alloc'])) / 100,
+                'total_invoices_count' => (int)$row['invoices_count'],
+                'last_purchase_date' => $row['last_purchase_date'],
+            ];
+        }
+        return $money;
+    }
+
+    /** Overwrite a customer row's money fields with branch figures. */
+    private static function applyBranchMoney(array $customer, array $money, int $branchId): array
+    {
+        $customer['outstanding_balance'] = $money['outstanding_balance'];
+        $customer['total_purchases'] = $money['total_purchases'];
+        $customer['total_paid'] = $money['total_paid'];
+        $customer['advance_amount'] = $money['advance_amount'];
+        $customer['branch_id'] = $branchId;
+        $customer['balance_scope'] = 'BRANCH';
+        return $customer;
+    }
+
     /**
      * GET /api/customers
      */
     public function index(Request $request, array $params = []): void
     {
-        Auth::requireAuth($request);
+        $session = Auth::requireAuth($request);
+        $branchScope = self::readBranchScope($session, $request->query('branch_id'));
         $search = trim((string)$request->query('search', ''));
         $balanceFilter = $request->query('balance_filter'); // 'due', 'clear', 'all'
 
         $pdo = Database::getConnection();
 
         $query = "
-            SELECT 
+            SELECT
                 c.*,
                 (SELECT COUNT(*) FROM sales WHERE customer_id = c.id) as total_invoices_count,
                 (SELECT MAX(sale_date) FROM sales WHERE customer_id = c.id) as last_purchase_date
@@ -43,17 +173,51 @@ class CustomersController
             $bindings[':search_4'] = "%{$search}%";
         }
 
-        if ($balanceFilter === 'due') {
-            $query .= " AND c.outstanding_balance > 0";
-        } elseif ($balanceFilter === 'clear') {
-            $query .= " AND c.outstanding_balance <= 0";
+        if ($branchScope === null) {
+            if ($balanceFilter === 'due') {
+                $query .= " AND c.outstanding_balance > 0";
+            } elseif ($balanceFilter === 'clear') {
+                $query .= " AND c.outstanding_balance <= 0";
+            }
+            $query .= " ORDER BY c.outstanding_balance DESC, c.name ASC";
+        } else {
+            // Scoped ordering/filtering happens on branch figures below.
+            $query .= " ORDER BY c.name ASC";
         }
-
-        $query .= " ORDER BY c.outstanding_balance DESC, c.name ASC";
 
         $stmt = $pdo->prepare($query);
         $stmt->execute($bindings);
         $customers = $stmt->fetchAll(PDO::FETCH_ASSOC);
+
+        $allMoney = null;
+        if ($branchScope !== null) {
+            $allMoney = self::branchMoney($pdo, $branchScope);
+            $money = $allMoney;
+            foreach ($customers as &$c) {
+                $m = $money[(int)$c['id']] ?? [
+                    'outstanding_balance' => 0.0, 'total_purchases' => 0.0,
+                    'total_paid' => 0.0, 'advance_amount' => 0.0,
+                    'total_invoices_count' => 0, 'last_purchase_date' => null,
+                ];
+                $c = self::applyBranchMoney($c, $m, $branchScope);
+                $c['total_invoices_count'] = $m['total_invoices_count'];
+                $c['last_purchase_date'] = $m['last_purchase_date'];
+            }
+            unset($c);
+            if ($balanceFilter === 'due') {
+                $customers = array_values(array_filter(
+                    $customers,
+                    static fn (array $c): bool => $c['outstanding_balance'] > 0
+                ));
+            } elseif ($balanceFilter === 'clear') {
+                $customers = array_values(array_filter(
+                    $customers,
+                    static fn (array $c): bool => $c['outstanding_balance'] <= 0
+                ));
+            }
+            usort($customers, static fn (array $a, array $b): int =>
+                [$b['outstanding_balance'], $a['name']] <=> [$a['outstanding_balance'], $b['name']]);
+        }
 
         foreach ($customers as &$c) {
             $c['id'] = (int)$c['id'];
@@ -63,18 +227,37 @@ class CustomersController
             $c['outstanding_balance'] = (float)$c['outstanding_balance'];
             $c['is_walk_in'] = (int)$c['is_walk_in'];
             $c['total_invoices_count'] = (int)$c['total_invoices_count'];
+            if ($branchScope === null) {
+                $c['branch_id'] = null;
+                $c['balance_scope'] = 'ALL_BRANCHES';
+            }
         }
+        unset($c);
 
-        // Summary aggregates
-        $sumStmt = $pdo->query("
-            SELECT 
-                COUNT(*) as total_customers,
-                COALESCE(SUM(outstanding_balance), 0) as total_receivables,
-                COALESCE(SUM(total_purchases), 0) as total_all_purchases,
-                COALESCE(SUM(total_paid), 0) as total_all_paid
-            FROM customers
-        ");
-        $summary = $sumStmt->fetch(PDO::FETCH_ASSOC);
+        if ($branchScope !== null) {
+            // Summary money covers the whole directory in this branch,
+            // never global stored balances.
+            $summary = [
+                'total_customers' => count($allMoney),
+                'total_receivables' => round(array_sum(array_column($allMoney, 'outstanding_balance')), 2),
+                'total_all_purchases' => round(array_sum(array_column($allMoney, 'total_purchases')), 2),
+                'total_all_paid' => round(array_sum(array_column($allMoney, 'total_paid')), 2),
+                'branch_id' => $branchScope,
+                'balance_scope' => 'BRANCH',
+            ];
+        } else {
+            $sumStmt = $pdo->query("
+                SELECT
+                    COUNT(*) as total_customers,
+                    COALESCE(SUM(outstanding_balance), 0) as total_receivables,
+                    COALESCE(SUM(total_purchases), 0) as total_all_purchases,
+                    COALESCE(SUM(total_paid), 0) as total_all_paid
+                FROM customers
+            ");
+            $summary = $sumStmt->fetch(PDO::FETCH_ASSOC);
+            $summary['branch_id'] = null;
+            $summary['balance_scope'] = 'ALL_BRANCHES';
+        }
 
         Response::success($customers, '', 200, ['summary' => $summary]);
     }
@@ -84,7 +267,8 @@ class CustomersController
      */
     public function show(Request $request, array $params = []): void
     {
-        Auth::requireAuth($request);
+        $session = Auth::requireAuth($request);
+        $branchScope = self::readBranchScope($session, $request->query('branch_id'));
         $id = (int)($params['id'] ?? 0);
 
         $pdo = Database::getConnection();
@@ -104,27 +288,57 @@ class CustomersController
         $customer['outstanding_balance'] = (float)$customer['outstanding_balance'];
         $customer['is_walk_in'] = (int)$customer['is_walk_in'];
 
-        // Invoices history
-        $salesStmt = $pdo->prepare("
-            SELECT id, invoice_number, sale_date, grand_total, paid_amount, due_amount, payment_status, payment_method
+        if ($branchScope !== null) {
+            $money = self::branchMoney($pdo, $branchScope, $id);
+            $customer = self::applyBranchMoney(
+                $customer,
+                $money[$id] ?? [
+                    'outstanding_balance' => 0.0, 'total_purchases' => 0.0,
+                    'total_paid' => 0.0, 'advance_amount' => 0.0,
+                    'total_invoices_count' => 0, 'last_purchase_date' => null,
+                ],
+                $branchScope
+            );
+        } else {
+            $customer['branch_id'] = null;
+            $customer['balance_scope'] = 'ALL_BRANCHES';
+        }
+
+        // Invoices history (branch-scoped for a cashier)
+        $salesSql = "
+            SELECT id, invoice_number, sale_date, grand_total, paid_amount, due_amount, payment_status, payment_method, branch_id
             FROM sales
             WHERE customer_id = ?
-            ORDER BY sale_date DESC, id DESC
-            LIMIT 50
-        ");
-        $salesStmt->execute([$id]);
+        ";
+        $salesBindings = [$id];
+        if ($branchScope !== null) {
+            $salesSql .= " AND branch_id = ?";
+            $salesBindings[] = $branchScope;
+        }
+        $salesSql .= " ORDER BY sale_date DESC, id DESC LIMIT 50";
+        $salesStmt = $pdo->prepare($salesSql);
+        $salesStmt->execute($salesBindings);
         $customer['invoices'] = $salesStmt->fetchAll(PDO::FETCH_ASSOC);
 
-        // Payments history
-        $payStmt = $pdo->prepare("
+        // Payments history (branch payments, plus NULL-branch checkout
+        // payments that paid an invoice of this branch, as in the ledger)
+        $paySql = "
             SELECT cp.*, u.name as received_by_name
             FROM customer_payments cp
             LEFT JOIN users u ON cp.received_by = u.id
             WHERE cp.customer_id = ?
-            ORDER BY cp.payment_date DESC, cp.id DESC
-            LIMIT 50
-        ");
-        $payStmt->execute([$id]);
+        ";
+        $payBindings = [$id];
+        if ($branchScope !== null) {
+            $paySql .= " AND (cp.branch_id = ? OR (cp.branch_id IS NULL AND cp.sale_id IN
+                            (SELECT id FROM sales WHERE customer_id = ? AND branch_id = ?)))";
+            $payBindings[] = $branchScope;
+            $payBindings[] = $id;
+            $payBindings[] = $branchScope;
+        }
+        $paySql .= " ORDER BY cp.payment_date DESC, cp.id DESC LIMIT 50";
+        $payStmt = $pdo->prepare($paySql);
+        $payStmt->execute($payBindings);
         $customer['payments'] = $payStmt->fetchAll(PDO::FETCH_ASSOC);
 
         Response::success($customer);
@@ -136,12 +350,21 @@ class CustomersController
     public function store(Request $request, array $params = []): void
     {
         $session = Auth::requireAuth($request);
+        self::assertWriteBranch($session, $request->body('branch_id'));
 
         $name = trim((string)$request->body('name', ''));
         $phone = trim((string)$request->body('phone', '')) ?: null;
         $email = trim((string)$request->body('email', '')) ?: null;
         $address = trim((string)$request->body('address', '')) ?: null;
         $creditLimit = (float)$request->body('credit_limit', 0);
+        if ($creditLimit < 0) {
+            Response::error('Credit limit cannot be negative.', 422);
+            return;
+        }
+        if (!self::isAdmin($session) && $creditLimit != 0.0) {
+            Response::error('Forbidden: Only an ADMIN can set a customer credit limit.', 403);
+            return;
+        }
 
         // Stage 2C: opening debt must be a branch-tracked opening
         // receivable created by an ADMIN after the customer exists. The
@@ -193,6 +416,7 @@ class CustomersController
     public function update(Request $request, array $params = []): void
     {
         $session = Auth::requireAuth($request);
+        self::assertWriteBranch($session, $request->body('branch_id'));
         $id = (int)($params['id'] ?? 0);
 
         $pdo = Database::getConnection();
@@ -210,6 +434,18 @@ class CustomersController
         $email = trim((string)$request->body('email', (string)$cust['email'])) ?: null;
         $address = trim((string)$request->body('address', (string)$cust['address'])) ?: null;
         $creditLimit = (float)$request->body('credit_limit', $cust['credit_limit']);
+        if ($creditLimit < 0) {
+            Response::error('Credit limit cannot be negative.', 422);
+            return;
+        }
+        // Cashiers may edit directory fields and may resubmit the
+        // existing limit unchanged, but changing it is ADMIN-only.
+        if (!self::isAdmin($session)
+            && self::decimalToCents(number_format($creditLimit, 2, '.', ''))
+                !== self::decimalToCents((string)$cust['credit_limit'])) {
+            Response::error('Forbidden: Only an ADMIN can change a customer credit limit.', 403);
+            return;
+        }
 
         if ($phone) {
             $check = $pdo->prepare("SELECT id FROM customers WHERE phone = ? AND id != ?");
@@ -587,20 +823,45 @@ class CustomersController
             : $branchOpeningRemainingCents + $branchInvoiceDueCents;
         $ledgerNetCents = $totalDebitCents - $totalCreditCents;
 
+        // Scoped view: customer totals are the branch figures, and a
+        // cashier never receives the global stored balance (the stored
+        // figure is reported as the branch outstanding instead). ADMIN
+        // all-branch view keeps the global stored totals.
+        $customerTotals = [
+            'total_purchases' => self::decimalToCents((string)$customer['total_purchases']) / 100,
+            'total_paid' => self::decimalToCents((string)$customer['total_paid']) / 100,
+            'outstanding_balance' => $storedBalanceCents / 100,
+        ];
+        $reportedStoredCents = $storedBalanceCents;
+        if ($branchScope !== null) {
+            $money = self::branchMoney($pdo, $branchScope, $id);
+            $m = $money[$id] ?? null;
+            if ($m !== null) {
+                $customerTotals = [
+                    'total_purchases' => $m['total_purchases'],
+                    'total_paid' => $m['total_paid'],
+                    'outstanding_balance' => $scopeOutstandingCents / 100,
+                ];
+            }
+            if (!$isAdmin) {
+                $reportedStoredCents = $scopeOutstandingCents;
+            }
+        }
+
         Response::success([
             'customer' => [
                 'id' => (int)$customer['id'],
                 'name' => (string)$customer['name'],
-                'total_purchases' => self::decimalToCents((string)$customer['total_purchases']) / 100,
-                'total_paid' => self::decimalToCents((string)$customer['total_paid']) / 100,
-                'outstanding_balance' => $storedBalanceCents / 100,
+                'total_purchases' => $customerTotals['total_purchases'],
+                'total_paid' => $customerTotals['total_paid'],
+                'outstanding_balance' => $customerTotals['outstanding_balance'],
             ],
             'ledger' => $ledger,
             'summary' => [
                 'branch_id' => $branchScope,
                 'branch_scope' => $branchScope === null ? 'ALL_BRANCHES' : 'BRANCH',
                 'outstanding_balance' => $scopeOutstandingCents / 100,
-                'stored_outstanding_balance' => $storedBalanceCents / 100,
+                'stored_outstanding_balance' => $reportedStoredCents / 100,
                 'advance_amount' => $advanceCents / 100,
                 'total_debit' => $totalDebitCents / 100,
                 'total_credit' => $totalCreditCents / 100,
@@ -637,6 +898,7 @@ class CustomersController
     public function recordPayment(Request $request, array $params = []): void
     {
         $session = Auth::requireAuth($request);
+        self::assertWriteBranch($session, $request->body('branch_id'));
         $id = (int)($params['id'] ?? 0);
         if ($id <= 0) {
             Response::error('Invalid customer ID.', 422);
@@ -666,6 +928,21 @@ class CustomersController
             error_log('Failed to record customer payment: ' . $e->getMessage());
             Response::error('Unable to record customer payment. Please check details and try again.', 500);
             return;
+        }
+
+        if (!self::isAdmin($session)) {
+            // The service reports global new_balance/total_paid; a cashier
+            // gets the session-branch figures instead.
+            $money = self::branchMoney(
+                Database::getConnection(),
+                (int)$session['branchId'],
+                $id
+            );
+            if (isset($money[$id])) {
+                $result['new_balance'] = $money[$id]['outstanding_balance'];
+                $result['total_paid'] = $money[$id]['total_paid'];
+                $result['advance_amount'] = $money[$id]['advance_amount'];
+            }
         }
 
         Response::success(
