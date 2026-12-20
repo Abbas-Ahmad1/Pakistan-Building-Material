@@ -411,6 +411,19 @@ export interface Sale {
   returned_amount?: number;
   payment_method: string;
   payment_status: 'PAID' | 'PARTIAL' | 'DUE';
+  // Sale lifecycle status (ADMIN sale void). Absent on older payloads,
+  // which are treated as COMPLETED.
+  status?: 'COMPLETED' | 'VOID';
+  voided_at?: string | null;
+  void_reason?: string | null;
+  voided_by?: number | null;
+  voided_by_name?: string | null;
+  void_shift_id?: number | null;
+  void_checkout_refund?: number;
+  void_cash_refund?: number;
+  void_advance_restored?: number;
+  void_due_cancelled?: number;
+  void_refund_reference?: string | null;
   delivery_status?: 'DELIVERED' | 'PARTIAL' | 'PENDING';
   total_purchased_qty?: number;
   total_delivered_qty?: number;
@@ -427,6 +440,28 @@ export interface Sale {
   returns?: SalesReturn[];
   delivery_logs?: SaleDeliveryLog[];
   settings?: Record<string, string>;
+}
+
+// GET /api/sales/{id}/void-preview (ADMIN only) breakdown shown before an
+// ADMIN confirms POST /api/sales/{id}/void. Money fields may arrive as
+// numeric strings (DECIMAL columns), so consumers coerce with Number().
+// Extra backend fields are tolerated via the index signature.
+export interface SaleVoidPreview {
+  checkout_refund?: number | string;
+  cash_refund?: number | string;
+  external_refund?: number | string;
+  advance_restored?: number | string;
+  due_cancelled?: number | string;
+  blockers?: Array<string | { code?: string; message?: string; reason?: string }>;
+  can_void?: boolean;
+  goods_received_required?: boolean;
+  requires_goods_received?: boolean;
+  requires_refund_reference?: boolean;
+  requires_open_shift?: boolean;
+  session_branch_matches?: boolean;
+  delivery_status?: string;
+  status?: string;
+  [key: string]: any;
 }
 
 export interface Branch {

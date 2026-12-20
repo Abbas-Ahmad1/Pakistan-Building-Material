@@ -269,7 +269,7 @@ class BranchesController
                 COALESCE(SUM(s.due_amount), 0) as total_credit_due,
                 COALESCE(SUM(s.returned_amount), 0) as total_returns
             FROM branches b
-            LEFT JOIN sales s ON b.id = s.branch_id AND DATE(s.sale_date) >= :d_from AND DATE(s.sale_date) <= :d_to
+            LEFT JOIN sales s ON b.id = s.branch_id AND DATE(s.sale_date) >= :d_from AND DATE(s.sale_date) <= :d_to AND s.status = 'COMPLETED'
             WHERE b.status = 'ACTIVE'
             GROUP BY b.id, b.name, b.code
             ORDER BY total_revenue DESC

@@ -423,8 +423,24 @@ CREATE TABLE `sales` (
   `shift_id` INT DEFAULT NULL,
   `delivery_status` VARCHAR(30) NOT NULL DEFAULT 'DELIVERED',
   `loading_fee` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  -- Sale void (migration 014): grand_total/paid_amount/cogs/gross_profit
+  -- stay as the pre-void snapshot; status='VOID' excludes the sale from
+  -- revenue/profit/due aggregations, due_amount/net_total are zeroed by
+  -- the void, and void_* snapshots record the unwind (checkout refund,
+  -- cash part of it, advance restored, due cancelled).
+  `status` ENUM('COMPLETED', 'VOID') NOT NULL DEFAULT 'COMPLETED',
+  `voided_at` DATETIME NULL,
+  `voided_by` INT NULL,
+  `void_reason` VARCHAR(500) NULL,
+  `void_shift_id` INT NULL,
+  `void_checkout_refund` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+  `void_cash_refund` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+  `void_advance_restored` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+  `void_due_cancelled` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+  `void_refund_reference` VARCHAR(100) NULL,
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   INDEX `idx_sales_invoice` (`invoice_number`),
+  INDEX `idx_sales_void_status` (`status`),
   INDEX `idx_sales_customer` (`customer_id`),
   INDEX `idx_sales_cashier` (`cashier_id`),
   INDEX `idx_sales_branch` (`branch_id`),
@@ -434,7 +450,19 @@ CREATE TABLE `sales` (
   CONSTRAINT `fk_sales_customer` FOREIGN KEY (`customer_id`) REFERENCES `customers` (`id`),
   CONSTRAINT `fk_sales_cashier` FOREIGN KEY (`cashier_id`) REFERENCES `users` (`id`),
   CONSTRAINT `fk_sales_branch` FOREIGN KEY (`branch_id`) REFERENCES `branches` (`id`) ON DELETE SET NULL,
-  CONSTRAINT `fk_sales_shift` FOREIGN KEY (`shift_id`) REFERENCES `cash_drawer_shifts` (`id`) ON DELETE SET NULL
+  CONSTRAINT `fk_sales_shift` FOREIGN KEY (`shift_id`) REFERENCES `cash_drawer_shifts` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `fk_sales_voided_by` FOREIGN KEY (`voided_by`) REFERENCES `users` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `fk_sales_void_shift` FOREIGN KEY (`void_shift_id`) REFERENCES `cash_drawer_shifts` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `chk_sales_void` CHECK (
+    (`status` = 'COMPLETED' AND `voided_at` IS NULL AND `void_reason` IS NULL)
+    OR (`status` = 'VOID' AND `voided_at` IS NOT NULL
+        AND `void_reason` IS NOT NULL AND TRIM(`void_reason`) <> '')
+  ),
+  CONSTRAINT `chk_sales_void_amounts` CHECK (
+    `void_checkout_refund` >= 0 AND `void_cash_refund` >= 0
+    AND `void_cash_refund` <= `void_checkout_refund`
+    AND `void_advance_restored` >= 0 AND `void_due_cancelled` >= 0
+  )
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- 20. SALE ITEMS
@@ -522,7 +550,7 @@ DROP TABLE IF EXISTS `inventory_transactions`;
 CREATE TABLE `inventory_transactions` (
   `id` INT AUTO_INCREMENT PRIMARY KEY,
   `product_id` INT NOT NULL,
-  `transaction_type` ENUM('PURCHASE', 'SALE', 'PURCHASE_RETURN', 'SALE_RETURN', 'ADJUSTMENT_IN', 'ADJUSTMENT_OUT') NOT NULL,
+  `transaction_type` ENUM('PURCHASE', 'SALE', 'PURCHASE_RETURN', 'SALE_RETURN', 'SALE_VOID', 'ADJUSTMENT_IN', 'ADJUSTMENT_OUT') NOT NULL,
   `reference_type` VARCHAR(50) NOT NULL,
   `reference_id` INT DEFAULT NULL,
   `quantity` DECIMAL(12,2) NOT NULL,
@@ -963,7 +991,7 @@ CREATE TABLE `opening_balances` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- 33. SCHEMA MIGRATIONS (Migration tracking)
--- NOTE: Migrations 001-013 are pre-applied in fresh installs: their schema changes
+-- NOTE: Migrations 001-014 are pre-applied in fresh installs: their schema changes
 -- are already reflected in the table definitions above and their data changes in
 -- seed.sql, so they are recorded here as applied to keep the migrator in sync.
 CREATE TABLE IF NOT EXISTS `schema_migrations` (
@@ -985,7 +1013,8 @@ INSERT INTO `schema_migrations` (`migration`) VALUES
   ('010_expenses_branch.sql'),
   ('011_opening_balances.sql'),
   ('012_batch_sale_allocations.sql'),
-  ('013_quotations_branch.sql')
+  ('013_quotations_branch.sql'),
+  ('014_sale_void.sql')
 ON DUPLICATE KEY UPDATE `migration` = `migration`;
 
 SET FOREIGN_KEY_CHECKS = 1;

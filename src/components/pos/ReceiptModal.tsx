@@ -7,6 +7,14 @@ import { generateBarcodeBase64Png, generateQrCodeBase64Png } from '../../utils/r
 import { apiRequest } from '../../services/api';
 import { useSettings } from '../../context/SettingsContext';
 
+const escapeHtml = (value: string): string =>
+  value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+
 interface ReceiptModalProps {
   sale: Sale;
   onClose: () => void;
@@ -30,6 +38,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
   const { settings: contextSettings, refreshSettings } = useSettings();
   useEffect(() => { refreshSettings(); }, []);
   const settings: Record<string, any> = { ...contextSettings, ...(sale.settings || {}) };
+  const isVoidSale = sale.status === 'VOID';
   const tenderedAmount = Number(sale.tendered_amount || 0);
   const changeAmount = Number(sale.change_amount || 0);
   const advanceApplied = Number(sale.advance_applied || 0);
@@ -72,7 +81,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
   );
 
   // Barcode / QR Code encodes the updated Net Payable amount
-  const qrString = `INVOICE:${sale.invoice_number}|AMT:${effectiveNetTotal}|DUE:${effectiveDueAmount}`;
+  const qrString = `INVOICE:${sale.invoice_number}|AMT:${effectiveNetTotal}|DUE:${effectiveDueAmount}${isVoidSale ? '|STATUS:VOID' : ''}`;
 
   // Build clean, standalone HTML document for printing / PDF saving (0 dependencies, 100% reliable)
   const generateReceiptHtml = (format: 'thermal' | 'a4') => {
@@ -94,6 +103,10 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
       hour12: true,
     });
     const fullDateTime = `${invoiceDate} ${invoiceTime}`;
+    const voidedAtText = sale.voided_at
+      ? new Date(sale.voided_at).toLocaleString('en-PK')
+      : '';
+    const voidReasonHtml = sale.void_reason ? escapeHtml(sale.void_reason) : '';
 
     // Generate crisp Base64 PNG data URLs so barcodes and QR codes are 100% visible in print/PDF
     const barcodeBase64A4 = generateBarcodeBase64Png(sale.invoice_number, 170, 40);
@@ -284,6 +297,12 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
     </tr>
   </table>
 
+  ${isVoidSale ? `
+  <div style="background: #b91c1c; color: #ffffff; text-align: center; padding: 8px 10px; margin-bottom: 12px; border-radius: 4px;">
+    <div style="font-size: 16px; font-weight: 900; letter-spacing: 2px;">VOID</div>
+    <div style="font-size: 10px;">This sale has been voided${voidedAtText ? ` on ${voidedAtText}` : ''}.${voidReasonHtml ? ` Reason: ${voidReasonHtml}` : ''}</div>
+  </div>` : ''}
+
   <div class="meta-box">
     <table>
       <tr>
@@ -298,6 +317,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
         <td><strong>Delivery Status:</strong> ${deliveryStatus}</td>
         <td><strong>Branch:</strong> ${sale.branch_name || 'Main Store'}</td>
       </tr>
+      ${isVoidSale ? `<tr><td colspan="2" style="color: #b91c1c;"><strong>Sale Status: VOID</strong>${voidedAtText ? ` (voided ${voidedAtText})` : ''}</td></tr>` : ''}
     </table>
   </div>
 
@@ -347,7 +367,11 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
     ${advanceApplied > 0 ? `<tr><td>Advance Applied:</td><td style="text-align: right;">Rs. ${advanceApplied.toLocaleString()}</td></tr>` : ''}
     ${tenderedAmount > 0 ? `<tr><td>Cash Tendered:</td><td style="text-align: right;">Rs. ${tenderedAmount.toLocaleString()}</td></tr>` : ''}
     ${changeAmount > 0 ? `<tr><td>Change Returned:</td><td style="text-align: right;">Rs. ${changeAmount.toLocaleString()}</td></tr>` : ''}
-    ${effectiveDueAmount > 0 ? `
+    ${isVoidSale ? `
+    <tr style="color: #b91c1c; font-weight: bold;">
+      <td>Sale Status:</td>
+      <td style="text-align: right;">VOID</td>
+    </tr>` : effectiveDueAmount > 0 ? `
     <tr class="due-row">
       <td>Current Balance Due:</td>
       <td style="text-align: right;">Rs. ${effectiveDueAmount.toLocaleString()}</td>
@@ -478,6 +502,11 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
     <div style="display: inline-block; background: #000; color: #fff; padding: 1px 5px; font-weight: bold; font-size: 9px; margin-top: 3px;">
       CASH / SALES MEMO
     </div>
+    ${isVoidSale ? `
+    <div style="background: #b91c1c; color: #ffffff; padding: 5px; margin-top: 6px;">
+      <div style="font-size: 15px; font-weight: 900; letter-spacing: 3px;">VOID</div>
+      <div style="font-size: 9px;">This sale has been voided${voidedAtText ? ` on ${voidedAtText}` : ''}.${voidReasonHtml ? ` Reason: ${voidReasonHtml}` : ''}</div>
+    </div>` : ''}
   </div>
 
   <div class="divider"></div>
@@ -507,7 +536,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
     ${advanceApplied > 0 ? `<tr><td>Advance Applied:</td><td class="right">Rs. ${advanceApplied.toLocaleString()}</td></tr>` : ''}
     ${tenderedAmount > 0 ? `<tr><td>Cash Tendered:</td><td class="right">Rs. ${tenderedAmount.toLocaleString()}</td></tr>` : ''}
     ${changeAmount > 0 ? `<tr><td>Change Returned:</td><td class="right">Rs. ${changeAmount.toLocaleString()}</td></tr>` : ''}
-    ${effectiveDueAmount > 0 ? `<tr class="bold" style="color: #b91c1c;"><td>DUE BALANCE:</td><td class="right">Rs. ${effectiveDueAmount.toLocaleString()}</td></tr>` : `<tr><td class="bold">STATUS:</td><td class="right bold">FULL PAID</td></tr>`}
+    ${isVoidSale ? `<tr class="bold" style="color: #b91c1c;"><td>STATUS:</td><td class="right bold">VOID</td></tr>` : effectiveDueAmount > 0 ? `<tr class="bold" style="color: #b91c1c;"><td>DUE BALANCE:</td><td class="right">Rs. ${effectiveDueAmount.toLocaleString()}</td></tr>` : `<tr><td class="bold">STATUS:</td><td class="right bold">FULL PAID</td></tr>`}
   </table>
 
   ${totalRemainingDelivery > 0 ? `
@@ -749,6 +778,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
 
   // Persist loading fee change to server in real time
   const handleLoadingFeeChange = async (val: number) => {
+    if (isVoidSale) return;
     const cleanVal = Math.max(0, isNaN(val) ? 0 : val);
     setLoadingFee(cleanVal);
 
@@ -806,9 +836,11 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
     const advanceLine = advanceApplied > 0
       ? `*Advance Applied:* Rs. ${advanceApplied.toLocaleString()}\n`
       : '';
-    const dueLine = effectiveDueAmount > 0 
-      ? `*Pending Balance (Khata):* Rs. ${effectiveDueAmount.toLocaleString()}\n` 
-      : `*Payment Status:* FULL PAID / SETTLED\n`;
+    const dueLine = isVoidSale
+      ? `*Sale Status:* VOID${sale.void_reason ? ` — ${sale.void_reason}` : ''}\n`
+      : effectiveDueAmount > 0
+        ? `*Pending Balance (Khata):* Rs. ${effectiveDueAmount.toLocaleString()}\n`
+        : `*Payment Status:* FULL PAID / SETTLED\n`;
 
     // Remaining stock summary
     const remainingItemsSummary = (sale.items || [])
@@ -903,8 +935,13 @@ _Store Contact: ${storePhone}_`;
         {/* Modal Top Bar */}
         <div className="bg-stone-900 text-white px-5 py-3 flex items-center justify-between shrink-0 no-print">
           <div className="flex items-center space-x-2">
-            <CheckCircle2 className="w-5 h-5 text-emerald-400" />
+            <CheckCircle2 className={`w-5 h-5 ${isVoidSale ? 'text-rose-400' : 'text-emerald-400'}`} />
             <span className="font-bold text-sm tracking-wide">Sale Invoice: {sale.invoice_number}</span>
+            {isVoidSale && (
+              <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-rose-700 text-white tracking-wider">
+                VOID
+              </span>
+            )}
           </div>
 
           <div className="flex items-center space-x-2">
@@ -1012,6 +1049,18 @@ _Store Contact: ${storePhone}_`;
                 </div>
               </div>
 
+              {/* VOID banner (thermal) */}
+              {isVoidSale && (
+                <div className="my-2 py-2 px-2 bg-rose-700 text-white rounded text-center font-sans">
+                  <div className="text-base font-black tracking-[0.3em]">VOID</div>
+                  <div className="text-[9px] text-rose-100 leading-tight">
+                    This sale has been voided
+                    {sale.voided_at ? ` on ${new Date(sale.voided_at).toLocaleString('en-PK')}` : ''}.
+                    {sale.void_reason ? ` Reason: ${sale.void_reason}` : ''}
+                  </div>
+                </div>
+              )}
+
               {/* Meta Info */}
               <div className="py-2 border-b border-dashed border-stone-300 space-y-0.5 text-[11px]">
                 <div className="flex justify-between">
@@ -1045,9 +1094,15 @@ _Store Contact: ${storePhone}_`;
               {/* Delivery & Payment Status Strip */}
               <div className="py-1.5 px-2.5 my-1.5 bg-stone-50 rounded border border-stone-300 text-[10px] space-y-1 font-sans">
                 <div className="flex justify-between items-center font-bold">
-                  <span className="text-stone-600 uppercase text-[9px]">Bill Payment:</span>
-                  <span className={sale.payment_status === 'PAID' ? 'text-emerald-700' : 'text-rose-700'}>
-                    {sale.payment_status === 'PAID' ? 'PAID IN FULL' : sale.payment_status === 'PARTIAL' ? 'PARTIAL PAID' : 'UNPAID / KHATA'}
+                  <span className="text-stone-600 uppercase text-[9px]">{isVoidSale ? 'Sale Status:' : 'Bill Payment:'}</span>
+                  <span className={!isVoidSale && sale.payment_status === 'PAID' ? 'text-emerald-700' : 'text-rose-700'}>
+                    {isVoidSale
+                      ? 'VOID'
+                      : sale.payment_status === 'PAID'
+                        ? 'PAID IN FULL'
+                        : sale.payment_status === 'PARTIAL'
+                          ? 'PARTIAL PAID'
+                          : 'UNPAID / KHATA'}
                   </span>
                 </div>
                 <div className="flex justify-between items-center font-bold pt-0.5 border-t border-stone-200">
@@ -1233,7 +1288,12 @@ _Store Contact: ${storePhone}_`;
                     <span>Rs. {changeAmount.toLocaleString()}</span>
                   </div>
                 )}
-                {effectiveDueAmount > 0 ? (
+                {isVoidSale ? (
+                  <div className="flex justify-between text-rose-700 font-black text-[11px]">
+                    <span>Status:</span>
+                    <span>VOID</span>
+                  </div>
+                ) : effectiveDueAmount > 0 ? (
                   <div className="flex justify-between text-rose-700 font-bold">
                     <span>Balance Due (Khata):</span>
                     <span>Rs. {effectiveDueAmount.toLocaleString()}</span>
@@ -1342,6 +1402,18 @@ _Store Contact: ${storePhone}_`;
                 </div>
               </div>
 
+              {/* VOID banner (A4) */}
+              {isVoidSale && (
+                <div className="mt-4 py-2.5 px-4 bg-rose-700 text-white rounded text-center">
+                  <div className="text-lg font-black tracking-[0.3em]">VOID</div>
+                  <div className="text-[10px] text-rose-100">
+                    This sale has been voided
+                    {sale.voided_at ? ` on ${new Date(sale.voided_at).toLocaleString('en-PK')}` : ''}.
+                    {sale.void_reason ? ` Reason: ${sale.void_reason}` : ''}
+                  </div>
+                </div>
+              )}
+
               {/* Customer & Bill Details */}
               <div className="grid grid-cols-2 gap-4 py-4 border-b border-stone-200">
                 <div>
@@ -1363,17 +1435,19 @@ _Store Contact: ${storePhone}_`;
                     <span className="font-bold">{sale.payment_method}</span>
                   </div>
                   <div>
-                    <span className="text-stone-500">Payment Status: </span>
+                    <span className="text-stone-500">{isVoidSale ? 'Sale Status: ' : 'Payment Status: '}</span>
                     <span
                       className={`font-bold px-1.5 py-0.5 rounded text-[11px] ${
-                        sale.payment_status === 'PAID'
-                          ? 'bg-emerald-100 text-emerald-800'
-                          : sale.payment_status === 'PARTIAL'
-                          ? 'bg-amber-100 text-amber-800'
-                          : 'bg-rose-100 text-rose-800'
+                        isVoidSale
+                          ? 'bg-rose-700 text-white'
+                          : sale.payment_status === 'PAID'
+                            ? 'bg-emerald-100 text-emerald-800'
+                            : sale.payment_status === 'PARTIAL'
+                              ? 'bg-amber-100 text-amber-800'
+                              : 'bg-rose-100 text-rose-800'
                       }`}
                     >
-                      {sale.payment_status}
+                      {isVoidSale ? 'VOID' : sale.payment_status}
                     </span>
                   </div>
                   <div>
@@ -1665,8 +1739,10 @@ _Store Contact: ${storePhone}_`;
                 min="0"
                 placeholder="0 (Optional)"
                 value={loadingFee || ''}
+                disabled={isVoidSale}
+                title={isVoidSale ? 'Disabled: this sale is VOID' : undefined}
                 onChange={(e) => handleLoadingFeeChange(Number(e.target.value))}
-                className="w-32 pl-8 pr-2.5 py-1.5 text-xs font-bold border border-stone-300 rounded-lg focus:ring-1 focus:ring-amber-500 bg-white"
+                className="w-32 pl-8 pr-2.5 py-1.5 text-xs font-bold border border-stone-300 rounded-lg focus:ring-1 focus:ring-amber-500 bg-white disabled:opacity-40 disabled:cursor-not-allowed"
               />
             </div>
             {loadingFee > 0 && (

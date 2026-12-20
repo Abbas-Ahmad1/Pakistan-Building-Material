@@ -7,23 +7,6 @@ use PDO;
 use PDOException;
 
 /**
- * Expected, user-facing payment failure with an HTTP status code.
- * Controllers translate this into the standard JSON error response.
- */
-class CustomerPaymentException extends \RuntimeException
-{
-    public function __construct(string $message, private int $status = 422)
-    {
-        parent::__construct($message);
-    }
-
-    public function status(): int
-    {
-        return $this->status;
-    }
-}
-
-/**
  * Stage 2C: customer payment allocation.
  *
  * One service backs both the general khata payment endpoint and the
@@ -222,13 +205,19 @@ class CustomerPaymentService
 
                 $saleStmt = $pdo->prepare(
                     'SELECT id, invoice_number, customer_id, branch_id, paid_amount, due_amount,
-                            payment_method, payment_status, shift_id, sale_date
+                            payment_method, payment_status, shift_id, sale_date, status
                      FROM sales WHERE id = ? FOR UPDATE'
                 );
                 $saleStmt->execute([$saleId]);
                 $sale = $saleStmt->fetch(PDO::FETCH_ASSOC);
                 if (!$sale || (int)$sale['customer_id'] !== $customerId) {
                     throw new CustomerPaymentException('Invoice not found.', 404);
+                }
+                if (($sale['status'] ?? 'COMPLETED') === 'VOID') {
+                    throw new CustomerPaymentException(
+                        'This invoice has been voided and cannot receive payments.',
+                        409
+                    );
                 }
                 if ($sale['branch_id'] === null) {
                     throw new CustomerPaymentException(
@@ -582,7 +571,7 @@ class CustomerPaymentService
                 sort($ids);
                 $placeholders = implode(',', array_fill(0, count($ids), '?'));
                 $stmt = $pdo->prepare(
-                    "SELECT id, invoice_number, grand_total, paid_amount, due_amount, payment_status
+                    "SELECT id, invoice_number, grand_total, paid_amount, due_amount, payment_status, status
                      FROM sales
                      WHERE id IN ({$placeholders}) ORDER BY id ASC FOR UPDATE"
                 );
@@ -612,6 +601,7 @@ class CustomerPaymentService
                 } else {
                     $row = $saleRows[(int)$allocation['sale_id']] ?? null;
                     if (!$row
+                        || ($row['status'] ?? 'COMPLETED') === 'VOID'
                         || self::decimalToCents((string)$row['paid_amount']) < $cents
                         || self::decimalToCents((string)$row['due_amount']) + $cents
                             > self::decimalToCents((string)$row['grand_total'])) {
@@ -991,11 +981,11 @@ class CustomerPaymentService
         }
 
         $saleStmt = $pdo->prepare(
-            'SELECT id, invoice_number, paid_amount, due_amount, sale_date
+            "SELECT id, invoice_number, paid_amount, due_amount, sale_date
              FROM sales
-             WHERE customer_id = ? AND branch_id = ? AND due_amount > 0
+             WHERE customer_id = ? AND branch_id = ? AND due_amount > 0 AND status <> 'VOID'
              ORDER BY sale_date ASC, id ASC
-             FOR UPDATE'
+             FOR UPDATE"
         );
         $saleStmt->execute([$customerId, $branchId]);
 

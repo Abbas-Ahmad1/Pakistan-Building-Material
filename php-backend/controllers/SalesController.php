@@ -25,6 +25,7 @@ class SalesController
 
         $search = trim((string)$request->query('search', ''));
         $paymentStatus = $request->query('payment_status');
+        $saleStatus = $request->query('status');
         $paymentMethod = $request->query('payment_method');
         $dateFrom = $request->query('date_from');
         $dateTo = $request->query('date_to');
@@ -63,6 +64,16 @@ class SalesController
                 s.shift_id,
                 s.delivery_status,
                 s.loading_fee,
+                s.status,
+                s.voided_at,
+                s.voided_by,
+                s.void_reason,
+                s.void_shift_id,
+                s.void_checkout_refund,
+                s.void_cash_refund,
+                s.void_advance_restored,
+                s.void_due_cancelled,
+                s.void_refund_reference,
                 " . ($isAdmin ? "s.cogs_total, s.gross_profit," : "0.00 as cogs_total, 0.00 as gross_profit,") . "
                 s.created_at,
                 (SELECT COUNT(*) FROM sale_items WHERE sale_id = s.id) as items_count
@@ -85,6 +96,11 @@ class SalesController
         if ($paymentStatus && $paymentStatus !== 'all') {
             $query .= " AND s.payment_status = :status";
             $bindings[':status'] = $paymentStatus;
+        }
+
+        if ($saleStatus && $saleStatus !== 'all') {
+            $query .= " AND s.status = :sale_status";
+            $bindings[':sale_status'] = strtoupper((string)$saleStatus);
         }
 
         if ($paymentMethod && $paymentMethod !== 'all') {
@@ -145,6 +161,12 @@ class SalesController
             $s['change_amount'] = (float)($s['change_amount'] ?? 0);
             $s['due_amount'] = (float)$s['due_amount'];
             $s['loading_fee'] = (float)$s['loading_fee'];
+            $s['voided_by'] = $s['voided_by'] !== null ? (int)$s['voided_by'] : null;
+            $s['void_shift_id'] = $s['void_shift_id'] !== null ? (int)$s['void_shift_id'] : null;
+            $s['void_checkout_refund'] = (float)$s['void_checkout_refund'];
+            $s['void_cash_refund'] = (float)$s['void_cash_refund'];
+            $s['void_advance_restored'] = (float)$s['void_advance_restored'];
+            $s['void_due_cancelled'] = (float)$s['void_due_cancelled'];
             $s['cogs_total'] = (float)$s['cogs_total'];
             $s['gross_profit'] = (float)$s['gross_profit'];
             $s['items_count'] = (int)$s['items_count'];
@@ -160,7 +182,7 @@ class SalesController
                 COALESCE(SUM(returned_amount), 0) as total_returned,
                 " . ($isAdmin ? "COALESCE(SUM(gross_profit), 0) as total_profit" : "0 as total_profit") . "
             FROM sales s
-            WHERE 1=1" . ($isAdmin ? "" : " AND s.branch_id = :summary_branch_id") . "
+            WHERE s.status <> 'VOID'" . ($isAdmin ? "" : " AND s.branch_id = :summary_branch_id") . "
         ");
         $summaryStmt->execute($isAdmin ? [] : [':summary_branch_id' => (int)$session['branchId']]);
         $summary = $summaryStmt->fetch(PDO::FETCH_ASSOC);
@@ -188,12 +210,14 @@ class SalesController
                 c.outstanding_balance as customer_current_balance,
                 c.is_walk_in,
                 u.name as cashier_name,
+                vu.name as voided_by_name,
                 b.name as branch_name,
                 b.address as branch_address,
                 b.phone as branch_phone
             FROM sales s
             LEFT JOIN customers c ON s.customer_id = c.id
             LEFT JOIN users u ON s.cashier_id = u.id
+            LEFT JOIN users vu ON s.voided_by = vu.id
             LEFT JOIN branches b ON s.branch_id = b.id
             WHERE s.id = ?
         ");
@@ -214,10 +238,12 @@ class SalesController
             $sale['cogs_total'] = 0.00;
             $sale['gross_profit'] = 0.00;
         }
-        foreach (['subtotal','tax_amount','discount_amount','grand_total','paid_amount','tendered_amount','change_amount','due_amount','loading_fee','customer_current_balance'] as $moneyField) {
+        foreach (['subtotal','tax_amount','discount_amount','grand_total','paid_amount','tendered_amount','change_amount','due_amount','loading_fee','customer_current_balance','void_checkout_refund','void_cash_refund','void_advance_restored','void_due_cancelled'] as $moneyField) {
             $sale[$moneyField] = (float)($sale[$moneyField] ?? 0);
         }
         $sale['is_walk_in'] = (int)($sale['is_walk_in'] ?? 0);
+        $sale['voided_by'] = ($sale['voided_by'] ?? null) !== null ? (int)$sale['voided_by'] : null;
+        $sale['void_shift_id'] = ($sale['void_shift_id'] ?? null) !== null ? (int)$sale['void_shift_id'] : null;
         // Receipt identity always comes from settings, never hard-coded UI.
         $settingsRows = $pdo->query("SELECT `key`, `value` FROM settings")->fetchAll(PDO::FETCH_ASSOC);
         $sale['settings'] = [];
@@ -983,6 +1009,556 @@ class SalesController
         $this->show($request, ['id' => (int)$id]);
     }
 
+    /** Parse a signed DECIMAL string into integer cents (void money). */
+    private static function voidCents(mixed $value): int
+    {
+        $value = trim((string)($value ?? '0'));
+        $negative = str_starts_with($value, '-');
+        if ($negative || str_starts_with($value, '+')) {
+            $value = substr($value, 1);
+        }
+        $parts = explode('.', $value, 2);
+        $cents = ((int)($parts[0] === '' ? '0' : $parts[0])) * 100;
+        if (isset($parts[1])) {
+            $cents += (int)str_pad(substr($parts[1], 0, 2), 2, '0');
+        }
+        return $negative ? -$cents : $cents;
+    }
+
+    private static function voidDecimal(int $cents): string
+    {
+        $sign = $cents < 0 ? '-' : '';
+        $abs = abs($cents);
+        return $sign . intdiv($abs, 100) . '.' . str_pad((string)($abs % 100), 2, '0', STR_PAD_LEFT);
+    }
+
+    /**
+     * Sale-void money breakdown (Stage 2). Identity, in cents:
+     *   grand_total = C + A + D
+     *   C = checkout money: customer_payments with branch_id NULL linked
+     *       to this sale (written at checkout; advance applied at
+     *       checkout is NOT here, it is an allocation from an earlier
+     *       khata payment). Refunded to the customer on void; the cash
+     *       part leaves the void shift's drawer, the rest is an external
+     *       (bank/card/cheque/wallet) refund with a reference.
+     *   A = net khata allocations targeting this sale (ALLOCATION rows
+     *       with no REVERSAL row; entry_type is ALLOCATION/REVERSAL).
+     *       Covers advance consumed at checkout and later settlements.
+     *       On void each gets a REVERSAL row, so the payments stay
+     *       COMPLETED and the money becomes customer advance again.
+     *   D = sales.due_amount still unpaid; cancelled on void.
+     * paid_amount must equal C + A. Any mismatch over 1 cent, any
+     * sales_returns row, an unknown branch, a reversed/credit-method
+     * checkout payment, or customer totals too small to unwind is a
+     * blocker (409) for manual review — e.g. quotation-converted sales
+     * record paid_amount with no checkout payment row, so a paid
+     * converted sale cannot void until that money is recorded properly.
+     */
+    private static function saleVoidBreakdown(PDO $pdo, array $sale, bool $lockRows): array
+    {
+        $saleId = (int)$sale['id'];
+        $blockers = [];
+        $addBlocker = static function (string $code, string $message) use (&$blockers): void {
+            $blockers[] = ['code' => $code, 'message' => $message];
+        };
+
+        $retStmt = $pdo->prepare('SELECT COUNT(*) FROM sales_returns WHERE sale_id = ?');
+        $retStmt->execute([$saleId]);
+        $returnsCount = (int)$retStmt->fetchColumn();
+        if ($returnsCount > 0) {
+            $addBlocker('returns_exist', 'This sale has sales returns and cannot be voided. Use the returns process instead.');
+        }
+        if (($sale['branch_id'] ?? null) === null) {
+            $addBlocker('branch_unknown', 'This sale has no branch recorded, so its stock and cash cannot be restored safely. Correct the branch first.');
+        }
+
+        if (($sale['status'] ?? 'COMPLETED') === 'VOID') {
+            $addBlocker('already_void', 'This sale has already been voided.');
+            return [
+                'grand_cents' => self::voidCents($sale['grand_total'] ?? '0'),
+                'checkout_cents' => self::voidCents($sale['void_checkout_refund'] ?? '0'),
+                'cash_cents' => self::voidCents($sale['void_cash_refund'] ?? '0'),
+                'external_cents' => self::voidCents($sale['void_checkout_refund'] ?? '0')
+                    - self::voidCents($sale['void_cash_refund'] ?? '0'),
+                'advance_cents' => self::voidCents($sale['void_advance_restored'] ?? '0'),
+                'due_cents' => self::voidCents($sale['void_due_cancelled'] ?? '0'),
+                'allocations' => [],
+                'returns_count' => $returnsCount,
+                'blockers' => $blockers,
+            ];
+        }
+
+        // C: checkout payments (branch NULL, linked to this sale).
+        $checkoutStmt = $pdo->prepare(
+            'SELECT id, customer_id, amount, payment_method, status
+             FROM customer_payments
+             WHERE sale_id = ? AND branch_id IS NULL
+             ORDER BY id ASC' . ($lockRows ? ' FOR UPDATE' : '')
+        );
+        $checkoutStmt->execute([$saleId]);
+        $checkoutCents = 0;
+        $cashCents = 0;
+        foreach ($checkoutStmt->fetchAll(PDO::FETCH_ASSOC) as $payment) {
+            if (($payment['status'] ?? '') !== 'COMPLETED') {
+                $addBlocker('checkout_payment_reversed', 'A checkout payment for this sale is not COMPLETED, so the sale cannot be voided automatically.');
+                continue;
+            }
+            if ((int)$payment['customer_id'] !== (int)$sale['customer_id']) {
+                $addBlocker('checkout_customer_mismatch', 'A checkout payment for this sale belongs to another customer. Please review manually.');
+                continue;
+            }
+            $cents = self::voidCents($payment['amount']);
+            $method = trim((string)$payment['payment_method']);
+            if (strcasecmp($method, 'Cash') === 0) {
+                $cashCents += $cents;
+            } elseif (in_array(strtolower($method), ['card', 'bank', 'bank transfer', 'easypaisa/jazzcash', 'easypaisa', 'jazzcash', 'cheque', 'check'], true)) {
+                // External refund, reference required at void time.
+            } else {
+                $addBlocker('checkout_method_not_refundable', "Checkout payment method '{$method}' is not refundable money, so this sale cannot be voided automatically.");
+                continue;
+            }
+            $checkoutCents += $cents;
+        }
+
+        // A: net allocations (ALLOCATION rows not yet reversed).
+        $allocStmt = $pdo->prepare(
+            "SELECT a.id, a.payment_id, a.customer_id, a.branch_id, a.amount,
+                    cp.status AS payment_status
+             FROM customer_payment_allocations a
+             INNER JOIN customer_payments cp ON cp.id = a.payment_id
+             LEFT JOIN customer_payment_allocations r
+                    ON r.reversal_of_allocation_id = a.id
+             WHERE a.sale_id = ? AND a.entry_type = 'ALLOCATION' AND r.id IS NULL
+             ORDER BY a.id ASC"
+        );
+        $allocStmt->execute([$saleId]);
+        $allocations = $allocStmt->fetchAll(PDO::FETCH_ASSOC);
+        $advanceCents = 0;
+        $paymentIds = [];
+        foreach ($allocations as $allocation) {
+            $advanceCents += self::voidCents($allocation['amount']);
+            $paymentIds[(int)$allocation['payment_id']] = true;
+            if (($allocation['payment_status'] ?? '') !== 'COMPLETED') {
+                $addBlocker('allocation_payment_not_completed', 'A payment allocated to this sale is not COMPLETED. Please review the customer ledger manually.');
+            }
+            if ((int)$allocation['customer_id'] !== (int)$sale['customer_id']
+                || ($sale['branch_id'] !== null && (int)$allocation['branch_id'] !== (int)$sale['branch_id'])) {
+                $addBlocker('allocation_scope_mismatch', 'An allocation on this sale belongs to another customer or branch. Please review manually.');
+            }
+        }
+        if ($lockRows && $paymentIds !== []) {
+            $ids = array_keys($paymentIds);
+            sort($ids);
+            $placeholders = implode(',', array_fill(0, count($ids), '?'));
+            $lockStmt = $pdo->prepare(
+                "SELECT id FROM customer_payments WHERE id IN ({$placeholders}) ORDER BY id ASC FOR UPDATE"
+            );
+            $lockStmt->execute($ids);
+            $lockStmt->fetchAll(PDO::FETCH_ASSOC);
+        }
+
+        $grandCents = self::voidCents($sale['grand_total']);
+        $dueCents = self::voidCents($sale['due_amount']);
+        $paidCents = self::voidCents($sale['paid_amount']);
+        if (abs($grandCents - ($checkoutCents + $advanceCents + $dueCents)) > 1
+            || abs($paidCents - ($checkoutCents + $advanceCents)) > 1) {
+            $addBlocker('money_identity_mismatch', sprintf(
+                'Sale money does not reconcile (bill Rs. %s, checkout Rs. %s, khata allocations Rs. %s, due Rs. %s), so it cannot be voided automatically. Please review manually.',
+                number_format($grandCents / 100, 2), number_format($checkoutCents / 100, 2),
+                number_format($advanceCents / 100, 2), number_format($dueCents / 100, 2)
+            ));
+        }
+
+        // Stored customer totals must be large enough to unwind:
+        // total_purchases -= grand, total_paid -= C (advance money stays
+        // paid), outstanding_balance -= D (A becomes advance, it does
+        // not reopen as due because the debt itself is cancelled).
+        $custStmt = $pdo->prepare(
+            'SELECT total_purchases, total_paid, outstanding_balance FROM customers WHERE id = ?'
+        );
+        $custStmt->execute([(int)$sale['customer_id']]);
+        $customer = $custStmt->fetch(PDO::FETCH_ASSOC);
+        if (!$customer
+            || self::voidCents($customer['total_purchases']) < $grandCents - 1
+            || self::voidCents($customer['total_paid']) < $checkoutCents - 1
+            || self::voidCents($customer['outstanding_balance']) < $dueCents - 1) {
+            $addBlocker('customer_totals_inconsistent', 'Customer totals are smaller than this sale, so the ledger is inconsistent. Please review the customer ledger manually before voiding.');
+        }
+
+        return [
+            'grand_cents' => $grandCents,
+            'checkout_cents' => $checkoutCents,
+            'cash_cents' => $cashCents,
+            'external_cents' => $checkoutCents - $cashCents,
+            'advance_cents' => $advanceCents,
+            'due_cents' => $dueCents,
+            'allocations' => $allocations,
+            'returns_count' => $returnsCount,
+            'blockers' => $blockers,
+        ];
+    }
+
+    /** Shift blockers for a cash void refund, shared by preview/void. */
+    private static function saleVoidShiftBlockers(PDO $pdo, array $session, array $sale, int $cashCents): array
+    {
+        if ($cashCents <= 0 || ($sale['branch_id'] ?? null) === null) {
+            return [];
+        }
+        if ((int)$session['branchId'] !== (int)$sale['branch_id']) {
+            return [[
+                'code' => 'session_branch_mismatch',
+                'message' => 'Cash refund must be paid from the sale branch. Switch to that branch first.',
+            ]];
+        }
+        $stmt = $pdo->prepare(
+            "SELECT id FROM cash_drawer_shifts
+             WHERE status = 'OPEN' AND branch_id = ? AND cashier_id = ?
+             ORDER BY opened_at DESC, id DESC LIMIT 1"
+        );
+        $stmt->execute([(int)$sale['branch_id'], (int)$session['userId']]);
+        if (!$stmt->fetchColumn()) {
+            return [[
+                'code' => 'no_open_shift',
+                'message' => 'Open your cash drawer shift in the sale branch before voiding: the cash refund is paid out of that shift.',
+            ]];
+        }
+        return [];
+    }
+
+    /**
+     * GET /api/sales/{id}/void-preview (ADMIN only)
+     * Breakdown + blockers for the void confirmation screen.
+     */
+    public function voidPreview(Request $request, array $params = []): void
+    {
+        $session = Auth::requireAuth($request);
+        Auth::requireAdmin($session);
+        $saleId = (int)($params['id'] ?? 0);
+        $pdo = Database::getConnection();
+        $stmt = $pdo->prepare('SELECT * FROM sales WHERE id = ?');
+        $stmt->execute([$saleId]);
+        $sale = $stmt->fetch(PDO::FETCH_ASSOC);
+        if (!$sale) {
+            Response::error('Sale invoice not found.', 404);
+            return;
+        }
+        $b = self::saleVoidBreakdown($pdo, $sale, false);
+        $blockers = array_merge(
+            $b['blockers'],
+            self::saleVoidShiftBlockers($pdo, $session, $sale, $b['cash_cents'])
+        );
+        Response::success([
+            'sale_id' => $saleId,
+            'invoice_number' => (string)$sale['invoice_number'],
+            'status' => (string)($sale['status'] ?? 'COMPLETED'),
+            'branch_id' => $sale['branch_id'] !== null ? (int)$sale['branch_id'] : null,
+            'delivery_status' => (string)$sale['delivery_status'],
+            'grand_total' => $b['grand_cents'] / 100,
+            'checkout_refund' => $b['checkout_cents'] / 100,
+            'cash_refund' => $b['cash_cents'] / 100,
+            'external_refund' => $b['external_cents'] / 100,
+            'advance_restored' => $b['advance_cents'] / 100,
+            'due_cancelled' => $b['due_cents'] / 100,
+            'returns_count' => $b['returns_count'],
+            'requires_goods_received' => ($sale['delivery_status'] ?? '') !== 'DELIVERED',
+            'requires_refund_reference' => $b['external_cents'] > 0,
+            'requires_open_shift' => $b['cash_cents'] > 0,
+            'session_branch_matches' => $sale['branch_id'] !== null
+                && (int)$session['branchId'] === (int)$sale['branch_id'],
+            'blockers' => $blockers,
+            'can_void' => $blockers === [],
+        ]);
+    }
+
+    /**
+     * POST /api/sales/{id}/void (ADMIN only, single transaction)
+     *
+     * Body: reason (mandatory, <=500), goods_received (must be true when
+     * delivery_status is not DELIVERED), refund_reference (mandatory
+     * when part of the checkout refund is non-cash).
+     *
+     * Unwind: checkout money C refunded (cash part out of the ADMIN's
+     * current OPEN shift in the sale branch — session branch must equal
+     * the sale branch for a cash refund — recorded on void_shift_id and
+     * in that shift's cash_refunds; the original sale shift is never
+     * rewritten), allocations A reversed back to advance (payments stay
+     * COMPLETED), due D cancelled. Customer totals: purchases -= grand,
+     * total_paid -= C, outstanding -= D. Stock returns to the original
+     * batches at original cost/price (SALE_VOID audit rows), branch and
+     * global stock restored. The sale row keeps grand_total/paid_amount/
+     * COGS/profit as snapshot with status VOID, due_amount and net_total
+     * zeroed; aggregations exclude VOID. A linked quotation stays
+     * CONVERTED. Any failure rolls the whole void back.
+     */
+    public function voidSale(Request $request, array $params = []): void
+    {
+        $session = Auth::requireAuth($request);
+        Auth::requireAdmin($session);
+        $saleId = (int)($params['id'] ?? 0);
+        $userId = (int)$session['userId'];
+
+        $reason = trim((string)$request->body('reason', ''));
+        if ($reason === '' || (function_exists('mb_strlen') ? mb_strlen($reason) : strlen($reason)) > 500) {
+            Response::error('A void reason is required (at most 500 characters).', 422);
+            return;
+        }
+        $refundReference = trim((string)$request->body('refund_reference', ''));
+        if ((function_exists('mb_strlen') ? mb_strlen($refundReference) : strlen($refundReference)) > 100) {
+            Response::error('Refund reference must be at most 100 characters.', 422);
+            return;
+        }
+        $goodsReceivedRaw = $request->body('goods_received');
+        $goodsReceived = $goodsReceivedRaw === true || $goodsReceivedRaw === 1
+            || $goodsReceivedRaw === '1' || $goodsReceivedRaw === 'true';
+
+        $pdo = Database::getConnection();
+        // Customer row locks first (Stage 2B/2C lock order), so resolve
+        // the sale's customer before the transaction, then re-read the
+        // sale under lock inside it.
+        $lookup = $pdo->prepare('SELECT customer_id FROM sales WHERE id = ?');
+        $lookup->execute([$saleId]);
+        $customerIdValue = $lookup->fetchColumn();
+        if ($customerIdValue === false) {
+            Response::error('Sale invoice not found.', 404);
+            return;
+        }
+        $customerId = (int)$customerIdValue;
+
+        Database::beginTransaction();
+        try {
+            $custLock = $pdo->prepare('SELECT id FROM customers WHERE id = ? FOR UPDATE');
+            $custLock->execute([$customerId]);
+            if (!$custLock->fetchColumn()) {
+                throw new CustomerPaymentException('Customer not found.', 404);
+            }
+            $saleStmt = $pdo->prepare('SELECT * FROM sales WHERE id = ? FOR UPDATE');
+            $saleStmt->execute([$saleId]);
+            $sale = $saleStmt->fetch(PDO::FETCH_ASSOC);
+            if (!$sale || (int)$sale['customer_id'] !== $customerId) {
+                throw new CustomerPaymentException('Sale invoice not found.', 404);
+            }
+            if (($sale['status'] ?? 'COMPLETED') === 'VOID') {
+                throw new CustomerPaymentException('This sale has already been voided.', 409);
+            }
+            $retCheck = $pdo->prepare('SELECT COUNT(*) FROM sales_returns WHERE sale_id = ?');
+            $retCheck->execute([$saleId]);
+            if ((int)$retCheck->fetchColumn() > 0) {
+                throw new CustomerPaymentException(
+                    'This sale has sales returns and cannot be voided. Use the returns process instead.',
+                    409
+                );
+            }
+            if (($sale['delivery_status'] ?? '') !== 'DELIVERED' && !$goodsReceived) {
+                throw new CustomerPaymentException(
+                    'Confirm goods_received: this sale is not fully delivered, so the goods must be back in the shop before voiding.',
+                    422
+                );
+            }
+
+            $b = self::saleVoidBreakdown($pdo, $sale, true);
+            if ($b['blockers'] !== []) {
+                throw new CustomerPaymentException($b['blockers'][0]['message'], 409);
+            }
+            if ($b['external_cents'] > 0 && $refundReference === '') {
+                throw new CustomerPaymentException(
+                    'A refund_reference is required for the non-cash (bank/card/cheque/wallet) part of the checkout refund.',
+                    422
+                );
+            }
+
+            $branchId = (int)$sale['branch_id'];
+            $voidShiftId = null;
+            if ($b['cash_cents'] > 0) {
+                if ((int)$session['branchId'] !== $branchId) {
+                    throw new CustomerPaymentException(
+                        'Forbidden: Cash refund must be paid from the sale branch. Switch to that branch first.',
+                        403
+                    );
+                }
+                $shiftStmt = $pdo->prepare(
+                    "SELECT id FROM cash_drawer_shifts
+                     WHERE status = 'OPEN' AND branch_id = ? AND cashier_id = ?
+                     ORDER BY opened_at DESC, id DESC LIMIT 1 FOR UPDATE"
+                );
+                $shiftStmt->execute([$branchId, $userId]);
+                $shiftIdValue = $shiftStmt->fetchColumn();
+                if (!$shiftIdValue) {
+                    throw new CustomerPaymentException(
+                        'Open your cash drawer shift in the sale branch before voiding: the cash refund is paid out of that shift.',
+                        409
+                    );
+                }
+                $voidShiftId = (int)$shiftIdValue;
+            }
+
+            // Restore stock: original batch allocations per sale item at
+            // full quantity, original cost/price, SALE_VOID audit rows.
+            $itemsStmt = $pdo->prepare(
+                'SELECT * FROM sale_items WHERE sale_id = ? ORDER BY id ASC FOR UPDATE'
+            );
+            $itemsStmt->execute([$saleId]);
+            $items = $itemsStmt->fetchAll(PDO::FETCH_ASSOC);
+            $cogsReversed = 0.0;
+            $stockRestored = [];
+            foreach ($items as $item) {
+                $productId = (int)$item['product_id'];
+                $qty = (float)$item['quantity'];
+                $prodStmt = $pdo->prepare(
+                    'SELECT current_stock FROM products WHERE id = ? FOR UPDATE'
+                );
+                $prodStmt->execute([$productId]);
+                $stockBefore = (float)($prodStmt->fetchColumn() ?: 0);
+
+                $restore = InventoryBatchHelper::restoreStockForReturn(
+                    $pdo, $productId, $branchId, $qty, $saleId,
+                    (float)$item['unit_cost'], (int)$item['id'],
+                    (float)$item['unit_price'],
+                    'SALE_VOID', 'SALE_VOID', 'Sale Void'
+                );
+                $cogsReversed += $restore['cogs_reversed'];
+
+                $pdo->prepare(
+                    'UPDATE products SET current_stock = current_stock + ? WHERE id = ?'
+                )->execute([$qty, $productId]);
+                $pdo->prepare(
+                    'INSERT INTO branch_stocks (branch_id, product_id, current_stock, minimum_stock)
+                     VALUES (?, ?, ?, 5.00)
+                     ON DUPLICATE KEY UPDATE current_stock = current_stock + VALUES(current_stock)'
+                )->execute([$branchId, $productId, $qty]);
+                $pdo->prepare(
+                    "INSERT INTO inventory_transactions (
+                        product_id, transaction_type, reference_type, reference_id,
+                        quantity, unit_cost, stock_before, stock_after, notes, created_by, branch_id
+                     ) VALUES (?, 'SALE_VOID', 'SALE_VOID', ?, ?, ?, ?, ?, ?, ?, ?)"
+                )->execute([
+                    $productId, $saleId, $qty, (float)$item['unit_cost'],
+                    $stockBefore, $stockBefore + $qty,
+                    "Sale void of invoice #{$sale['invoice_number']}. Reason: {$reason}",
+                    $userId, $branchId,
+                ]);
+                $pdo->prepare(
+                    'UPDATE sale_items SET remaining_quantity = 0 WHERE id = ?'
+                )->execute([(int)$item['id']]);
+                $stockRestored[] = [
+                    'sale_item_id' => (int)$item['id'],
+                    'product_id' => $productId,
+                    'quantity' => $qty,
+                    'cogs_reversed' => $restore['cogs_reversed'],
+                    'layers' => $restore['layers'],
+                ];
+            }
+
+            // A becomes advance again: REVERSAL rows, payments untouched.
+            // The SALE_VOID marker lets the drawer formula keep the
+            // original sale shift's settlement term unchanged.
+            $reversalReason = function_exists('mb_substr')
+                ? mb_substr('SALE_VOID: ' . $reason, 0, 255)
+                : substr('SALE_VOID: ' . $reason, 0, 255);
+            foreach ($b['allocations'] as $allocation) {
+                $pdo->prepare(
+                    "INSERT INTO customer_payment_allocations (
+                        payment_id, customer_id, branch_id, sale_id, opening_receivable_id,
+                        entry_type, amount, reversal_of_allocation_id, reversal_reason, created_by
+                     ) VALUES (?, ?, ?, ?, NULL, 'REVERSAL', ?, ?, ?, ?)"
+                )->execute([
+                    (int)$allocation['payment_id'], $customerId,
+                    (int)$allocation['branch_id'], $saleId,
+                    self::voidDecimal(self::voidCents($allocation['amount'])),
+                    (int)$allocation['id'], $reversalReason, $userId,
+                ]);
+            }
+
+            $pdo->prepare(
+                'UPDATE customers SET
+                    total_purchases = total_purchases - ?,
+                    total_paid = total_paid - ?,
+                    outstanding_balance = outstanding_balance - ?
+                 WHERE id = ?'
+            )->execute([
+                self::voidDecimal($b['grand_cents']),
+                self::voidDecimal($b['checkout_cents']),
+                self::voidDecimal($b['due_cents']),
+                $customerId,
+            ]);
+
+            if ($voidShiftId !== null) {
+                $pdo->prepare(
+                    'UPDATE cash_drawer_shifts
+                     SET cash_refunds_amount = cash_refunds_amount + ?
+                     WHERE id = ?'
+                )->execute([self::voidDecimal($b['cash_cents']), $voidShiftId]);
+            }
+
+            $pdo->prepare(
+                "UPDATE sales SET
+                    status = 'VOID', voided_at = NOW(), voided_by = ?,
+                    void_reason = ?, void_shift_id = ?,
+                    void_checkout_refund = ?, void_cash_refund = ?,
+                    void_advance_restored = ?, void_due_cancelled = ?,
+                    void_refund_reference = ?,
+                    due_amount = 0.00, net_total = 0.00
+                 WHERE id = ?"
+            )->execute([
+                $userId, $reason, $voidShiftId,
+                self::voidDecimal($b['checkout_cents']),
+                self::voidDecimal($b['cash_cents']),
+                self::voidDecimal($b['advance_cents']),
+                self::voidDecimal($b['due_cents']),
+                $refundReference !== '' ? $refundReference : null,
+                $saleId,
+            ]);
+
+            // Direct audit insert in the same transaction (Auth::logAudit
+            // swallows failures, which would lose the void record).
+            $pdo->prepare(
+                "INSERT INTO audit_logs (user_id, action, module, record_id, details, ip_address)
+                 VALUES (?, 'SALE_VOID', 'Sales', ?, ?, ?)"
+            )->execute([
+                $userId, $saleId,
+                sprintf(
+                    'Voided invoice #%s (bill Rs. %s): checkout refund Rs. %s (cash Rs. %s%s%s), advance restored Rs. %s, due cancelled Rs. %s, stock restored (COGS Rs. %s). Reason: %s',
+                    (string)$sale['invoice_number'],
+                    number_format($b['grand_cents'] / 100, 2),
+                    number_format($b['checkout_cents'] / 100, 2),
+                    number_format($b['cash_cents'] / 100, 2),
+                    $voidShiftId !== null ? ' from shift #' . $voidShiftId : '',
+                    $refundReference !== '' ? ', refund reference ' . $refundReference : '',
+                    number_format($b['advance_cents'] / 100, 2),
+                    number_format($b['due_cents'] / 100, 2),
+                    number_format($cogsReversed, 2),
+                    $reason
+                ),
+                $request->getClientIp(),
+            ]);
+
+            Database::commit();
+
+            Response::success([
+                'sale_id' => $saleId,
+                'id' => $saleId,
+                'invoice_number' => (string)$sale['invoice_number'],
+                'status' => 'VOID',
+                'grand_total' => $b['grand_cents'] / 100,
+                'checkout_refund' => $b['checkout_cents'] / 100,
+                'cash_refund' => $b['cash_cents'] / 100,
+                'external_refund' => $b['external_cents'] / 100,
+                'advance_restored' => $b['advance_cents'] / 100,
+                'due_cancelled' => $b['due_cents'] / 100,
+                'void_shift_id' => $voidShiftId,
+                'refund_reference' => $refundReference !== '' ? $refundReference : null,
+                'cogs_reversed' => round($cogsReversed, 2),
+                'stock_restored' => $stockRestored,
+            ], "Invoice #{$sale['invoice_number']} voided successfully.");
+        } catch (CustomerPaymentException $e) {
+            Database::rollBack();
+            Response::error($e->getMessage(), $e->status());
+        } catch (\Throwable $e) {
+            Database::rollBack();
+            error_log('Failed to void sale: ' . $e->getMessage());
+            Response::error('Failed to void sale. Please try again.', 500);
+        }
+    }
+
     /**
      * POST /api/sales/{id}/returns (ATOMIC SALES RETURN & REFUND TRANSACTION)
      */
@@ -1019,10 +1595,20 @@ class SalesController
             Response::error('Original sale invoice not found.', 404);
             return;
         }
+        if (($sale['status'] ?? 'COMPLETED') === 'VOID') {
+            Response::error('This sale has been voided; returns cannot be processed against it.', 409);
+            return;
+        }
 
         Database::beginTransaction();
 
         try {
+            // Locked re-check so a concurrent void cannot slip past.
+            $lockStmt = $pdo->prepare('SELECT status FROM sales WHERE id = ? FOR UPDATE');
+            $lockStmt->execute([$saleId]);
+            if (($lockStmt->fetchColumn() ?: 'COMPLETED') === 'VOID') {
+                throw new CustomerPaymentException('This sale has been voided; returns cannot be processed against it.', 409);
+            }
             // Generate Return Number: RET-YYYYMMDD-XXXX
             $datePrefix = date('Ymd');
             $retCount = (int)$pdo->query("SELECT COUNT(*) FROM sales_returns WHERE return_number LIKE 'RET-{$datePrefix}-%'")->fetchColumn() + 1;
@@ -1235,6 +1821,9 @@ class SalesController
                 'cogs_reversed'       => round($cogsReversedTotal, 2),
                 'profit_reversed'     => round($profitReversedTotal, 2),
             ], "Return #{$returnNumber} processed successfully!", 201);
+        } catch (CustomerPaymentException $e) {
+            Database::rollBack();
+            Response::error($e->getMessage(), $e->status());
         } catch (\Throwable $e) {
             Database::rollBack();
             error_log('Failed to process return: ' . $e->getMessage());
@@ -1321,10 +1910,19 @@ class SalesController
             Response::error('Sale invoice not found.', 404);
             return;
         }
+        if (($sale['status'] ?? 'COMPLETED') === 'VOID') {
+            Response::error('This sale has been voided; delivery cannot be recorded against it.', 409);
+            return;
+        }
 
         Database::beginTransaction();
 
         try {
+            $lockStmt = $pdo->prepare('SELECT status FROM sales WHERE id = ? FOR UPDATE');
+            $lockStmt->execute([$saleId]);
+            if (($lockStmt->fetchColumn() ?: 'COMPLETED') === 'VOID') {
+                throw new CustomerPaymentException('This sale has been voided; delivery cannot be recorded against it.', 409);
+            }
             $itemStmt = $pdo->prepare("SELECT * FROM sale_items WHERE id = ? AND sale_id = ?");
             $updateItem = $pdo->prepare("
                 UPDATE sale_items SET 
@@ -1393,6 +1991,9 @@ class SalesController
                 'delivery_status' => $newDeliveryStatus,
                 'remaining_total' => $totalRemaining,
             ], 'Delivery updated successfully');
+        } catch (CustomerPaymentException $e) {
+            Database::rollBack();
+            Response::error($e->getMessage(), $e->status());
         } catch (\Throwable $e) {
             Database::rollBack();
             error_log('Failed to update delivery: ' . $e->getMessage());
@@ -1417,6 +2018,10 @@ class SalesController
 
         if (!$sale) {
             Response::error('Invoice not found.', 404);
+            return;
+        }
+        if (($sale['status'] ?? 'COMPLETED') === 'VOID') {
+            Response::error('This sale has been voided; its loading fee cannot be changed.', 409);
             return;
         }
 
@@ -1448,7 +2053,7 @@ class SalesController
                     net_total = ?,
                     due_amount = ?,
                     payment_status = ?
-                WHERE id = ?
+                WHERE id = ? AND status <> 'VOID'
             ")->execute([$newFee, $newGrandTotal, $newOriginalTotal, $newNetTotal, $newDue, $newPaymentStatus, $saleId]);
 
             if (!empty($sale['customer_id'])) {

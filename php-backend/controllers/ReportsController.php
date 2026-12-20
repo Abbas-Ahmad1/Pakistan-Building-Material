@@ -36,7 +36,7 @@ class ReportsController
                 COALESCE(SUM(cogs_total), 0) as total_cogs,
                 COALESCE(SUM(gross_profit), 0) as gross_profit
             FROM sales
-            WHERE DATE(sale_date) >= :d_from AND DATE(sale_date) <= :d_to
+            WHERE DATE(sale_date) >= :d_from AND DATE(sale_date) <= :d_to AND status = 'COMPLETED'
         ";
 
         $bindings = [':d_from' => $dateFrom, ':d_to' => $dateTo];
@@ -124,7 +124,7 @@ class ReportsController
             INNER JOIN sales s ON si.sale_id = s.id
             INNER JOIN products p ON si.product_id = p.id
             LEFT JOIN categories c ON p.category_id = c.id
-            WHERE DATE(s.sale_date) >= :d_from AND DATE(s.sale_date) <= :d_to
+            WHERE DATE(s.sale_date) >= :d_from AND DATE(s.sale_date) <= :d_to AND s.status = 'COMPLETED'
             GROUP BY p.id, p.name, p.sku, p.unit, c.name
             ORDER BY units_sold DESC
             LIMIT :limit
@@ -174,7 +174,7 @@ class ReportsController
                 COALESCE(SUM(grand_total), 0) as revenue,
                 COALESCE(SUM(paid_amount), 0) as paid,
                 " . ($isAdmin ? "COALESCE(SUM(gross_profit), 0) as profit" : "0 as profit") . "
-            FROM sales WHERE DATE(sale_date) = ?{$branchClause}
+            FROM sales WHERE DATE(sale_date) = ? AND status = 'COMPLETED'{$branchClause}
         ");
         $todayStmt->execute(array_merge([$today], $branchParams));
         $todayData = $todayStmt->fetch(PDO::FETCH_ASSOC);
@@ -186,7 +186,7 @@ class ReportsController
                 COALESCE(SUM(grand_total), 0) as revenue,
                 COALESCE(SUM(paid_amount), 0) as paid,
                 " . ($isAdmin ? "COALESCE(SUM(gross_profit), 0) as profit" : "0 as profit") . "
-            FROM sales WHERE DATE(sale_date) >= ?{$branchClause}
+            FROM sales WHERE DATE(sale_date) >= ? AND status = 'COMPLETED'{$branchClause}
         ");
         $monthStmt->execute(array_merge([$thisMonth], $branchParams));
         $monthData = $monthStmt->fetch(PDO::FETCH_ASSOC);
@@ -195,7 +195,7 @@ class ReportsController
         // supplier payables are ADMIN-only information for cashiers)
         if ($summaryBranchId !== null) {
             $dueStmt = $pdo->prepare("
-                SELECT COALESCE((SELECT SUM(due_amount) FROM sales WHERE branch_id = ?),0)
+                SELECT COALESCE((SELECT SUM(due_amount) FROM sales WHERE branch_id = ? AND status = 'COMPLETED'),0)
                      + COALESCE((SELECT SUM(remaining_amount) FROM customer_opening_receivables WHERE branch_id = ?),0)
             ");
             $dueStmt->execute([$summaryBranchId, $summaryBranchId]);
@@ -286,7 +286,7 @@ class ReportsController
             FROM products p
             LEFT JOIN categories c ON p.category_id = c.id
             LEFT JOIN sale_items si ON p.id = si.product_id
-            LEFT JOIN sales s ON si.sale_id = s.id
+            LEFT JOIN sales s ON si.sale_id = s.id AND s.status = 'COMPLETED'
             WHERE p.status = 'active' AND p.current_stock > 0
             GROUP BY p.id, p.sku, p.name, p.unit, p.purchase_price, p.selling_price, p.current_stock, c.name
             HAVING last_sold_date IS NULL OR DATE(last_sold_date) < :cutoff
@@ -372,8 +372,9 @@ class ReportsController
      *
      * Figure definitions (all for the given Asia/Karachi calendar date;
      * stored timestamps are local time as everywhere else in the system):
-     * - sales_total / sales_count: SUM(grand_total) / COUNT of sales whose
-     *   sale_date is that date, grouped by sales.branch_id.
+     * - sales_total / sales_count: SUM(grand_total) / COUNT of COMPLETED
+     *   sales whose sale_date is that date, grouped by sales.branch_id
+     *   (VOID sales excluded, migration 014).
      * - checkout_cash_received: customer_payments rows created at checkout
      *   (branch_id NULL, linked sale, method Cash) that date, grouped by
      *   the sale's branch. Advance applied at checkout is NOT included
@@ -387,8 +388,10 @@ class ReportsController
      *   that date (cash returned). Cash subset is method Cash.
      * - expenses_total / cash_expenses: expenses by expense_date and
      *   branch_id (drawer petty-cash mirrors into expenses, counted once).
-     * - net_cash_movement = checkout_cash_received + khata_cash_received
-     *   - supplier_cash_paid - cash_expenses.
+     * - void_cash_refund: cash refunded that date voiding sales
+     *   (sales.void_cash_refund by voided_at, sale branch).
+     * - net_cash_movement = checkout_cash_received - void_cash_refund
+     *   + khata_cash_received - supplier_cash_paid - cash_expenses.
      * - opening_cash / opening_bank: Stage F opening balances, shown as an
      *   informational opening figure only; excluded from net movement.
      * Legacy NULL-branch activity appears as a separate "Branch unknown"
@@ -421,6 +424,7 @@ class ReportsController
 
         $pdo = Database::getConnection();
         $fields = ['sales_count', 'sales_total', 'checkout_cash_received',
+            'void_cash_refund',
             'khata_received', 'khata_cash_received', 'supplier_payments_paid',
             'supplier_cash_paid', 'expenses_total', 'cash_expenses',
             'opening_cash', 'opening_bank', 'net_cash_movement'];
@@ -459,16 +463,28 @@ class ReportsController
         };
 
         foreach ($run("SELECT branch_id, COUNT(*) AS c, COALESCE(SUM(grand_total),0) AS t
-                        FROM sales WHERE DATE(sale_date) = ? GROUP BY branch_id") as $r) {
+                        FROM sales WHERE DATE(sale_date) = ? AND status = 'COMPLETED' GROUP BY branch_id") as $r) {
             $add($r['branch_id'], 'sales_count', (int)$r['c']);
             $add($r['branch_id'], 'sales_total', $cents($r['t']));
         }
+        // checkout_cash_received intentionally includes checkout cash of
+        // sales voided later: the cash entered the drawer that day. The
+        // matching cash-out is void_cash_refund on the void date/branch
+        // (below), subtracted in net_cash_movement. Do not "fix" this by
+        // excluding VOID sales here, or the original day understates cash
+        // received and the refund would be subtracted twice.
         foreach ($run("SELECT s.branch_id AS branch_id, COALESCE(SUM(cp.amount),0) AS t
                         FROM customer_payments cp JOIN sales s ON cp.sale_id = s.id
                         WHERE cp.branch_id IS NULL AND cp.payment_method = 'Cash'
                           AND cp.status = 'COMPLETED' AND DATE(cp.payment_date) = ?
                         GROUP BY s.branch_id") as $r) {
             $add($r['branch_id'], 'checkout_cash_received', $cents($r['t']));
+        }
+        foreach ($run("SELECT branch_id, COALESCE(SUM(void_cash_refund),0) AS t
+                        FROM sales
+                        WHERE status = 'VOID' AND voided_at IS NOT NULL
+                          AND DATE(voided_at) = ? GROUP BY branch_id") as $r) {
+            $add($r['branch_id'], 'void_cash_refund', $cents($r['t']));
         }
         foreach ($run("SELECT branch_id, COALESCE(SUM(amount),0) AS t,
                               COALESCE(SUM(CASE WHEN payment_method = 'Cash' THEN amount ELSE 0 END),0) AS cash_t
@@ -531,6 +547,7 @@ class ReportsController
                 continue;
             }
             $row['net_cash_movement'] = $row['checkout_cash_received']
+                - $row['void_cash_refund']
                 + $row['khata_cash_received'] - $row['supplier_cash_paid']
                 - $row['cash_expenses'];
             $isUnknown = $row['branch_id'] === null;

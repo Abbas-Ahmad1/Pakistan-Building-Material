@@ -19,6 +19,7 @@ import {
   RotateCcw,
   ScanLine,
   Truck,
+  Ban,
 } from 'lucide-react';
 import { apiRequest } from '../services/api';
 import { Sale } from '../types';
@@ -48,6 +49,7 @@ export const SalesRegister: React.FC = () => {
   const [search, setSearch] = useState('');
   const [paymentStatus, setPaymentStatus] = useState<string>('ALL');
   const [paymentMethod, setPaymentMethod] = useState<string>('ALL');
+  const [saleStatus, setSaleStatus] = useState<string>('ALL');
 
   // Selected sale for receipt preview
   const [selectedSaleForModal, setSelectedSaleForModal] = useState<Sale | null>(null);
@@ -64,6 +66,7 @@ export const SalesRegister: React.FC = () => {
       let url = `/api/sales?search=${encodeURIComponent(search)}`;
       if (paymentStatus !== 'ALL') url += `&payment_status=${paymentStatus}`;
       if (paymentMethod !== 'ALL') url += `&payment_method=${encodeURIComponent(paymentMethod)}`;
+      if (saleStatus !== 'ALL') url += `&status=${saleStatus}`;
 
       const res = await apiRequest<Sale[]>(url);
 
@@ -93,7 +96,12 @@ export const SalesRegister: React.FC = () => {
 
   useEffect(() => {
     fetchSales();
-  }, [paymentStatus, paymentMethod]);
+  }, [paymentStatus, paymentMethod, saleStatus]);
+
+  const displayedSales =
+    saleStatus === 'ALL'
+      ? sales
+      : sales.filter((sale) => (sale.status || 'COMPLETED') === saleStatus);
 
   const handleSearchSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -247,6 +255,18 @@ export const SalesRegister: React.FC = () => {
             <option value="Bank Transfer">Bank / JazzCash</option>
             <option value="Card">Card</option>
           </select>
+
+          {/* Sale Status Filter (Completed / Void) */}
+          <select
+            value={saleStatus}
+            onChange={(e) => setSaleStatus(e.target.value)}
+            className="px-3 py-2 bg-stone-50 border border-stone-200 rounded-lg text-xs font-semibold text-stone-700 focus:outline-none"
+            title="Filter by sale status"
+          >
+            <option value="ALL">All Sales</option>
+            <option value="COMPLETED">Completed</option>
+            <option value="VOID">Void</option>
+          </select>
         </div>
       </div>
 
@@ -277,7 +297,7 @@ export const SalesRegister: React.FC = () => {
                     Loading invoices...
                   </td>
                 </tr>
-              ) : sales.length === 0 ? (
+              ) : displayedSales.length === 0 ? (
                 <tr>
                   <td colSpan={isAdmin ? 11 : 10} className="py-12 text-center text-stone-400">
                     <Receipt className="w-8 h-8 mx-auto mb-2 text-stone-300" />
@@ -285,10 +305,30 @@ export const SalesRegister: React.FC = () => {
                   </td>
                 </tr>
               ) : (
-                sales.map((sale) => (
-                  <tr key={sale.id} className="hover:bg-stone-50/70 transition-colors">
+                displayedSales.map((sale) => (
+                  <tr
+                    key={sale.id}
+                    className={`hover:bg-stone-50/70 transition-colors ${
+                      sale.status === 'VOID' ? 'bg-rose-50/60' : ''
+                    }`}
+                  >
                     <td className="py-3 px-4 font-mono font-bold text-stone-900">
-                      {sale.invoice_number}
+                      <div className="flex items-center space-x-1.5">
+                        <span className={sale.status === 'VOID' ? 'line-through text-stone-500' : ''}>
+                          {sale.invoice_number}
+                        </span>
+                        {sale.status === 'VOID' && (
+                          <span className="inline-flex items-center px-1.5 py-0.5 rounded-full text-[9px] font-black bg-rose-700 text-white">
+                            <Ban className="w-2.5 h-2.5 mr-0.5" />
+                            VOID
+                          </span>
+                        )}
+                      </div>
+                      {sale.status === 'VOID' && sale.void_reason && (
+                        <div className="text-[10px] font-sans font-medium text-rose-700 mt-0.5 max-w-[180px] truncate" title={sale.void_reason}>
+                          {sale.void_reason}
+                        </div>
+                      )}
                     </td>
 
                     <td className="py-3 px-4 text-stone-600 whitespace-nowrap">
@@ -344,6 +384,12 @@ export const SalesRegister: React.FC = () => {
                     )}
 
                     <td className="py-3 px-4 text-center">
+                      {sale.status === 'VOID' ? (
+                        <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-black bg-rose-700 text-white">
+                          <Ban className="w-2.5 h-2.5 mr-1" />
+                          VOID
+                        </span>
+                      ) : (
                       <span
                         className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold ${
                           sale.payment_status === 'PAID'
@@ -356,6 +402,7 @@ export const SalesRegister: React.FC = () => {
                         {sale.payment_status === 'PAID' && <CheckCircle2 className="w-2.5 h-2.5 mr-1" />}
                         {sale.payment_status}
                       </span>
+                      )}
                     </td>
 
                     <td className="py-3 px-4 text-center">
@@ -381,13 +428,14 @@ export const SalesRegister: React.FC = () => {
                       <div className="flex items-center justify-center space-x-1.5">
                         <button
                           type="button"
+                          disabled={sale.status === 'VOID'}
                           onClick={() => {
                             setSelectedSaleForLookup(sale);
                             setLookupInitialTab('delivery');
                             setShowLookupModal(true);
                           }}
-                          className="p-1.5 bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-300 rounded-lg transition-colors inline-flex items-center space-x-1"
-                          title="Record partial pickup / delivery"
+                          className="p-1.5 bg-amber-50 hover:bg-amber-100 disabled:opacity-40 disabled:cursor-not-allowed text-amber-900 border border-amber-300 rounded-lg transition-colors inline-flex items-center space-x-1"
+                          title={sale.status === 'VOID' ? 'Disabled: this sale is VOID' : 'Record partial pickup / delivery'}
                         >
                           <Truck className="w-3.5 h-3.5 text-amber-700" />
                           <span className="text-[10px] font-bold">Delivery</span>
@@ -401,7 +449,11 @@ export const SalesRegister: React.FC = () => {
                             setShowLookupModal(true);
                           }}
                           className="p-1.5 bg-stone-100 hover:bg-stone-200 text-stone-700 rounded-lg transition-colors inline-flex items-center space-x-1"
-                          title="Scan Barcode / Settle Payment / Return Items"
+                          title={
+                            sale.status === 'VOID'
+                              ? 'View void invoice details'
+                              : 'Scan Barcode / Settle Payment / Return Items'
+                          }
                         >
                           <RotateCcw className="w-3.5 h-3.5" />
                           <span className="text-[10px] font-bold">Manage</span>

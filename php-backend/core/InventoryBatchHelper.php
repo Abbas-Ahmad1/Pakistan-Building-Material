@@ -512,7 +512,10 @@ class InventoryBatchHelper
         int $returnId,
         float $unitCost,
         ?int $saleItemId = null,
-        float $unitPrice = 0.0
+        float $unitPrice = 0.0,
+        string $transactionType = 'SALE_RETURN',
+        string $referenceType = 'RETURN',
+        string $sourceLabel = 'Sales Return'
     ): array {
         if ($quantity <= 0) {
             return ['cogs_reversed' => 0.0, 'layers' => []];
@@ -527,7 +530,7 @@ class InventoryBatchHelper
                                  FROM inventory_batch_transactions r
                                  WHERE r.sale_item_id = ?
                                    AND r.batch_id = bt.batch_id
-                                   AND r.transaction_type = 'SALE_RETURN'), 0) AS returned_qty
+                                   AND r.transaction_type IN ('SALE_RETURN', 'SALE_VOID')), 0) AS returned_qty
                 FROM inventory_batch_transactions bt
                 WHERE bt.sale_item_id = ? AND bt.transaction_type = 'SALE'
                 GROUP BY bt.sale_item_id, bt.batch_id, bt.unit_cost, bt.unit_price
@@ -551,7 +554,7 @@ class InventoryBatchHelper
             INSERT INTO inventory_batch_transactions (
                 batch_id, transaction_type, reference_type, reference_id, sale_item_id,
                 quantity, unit_cost, unit_price, remaining_quantity_after
-            ) VALUES (?, 'SALE_RETURN', 'RETURN', ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         ");
 
         if ($allocations === []) {
@@ -566,10 +569,10 @@ class InventoryBatchHelper
             ")->execute([
                 $productId, $branchId, $batchNum, $unitCost,
                 $unitPrice, $unitPrice, $quantity, $quantity,
-                "Restocked from Sales Return #{$returnId} (legacy sale, no batch allocation)",
+                "Restocked from {$sourceLabel} #{$returnId} (legacy sale, no batch allocation)",
             ]);
             $batchId = (int)$pdo->lastInsertId();
-            $insTx->execute([$batchId, $returnId, $saleItemId, $quantity, $unitCost, $unitPrice, $quantity]);
+            $insTx->execute([$batchId, $transactionType, $referenceType, $returnId, $saleItemId, $quantity, $unitCost, $unitPrice, $quantity]);
             return [
                 'cogs_reversed' => round($quantity * $unitCost, 2),
                 'layers' => [[
@@ -606,7 +609,7 @@ class InventoryBatchHelper
             $pdo->prepare("UPDATE inventory_batches SET remaining_quantity = ? WHERE id = ?")
                 ->execute([$newRem, $alloc['batch_id']]);
             $insTx->execute([
-                $alloc['batch_id'], $returnId, $saleItemId, $qty,
+                $alloc['batch_id'], $transactionType, $referenceType, $returnId, $saleItemId, $qty,
                 $alloc['unit_cost'], $alloc['unit_price'], $newRem,
             ]);
 
@@ -632,10 +635,10 @@ class InventoryBatchHelper
             ")->execute([
                 $productId, $branchId, $batchNum, $unitCost,
                 $unitPrice, $unitPrice, $leftover, $leftover,
-                "Restocked from Sales Return #{$returnId} (beyond recorded allocation)",
+                "Restocked from {$sourceLabel} #{$returnId} (beyond recorded allocation)",
             ]);
             $batchId = (int)$pdo->lastInsertId();
-            $insTx->execute([$batchId, $returnId, $saleItemId, $leftover, $unitCost, $unitPrice, $leftover]);
+            $insTx->execute([$batchId, $transactionType, $referenceType, $returnId, $saleItemId, $leftover, $unitCost, $unitPrice, $leftover]);
             $cogsReversed += round($leftover * $unitCost, 2);
             $layers[] = [
                 'batch_id' => $batchId, 'quantity' => $leftover,

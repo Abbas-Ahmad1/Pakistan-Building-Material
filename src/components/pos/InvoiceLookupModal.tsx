@@ -18,13 +18,16 @@ import {
   Building,
   Layers,
   AlertCircle,
-  Truck
+  Truck,
+  Ban
 } from 'lucide-react';
 import { Sale, SaleItem, SalesReturn } from '../../types';
 import { apiRequest } from '../../services/api';
+import { useAuth } from '../../context/AuthContext';
 import { BarcodeSvg } from '../common/BarcodeSvg';
 import { QrCodeSvg } from '../common/QrCodeSvg';
 import { ReceiptModal } from './ReceiptModal';
+import { VoidSaleModal } from './VoidSaleModal';
 
 // SalesController::show()/lookup() return the raw sales row, so DECIMAL
 // columns may arrive as strings; coerce the money fields the UI formats.
@@ -41,6 +44,13 @@ const normalizeSale = (sale: Sale): Sale => ({
   paid_amount: Number(sale.paid_amount || 0),
   due_amount: Number(sale.due_amount || 0),
   returned_amount: Number(sale.returned_amount || 0),
+  // Lifecycle status; absent on older payloads means COMPLETED.
+  status:
+    typeof sale.status === 'string' && sale.status.toUpperCase() === 'VOID'
+      ? 'VOID'
+      : sale.status
+        ? 'COMPLETED'
+        : undefined,
 });
 
 interface InvoiceLookupModalProps {
@@ -56,11 +66,16 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
   onClose,
   onInvoiceUpdated,
 }) => {
+  const { user } = useAuth();
+  const isAdmin = user?.role === 'ADMIN';
+
   const [searchInput, setSearchInput] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
   const [currentSale, setCurrentSale] = useState<Sale | null>(initialSale ? normalizeSale(initialSale) : null);
+  const isVoidSale = currentSale?.status === 'VOID';
+  const [showVoidModal, setShowVoidModal] = useState(false);
 
   // Active sub-tab
   const [activeTab, setActiveTab] = useState<'details' | 'payment' | 'delivery' | 'returns' | 'history'>(
@@ -136,8 +151,12 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
         setPayAmount(sale.due_amount > 0 ? String(sale.due_amount) : '');
         // Reset return selections
         setReturnMap({});
-        // Default to payment tab if invoice is unpaid, or returns tab if user wanted returns
-        if (sale.due_amount > 0) {
+        setShowVoidModal(false);
+        // Default to payment tab if invoice is unpaid; a VOID sale has no
+        // payment/return actions, so it always opens on details.
+        if (sale.status === 'VOID') {
+          setActiveTab('details');
+        } else if (sale.due_amount > 0) {
           setActiveTab('payment');
         } else {
           setActiveTab('details');
@@ -157,6 +176,10 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
   // Quick Pay Handler
   const handleSettlePayment = async () => {
     if (!currentSale) return;
+    if (currentSale.status === 'VOID') {
+      setErrorMessage('This sale is VOID. Payments cannot be collected against it.');
+      return;
+    }
     setIsProcessingPayment(true);
     setErrorMessage(null);
     setSuccessMessage(null);
@@ -217,6 +240,10 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
   // Delivery Update Handler
   const handleUpdateDelivery = async () => {
     if (!currentSale || !currentSale.items) return;
+    if (currentSale.status === 'VOID') {
+      setErrorMessage('This sale is VOID. Deliveries cannot be recorded against it.');
+      return;
+    }
     setIsProcessingDelivery(true);
     setErrorMessage(null);
     setSuccessMessage(null);
@@ -327,6 +354,10 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
 
   // Process Item Returns & Inventory Restock
   const handleProcessReturn = async () => {
+    if (currentSale?.status === 'VOID') {
+      setErrorMessage('This sale is VOID. Returns cannot be processed against it.');
+      return;
+    }
     if (!currentSale || returnSummary.itemsToReturn.length === 0) {
       setErrorMessage('Please specify at least one item and quantity to return.');
       return;
@@ -397,6 +428,34 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
       setErrorMessage(err.message || 'Error communicating with database.');
     } finally {
       setIsProcessingReturn(false);
+    }
+  };
+
+  // After a successful ADMIN void: close the confirmation, reload the
+  // invoice so the VOID banner/status come from the server, and let the
+  // parent (sales register / POS) refresh its list.
+  const handleSaleVoided = async (result: any, message?: string) => {
+    setShowVoidModal(false);
+    if (!currentSale) return;
+    const invoiceNumber = currentSale.invoice_number;
+    const refreshed = await handleLookup(invoiceNumber);
+    if (refreshed) {
+      setSuccessMessage(message || `Sale ${invoiceNumber} has been voided.`);
+      setActiveTab('details');
+      if (onInvoiceUpdated) onInvoiceUpdated(refreshed);
+    } else {
+      // Void succeeded but the reload failed: reflect VOID locally so no
+      // payment/return action stays enabled on this screen.
+      const locallyVoided: Sale = {
+        ...currentSale,
+        status: 'VOID',
+        voided_at: result?.voided_at || new Date().toISOString(),
+        void_reason: result?.void_reason || currentSale.void_reason || null,
+      };
+      setCurrentSale(locallyVoided);
+      setActiveTab('details');
+      setSuccessMessage(message || `Sale ${invoiceNumber} has been voided.`);
+      if (onInvoiceUpdated) onInvoiceUpdated(locallyVoided);
     }
   };
 
@@ -503,7 +562,12 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                           {currentSale.invoice_number}
                         </span>
                         {/* Status Badge */}
-                        {currentSale.payment_status === 'PAID' ? (
+                        {isVoidSale ? (
+                          <span className="px-2.5 py-0.5 rounded-full text-xs font-black bg-rose-700 text-white border border-rose-800 flex items-center space-x-1">
+                            <Ban className="w-3.5 h-3.5" />
+                            <span>VOID</span>
+                          </span>
+                        ) : currentSale.payment_status === 'PAID' ? (
                           <span className="px-2.5 py-0.5 rounded-full text-xs font-black bg-emerald-100 text-emerald-800 border border-emerald-300 flex items-center space-x-1">
                             <CheckCircle2 className="w-3.5 h-3.5" />
                             <span>FULLY PAID</span>
@@ -592,12 +656,32 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                   </div>
                 </div>
 
+                {/* VOID banner */}
+                {isVoidSale && (
+                  <div className="mt-4 p-3 bg-rose-700 text-white rounded-lg flex items-start space-x-2.5">
+                    <Ban className="w-5 h-5 shrink-0 mt-0.5" />
+                    <div className="text-xs">
+                      <p className="font-black text-sm tracking-wide">THIS SALE IS VOID</p>
+                      <p className="text-rose-100 mt-0.5">
+                        {currentSale.voided_at
+                          ? `Voided on ${new Date(currentSale.voided_at).toLocaleString('en-PK')}`
+                          : 'Voided'}
+                        {currentSale.voided_by_name ? ` by ${currentSale.voided_by_name}` : ''}
+                        {currentSale.void_reason ? ` — Reason: ${currentSale.void_reason}` : ''}
+                      </p>
+                      <p className="text-rose-100 mt-0.5">
+                        Payments, returns and deliveries are disabled for this invoice.
+                      </p>
+                    </div>
+                  </div>
+                )}
+
                 {/* Sub Tabs */}
                 <div className="flex items-center space-x-2 mt-4 pt-3 border-t border-stone-200">
                   <button
                     type="button"
                     onClick={() => setActiveTab('details')}
-                    className={`px-3.5 py-1.5 rounded-lg text-xs font-bold flex items-center space-x-1.5 transition-colors ${
+                    className={`px-3.5 py-1.5 rounded-lg text-xs font-bold flex items-center space-x-1.5 transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
                       activeTab === 'details'
                         ? 'bg-amber-600 text-white shadow-xs'
                         : 'bg-stone-100 text-stone-700 hover:bg-stone-200'
@@ -609,8 +693,10 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
 
                   <button
                     type="button"
+                    disabled={isVoidSale}
+                    title={isVoidSale ? 'Disabled: this sale is VOID' : undefined}
                     onClick={() => setActiveTab('delivery')}
-                    className={`px-3.5 py-1.5 rounded-lg text-xs font-bold flex items-center space-x-1.5 transition-colors ${
+                    className={`px-3.5 py-1.5 rounded-lg text-xs font-bold flex items-center space-x-1.5 transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
                       activeTab === 'delivery'
                         ? 'bg-amber-600 text-white shadow-xs'
                         : 'bg-stone-100 text-stone-700 hover:bg-stone-200'
@@ -633,8 +719,10 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
 
                   <button
                     type="button"
+                    disabled={isVoidSale}
+                    title={isVoidSale ? 'Disabled: this sale is VOID' : undefined}
                     onClick={() => setActiveTab('payment')}
-                    className={`px-3.5 py-1.5 rounded-lg text-xs font-bold flex items-center space-x-1.5 transition-colors ${
+                    className={`px-3.5 py-1.5 rounded-lg text-xs font-bold flex items-center space-x-1.5 transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
                       activeTab === 'payment'
                         ? 'bg-amber-600 text-white shadow-xs'
                         : 'bg-stone-100 text-stone-700 hover:bg-stone-200'
@@ -653,8 +741,10 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
 
                   <button
                     type="button"
+                    disabled={isVoidSale}
+                    title={isVoidSale ? 'Disabled: this sale is VOID' : undefined}
                     onClick={() => setActiveTab('returns')}
-                    className={`px-3.5 py-1.5 rounded-lg text-xs font-bold flex items-center space-x-1.5 transition-colors ${
+                    className={`px-3.5 py-1.5 rounded-lg text-xs font-bold flex items-center space-x-1.5 transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
                       activeTab === 'returns'
                         ? 'bg-amber-600 text-white shadow-xs'
                         : 'bg-stone-100 text-stone-700 hover:bg-stone-200'
@@ -668,7 +758,7 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                     <button
                       type="button"
                       onClick={() => setActiveTab('history')}
-                      className={`px-3.5 py-1.5 rounded-lg text-xs font-bold flex items-center space-x-1.5 transition-colors ${
+                      className={`px-3.5 py-1.5 rounded-lg text-xs font-bold flex items-center space-x-1.5 transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
                         activeTab === 'history'
                           ? 'bg-amber-600 text-white shadow-xs'
                           : 'bg-stone-100 text-stone-700 hover:bg-stone-200'
@@ -681,6 +771,19 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
 
                   <div className="flex-1" />
 
+                  {/* ADMIN-only sale void; hidden entirely for cashiers */}
+                  {isAdmin && !isVoidSale && (
+                    <button
+                      type="button"
+                      onClick={() => setShowVoidModal(true)}
+                      className="px-3 py-1.5 bg-white hover:bg-rose-50 text-rose-700 border border-rose-300 rounded-lg text-xs font-bold flex items-center space-x-1.5 transition-colors"
+                      title="Void this sale (Admin only)"
+                    >
+                      <Ban className="w-3.5 h-3.5" />
+                      <span>Void Sale</span>
+                    </button>
+                  )}
+
                   <button
                     type="button"
                     onClick={() => setShowReceiptModal(true)}
@@ -691,6 +794,24 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                   </button>
                 </div>
               </div>
+
+              {/* VOID sale opened directly on an action tab (e.g. Delivery) */}
+              {isVoidSale && (activeTab === 'payment' || activeTab === 'delivery' || activeTab === 'returns') && (
+                <div className="p-8 text-center text-stone-500 space-y-2">
+                  <Ban className="w-8 h-8 mx-auto text-rose-600" />
+                  <p className="font-bold text-stone-800 text-sm">This sale is VOID</p>
+                  <p className="text-xs">
+                    Payments, returns and deliveries cannot be recorded against a void invoice.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('details')}
+                    className="px-4 py-2 bg-stone-800 hover:bg-stone-900 text-white rounded-lg text-xs font-bold transition-colors"
+                  >
+                    View Bill Items
+                  </button>
+                </div>
+              )}
 
               {/* Tab 1: Line Items Details */}
               {activeTab === 'details' && (
@@ -767,16 +888,20 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                     <div className="flex items-center space-x-2">
                       <button
                         type="button"
+                        disabled={isVoidSale}
+                        title={isVoidSale ? 'Disabled: this sale is VOID' : undefined}
                         onClick={() => setActiveTab('delivery')}
-                        className="px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-xs font-bold flex items-center space-x-1.5 shadow-xs transition-colors"
+                        className="px-4 py-2 bg-amber-600 hover:bg-amber-700 disabled:opacity-40 disabled:cursor-not-allowed text-white rounded-lg text-xs font-bold flex items-center space-x-1.5 shadow-xs transition-colors"
                       >
                         <Truck className="w-4 h-4" />
                         <span>Manage Stock Pickups / Handover</span>
                       </button>
                       <button
                         type="button"
+                        disabled={isVoidSale}
+                        title={isVoidSale ? 'Disabled: this sale is VOID' : undefined}
                         onClick={() => setActiveTab('returns')}
-                        className="px-3.5 py-2 bg-stone-100 hover:bg-stone-200 text-stone-700 rounded-lg text-xs font-bold flex items-center space-x-1.5 transition-colors"
+                        className="px-3.5 py-2 bg-stone-100 hover:bg-stone-200 disabled:opacity-40 disabled:cursor-not-allowed text-stone-700 rounded-lg text-xs font-bold flex items-center space-x-1.5 transition-colors"
                       >
                         <RotateCcw className="w-4 h-4" />
                         <span>Return Items</span>
@@ -787,7 +912,7 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
               )}
 
               {/* Tab 2: Quick Payment / Settlement */}
-              {activeTab === 'payment' && (
+              {activeTab === 'payment' && !isVoidSale && (
                 <div className="p-5 flex-1 max-w-2xl mx-auto w-full">
                   <div className="bg-stone-50 border border-stone-200 rounded-xl p-5 shadow-xs">
                     <div className="flex items-center space-x-2 text-stone-800 font-black text-sm mb-3">
@@ -915,7 +1040,7 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
               )}
 
               {/* Tab: Item Delivery & Pickup Management */}
-              {activeTab === 'delivery' && (
+              {activeTab === 'delivery' && !isVoidSale && (
                 <div className="p-4 flex-1 flex flex-col space-y-4">
                   {/* Delivery Info Banner */}
                   <div className="p-3 bg-amber-50 border border-amber-300 rounded-lg text-xs text-amber-950 flex items-start space-x-3">
@@ -1121,7 +1246,7 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
               )}
 
               {/* Tab 3: Sales Return & Refund Management */}
-              {activeTab === 'returns' && (
+              {activeTab === 'returns' && !isVoidSale && (
                 <div className="p-4 flex-1 flex flex-col space-y-4">
                   {/* Explanation Banner */}
                   <div className="p-3 bg-amber-50/80 border border-amber-200 rounded-lg text-xs text-amber-900 flex items-start space-x-2">
@@ -1421,6 +1546,15 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
       {/* Printable Receipt Modal */}
       {showReceiptModal && currentSale && (
         <ReceiptModal sale={currentSale} onClose={() => setShowReceiptModal(false)} />
+      )}
+
+      {/* ADMIN sale void confirmation (preview + reason) */}
+      {showVoidModal && currentSale && isAdmin && !isVoidSale && (
+        <VoidSaleModal
+          sale={currentSale}
+          onClose={() => setShowVoidModal(false)}
+          onVoided={handleSaleVoided}
+        />
       )}
     </>
   );

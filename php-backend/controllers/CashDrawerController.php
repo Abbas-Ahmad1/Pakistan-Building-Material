@@ -487,6 +487,21 @@ class CashDrawerController
      * Rs. 1,000 note adds exactly Rs. 620 here, never Rs. 1,000.
      * Legacy settlements recorded before allocations existed have no
      * allocation row and remain counted through paid_amount, as before.
+     *
+     * VOID sales (migration 014) are deliberately NOT excluded from
+     * the cash/other sales sums above, nor from the settlement and
+     * sales-return terms keyed to the original sale's shift: the cash
+     * really entered this drawer, and excluding it would rewrite a
+     * closed shift's Z-report. The void cash refund is paid out of
+     * the then-current OPEN shift and must be recorded against that
+     * shift by the void endpoint (its own cash-out term there), the
+     * same way a later-shift payment reversal is handled above. A
+     * same-shift void then nets to zero; a later-shift void leaves
+     * this shift untouched and subtracts in the refunding shift.
+     * Void REVERSAL allocations (reversal_reason 'SALE_VOID: ...') are
+     * excluded from the settlement term below: the void restores that
+     * money as advance, and counting the reversal here would raise
+     * this shift's expected cash by the allocated amount.
      */
     private static function drawerCashMetrics(PDO $pdo, int $shiftId): array
     {
@@ -548,7 +563,10 @@ class CashDrawerController
 
         $settlementStmt = $pdo->prepare(
             "SELECT COALESCE(SUM(
-                        CASE WHEN a.entry_type = 'REVERSAL' THEN -a.amount ELSE a.amount END
+                        CASE WHEN a.entry_type = 'REVERSAL'
+                                  AND a.reversal_reason LIKE 'SALE_VOID:%' THEN 0
+                             WHEN a.entry_type = 'REVERSAL' THEN -a.amount
+                             ELSE a.amount END
                     ), 0)
              FROM customer_payment_allocations a
              INNER JOIN sales s ON s.id = a.sale_id
@@ -561,13 +579,18 @@ class CashDrawerController
         );
         $expStmt->execute([$shiftId]);
 
+        // Cash refunds out of THIS shift: sales-return refunds keyed to
+        // the original sale's shift (existing rule) plus sale-void cash
+        // refunds keyed to the void shift that paid them out.
         $refStmt = $pdo->prepare(
-            'SELECT COALESCE(SUM(sr.cash_refund_amount), 0)
-             FROM sales_returns sr
-             INNER JOIN sales s ON sr.sale_id = s.id
-             WHERE s.shift_id = ?'
+            "SELECT COALESCE((SELECT SUM(sr.cash_refund_amount)
+                              FROM sales_returns sr
+                              INNER JOIN sales s ON sr.sale_id = s.id
+                              WHERE s.shift_id = ?), 0)
+                  + COALESCE((SELECT SUM(void_cash_refund) FROM sales
+                              WHERE void_shift_id = ? AND status = 'VOID'), 0)"
         );
-        $refStmt->execute([$shiftId]);
+        $refStmt->execute([$shiftId, $shiftId]);
 
         return [
             'cash_sales_amount' => self::decimalToCents((string)$cashSalesStmt->fetchColumn()) / 100,

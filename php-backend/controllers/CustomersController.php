@@ -79,30 +79,39 @@ class CustomersController
      * payments, so a settlement counts once and advance counts when
      * received. advance = branch payments minus all net branch
      * allocations, floored at zero (same rule as the ledger).
+     * VOID sales (migration 014) are excluded from every figure here,
+     * invoice count and last-purchase date included: a voided invoice
+     * is not a purchase, so counts stay consistent with the money.
+     * Allocations to a VOID sale are likewise ignored (original and
+     * any REVERSAL row alike), so khata money settled against a sale
+     * that is later voided surfaces as advance whether or not the
+     * void endpoint also writes allocation reversals.
      */
     private static function branchMoney(PDO $pdo, int $branchId, ?int $customerId = null): array
     {
         $sql = "SELECT c.id,
                 (SELECT COALESCE(SUM(s.due_amount), 0) FROM sales s
-                  WHERE s.customer_id = c.id AND s.branch_id = ?) AS due_sales,
+                  WHERE s.customer_id = c.id AND s.branch_id = ? AND s.status = 'COMPLETED') AS due_sales,
                 (SELECT COALESCE(SUM(r.remaining_amount), 0) FROM customer_opening_receivables r
                   WHERE r.customer_id = c.id AND r.branch_id = ?) AS due_opening,
                 (SELECT COALESCE(SUM(s.grand_total), 0) FROM sales s
-                  WHERE s.customer_id = c.id AND s.branch_id = ?) AS purchases,
+                  WHERE s.customer_id = c.id AND s.branch_id = ? AND s.status = 'COMPLETED') AS purchases,
                 (SELECT COALESCE(SUM(s.paid_amount), 0) FROM sales s
-                  WHERE s.customer_id = c.id AND s.branch_id = ?) AS paid_sales,
+                  WHERE s.customer_id = c.id AND s.branch_id = ? AND s.status = 'COMPLETED') AS paid_sales,
                 (SELECT COALESCE(SUM(CASE WHEN a.entry_type = 'REVERSAL' THEN -a.amount ELSE a.amount END), 0)
                    FROM customer_payment_allocations a
-                  WHERE a.customer_id = c.id AND a.branch_id = ? AND a.sale_id IS NOT NULL) AS net_sale_alloc,
+                  WHERE a.customer_id = c.id AND a.branch_id = ? AND a.sale_id IS NOT NULL
+                    AND NOT EXISTS (SELECT 1 FROM sales vs WHERE vs.id = a.sale_id AND vs.status = 'VOID')) AS net_sale_alloc,
                 (SELECT COALESCE(SUM(CASE WHEN a.entry_type = 'REVERSAL' THEN -a.amount ELSE a.amount END), 0)
                    FROM customer_payment_allocations a
-                  WHERE a.customer_id = c.id AND a.branch_id = ?) AS net_alloc,
+                  WHERE a.customer_id = c.id AND a.branch_id = ?
+                    AND NOT EXISTS (SELECT 1 FROM sales vs WHERE vs.id = a.sale_id AND vs.status = 'VOID')) AS net_alloc,
                 (SELECT COALESCE(SUM(cp.amount), 0) FROM customer_payments cp
                   WHERE cp.customer_id = c.id AND cp.branch_id = ? AND cp.status = 'COMPLETED') AS branch_payments,
                 (SELECT COUNT(*) FROM sales s
-                  WHERE s.customer_id = c.id AND s.branch_id = ?) AS invoices_count,
+                  WHERE s.customer_id = c.id AND s.branch_id = ? AND s.status = 'COMPLETED') AS invoices_count,
                 (SELECT MAX(s.sale_date) FROM sales s
-                  WHERE s.customer_id = c.id AND s.branch_id = ?) AS last_purchase_date
+                  WHERE s.customer_id = c.id AND s.branch_id = ? AND s.status = 'COMPLETED') AS last_purchase_date
                 FROM customers c";
         $bindings = array_fill(0, 9, $branchId);
         if ($customerId !== null) {
@@ -157,8 +166,8 @@ class CustomersController
         $query = "
             SELECT
                 c.*,
-                (SELECT COUNT(*) FROM sales WHERE customer_id = c.id) as total_invoices_count,
-                (SELECT MAX(sale_date) FROM sales WHERE customer_id = c.id) as last_purchase_date
+                (SELECT COUNT(*) FROM sales WHERE customer_id = c.id AND status = 'COMPLETED') as total_invoices_count,
+                (SELECT MAX(sale_date) FROM sales WHERE customer_id = c.id AND status = 'COMPLETED') as last_purchase_date
             FROM customers c
             WHERE 1=1
         ";
@@ -306,7 +315,7 @@ class CustomersController
 
         // Invoices history (branch-scoped for a cashier)
         $salesSql = "
-            SELECT id, invoice_number, sale_date, grand_total, paid_amount, due_amount, payment_status, payment_method, branch_id
+            SELECT id, invoice_number, sale_date, grand_total, paid_amount, due_amount, payment_status, payment_method, branch_id, status
             FROM sales
             WHERE customer_id = ?
         ";
@@ -657,7 +666,7 @@ class CustomersController
 
         // Invoices.
         $saleSql = 'SELECT s.id, s.invoice_number, s.sale_date, s.grand_total, s.paid_amount,
-                           s.due_amount, s.payment_status, s.payment_method, s.branch_id,
+                           s.due_amount, s.payment_status, s.payment_method, s.branch_id, s.status,
                            b.name AS branch_name
                     FROM sales s
                     LEFT JOIN branches b ON b.id = s.branch_id
@@ -671,18 +680,27 @@ class CustomersController
         $saleStmt->execute($saleBindings);
         $branchInvoiceDueCents = 0;
         foreach ($saleStmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
-            $branchInvoiceDueCents += self::decimalToCents((string)$row['due_amount']);
+            // VOID invoice stays visible for audit (like a VOID opening
+            // receivable) but carries no debit and no due: the sale
+            // never happened, and any khata money settled against it
+            // remains a payment credit that surfaces as advance.
+            $isVoidSale = ($row['status'] ?? '') === 'VOID';
+            if (!$isVoidSale) {
+                $branchInvoiceDueCents += self::decimalToCents((string)$row['due_amount']);
+            }
             $entries[] = [
                 'id' => (int)$row['id'],
                 'reference' => (string)$row['invoice_number'],
                 'date' => substr((string)$row['sale_date'], 0, 10),
                 'original_date_unknown' => false,
-                'debit_cents' => self::decimalToCents((string)$row['grand_total']),
+                'debit_cents' => $isVoidSale ? 0 : self::decimalToCents((string)$row['grand_total']),
                 'credit_cents' => 0,
-                'due_amount' => self::decimalToCents((string)$row['due_amount']) / 100,
+                'due_amount' => $isVoidSale ? 0.0 : self::decimalToCents((string)$row['due_amount']) / 100,
                 'payment_status' => (string)$row['payment_status'],
+                'status' => (string)($row['status'] ?? 'COMPLETED'),
                 'payment_method' => (string)$row['payment_method'],
-                'notes' => $row['branch_id'] === null ? 'Legacy invoice: branch not recorded.' : null,
+                'notes' => trim(($isVoidSale ? 'Voided. ' : '')
+                    . ($row['branch_id'] === null ? 'Legacy invoice: branch not recorded.' : '')),
                 'type' => 'INVOICE',
                 'branch_id' => $row['branch_id'] !== null ? (int)$row['branch_id'] : null,
                 'branch_name' => $row['branch_name'],
@@ -693,7 +711,7 @@ class CustomersController
 
         // Allocations, nested under payments (detail only, no running effect).
         $allocSql = 'SELECT a.id, a.payment_id, a.sale_id, a.opening_receivable_id,
-                            a.entry_type, a.amount, a.branch_id, s.invoice_number
+                            a.entry_type, a.amount, a.branch_id, s.invoice_number, s.status AS sale_status
                      FROM customer_payment_allocations a
                      LEFT JOIN sales s ON s.id = a.sale_id
                      WHERE a.customer_id = ?';
@@ -709,7 +727,11 @@ class CustomersController
         $netAllocatedCents = 0;
         foreach ($allocStmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
             $cents = self::decimalToCents((string)$row['amount']);
-            $netAllocatedCents += ($row['entry_type'] ?? '') === 'REVERSAL' ? -$cents : $cents;
+            // Allocations to a VOID sale do not consume advance (same
+            // rule as branchMoney); the detail row still shows nested.
+            if (($row['sale_status'] ?? '') !== 'VOID') {
+                $netAllocatedCents += ($row['entry_type'] ?? '') === 'REVERSAL' ? -$cents : $cents;
+            }
             $allocationsByPayment[(int)$row['payment_id']][] = [
                 'allocation_id' => (int)$row['id'],
                 'target_type' => $row['sale_id'] !== null ? 'sale' : 'opening_receivable',
@@ -725,9 +747,10 @@ class CustomersController
         // Payments.
         $paymentSql = 'SELECT cp.id, cp.sale_id, cp.branch_id, b.name AS branch_name, cp.amount,
                               cp.payment_method, cp.payment_date, cp.reference_no, cp.notes, cp.status,
-                              cp.reversed_at, cp.reversal_reason
+                              cp.reversed_at, cp.reversal_reason, vs.status AS sale_status
                        FROM customer_payments cp
                        LEFT JOIN branches b ON b.id = cp.branch_id
+                       LEFT JOIN sales vs ON vs.id = cp.sale_id
                        WHERE cp.customer_id = ?';
         $paymentBindings = [$id];
         if ($branchScope !== null) {
@@ -744,6 +767,14 @@ class CustomersController
         $branchPaymentCents = 0;
         foreach ($paymentStmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
             $isReversed = ($row['status'] ?? 'COMPLETED') === 'REVERSED';
+            // Checkout money of a VOID sale was refunded at void time:
+            // the payment row stays COMPLETED as history but carries no
+            // ledger credit (the invoice debit is also zero), so the
+            // ledger still reconciles to outstanding - advance. Khata
+            // payments allocated to the void sale keep their credit and
+            // surface as advance.
+            $isVoidCheckout = $row['branch_id'] === null
+                && ($row['sale_status'] ?? '') === 'VOID';
             $amountCents = self::decimalToCents((string)$row['amount']);
             // Advance is branch settlement money only: NULL-branch checkout
             // payments paid their own invoice and are never advance.
@@ -757,13 +788,14 @@ class CustomersController
                 'date' => substr((string)$row['payment_date'], 0, 10),
                 'original_date_unknown' => false,
                 'debit_cents' => 0,
-                'credit_cents' => $isReversed ? 0 : $amountCents,
+                'credit_cents' => ($isReversed || $isVoidCheckout) ? 0 : $amountCents,
                 'due_amount' => null,
                 'payment_status' => (string)($row['status'] ?? 'COMPLETED'),
+                'status' => $isVoidCheckout ? 'VOID' : (string)($row['status'] ?? 'COMPLETED'),
                 'payment_method' => (string)$row['payment_method'],
                 'notes' => trim(($isReversed
                         ? 'Reversed payment' . ($row['reversal_reason'] ? ': ' . $row['reversal_reason'] : '') . '. '
-                        : '')
+                        : ($isVoidCheckout ? 'Refunded: sale voided. ' : ''))
                     . (string)($row['notes'] ?? '')),
                 'type' => 'PAYMENT',
                 'payment_id' => (int)$row['id'],
@@ -809,6 +841,7 @@ class CustomersController
                 'branch_id' => $entry['branch_id'],
                 'branch_name' => $entry['branch_name'],
                 'allocations' => $entry['allocations'],
+                'status' => $entry['status'] ?? null,
                 'payment_id' => $entry['payment_id'] ?? null,
                 'reversal_reason' => $entry['reversal_reason'] ?? null,
                 'reversed_at' => $entry['reversed_at'] ?? null,

@@ -47,7 +47,7 @@ class DashboardController
                 COALESCE(SUM(gross_profit), 0) as todayProfit,
                 COUNT(*) as todayOrdersCount
             FROM sales
-            WHERE DATE(sale_date) = CURDATE()
+            WHERE DATE(sale_date) = CURDATE() AND status = 'COMPLETED'
         ";
         $salesBindings = [];
         if ($scopeBranchId !== null) {
@@ -162,7 +162,7 @@ class DashboardController
             $custStmt = $pdo->prepare("
                 SELECT
                     (SELECT COUNT(*) FROM customers) as totalCustomers,
-                    COALESCE((SELECT SUM(due_amount) FROM sales WHERE branch_id = ?), 0)
+                    COALESCE((SELECT SUM(due_amount) FROM sales WHERE branch_id = ? AND status = 'COMPLETED'), 0)
                     + COALESCE((SELECT SUM(remaining_amount) FROM customer_opening_receivables WHERE branch_id = ?), 0)
                     as customerOutstandingBalance
             ");
@@ -202,7 +202,7 @@ class DashboardController
                 COALESCE(SUM(grand_total), 0) as sales,
                 COALESCE(SUM(gross_profit), 0) as profit
             FROM sales
-            WHERE sale_date >= DATE_SUB(NOW(), INTERVAL :days DAY)
+            WHERE sale_date >= DATE_SUB(NOW(), INTERVAL :days DAY) AND status = 'COMPLETED'
         ";
         $trendBindings = [':days' => $daysCount];
         if ($scopeBranchId !== null) {
@@ -268,6 +268,7 @@ class DashboardController
                 s.due_amount,
                 s.payment_method,
                 s.payment_status,
+                s.status,
                 s.sale_date as created_at,
                 u.name as cashier_name
             FROM sales s
@@ -321,11 +322,11 @@ class DashboardController
         $breakdownStmt = $pdo->prepare("
             SELECT b.id AS branch_id, b.name AS branch_name, b.code AS branch_code,
                 COALESCE((SELECT SUM(grand_total) FROM sales
-                          WHERE branch_id = b.id AND DATE(sale_date) = CURDATE()), 0) AS today_sales,
+                          WHERE branch_id = b.id AND DATE(sale_date) = CURDATE() AND status = 'COMPLETED'), 0) AS today_sales,
                 COALESCE((SELECT SUM(amount) FROM expenses
                           WHERE branch_id = b.id AND DATE(expense_date) = CURDATE()), 0) AS today_expenses,
                 COALESCE((SELECT SUM(grand_total) FROM sales
-                          WHERE branch_id = b.id AND DATE(sale_date) >= DATE_FORMAT(CURDATE(), '%Y-%m-01')), 0) AS month_sales,
+                          WHERE branch_id = b.id AND DATE(sale_date) >= DATE_FORMAT(CURDATE(), '%Y-%m-01') AND status = 'COMPLETED'), 0) AS month_sales,
                 COALESCE((SELECT SUM(amount) FROM expenses
                           WHERE branch_id = b.id AND DATE(expense_date) >= DATE_FORMAT(CURDATE(), '%Y-%m-01')), 0) AS month_expenses
             FROM branches b
