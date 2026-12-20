@@ -440,6 +440,7 @@ class SalesController
             // 3. Process Items & Calculate COGS / Stock Deductions
             $cogsTotal = 0.00;
             $processedItems = [];
+            $reservedByProduct = [];
 
             $prodStmt = $pdo->prepare("
                 SELECT id, name, sku, unit, purchase_price, selling_price, wholesale_price, current_stock
@@ -479,25 +480,49 @@ class SalesController
                     }
                 }
 
-                // Server-side price: the client price is accepted only if
-                // it matches the database selling or wholesale price tier.
+                // Stage G server-side batch pricing: revenue comes from
+                // the FIFO batches actually consumed, each at its own
+                // tier selling price. The client only selects the tier:
+                // explicit price_tier, or a unit_price equal to the
+                // catalog tier price (tier selector, backward compatible),
+                // or a unit_price equal to the batch-weighted price the
+                // POS quote endpoint returned. Any other client price is
+                // rejected, so a cashier cannot invent a price.
                 $sellingPrice = round((float)$prod['selling_price'], 2);
                 $wholesalePrice = round((float)($prod['wholesale_price'] ?? 0), 2);
-                $clientPrice = isset($item['unit_price']) ? round((float)$item['unit_price'], 2) : $sellingPrice;
-                if (abs($clientPrice - $sellingPrice) <= 0.01) {
-                    $unitPrice = $sellingPrice;
-                } elseif ($wholesalePrice > 0 && abs($clientPrice - $wholesalePrice) <= 0.01) {
-                    $unitPrice = $wholesalePrice;
+                $clientTier = strtolower(trim((string)($item['price_tier'] ?? '')));
+                $clientPrice = isset($item['unit_price']) ? round((float)$item['unit_price'], 2) : null;
+                if ($clientTier === 'wholesale' || $clientTier === 'retail') {
+                    $tier = $clientTier;
+                } elseif ($clientPrice !== null && $wholesalePrice > 0
+                    && abs($clientPrice - $wholesalePrice) <= 0.01
+                    && abs($clientPrice - $sellingPrice) > 0.01) {
+                    $tier = 'wholesale';
                 } else {
-                    throw new \Exception("Price mismatch for '{$prod['name']}': price must match the catalog selling or wholesale price.");
+                    $tier = 'retail';
                 }
-                if ($discount < 0 || $discount > round($qty * $unitPrice, 2)) {
+                $reservedQty = $reservedByProduct[$pId] ?? 0.0;
+                $quote = InventoryBatchHelper::quoteBatchPricing(
+                    $pdo, $pId, $branchId, $qty, $tier,
+                    $sellingPrice, $wholesalePrice, $reservedQty, true
+                );
+                $reservedByProduct[$pId] = round($reservedQty + $qty, 2);
+                $lineRevenue = $quote['revenue'];
+                $unitPrice = $quote['weighted_unit_price'];
+                if ($clientPrice !== null
+                    && abs($clientPrice - $unitPrice) > 0.01
+                    && abs($clientPrice - $sellingPrice) > 0.01
+                    && !($wholesalePrice > 0 && abs($clientPrice - $wholesalePrice) <= 0.01)) {
+                    throw new \Exception("Price mismatch for '{$prod['name']}': price must match the batch selling price for the selected tier.");
+                }
+                if ($discount < 0 || $discount > $lineRevenue) {
                     throw new \Exception("Invalid discount for '{$prod['name']}'.");
                 }
-                $lineTotal = round(($qty * $unitPrice) - $discount, 2);
-                $subtotal = round(($subtotal ?? 0) + round($qty * $unitPrice, 2), 2);
+                $lineTotal = round($lineRevenue - $discount, 2);
+                $subtotal = round(($subtotal ?? 0) + $lineRevenue, 2);
 
-                // Client-sent unit_cost is ignored.
+                // Client-sent unit_cost is ignored; exact COGS is set
+                // from batch consumption below.
                 $unitCost = (float)$prod['purchase_price'];
                 $lineCost = round($qty * $unitCost, 2);
                 $lineProfit = round($lineTotal - $lineCost, 2);
@@ -513,6 +538,10 @@ class SalesController
                     'returned_quantity'   => 0.00,
                     'remaining_quantity'  => ($deliveryStatus === 'PENDING_DELIVERY') ? $qty : 0.00,
                     'delivered_quantity'  => ($deliveryStatus === 'DELIVERED') ? $qty : 0.00,
+                    'price_tier'          => $tier,
+                    'selling_price'       => $sellingPrice,
+                    'wholesale_price'     => $wholesalePrice,
+                    'quoted_revenue'      => $lineRevenue,
                     'global_stock_before' => (float)$prod['current_stock'],
                     'branch_stock_before' => $branchStockBefore,
                     'product_name'        => $prod['name'],
@@ -652,26 +681,51 @@ class SalesController
                 ) VALUES (?, 'SALE', 'INVOICE', ?, ?, ?, ?, ?, ?, ?, ?)
             ");
 
+            $saleItemSummaries = [];
             foreach ($processedItems as $pi) {
-                // Consume inventory batches using FIFO / AVCO costing
+                // Insert the line first so batch allocations can record
+                // the sale_item_id they belong to (Stage G returns).
+                $itemInsert->execute([
+                    $saleId, $pi['product_id'], $pi['quantity'], $pi['unit_cost'], $pi['unit_price'],
+                    $pi['discount'], $pi['line_total'], $pi['line_profit'],
+                    $pi['returned_quantity'], $pi['remaining_quantity'], $pi['delivered_quantity']
+                ]);
+                $saleItemId = (int)$pdo->lastInsertId();
+
+                // Consume inventory batches FIFO: revenue from each
+                // batch's own tier price, COGS from each batch's cost.
                 $consumption = InventoryBatchHelper::consumeStockForSale(
                     $pdo,
                     $pi['product_id'],
                     $branchId,
                     $pi['quantity'],
-                    $saleId
+                    $saleId,
+                    $saleItemId,
+                    $pi['price_tier'],
+                    $pi['selling_price'],
+                    $pi['wholesale_price']
                 );
+                if (abs($consumption['revenue'] - $pi['quoted_revenue']) > 0.01) {
+                    throw new \Exception("Price mismatch for '{$pi['product_name']}': batch prices changed during checkout. Please retry.");
+                }
 
                 $actualUnitCost = $consumption['effective_unit_cost'] > 0 ? $consumption['effective_unit_cost'] : $pi['unit_cost'];
                 $actualLineCost = $consumption['cogs'] > 0 ? $consumption['cogs'] : round($pi['quantity'] * $actualUnitCost, 2);
                 $actualLineProfit = round($pi['line_total'] - $actualLineCost, 2);
                 $cogsTotal += $actualLineCost;
-
-                $itemInsert->execute([
-                    $saleId, $pi['product_id'], $pi['quantity'], $actualUnitCost, $pi['unit_price'],
-                    $pi['discount'], $pi['line_total'], $actualLineProfit,
-                    $pi['returned_quantity'], $pi['remaining_quantity'], $pi['delivered_quantity']
-                ]);
+                $pdo->prepare(
+                    "UPDATE sale_items SET unit_cost = ?, line_profit = ? WHERE id = ?"
+                )->execute([$actualUnitCost, $actualLineProfit, $saleItemId]);
+                $saleItemSummaries[] = [
+                    'sale_item_id' => $saleItemId,
+                    'product_id' => $pi['product_id'],
+                    'quantity' => $pi['quantity'],
+                    'price_tier' => $pi['price_tier'],
+                    'unit_price' => $pi['unit_price'],
+                    'line_revenue' => $pi['quoted_revenue'],
+                    'line_cogs' => $actualLineCost,
+                    'batch_layers' => $consumption['consumed_layers'],
+                ];
 
                 // Deduct stock from catalog and branch stock
                 $stockUpdateGlobal->execute([$pi['quantity'], $pi['product_id']]);
@@ -811,6 +865,9 @@ class SalesController
                 'payment_status' => $paymentStatus,
                 'advance_applied' => $advanceApplied,
                 'advance_remaining' => $advanceRemaining,
+                'cogs_total'     => round($cogsTotal, 2),
+                'gross_profit'   => $grossProfit,
+                'items'          => $saleItemSummaries,
             ], "Invoice #{$invoiceNumber} created successfully!", 201);
         } catch (\Throwable $e) {
             Database::rollBack();
@@ -840,6 +897,67 @@ class SalesController
             error_log('Failed to create sale: ' . $msg);
             Response::error('Failed to create sale. Please try again.', 500);
         }
+    }
+
+
+    /**
+     * POST /api/sales/quote-price — Stage G expected batch price for the
+     * POS cart. Read-only: prices each line from the FIFO batches that
+     * would be consumed (each batch at its own tier price) without
+     * consuming stock. Cost is never exposed to cashiers.
+     */
+    public function quotePrice(Request $request, array $params = []): void
+    {
+        $session = Auth::requireAuth($request);
+        $branchId = (int)$session['branchId'];
+        $items = $request->body('items', []);
+        if (empty($items) || !is_array($items)) {
+            Response::error('At least one item is required.', 422);
+            return;
+        }
+        $pdo = Database::getConnection();
+        $prodStmt = $pdo->prepare(
+            "SELECT id, name, selling_price, wholesale_price FROM products WHERE id = ?"
+        );
+        $reservedByProduct = [];
+        $quoted = [];
+        foreach ($items as $item) {
+            $pId = (int)($item['product_id'] ?? 0);
+            $qty = (float)($item['quantity'] ?? 0);
+            if ($pId <= 0 || $qty <= 0) {
+                Response::error('Each item needs a valid product and positive quantity.', 422);
+                return;
+            }
+            $prodStmt->execute([$pId]);
+            $prod = $prodStmt->fetch(PDO::FETCH_ASSOC);
+            if (!$prod) {
+                Response::error("Product ID #{$pId} not found in catalog.", 422);
+                return;
+            }
+            $tier = strtolower(trim((string)($item['price_tier'] ?? 'retail'))) === 'wholesale'
+                ? 'wholesale' : 'retail';
+            $reservedQty = $reservedByProduct[$pId] ?? 0.0;
+            $quote = InventoryBatchHelper::quoteBatchPricing(
+                $pdo, $pId, $branchId, $qty, $tier,
+                round((float)$prod['selling_price'], 2),
+                round((float)($prod['wholesale_price'] ?? 0), 2),
+                $reservedQty, false
+            );
+            $reservedByProduct[$pId] = round($reservedQty + $qty, 2);
+            $quoted[] = [
+                'product_id' => $pId,
+                'quantity' => $qty,
+                'price_tier' => $tier,
+                'unit_price' => $quote['weighted_unit_price'],
+                'line_revenue' => $quote['revenue'],
+                'layers' => array_map(static fn($l) => [
+                    'batch_id' => $l['batch_id'],
+                    'quantity' => $l['quantity'],
+                    'unit_price' => $l['unit_price'],
+                ], $quote['layers']),
+            ];
+        }
+        Response::success(['items' => $quoted]);
     }
 
     /**
@@ -960,7 +1078,9 @@ class SalesController
                     'returned_quantity' => $returnQty,
                     'unit_price'        => $unitPrice,
                     'line_refund'       => $lineRefund,
-                    'unit_cost'         => (float)($prod['purchase_price'] ?? 0),
+                    // Stage G: original sale line cost, never today's
+                    // purchase price.
+                    'unit_cost'         => (float)($originalItem['unit_cost'] ?? 0),
                     'stock_before'      => (float)($prod['current_stock'] ?? 0),
                 ];
             }
@@ -1016,6 +1136,8 @@ class SalesController
                 ) VALUES (?, 'SALE_RETURN', 'RETURN_NOTE', ?, ?, ?, ?, ?, ?, ?, ?)
             ");
 
+            $cogsReversedTotal = 0.00;
+            $profitReversedTotal = 0.00;
             foreach ($processedReturns as $pr) {
                 $retItemInsert->execute([
                     $returnId, $pr['sale_item_id'], $pr['product_id'], $pr['returned_quantity'],
@@ -1026,15 +1148,26 @@ class SalesController
                 $restockGlobal->execute([$pr['returned_quantity'], $pr['product_id']]);
                 $restockBranch->execute([$pr['returned_quantity'], $sale['branch_id'], $pr['product_id']]);
 
-                // Restore batch layer
-                InventoryBatchHelper::restoreStockForReturn(
+                // Stage G: restore the original batches at original
+                // cost/price and reverse COGS/profit proportionally.
+                $restore = InventoryBatchHelper::restoreStockForReturn(
                     $pdo,
                     $pr['product_id'],
                     (int)$sale['branch_id'],
                     $pr['returned_quantity'],
                     $returnId,
-                    $pr['unit_cost']
+                    $pr['unit_cost'],
+                    $pr['sale_item_id'],
+                    $pr['unit_price']
                 );
+                $cogsReversedTotal += $restore['cogs_reversed'];
+                $profitReversedTotal += round($pr['line_refund'] - $restore['cogs_reversed'], 2);
+                $pdo->prepare(
+                    "UPDATE sale_items SET line_profit = line_profit - ? WHERE id = ?"
+                )->execute([
+                    round($pr['line_refund'] - $restore['cogs_reversed'], 2),
+                    $pr['sale_item_id'],
+                ]);
 
                 $invTxStmt->execute([
                     $pr['product_id'],
@@ -1049,13 +1182,20 @@ class SalesController
                 ]);
             }
 
-            // 3. Update Sale Net Total & Returned Amount
+            // 3. Update Sale Net Total, Returned Amount and reversed
+            // COGS/profit (Stage G) so reports stay exact after returns.
             $pdo->prepare("
-                UPDATE sales SET 
+                UPDATE sales SET
                     returned_amount = returned_amount + ?,
-                    net_total = grand_total - (returned_amount + ?)
+                    net_total = grand_total - (returned_amount + ?),
+                    cogs_total = cogs_total - ?,
+                    gross_profit = gross_profit - ?
                 WHERE id = ?
-            ")->execute([$totalRefund, $totalRefund, $saleId]);
+            ")->execute([
+                $totalRefund, $totalRefund,
+                round($cogsReversedTotal, 2), round($profitReversedTotal, 2),
+                $saleId,
+            ]);
 
             // 4. Update Customer Ledger Balance if Ledger Credit
             if ($ledgerCredit > 0) {
@@ -1092,6 +1232,8 @@ class SalesController
                 'total_refund_amount' => $totalRefund,
                 'cash_refund_amount'  => $cashRefund,
                 'ledger_credit'       => $ledgerCredit,
+                'cogs_reversed'       => round($cogsReversedTotal, 2),
+                'profit_reversed'     => round($profitReversedTotal, 2),
             ], "Return #{$returnNumber} processed successfully!", 201);
         } catch (\Throwable $e) {
             Database::rollBack();

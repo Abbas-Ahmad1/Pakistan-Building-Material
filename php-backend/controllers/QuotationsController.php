@@ -8,6 +8,7 @@ use App\Core\Database;
 use App\Core\Request;
 use App\Core\Response;
 use App\Core\InvoiceHelper;
+use App\Core\InventoryBatchHelper;
 use PDO;
 
 class QuotationsController
@@ -268,21 +269,35 @@ class QuotationsController
             $negSettingStmt = $pdo->query("SELECT `value` FROM settings WHERE `key` = 'allow_negative_stock' LIMIT 1");
             $allowNegativeStock = filter_var($negSettingStmt ? $negSettingStmt->fetchColumn() : false, FILTER_VALIDATE_BOOLEAN);
 
+            // Stage G: global AND session-branch stock checks, aggregated
+            // per product so duplicate quotation lines cannot oversell.
+            $qtyByProduct = [];
+            foreach ($items as $it) {
+                $qtyByProduct[(int)$it['product_id']] =
+                    ($qtyByProduct[(int)$it['product_id']] ?? 0) + (float)$it['quantity'];
+            }
             if (!$allowNegativeStock) {
                 $pLockStmt = $pdo->prepare("SELECT name, unit, current_stock FROM products WHERE id = ? FOR UPDATE");
-                foreach ($items as $it) {
-                    $pLockStmt->execute([(int)$it['product_id']]);
+                $bsLockStmt = $pdo->prepare(
+                    "SELECT current_stock FROM branch_stocks WHERE branch_id = ? AND product_id = ? FOR UPDATE"
+                );
+                foreach ($qtyByProduct as $checkPid => $checkQty) {
+                    $pLockStmt->execute([$checkPid]);
                     $pRow = $pLockStmt->fetch(PDO::FETCH_ASSOC);
-                    if ($pRow && (float)$pRow['current_stock'] < (float)$it['quantity']) {
-                        throw new \Exception("Insufficient stock available for '{$pRow['name']}'. Requested: {$it['quantity']}, Available: " . max(0, (float)$pRow['current_stock']) . " {$pRow['unit']}.");
+                    if ($pRow && (float)$pRow['current_stock'] < $checkQty) {
+                        throw new \Exception("Insufficient stock available for '{$pRow['name']}'. Requested: {$checkQty}, Available: " . max(0, (float)$pRow['current_stock']) . " {$pRow['unit']}.");
+                    }
+                    $bsLockStmt->execute([$branchId, $checkPid]);
+                    $branchAvailable = (float)($bsLockStmt->fetchColumn() ?: 0);
+                    if ($branchAvailable < $checkQty) {
+                        throw new \Exception("Insufficient branch stock available for '" . ($pRow['name'] ?? $checkPid) . "'. Requested: {$checkQty}, Available: " . max(0, $branchAvailable) . " " . ($pRow['unit'] ?? '') . ".");
                     }
                 }
             }
 
+            // COGS is finalized from FIFO batch consumption below; the
+            // sale row starts at 0 and is updated in this transaction.
             $totalCogs = 0.0;
-            foreach ($items as $it) {
-                $totalCogs += round((float)$it['quantity'] * (float)$it['purchase_price'], 2);
-            }
 
             $grandTotal = round((float)$quote['grand_total'], 2);
             $reqPaid = $request->body('paid_amount');
@@ -365,14 +380,25 @@ class QuotationsController
             foreach ($items as $it) {
                 $pId = (int)$it['product_id'];
                 $qty = (float)$it['quantity'];
-                $cost = (float)$it['purchase_price'];
+                // Quotation custom price is preserved as revenue; COGS
+                // comes from the FIFO batches actually consumed.
                 $price = (float)$it['unit_price'];
-                $lineCost = round($qty * $cost, 2);
                 $lineTotal = round((float)$it['line_total'], 2);
-                $lineProfit = round($lineTotal - $lineCost, 2);
                 $curStock = (float)$it['current_stock'];
 
-                $insSaleItem->execute([$saleId, $pId, $qty, $cost, $price, $lineTotal, $lineProfit, $qty]);
+                $insSaleItem->execute([$saleId, $pId, $qty, (float)$it['purchase_price'], $price, $lineTotal, 0, $qty]);
+                $saleItemId = (int)$pdo->lastInsertId();
+                $consumption = InventoryBatchHelper::consumeStockForSale(
+                    $pdo, $pId, $branchId, $qty, $saleId, $saleItemId, 'retail'
+                );
+                $cost = $consumption['effective_unit_cost'];
+                $lineCost = $consumption['cogs'];
+                $lineProfit = round($lineTotal - $lineCost, 2);
+                $totalCogs += $lineCost;
+                $pdo->prepare(
+                    "UPDATE sale_items SET unit_cost = ?, line_profit = ? WHERE id = ?"
+                )->execute([$cost, $lineProfit, $saleItemId]);
+
                 $updateGlobalStock->execute([$qty, $pId]);
                 $updateBranchStock->execute([$branchId, $pId, $qty]);
 
@@ -389,9 +415,13 @@ class QuotationsController
                 ]);
             }
 
+            $grossProfit = round($grandTotal - $totalCogs, 2);
+            $pdo->prepare("UPDATE sales SET cogs_total = ?, gross_profit = ? WHERE id = ?")
+                ->execute([round($totalCogs, 2), $grossProfit, $saleId]);
+
             if ($dueAmount > 0) {
                 $pdo->prepare("
-                    UPDATE customers 
+                    UPDATE customers
                     SET total_purchases = total_purchases + ?,
                         total_paid = total_paid + ?,
                         outstanding_balance = outstanding_balance + ?
@@ -422,6 +452,8 @@ class QuotationsController
             Response::success([
                 'sale_id'        => $saleId,
                 'invoice_number' => $invoiceNumber,
+                'cogs_total'     => round($totalCogs, 2),
+                'gross_profit'   => $grossProfit,
             ], "Quotation converted to Invoice {$invoiceNumber} successfully!", 201);
         } catch (\Throwable $e) {
             Database::rollBack();

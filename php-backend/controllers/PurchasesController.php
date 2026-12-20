@@ -272,6 +272,14 @@ class PurchasesController
                 Response::error('Each purchase item needs a product, quantity greater than zero and a valid unit cost.', 422);
                 return;
             }
+            // Stage G optional per-batch selling prices for this purchase.
+            foreach (['retail_selling_price', 'wholesale_selling_price', 'new_selling_price'] as $priceField) {
+                if (isset($item[$priceField]) && $item[$priceField] !== ''
+                    && (float)$item[$priceField] < 0) {
+                    Response::error('Batch selling prices cannot be negative.', 422);
+                    return;
+                }
+            }
             $calculatedSubtotal += round($qty * $cost, 2);
         }
         $subtotal = round($calculatedSubtotal, 2);
@@ -394,7 +402,15 @@ class PurchasesController
                     $supplierId,
                     $it['batch_number'] ?? null,
                     $session['userId'],
-                    'PURCHASE_ORDER'
+                    'PURCHASE_ORDER',
+                    // retail_selling_price, with new_selling_price as the
+                    // purchase form's existing field name (alias).
+                    isset($it['retail_selling_price']) && $it['retail_selling_price'] !== ''
+                        ? (float)$it['retail_selling_price']
+                        : (isset($it['new_selling_price']) && $it['new_selling_price'] !== ''
+                            ? (float)$it['new_selling_price'] : null),
+                    isset($it['wholesale_selling_price']) && $it['wholesale_selling_price'] !== ''
+                        ? (float)$it['wholesale_selling_price'] : null
                 );
 
                 // Update product + branch current_stock after WAC calculation

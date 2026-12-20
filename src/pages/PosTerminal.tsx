@@ -376,6 +376,59 @@ export const PosTerminal: React.FC = () => {
     return { purchased, delivered, remaining };
   }, [cart]);
 
+  // Stage G: expected batch-wise price. The server prices each line
+  // from the FIFO batches that will be consumed (each batch at its own
+  // selling price), so the cart unit price is refreshed from the quote
+  // endpoint whenever quantity/tier changes. Checkout sends the same
+  // price_tier and the server recomputes the exact total.
+  const cartQuoteSignature = cart
+    .map((item) => `${item.product.id}:${item.quantity}:${item.priceTier}`)
+    .join('|');
+  useEffect(() => {
+    if (cart.length === 0) return;
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      try {
+        const res = await apiRequest<{
+          items: { product_id: number; unit_price: number; line_revenue: number }[];
+        }>('/api/sales/quote-price', {
+          method: 'POST',
+          body: JSON.stringify({
+            items: cart.map((item) => ({
+              product_id: item.product.id,
+              quantity: item.quantity,
+              price_tier: item.priceTier,
+            })),
+          }),
+        });
+        if (cancelled || !res.success || !res.data?.items) return;
+        const quoted = new Map(res.data.items.map((q) => [q.product_id, q]));
+        setCart((prev) =>
+          prev.map((item) => {
+            const q = quoted.get(item.product.id);
+            if (!q || Math.abs(q.unit_price - item.unitPrice) <= 0.01) return item;
+            return {
+              ...item,
+              unitPrice: q.unit_price,
+              lineTotal: Math.max(
+                0,
+                Math.round((q.line_revenue - item.discount) * 100) / 100
+              ),
+            };
+          })
+        );
+      } catch {
+        // Keep catalog price display; server still prices exactly at
+        // checkout and any mismatch is shown as an error there.
+      }
+    }, 300);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cartQuoteSignature]);
+
   // Sync paid amount when grand total changes or payment method toggled
   useEffect(() => {
     if (paymentMethod === 'Cash' || paymentMethod === 'Card' || paymentMethod === 'Bank Transfer') {
@@ -478,6 +531,7 @@ export const PosTerminal: React.FC = () => {
           quantity: item.quantity,
           delivered_quantity: item.delivered_quantity !== undefined ? item.delivered_quantity : item.quantity,
           unit_price: item.unitPrice,
+          price_tier: item.priceTier,
           discount: item.discount,
         })),
         discount_amount: Number(orderDiscount) || 0,

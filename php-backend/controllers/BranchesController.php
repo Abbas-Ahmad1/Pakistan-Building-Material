@@ -323,7 +323,7 @@ class BranchesController
                 "SELECT current_stock FROM branch_stocks
                  WHERE branch_id = ? AND product_id = ? FOR UPDATE"
             );
-            $prodStmt = $pdo->prepare("SELECT name, purchase_price FROM products WHERE id = ?");
+            $prodStmt = $pdo->prepare("SELECT name, purchase_price, selling_price, wholesale_price FROM products WHERE id = ?");
             $sourceStock = [];
             foreach ($qtyByProduct as $pId => $qty) {
                 $prodStmt->execute([$pId]);
@@ -426,9 +426,14 @@ class BranchesController
                 }
                 if ($remaining > 0.0001) {
                     $legacyCost = (float)$prod['purchase_price'];
+                    // Legacy uncovered stock moves at product prices
+                    // (Stage G: never leave batch selling price 0.00).
+                    $legacyRetail = (float)($prod['selling_price'] ?? 0);
+                    $legacyWholesale = (float)($prod['wholesale_price'] ?? 0) > 0
+                        ? (float)$prod['wholesale_price'] : $legacyRetail;
                     $batchIns->execute([
                         $pId, $toBranchId, null, null,
-                        'TRF-' . $transferNumber, $legacyCost, 0, 0,
+                        'TRF-' . $transferNumber, $legacyCost, $legacyRetail, $legacyWholesale,
                         $remaining, $remaining, date('Y-m-d H:i:s'),
                         "Transferred from Branch #{$fromBranchId} without batch cover (Transfer #{$transferNumber})",
                     ]);

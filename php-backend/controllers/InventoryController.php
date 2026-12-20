@@ -38,8 +38,45 @@ class InventoryController
         $stmt->execute([$branchId]);
         $summary = $stmt->fetch(PDO::FETCH_ASSOC);
 
-        $costVal = (float)$summary['total_cost_value'];
-        $retailVal = (float)$summary['total_retail_value'];
+        // Stage G batch-based valuation for this branch:
+        // SUM(remaining_quantity x batch unit_cost), retail at each
+        // batch's own retail price (legacy 0.00 -> product price).
+        // Branch stock beyond batch cover (pre-batch legacy stock) is
+        // valued at the product purchase/selling price as fallback.
+        $valStmt = $pdo->prepare("
+            SELECT
+              COALESCE(SUM(ib.remaining_quantity * ib.unit_cost), 0) AS batch_cost,
+              COALESCE(SUM(ib.remaining_quantity *
+                CASE WHEN ib.retail_selling_price > 0 THEN ib.retail_selling_price
+                     ELSE p.selling_price END), 0) AS batch_retail
+            FROM inventory_batches ib
+            JOIN products p ON p.id = ib.product_id
+            WHERE ib.branch_id = ? AND ib.remaining_quantity > 0 AND p.status = 'active'
+        ");
+        $valStmt->execute([$branchId]);
+        $batchVal = $valStmt->fetch(PDO::FETCH_ASSOC);
+        $fallbackStmt = $pdo->prepare("
+            SELECT
+              COALESCE(SUM(GREATEST(COALESCE(bs.current_stock, 0) - COALESCE(b.batch_qty, 0), 0)
+                * p.purchase_price), 0) AS fallback_cost,
+              COALESCE(SUM(GREATEST(COALESCE(bs.current_stock, 0) - COALESCE(b.batch_qty, 0), 0)
+                * p.selling_price), 0) AS fallback_retail
+            FROM products p
+            LEFT JOIN branch_stocks bs ON bs.product_id = p.id AND bs.branch_id = ?
+            LEFT JOIN (
+              SELECT product_id, SUM(remaining_quantity) AS batch_qty
+              FROM inventory_batches WHERE branch_id = ? AND remaining_quantity > 0
+              GROUP BY product_id
+            ) b ON b.product_id = p.id
+            WHERE p.status = 'active'
+        ");
+        $fallbackStmt->execute([$branchId, $branchId]);
+        $fallbackVal = $fallbackStmt->fetch(PDO::FETCH_ASSOC);
+
+        $costVal = $isAdmin
+            ? round((float)$batchVal['batch_cost'] + (float)$fallbackVal['fallback_cost'], 2)
+            : 0.0;
+        $retailVal = round((float)$batchVal['batch_retail'] + (float)$fallbackVal['fallback_retail'], 2);
         $potentialProfit = round($retailVal - $costVal, 2);
         $marginPct = ($retailVal > 0) ? round(($potentialProfit / $retailVal) * 100, 2) : 0.00;
 
@@ -169,7 +206,7 @@ class InventoryController
 
         $pdo = Database::getConnection();
 
-        $prodStmt = $pdo->prepare("SELECT id, name, sku, purchase_price, current_stock FROM products WHERE id = ?");
+        $prodStmt = $pdo->prepare("SELECT id, name, sku, purchase_price, selling_price, wholesale_price, current_stock FROM products WHERE id = ?");
         $prodStmt->execute([$productId]);
         $product = $prodStmt->fetch(PDO::FETCH_ASSOC);
 
@@ -220,20 +257,50 @@ class InventoryController
             // Keep batch layers consistent with branch stock:
             // IN creates an adjustment batch at current cost; OUT depletes FIFO.
             if ($difference > 0) {
+                // Stage G: adjustment batch at current cost with the
+                // product's current selling prices (explicit request
+                // prices win), plus a batch transaction log.
+                $adjRetail = $request->body('retail_selling_price') !== null
+                    && (float)$request->body('retail_selling_price') > 0
+                    ? (float)$request->body('retail_selling_price')
+                    : (float)$product['selling_price'];
+                $adjWholesale = $request->body('wholesale_selling_price') !== null
+                    && (float)$request->body('wholesale_selling_price') > 0
+                    ? (float)$request->body('wholesale_selling_price')
+                    : ((float)$product['wholesale_price'] > 0
+                        ? (float)$product['wholesale_price'] : $adjRetail);
                 $batchNum = 'ADJ-' . date('Ymd') . '-P' . $productId . '-' . strtoupper(substr(uniqid(), -4));
                 $pdo->prepare("
-                    INSERT INTO inventory_batches (product_id, branch_id, batch_number, unit_cost, initial_quantity, remaining_quantity, received_date, notes)
-                    VALUES (?, ?, ?, ?, ?, ?, NOW(), ?)
-                ")->execute([$productId, $branchId, $batchNum, $product['purchase_price'], $difference, $difference, 'Stock adjustment in: ' . $reason]);
+                    INSERT INTO inventory_batches (product_id, branch_id, batch_number, unit_cost, retail_selling_price, wholesale_selling_price, initial_quantity, remaining_quantity, received_date, notes)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, NOW(), ?)
+                ")->execute([$productId, $branchId, $batchNum, $product['purchase_price'], $adjRetail, $adjWholesale, $difference, $difference, 'Stock adjustment in: ' . $reason]);
+                $adjBatchId = (int)$pdo->lastInsertId();
+                $pdo->prepare("
+                    INSERT INTO inventory_batch_transactions (
+                        batch_id, transaction_type, reference_type, reference_id,
+                        quantity, unit_cost, unit_price, remaining_quantity_after
+                    ) VALUES (?, 'ADJUSTMENT_IN', 'STOCK_ADJUSTMENT', NULL, ?, ?, ?, ?)
+                ")->execute([$adjBatchId, $difference, $product['purchase_price'], $adjRetail, $difference]);
             } elseif ($difference < 0) {
                 $toDeplete = -$difference;
-                $bStmt = $pdo->prepare("SELECT id, remaining_quantity FROM inventory_batches WHERE product_id = ? AND branch_id = ? AND remaining_quantity > 0 ORDER BY received_date ASC, id ASC FOR UPDATE");
+                $bStmt = $pdo->prepare("SELECT id, remaining_quantity, unit_cost, retail_selling_price FROM inventory_batches WHERE product_id = ? AND branch_id = ? AND remaining_quantity > 0 ORDER BY received_date ASC, id ASC FOR UPDATE");
                 $bStmt->execute([$productId, $branchId]);
                 $updBatch = $pdo->prepare("UPDATE inventory_batches SET remaining_quantity = ? WHERE id = ?");
+                $insBatchTx = $pdo->prepare("
+                    INSERT INTO inventory_batch_transactions (
+                        batch_id, transaction_type, reference_type, reference_id,
+                        quantity, unit_cost, unit_price, remaining_quantity_after
+                    ) VALUES (?, 'ADJUSTMENT_OUT', 'STOCK_ADJUSTMENT', NULL, ?, ?, ?, ?)
+                ");
                 foreach ($bStmt->fetchAll(PDO::FETCH_ASSOC) as $b) {
                     if ($toDeplete <= 0) break;
                     $take = min($toDeplete, (float)$b['remaining_quantity']);
-                    $updBatch->execute([round((float)$b['remaining_quantity'] - $take, 2), (int)$b['id']]);
+                    $newRem = round((float)$b['remaining_quantity'] - $take, 2);
+                    $updBatch->execute([$newRem, (int)$b['id']]);
+                    $insBatchTx->execute([
+                        (int)$b['id'], -$take, (float)$b['unit_cost'],
+                        (float)$b['retail_selling_price'], $newRem,
+                    ]);
                     $toDeplete = round($toDeplete - $take, 2);
                 }
             }

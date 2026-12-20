@@ -62,18 +62,77 @@ class DashboardController
         $todayExpStmt->execute($expBindings);
         $todayExpenseRow = $todayExpStmt->fetch(PDO::FETCH_ASSOC);
 
-        // 2. Inventory Metrics
+        // 2. Inventory Metrics. Stage G: cost/retail value is batch
+        // based — SUM(remaining_quantity x batch unit_cost / batch
+        // retail price), scoped to the branch when one is selected.
+        // Stock beyond batch cover (legacy) falls back to product
+        // purchase/selling price. Product counts stay catalog-wide.
         $invStmt = $pdo->query("
-            SELECT 
+            SELECT
                 COUNT(*) as totalProducts,
-                COALESCE(SUM(current_stock * purchase_price), 0) as totalInventoryCostValue,
-                COALESCE(SUM(current_stock * selling_price), 0) as totalInventoryRetailValue,
                 SUM(CASE WHEN current_stock <= minimum_stock AND current_stock > 0 THEN 1 ELSE 0 END) as lowStockCount,
                 SUM(CASE WHEN current_stock <= 0 THEN 1 ELSE 0 END) as outOfStockCount
             FROM products
             WHERE status = 'active'
         ");
         $inventoryRow = $invStmt->fetch(PDO::FETCH_ASSOC);
+
+        $batchWhere = $scopeBranchId !== null ? 'AND ib.branch_id = :branch_id' : '';
+        $batchValStmt = $pdo->prepare("
+            SELECT
+              COALESCE(SUM(ib.remaining_quantity * ib.unit_cost), 0) AS batch_cost,
+              COALESCE(SUM(ib.remaining_quantity *
+                CASE WHEN ib.retail_selling_price > 0 THEN ib.retail_selling_price
+                     ELSE p.selling_price END), 0) AS batch_retail
+            FROM inventory_batches ib
+            JOIN products p ON p.id = ib.product_id
+            WHERE ib.remaining_quantity > 0 AND p.status = 'active' {$batchWhere}
+        ");
+        $batchValStmt->execute($scopeBranchId !== null ? [':branch_id' => $scopeBranchId] : []);
+        $batchValRow = $batchValStmt->fetch(PDO::FETCH_ASSOC);
+
+        if ($scopeBranchId !== null) {
+            $fallbackStmt = $pdo->prepare("
+                SELECT
+                  COALESCE(SUM(GREATEST(COALESCE(bs.current_stock, 0) - COALESCE(b.batch_qty, 0), 0)
+                    * p.purchase_price), 0) AS fallback_cost,
+                  COALESCE(SUM(GREATEST(COALESCE(bs.current_stock, 0) - COALESCE(b.batch_qty, 0), 0)
+                    * p.selling_price), 0) AS fallback_retail
+                FROM products p
+                LEFT JOIN branch_stocks bs ON bs.product_id = p.id AND bs.branch_id = :branch_id
+                LEFT JOIN (
+                  SELECT product_id, SUM(remaining_quantity) AS batch_qty
+                  FROM inventory_batches
+                  WHERE branch_id = :branch_id2 AND remaining_quantity > 0
+                  GROUP BY product_id
+                ) b ON b.product_id = p.id
+                WHERE p.status = 'active'
+            ");
+            $fallbackStmt->execute([
+                ':branch_id' => $scopeBranchId, ':branch_id2' => $scopeBranchId,
+            ]);
+        } else {
+            $fallbackStmt = $pdo->prepare("
+                SELECT
+                  COALESCE(SUM(GREATEST(p.current_stock - COALESCE(b.batch_qty, 0), 0)
+                    * p.purchase_price), 0) AS fallback_cost,
+                  COALESCE(SUM(GREATEST(p.current_stock - COALESCE(b.batch_qty, 0), 0)
+                    * p.selling_price), 0) AS fallback_retail
+                FROM products p
+                LEFT JOIN (
+                  SELECT product_id, SUM(remaining_quantity) AS batch_qty
+                  FROM inventory_batches WHERE remaining_quantity > 0
+                  GROUP BY product_id
+                ) b ON b.product_id = p.id
+                WHERE p.status = 'active'
+            ");
+            $fallbackStmt->execute([]);
+        }
+        $fallbackRow = $fallbackStmt->fetch(PDO::FETCH_ASSOC);
+        $inventoryRow['totalInventoryCostValue'] = round(
+            (float)$batchValRow['batch_cost'] + (float)$fallbackRow['fallback_cost'], 2);
+        $inventoryRow['totalInventoryRetailValue'] = round(
+            (float)$batchValRow['batch_retail'] + (float)$fallbackRow['fallback_retail'], 2);
 
         // 3. Customers & Suppliers Ledgers
         $custStmt = $pdo->query("

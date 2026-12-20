@@ -576,12 +576,15 @@ CREATE TABLE `inventory_batch_transactions` (
   `transaction_type` VARCHAR(50) NOT NULL,
   `reference_type` VARCHAR(50) NOT NULL,
   `reference_id` INT DEFAULT NULL,
+  `sale_item_id` INT DEFAULT NULL,
   `quantity` DECIMAL(12,2) NOT NULL,
   `unit_cost` DECIMAL(12,2) NOT NULL,
+  `unit_price` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
   `remaining_quantity_after` DECIMAL(12,2) NOT NULL,
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   INDEX `idx_batch_tx_batch` (`batch_id`),
   INDEX `idx_batch_tx_ref` (`reference_type`, `reference_id`),
+  INDEX `idx_batch_tx_sale_item` (`sale_item_id`),
   CONSTRAINT `fk_batch_tx_batch` FOREIGN KEY (`batch_id`) REFERENCES `inventory_batches` (`id`) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
@@ -957,7 +960,7 @@ CREATE TABLE `opening_balances` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- 33. SCHEMA MIGRATIONS (Migration tracking)
--- NOTE: Migrations 001-011 are pre-applied in fresh installs: their schema changes
+-- NOTE: Migrations 001-012 are pre-applied in fresh installs: their schema changes
 -- are already reflected in the table definitions above and their data changes in
 -- seed.sql, so they are recorded here as applied to keep the migrator in sync.
 CREATE TABLE IF NOT EXISTS `schema_migrations` (
@@ -977,7 +980,8 @@ INSERT INTO `schema_migrations` (`migration`) VALUES
   ('008_checkout_tendered_change.sql'),
   ('009_supplier_ledger_purchase_returns.sql'),
   ('010_expenses_branch.sql'),
-  ('011_opening_balances.sql')
+  ('011_opening_balances.sql'),
+  ('012_batch_sale_allocations.sql')
 ON DUPLICATE KEY UPDATE `migration` = `migration`;
 
 SET FOREIGN_KEY_CHECKS = 1;

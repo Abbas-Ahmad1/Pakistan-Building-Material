@@ -174,6 +174,7 @@ $router->get('/api/sales', [SalesController::class, 'index']);
 $router->get('/api/sales/lookup/{code}', [SalesController::class, 'lookup']);
 $router->get('/api/sales/{id}', [SalesController::class, 'show']);
 $router->post('/api/sales', [SalesController::class, 'store']);
+$router->post('/api/sales/quote-price', [SalesController::class, 'quotePrice']);
 $router->post('/api/sales/{id}/returns', [SalesController::class, 'returns']);
 $router->post('/api/sales/{id}/payments', [SalesController::class, 'payments']);
 $router->post('/api/sales/{id}/pay', [SalesController::class, 'payments']); // alias used by POS invoice lookup

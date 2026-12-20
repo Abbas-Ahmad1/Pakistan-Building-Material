@@ -48,6 +48,7 @@ export const PurchasesView: React.FC = () => {
       quantity: number;
       unit_cost: number;
       new_selling_price?: number;
+      wholesale_selling_price?: number;
     }[]
   >([]);
   const [discountAmount, setDiscountAmount] = useState<number>(0);
@@ -138,6 +139,7 @@ export const PurchasesView: React.FC = () => {
         quantity: 1,
         unit_cost: firstProd.purchase_price,
         new_selling_price: firstProd.selling_price,
+        wholesale_selling_price: firstProd.wholesale_price || undefined,
       },
     ]);
   };
@@ -153,6 +155,7 @@ export const PurchasesView: React.FC = () => {
             if (p) {
               updated.unit_cost = p.purchase_price;
               updated.new_selling_price = p.selling_price;
+              updated.wholesale_selling_price = p.wholesale_price || undefined;
             }
           }
           // If changing unit_cost, recalculate suggested selling price
@@ -374,6 +377,7 @@ export const PurchasesView: React.FC = () => {
                   quantity: 10,
                   unit_cost: products[0].purchase_price,
                   new_selling_price: products[0].selling_price,
+                  wholesale_selling_price: products[0].wholesale_price || undefined,
                 },
               ]);
             }
@@ -732,7 +736,7 @@ export const PurchasesView: React.FC = () => {
                           </div>
 
                           <div className="flex items-center space-x-1.5">
-                            <label className="text-stone-500 text-[10px]">New Selling Price (Rs.):</label>
+                            <label className="text-stone-500 text-[10px]">Batch Retail Price (Rs.):</label>
                             <input
                               type="number"
                               min="0"
@@ -742,7 +746,21 @@ export const PurchasesView: React.FC = () => {
                               className="w-24 p-1 border border-stone-300 rounded font-bold font-mono text-amber-950 bg-white text-right text-xs"
                             />
                           </div>
+                          <div className="flex items-center space-x-1.5">
+                            <label className="text-stone-500 text-[10px]">Batch Wholesale Price (Rs.):</label>
+                            <input
+                              type="number"
+                              min="0"
+                              value={item.wholesale_selling_price || ''}
+                              onChange={(e) => updateLineItem(idx, 'wholesale_selling_price', Number(e.target.value))}
+                              placeholder={currentProd ? String(currentProd.wholesale_price || currentProd.selling_price) : '0'}
+                              className="w-24 p-1 border border-stone-300 rounded font-bold font-mono text-amber-950 bg-white text-right text-xs"
+                            />
+                          </div>
                         </div>
+                        <p className="text-[10px] text-stone-500">
+                          Yeh prices sirf is purchase ke batch par lagengi. Purana stock apni purani batch price par hi bikega.
+                        </p>
                       </div>
                     );
                   })}

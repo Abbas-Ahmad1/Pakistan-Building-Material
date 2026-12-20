@@ -310,13 +310,29 @@ class ProductsController
                     Response::error('Opening stock needs a valid branch, quantity >= 0 and cost >= 0.', 422);
                     return;
                 }
+                $retailPrice = isset($row['retail_selling_price']) && $row['retail_selling_price'] !== ''
+                    ? (float)$row['retail_selling_price'] : null;
+                $wholesalePriceRow = isset($row['wholesale_selling_price']) && $row['wholesale_selling_price'] !== ''
+                    ? (float)$row['wholesale_selling_price'] : null;
+                if (($retailPrice !== null && $retailPrice < 0)
+                    || ($wholesalePriceRow !== null && $wholesalePriceRow < 0)) {
+                    Response::error('Opening stock batch selling prices cannot be negative.', 422);
+                    return;
+                }
                 if ($qty > 0) {
-                    $openingByBranch[$bId] = ['quantity' => $qty, 'unit_cost' => $cost];
+                    $openingByBranch[$bId] = [
+                        'quantity' => $qty, 'unit_cost' => $cost,
+                        'retail_selling_price' => $retailPrice,
+                        'wholesale_selling_price' => $wholesalePriceRow,
+                    ];
                 }
             }
             $initialStock = array_sum(array_column($openingByBranch, 'quantity'));
         } elseif ($initialStock > 0) {
-            $openingByBranch[(int)$session['branchId']] = ['quantity' => $initialStock, 'unit_cost' => null];
+            $openingByBranch[(int)$session['branchId']] = [
+                'quantity' => $initialStock, 'unit_cost' => null,
+                'retail_selling_price' => null, 'wholesale_selling_price' => null,
+            ];
         }
         if ($initialStock < 0) {
             Response::error('Opening stock cannot be negative.', 422);
@@ -406,19 +422,29 @@ class ProductsController
                 $qty = (float)$row['quantity'];
                 $cost = $row['unit_cost'] ?? $purchasePrice;
                 $batchNum = "BATCH-INIT-{$bId}-{$productId}";
+                // Stage G: opening batch carries its own selling prices
+                // (explicit row prices, else the new product's prices).
+                $batchRetail = ($row['retail_selling_price'] ?? null) !== null
+                    && $row['retail_selling_price'] > 0
+                    ? (float)$row['retail_selling_price'] : $sellingPrice;
+                $batchWholesale = ($row['wholesale_selling_price'] ?? null) !== null
+                    && $row['wholesale_selling_price'] > 0
+                    ? (float)$row['wholesale_selling_price']
+                    : ($wholesalePrice > 0 ? $wholesalePrice : $batchRetail);
                 $pdo->prepare("
                     INSERT INTO inventory_batches (
                         product_id, branch_id, supplier_id, batch_number,
-                        unit_cost, initial_quantity, remaining_quantity, received_date, notes
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, NOW(), 'Initial opening stock')
-                ")->execute([$productId, $bId, $supplierId, $batchNum, $cost, $qty, $qty]);
+                        unit_cost, retail_selling_price, wholesale_selling_price,
+                        initial_quantity, remaining_quantity, received_date, notes
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), 'Initial opening stock')
+                ")->execute([$productId, $bId, $supplierId, $batchNum, $cost, $batchRetail, $batchWholesale, $qty, $qty]);
                 $batchId = (int)$pdo->lastInsertId();
                 $pdo->prepare("
                     INSERT INTO inventory_batch_transactions (
                         batch_id, transaction_type, reference_type, reference_id,
-                        quantity, unit_cost, remaining_quantity_after
-                    ) VALUES (?, 'PURCHASE', 'OPENING_STOCK', NULL, ?, ?, ?)
-                ")->execute([$batchId, $qty, $cost, $qty]);
+                        quantity, unit_cost, unit_price, remaining_quantity_after
+                    ) VALUES (?, 'PURCHASE', 'OPENING_STOCK', NULL, ?, ?, ?, ?)
+                ")->execute([$batchId, $qty, $cost, $batchRetail, $qty]);
                 $pdo->prepare("
                     INSERT INTO inventory_transactions (
                         product_id, transaction_type, reference_type, reference_id,

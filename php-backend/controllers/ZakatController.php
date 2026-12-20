@@ -19,11 +19,27 @@ class ZakatController
         Auth::requireAuth($request);
         $pdo = Database::getConnection();
 
-        // 1. Inventory value at cost
+        // 1. Inventory value at cost (Stage G batch-based):
+        // SUM(remaining_quantity x batch unit_cost) across all branches,
+        // plus legacy stock beyond batch cover at product purchase price.
         $invCost = (float)$pdo->query("
-            SELECT COALESCE(SUM(current_stock * purchase_price), 0)
-            FROM products WHERE status = 'active' AND current_stock > 0
+            SELECT COALESCE(SUM(ib.remaining_quantity * ib.unit_cost), 0)
+            FROM inventory_batches ib
+            JOIN products p ON p.id = ib.product_id
+            WHERE ib.remaining_quantity > 0 AND p.status = 'active'
         ")->fetchColumn();
+        $invCost += (float)$pdo->query("
+            SELECT COALESCE(SUM(GREATEST(p.current_stock - COALESCE(b.batch_qty, 0), 0)
+              * p.purchase_price), 0)
+            FROM products p
+            LEFT JOIN (
+              SELECT product_id, SUM(remaining_quantity) AS batch_qty
+              FROM inventory_batches WHERE remaining_quantity > 0
+              GROUP BY product_id
+            ) b ON b.product_id = p.id
+            WHERE p.status = 'active' AND p.current_stock > 0
+        ")->fetchColumn();
+        $invCost = round($invCost, 2);
 
         // 2. Active cash drawer cash
         $drawerCash = (float)$pdo->query("
