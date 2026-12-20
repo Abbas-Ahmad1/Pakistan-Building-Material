@@ -766,6 +766,7 @@ export interface PurchaseReturnItem {
   id?: number;
   return_id?: number;
   purchase_item_id?: number;
+  batch_id?: number | null;
   product_id?: number;
   product_name?: string;
   quantity?: number;
@@ -803,6 +804,44 @@ export interface Purchase {
   notes?: string | null;
   items?: PurchaseItem[];
   returns?: PurchaseReturn[];
+}
+
+export interface ReturnableBatch {
+  batch_id: number;
+  batch_number: string;
+  purchase_item_id?: number | null;
+  product_id: number;
+  original_quantity: number;
+  remaining_quantity: number;
+  unit_cost: number;
+  retail_selling_price: number;
+  wholesale_selling_price: number;
+  received_date: string;
+}
+
+export interface ReturnableBatchItem {
+  purchase_item_id: number;
+  product_id: number;
+  product_name?: string | null;
+  sku?: string | null;
+  unit?: string | null;
+  purchased_quantity: number;
+  already_returned: number;
+  returnable_quantity: number;
+  unit_cost: number;
+  batches: ReturnableBatch[];
+}
+
+export interface ReturnableBatches {
+  purchase_id: number;
+  purchase_number: string;
+  supplier_id: number;
+  supplier_company?: string | null;
+  supplier_contact?: string | null;
+  branch_id: number;
+  branch_name?: string | null;
+  purchase_date: string;
+  items: ReturnableBatchItem[];
 }
 
 export interface PurchaseReturnResult {

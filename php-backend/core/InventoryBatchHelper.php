@@ -24,7 +24,8 @@ class InventoryBatchHelper
         ?int $userId = null,
         string $referenceType = 'PURCHASE_ORDER',
         ?float $retailSellingPrice = null,
-        ?float $wholesaleSellingPrice = null
+        ?float $wholesaleSellingPrice = null,
+        ?int $purchaseItemId = null
     ): array {
         if ($quantity <= 0) {
             return ['status' => 'skipped', 'reason' => 'Zero quantity'];
@@ -84,10 +85,10 @@ class InventoryBatchHelper
         // 4. Insert into inventory_batches
         $insBatch = $pdo->prepare("
             INSERT INTO inventory_batches (
-                product_id, branch_id, supplier_id, purchase_id, batch_number,
+                product_id, branch_id, supplier_id, purchase_id, purchase_item_id, batch_number,
                 unit_cost, retail_selling_price, wholesale_selling_price,
                 initial_quantity, remaining_quantity, received_date, notes
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), ?)
         ");
         $notes = "Inward from {$referenceType}" . ($purchaseId ? " #{$purchaseId}" : "");
         $insBatch->execute([
@@ -95,6 +96,7 @@ class InventoryBatchHelper
             $branchId,
             $supplierId,
             $purchaseId,
+            $purchaseItemId,
             $batchNumber,
             $unitCost,
             $batchRetailPrice,

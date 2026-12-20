@@ -578,6 +578,7 @@ CREATE TABLE `inventory_batches` (
   `branch_id` INT NOT NULL DEFAULT 1,
   `supplier_id` INT DEFAULT NULL,
   `purchase_id` INT DEFAULT NULL,
+  `purchase_item_id` INT DEFAULT NULL,
   `batch_number` VARCHAR(100) NOT NULL,
   `unit_cost` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
   `retail_selling_price` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
@@ -589,11 +590,13 @@ CREATE TABLE `inventory_batches` (
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   INDEX `idx_batch_product_branch_rem` (`product_id`, `branch_id`, `remaining_quantity`),
   INDEX `idx_batch_purchase` (`purchase_id`),
+  INDEX `idx_batch_purchase_item` (`purchase_item_id`),
   INDEX `idx_batch_number` (`batch_number`),
   CONSTRAINT `fk_batches_product` FOREIGN KEY (`product_id`) REFERENCES `products` (`id`) ON DELETE CASCADE,
   CONSTRAINT `fk_batches_branch` FOREIGN KEY (`branch_id`) REFERENCES `branches` (`id`) ON DELETE CASCADE,
   CONSTRAINT `fk_batches_supplier` FOREIGN KEY (`supplier_id`) REFERENCES `suppliers` (`id`) ON DELETE SET NULL,
-  CONSTRAINT `fk_batches_purchase` FOREIGN KEY (`purchase_id`) REFERENCES `purchases` (`id`) ON DELETE SET NULL
+  CONSTRAINT `fk_batches_purchase` FOREIGN KEY (`purchase_id`) REFERENCES `purchases` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `fk_batches_purchase_item` FOREIGN KEY (`purchase_item_id`) REFERENCES `purchase_items` (`id`) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- 26. INVENTORY BATCH TRANSACTIONS (Batch Depletion & Replenishment Audit)
@@ -892,17 +895,20 @@ CREATE TABLE `purchase_return_items` (
   `id` INT AUTO_INCREMENT PRIMARY KEY,
   `return_id` INT NOT NULL,
   `purchase_item_id` INT NOT NULL,
+  `batch_id` INT DEFAULT NULL,
   `product_id` INT NOT NULL,
   `quantity` DECIMAL(12,2) NOT NULL,
   `unit_cost` DECIMAL(12,2) NOT NULL,
   `line_total` DECIMAL(14,2) NOT NULL,
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   INDEX `idx_purchase_return_items_return` (`return_id`),
+  INDEX `idx_purchase_return_items_batch` (`batch_id`),
   INDEX `idx_purchase_return_items_purchase_item` (`purchase_item_id`),
   INDEX `idx_purchase_return_items_product` (`product_id`),
   CONSTRAINT `fk_purchase_return_items_return` FOREIGN KEY (`return_id`) REFERENCES `purchase_returns` (`id`),
   CONSTRAINT `fk_purchase_return_items_purchase_item` FOREIGN KEY (`purchase_item_id`) REFERENCES `purchase_items` (`id`),
   CONSTRAINT `fk_purchase_return_items_product` FOREIGN KEY (`product_id`) REFERENCES `products` (`id`),
+  CONSTRAINT `fk_purchase_return_items_batch` FOREIGN KEY (`batch_id`) REFERENCES `inventory_batches` (`id`) ON DELETE SET NULL,
   CONSTRAINT `chk_purchase_return_items_qty` CHECK (`quantity` > 0 AND `unit_cost` >= 0 AND `line_total` >= 0)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
@@ -1014,7 +1020,8 @@ INSERT INTO `schema_migrations` (`migration`) VALUES
   ('011_opening_balances.sql'),
   ('012_batch_sale_allocations.sql'),
   ('013_quotations_branch.sql'),
-  ('014_sale_void.sql')
+  ('014_sale_void.sql'),
+  ('015_purchase_return_batch.sql')
 ON DUPLICATE KEY UPDATE `migration` = `migration`;
 
 SET FOREIGN_KEY_CHECKS = 1;

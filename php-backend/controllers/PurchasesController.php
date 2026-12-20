@@ -389,6 +389,7 @@ class PurchasesController
 
                 // Insert item
                 $insItem->execute([$purchaseId, $pId, $qty, $unitCost, $lineTotal]);
+                $purchaseItemId = (int)$pdo->lastInsertId();
 
                 // Batch/WAC first: helper reads pre-purchase stock to compute
                 // weighted average; incrementing stock before it double-counts.
@@ -410,7 +411,8 @@ class PurchasesController
                         : (isset($it['new_selling_price']) && $it['new_selling_price'] !== ''
                             ? (float)$it['new_selling_price'] : null),
                     isset($it['wholesale_selling_price']) && $it['wholesale_selling_price'] !== ''
-                        ? (float)$it['wholesale_selling_price'] : null
+                        ? (float)$it['wholesale_selling_price'] : null,
+                    $purchaseItemId
                 );
 
                 // Update product + branch current_stock after WAC calculation
@@ -551,9 +553,146 @@ class PurchasesController
     }
 
     /**
+     * GET /api/purchases/{id}/returnable-batches (ADMIN only, Stage 3)
+     *
+     * Bill-anchored eligible batches for a purchase return. Branch and
+     * supplier are derived from the bill, never from the client. A batch
+     * is eligible when it belongs to this bill (purchase_item_id link, or
+     * legacy purchase_id link), this supplier, this branch and the item
+     * product, and still has remaining quantity.
+     */
+    public function returnableBatches(Request $request, array $params = []): void
+    {
+        $session = Auth::requireAuth($request);
+        Auth::requireAdmin($session);
+        $purchaseId = (int)($params['id'] ?? 0);
+        if ($purchaseId <= 0) {
+            Response::error('Invalid purchase ID.', 422);
+            return;
+        }
+        $branchId = (int)($session['branchId'] ?? 0);
+        $pdo = Database::getConnection();
+
+        $stmt = $pdo->prepare(
+            "SELECT p.id, p.purchase_number, p.supplier_id, p.branch_id, p.purchase_date,
+                    s.company AS supplier_company, s.name AS supplier_contact,
+                    b.name AS branch_name
+             FROM purchases p
+             LEFT JOIN suppliers s ON s.id = p.supplier_id
+             LEFT JOIN branches b ON b.id = p.branch_id
+             WHERE p.id = ?"
+        );
+        $stmt->execute([$purchaseId]);
+        $purchase = $stmt->fetch(PDO::FETCH_ASSOC);
+        if (!$purchase) {
+            Response::error('Purchase bill not found.', 404);
+            return;
+        }
+        if ($purchase['branch_id'] === null) {
+            Response::error(
+                'This purchase bill has no branch recorded, so returns cannot be recorded automatically. Please correct the purchase branch first.',
+                422
+            );
+            return;
+        }
+        if ((int)$purchase['branch_id'] !== $branchId) {
+            Response::error(
+                'Forbidden: This purchase bill belongs to another branch. Switch to that branch to record its return.',
+                403
+            );
+            return;
+        }
+
+        $itemStmt = $pdo->prepare(
+            "SELECT pi.id, pi.product_id, pi.quantity, pi.unit_cost,
+                    pr.name AS product_name, pr.sku, pr.unit,
+                    COALESCE((SELECT SUM(pri.quantity) FROM purchase_return_items pri
+                              WHERE pri.purchase_item_id = pi.id), 0) AS already_returned
+             FROM purchase_items pi
+             LEFT JOIN products pr ON pr.id = pi.product_id
+             WHERE pi.purchase_id = ?
+             ORDER BY pi.id ASC"
+        );
+        $itemStmt->execute([$purchaseId]);
+        $items = $itemStmt->fetchAll(PDO::FETCH_ASSOC);
+
+        $batchStmt = $pdo->prepare(
+            "SELECT ib.id AS batch_id, ib.batch_number, ib.purchase_item_id,
+                    ib.product_id, ib.initial_quantity, ib.remaining_quantity,
+                    ib.unit_cost, ib.retail_selling_price, ib.wholesale_selling_price,
+                    ib.received_date
+             FROM inventory_batches ib
+             WHERE ib.branch_id = ?
+               AND ib.supplier_id = ?
+               AND ib.remaining_quantity > 0
+               AND (ib.purchase_id = ?
+                    OR ib.purchase_item_id IN (
+                        SELECT id FROM purchase_items WHERE purchase_id = ?
+                    ))
+             ORDER BY ib.received_date ASC, ib.id ASC"
+        );
+        $batchStmt->execute([$branchId, (int)$purchase['supplier_id'], $purchaseId, $purchaseId]);
+        $batches = $batchStmt->fetchAll(PDO::FETCH_ASSOC);
+
+        $responseItems = [];
+        foreach ($items as $item) {
+            $itemBatches = [];
+            foreach ($batches as $batch) {
+                $linkedItem = $batch['purchase_item_id'] !== null
+                    ? (int)$batch['purchase_item_id'] : null;
+                $belongs = $linkedItem !== null
+                    ? $linkedItem === (int)$item['id']
+                    : (int)$batch['product_id'] === (int)$item['product_id'];
+                if (!$belongs) {
+                    continue;
+                }
+                $itemBatches[] = [
+                    'batch_id' => (int)$batch['batch_id'],
+                    'batch_number' => $batch['batch_number'],
+                    'purchase_item_id' => $linkedItem,
+                    'product_id' => (int)$batch['product_id'],
+                    'original_quantity' => (float)$batch['initial_quantity'],
+                    'remaining_quantity' => (float)$batch['remaining_quantity'],
+                    'unit_cost' => (float)$batch['unit_cost'],
+                    'retail_selling_price' => (float)$batch['retail_selling_price'],
+                    'wholesale_selling_price' => (float)$batch['wholesale_selling_price'],
+                    'received_date' => $batch['received_date'],
+                ];
+            }
+            $purchased = (float)$item['quantity'];
+            $already = (float)$item['already_returned'];
+            $responseItems[] = [
+                'purchase_item_id' => (int)$item['id'],
+                'product_id' => (int)$item['product_id'],
+                'product_name' => $item['product_name'],
+                'sku' => $item['sku'],
+                'unit' => $item['unit'],
+                'purchased_quantity' => $purchased,
+                'already_returned' => $already,
+                'returnable_quantity' => max(0.0, round($purchased - $already, 2)),
+                'unit_cost' => (float)$item['unit_cost'],
+                'batches' => $itemBatches,
+            ];
+        }
+
+        Response::success([
+            'purchase_id' => $purchaseId,
+            'purchase_number' => $purchase['purchase_number'],
+            'supplier_id' => (int)$purchase['supplier_id'],
+            'supplier_company' => $purchase['supplier_company'],
+            'supplier_contact' => $purchase['supplier_contact'],
+            'branch_id' => $branchId,
+            'branch_name' => $purchase['branch_name'],
+            'purchase_date' => $purchase['purchase_date'],
+            'items' => $responseItems,
+        ]);
+    }
+
+    /**
      * POST /api/purchases/{id}/returns (ADMIN only, Stage D)
      *
-     * Stock decreases branch + global + FIFO batches. Return credit first
+     * Stock decreases branch + global + selected batch (FIFO fallback
+     * when no batch_id is sent). Return credit first
      * reduces this bill's due; excess becomes supplier advance (allocation
      * source = the return) consumable by later bills/opening payables.
      * WAC is recalculated removing returned value at original unit cost.
@@ -617,16 +756,31 @@ class PurchasesController
             }
 
             // Validate requested lines against purchased minus returned.
+            // Stage 3: a line may name batch_id (specific batch return);
+            // absent batch_id keeps the legacy FIFO fallback.
+            $requestedLines = [];
             $requested = [];
             foreach ($items as $item) {
                 if (!is_array($item)) {
                     throw new SupplierPaymentException('Each return item must be an object.');
                 }
                 $purchaseItemId = (int)($item['purchase_item_id'] ?? 0);
+                $batchIdRaw = $item['batch_id'] ?? null;
+                $batchId = ($batchIdRaw === null || $batchIdRaw === '') ? null : (int)$batchIdRaw;
                 $qtyRaw = $item['quantity'] ?? null;
-                if ($purchaseItemId <= 0 || !is_numeric($qtyRaw) || (float)$qtyRaw <= 0) {
+                if ($purchaseItemId <= 0 || !is_numeric($qtyRaw) || (float)$qtyRaw <= 0
+                    || ($batchId !== null && $batchId <= 0)) {
                     throw new SupplierPaymentException('Each return item needs a purchase item and quantity greater than zero.');
                 }
+                $key = $purchaseItemId . '|' . ($batchId ?? 0);
+                if (!isset($requestedLines[$key])) {
+                    $requestedLines[$key] = [
+                        'purchase_item_id' => $purchaseItemId,
+                        'batch_id' => $batchId,
+                        'quantity' => 0.0,
+                    ];
+                }
+                $requestedLines[$key]['quantity'] += (float)$qtyRaw;
                 $requested[$purchaseItemId] = ($requested[$purchaseItemId] ?? 0.0) + (float)$qtyRaw;
             }
             $itemIds = array_keys($requested);
@@ -656,8 +810,7 @@ class PurchasesController
                 $alreadyReturned[(int)$row['purchase_item_id']] = (float)$row['returned_qty'];
             }
 
-            $lines = [];
-            $totalCents = 0;
+            // Bill-level cap per purchase item (all batch lines combined).
             foreach ($requested as $purchaseItemId => $qty) {
                 $row = $purchaseItems[$purchaseItemId];
                 $maxReturnable = round((float)$row['quantity'] - ($alreadyReturned[$purchaseItemId] ?? 0.0), 2);
@@ -669,11 +822,84 @@ class PurchasesController
                         $purchaseItemId
                     ));
                 }
+            }
+
+            // Stage 3: lock and validate selected batches. A selected
+            // batch must belong to this bill, supplier, branch and item
+            // product; quantity may not exceed its remaining quantity
+            // (a partially sold batch can only return what remains).
+            $batchIds = [];
+            foreach ($requestedLines as $reqLine) {
+                if ($reqLine['batch_id'] !== null) {
+                    $batchIds[] = $reqLine['batch_id'];
+                }
+            }
+            $selectedBatches = [];
+            if ($batchIds !== []) {
+                $batchIds = array_values(array_unique($batchIds));
+                sort($batchIds);
+                $batchPlaceholders = implode(',', array_fill(0, count($batchIds), '?'));
+                $batchLockStmt = $pdo->prepare(
+                    "SELECT id, product_id, branch_id, supplier_id, purchase_id,
+                            purchase_item_id, unit_cost, remaining_quantity
+                     FROM inventory_batches
+                     WHERE id IN ({$batchPlaceholders}) ORDER BY id ASC FOR UPDATE"
+                );
+                $batchLockStmt->execute($batchIds);
+                foreach ($batchLockStmt->fetchAll(PDO::FETCH_ASSOC) as $batchRow) {
+                    $selectedBatches[(int)$batchRow['id']] = $batchRow;
+                }
+                if (count($selectedBatches) !== count($batchIds)) {
+                    throw new SupplierPaymentException('One or more selected batches were not found.');
+                }
+            }
+
+            $lines = [];
+            $totalCents = 0;
+            foreach ($requestedLines as $reqLine) {
+                $purchaseItemId = $reqLine['purchase_item_id'];
+                $qty = $reqLine['quantity'];
+                $row = $purchaseItems[$purchaseItemId];
+                $batchId = $reqLine['batch_id'];
                 $unitCostCents = SupplierPaymentService::decimalToCents((string)$row['unit_cost']);
+                if ($batchId !== null) {
+                    $batch = $selectedBatches[$batchId];
+                    $linkedItem = $batch['purchase_item_id'] !== null
+                        ? (int)$batch['purchase_item_id'] : null;
+                    $belongsToBill = $linkedItem !== null
+                        ? $linkedItem === $purchaseItemId
+                        : ($batch['purchase_id'] !== null
+                            && (int)$batch['purchase_id'] === $purchaseId);
+                    if (!$belongsToBill
+                        || (int)$batch['product_id'] !== (int)$row['product_id']
+                        || (int)$batch['branch_id'] !== $branchId
+                        || (int)($batch['supplier_id'] ?? 0) !== $supplierId) {
+                        throw new SupplierPaymentException(
+                            'Selected batch #' . $batchId . ' does not belong to this purchase bill, supplier, branch and product.'
+                        );
+                    }
+                    $batchCostCents = SupplierPaymentService::decimalToCents((string)$batch['unit_cost']);
+                    if ($batchCostCents !== $unitCostCents) {
+                        throw new SupplierPaymentException(
+                            'Selected batch #' . $batchId . ' cost does not match this purchase bill line.'
+                        );
+                    }
+                    if ($qty > (float)$batch['remaining_quantity'] + 0.001) {
+                        throw new SupplierPaymentException(sprintf(
+                            'Return quantity %s exceeds remaining quantity %s in selected batch #%d.',
+                            rtrim(rtrim(number_format($qty, 2), '0'), '.'),
+                            rtrim(rtrim(number_format((float)$batch['remaining_quantity'], 2), '0'), '.'),
+                            $batchId
+                        ));
+                    }
+                    // Credit is qty x selected batch cost.
+                    $unitCostCents = $batchCostCents;
+                }
                 $lineCents = (int)round($qty * $unitCostCents);
                 $totalCents += $lineCents;
                 $lines[] = [
                     'purchase_item_id' => $purchaseItemId,
+                    'batch_id' => $batchId,
                     'product_id' => (int)$row['product_id'],
                     'quantity' => $qty,
                     'unit_cost_cents' => $unitCostCents,
@@ -684,8 +910,15 @@ class PurchasesController
                 throw new SupplierPaymentException('Return total must be greater than zero.');
             }
 
-            // Stock availability: branch and global must cover the return.
+            // Stock availability: branch and global must cover the return
+            // (aggregated per product across batch lines).
+            $qtyByProduct = [];
             foreach ($lines as $line) {
+                $qtyByProduct[$line['product_id']] =
+                    ($qtyByProduct[$line['product_id']] ?? 0.0) + $line['quantity'];
+            }
+            foreach ($qtyByProduct as $availProductId => $availQty) {
+                $line = ['product_id' => $availProductId, 'quantity' => $availQty];
                 $branchStockStmt = $pdo->prepare(
                     'SELECT current_stock FROM branch_stocks WHERE branch_id = ? AND product_id = ? FOR UPDATE'
                 );
@@ -729,10 +962,10 @@ class PurchasesController
             $responseItems = [];
             foreach ($lines as $line) {
                 $pdo->prepare(
-                    'INSERT INTO purchase_return_items (return_id, purchase_item_id, product_id, quantity, unit_cost, line_total)
-                     VALUES (?, ?, ?, ?, ?, ?)'
+                    'INSERT INTO purchase_return_items (return_id, purchase_item_id, batch_id, product_id, quantity, unit_cost, line_total)
+                     VALUES (?, ?, ?, ?, ?, ?, ?)'
                 )->execute([
-                    $returnId, $line['purchase_item_id'], $line['product_id'], $line['quantity'],
+                    $returnId, $line['purchase_item_id'], $line['batch_id'], $line['product_id'], $line['quantity'],
                     SupplierPaymentService::centsToDecimal($line['unit_cost_cents']),
                     SupplierPaymentService::centsToDecimal($line['line_cents']),
                 ]);
@@ -745,13 +978,23 @@ class PurchasesController
                 $stockBefore = (float)$product['current_stock'];
                 $stockAfter = round($stockBefore - $line['quantity'], 2);
 
-                // FIFO batch depletion in this branch.
-                $batchStmt = $pdo->prepare(
-                    'SELECT id, unit_cost, remaining_quantity FROM inventory_batches
-                     WHERE product_id = ? AND branch_id = ? AND remaining_quantity > 0
-                     ORDER BY received_date ASC, id ASC FOR UPDATE'
-                );
-                $batchStmt->execute([$line['product_id'], $branchId]);
+                // Batch depletion: a selected batch is reduced alone with
+                // no FIFO spill-over; without batch_id the legacy FIFO
+                // fallback in this branch applies.
+                if ($line['batch_id'] !== null) {
+                    $batchStmt = $pdo->prepare(
+                        'SELECT id, unit_cost, remaining_quantity FROM inventory_batches
+                         WHERE id = ? FOR UPDATE'
+                    );
+                    $batchStmt->execute([$line['batch_id']]);
+                } else {
+                    $batchStmt = $pdo->prepare(
+                        'SELECT id, unit_cost, remaining_quantity FROM inventory_batches
+                         WHERE product_id = ? AND branch_id = ? AND remaining_quantity > 0
+                         ORDER BY received_date ASC, id ASC FOR UPDATE'
+                    );
+                    $batchStmt->execute([$line['product_id'], $branchId]);
+                }
                 $remainingToDeplete = $line['quantity'];
                 foreach ($batchStmt->fetchAll(PDO::FETCH_ASSOC) as $batch) {
                     if ($remainingToDeplete <= 0) {
@@ -795,6 +1038,7 @@ class PurchasesController
                 ]);
                 $responseItems[] = [
                     'purchase_item_id' => $line['purchase_item_id'],
+                    'batch_id' => $line['batch_id'],
                     'product_id' => $line['product_id'],
                     'quantity' => $line['quantity'],
                     'unit_cost' => $line['unit_cost_cents'] / 100,

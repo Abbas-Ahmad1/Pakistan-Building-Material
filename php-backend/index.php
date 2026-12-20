@@ -214,6 +214,7 @@ $router->get('/api/purchases', [PurchasesController::class, 'index']);
 $router->get('/api/purchases/{id}', [PurchasesController::class, 'show']);
 $router->post('/api/purchases', [PurchasesController::class, 'store']);
 $router->post('/api/purchases/{id}/payments', [PurchasesController::class, 'recordPayment']);
+$router->get('/api/purchases/{id}/returnable-batches', [PurchasesController::class, 'returnableBatches']);
 $router->post('/api/purchases/{id}/returns', [PurchasesController::class, 'createReturn']);
 
 // Cash Drawer & Shift Management (Z-Report) Routes

@@ -17,7 +17,7 @@ import {
   RotateCcw,
 } from 'lucide-react';
 import { apiRequest } from '../services/api';
-import { Purchase, PurchaseItem, PurchaseReturnResult, Supplier, Product } from '../types';
+import { Purchase, PurchaseItem, PurchaseReturnResult, ReturnableBatches, Supplier, Product } from '../types';
 import { useAuth } from '../context/AuthContext';
 
 export const PurchasesView: React.FC = () => {
@@ -64,6 +64,10 @@ export const PurchasesView: React.FC = () => {
   // Purchase Return Modal State (ADMIN: POST /api/purchases/{id}/returns)
   const [returnPurchase, setReturnPurchase] = useState<Purchase | null>(null);
   const [returnQty, setReturnQty] = useState<Record<number, string>>({});
+  // Stage 3: eligible batches for this bill + qty per batch row.
+  const [returnBatches, setReturnBatches] = useState<ReturnableBatches | null>(null);
+  const [batchReturnQty, setBatchReturnQty] = useState<Record<number, string>>({});
+  const [isLoadingBatches, setIsLoadingBatches] = useState(false);
   const [returnReason, setReturnReason] = useState('');
   const [returnError, setReturnError] = useState<string | null>(null);
   const [returnResult, setReturnResult] = useState<string | null>(null);
@@ -261,11 +265,25 @@ export const PurchasesView: React.FC = () => {
     setReturnResult(null);
     setReturnReason('');
     setReturnQty({});
+    setReturnBatches(null);
+    setBatchReturnQty({});
     try {
       const res = await apiRequest<Purchase>(`/api/purchases/${id}`);
       if (res.success && res.data) {
         setReturnPurchase(res.data);
         setPageError(null);
+        setIsLoadingBatches(true);
+        const batchRes = await apiRequest<ReturnableBatches>(
+          `/api/purchases/${id}/returnable-batches`
+        );
+        setIsLoadingBatches(false);
+        if (batchRes.success && batchRes.data) {
+          setReturnBatches(batchRes.data);
+        } else {
+          setReturnError(
+            batchRes.message || 'Eligible batches could not be loaded for this bill.'
+          );
+        }
       } else {
         setPageError(res.message || 'Failed to load purchase details.');
       }
@@ -287,8 +305,41 @@ export const PurchasesView: React.FC = () => {
       setReturnError('Return reason is required.');
       return;
     }
-    const items: { purchase_item_id: number; quantity: number }[] = [];
-    for (const item of returnPurchase.items || []) {
+    const items: { purchase_item_id: number; batch_id?: number; quantity: number }[] = [];
+    // Stage 3: when eligible batches are loaded, return per selected
+    // batch row; the backend reduces only that batch.
+    if (returnBatches) {
+      for (const item of returnBatches.items || []) {
+        let itemTotal = 0;
+        for (const batch of item.batches || []) {
+          const qty = Number(batchReturnQty[batch.batch_id] || 0);
+          if (!qty || qty <= 0) continue;
+          if (qty > Number(batch.remaining_quantity || 0)) {
+            setReturnError(
+              `Return quantity for batch ${batch.batch_number} cannot exceed its remaining quantity ${batch.remaining_quantity}.`
+            );
+            return;
+          }
+          itemTotal += qty;
+          items.push({
+            purchase_item_id: item.purchase_item_id,
+            batch_id: batch.batch_id,
+            quantity: qty,
+          });
+        }
+        if (itemTotal > Number(item.returnable_quantity || 0)) {
+          setReturnError(
+            `Total return quantity for "${item.product_name || `Item #${item.purchase_item_id}`}" cannot exceed ${item.returnable_quantity} (purchased minus already returned).`
+          );
+          return;
+        }
+      }
+      if (items.length === 0) {
+        setReturnError('Enter a return quantity greater than 0 for at least one batch.');
+        return;
+      }
+    }
+    for (const item of returnBatches ? [] : returnPurchase.items || []) {
       const qty = Number(returnQty[item.id] || 0);
       if (!qty || qty <= 0) continue;
       const maxReturnable = Math.max(
@@ -328,9 +379,16 @@ export const PurchasesView: React.FC = () => {
         setReturnResult(msg);
         setSuccessMessage(msg);
         setReturnQty({});
+        setBatchReturnQty({});
         setReturnReason('');
         fetchData();
         // Refresh the detail in the modal (and the details modal if open).
+        const batchRefresh = await apiRequest<ReturnableBatches>(
+          `/api/purchases/${returnPurchase.id}/returnable-batches`
+        );
+        if (batchRefresh.success && batchRefresh.data) {
+          setReturnBatches(batchRefresh.data);
+        }
         const detail = await apiRequest<Purchase>(`/api/purchases/${returnPurchase.id}`);
         if (detail.success && detail.data) {
           setReturnPurchase(detail.data);
@@ -1001,6 +1059,106 @@ export const PurchasesView: React.FC = () => {
                 </div>
               )}
 
+              {isLoadingBatches && (
+                <p className="text-xs text-stone-500 font-semibold">Loading eligible batches...</p>
+              )}
+              {returnBatches && (
+                <div className="space-y-3">
+                  <p className="text-[11px] text-stone-500">
+                    Har batch alag select karein — sirf selected batch katega. Jo maal bik chuka
+                    hai woh return nahi ho sakta, sirf remaining quantity wapas jayegi.
+                  </p>
+                  {(returnBatches.items || []).map((item) => (
+                    <div key={item.purchase_item_id} className="border border-stone-200 rounded-lg overflow-hidden">
+                      <div className="px-3 py-2 bg-stone-100 text-xs font-bold text-stone-700 flex justify-between">
+                        <span>
+                          {item.product_name || `Item #${item.purchase_item_id}`}
+                          {item.unit ? <span className="text-stone-400"> ({item.unit})</span> : null}
+                        </span>
+                        <span className="text-stone-500">
+                          Purchased {item.purchased_quantity} | Returned {item.already_returned} |
+                          Returnable {item.returnable_quantity}
+                        </span>
+                      </div>
+                      {(item.batches || []).length === 0 ? (
+                        <p className="px-3 py-2 text-[11px] text-stone-400 italic">
+                          Is bill ka koi batch remaining nahi hai.
+                        </p>
+                      ) : (
+                        <table className="w-full text-left text-xs">
+                          <thead className="text-stone-500 font-bold uppercase text-[10px]">
+                            <tr>
+                              <th className="p-2">Batch</th>
+                              <th className="p-2">Date</th>
+                              <th className="p-2 text-center">Original</th>
+                              <th className="p-2 text-center">Remaining</th>
+                              <th className="p-2 text-center w-28">Return Qty</th>
+                              <th className="p-2 text-right">Unit Cost</th>
+                              <th className="p-2 text-right">Credit</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-stone-100">
+                            {item.batches.map((batch) => {
+                              const qty = Number(batchReturnQty[batch.batch_id] || 0);
+                              const over = qty > Number(batch.remaining_quantity || 0);
+                              return (
+                                <tr key={batch.batch_id} className={qty > 0 ? 'bg-amber-50/60' : ''}>
+                                  <td className="p-2 font-medium">{batch.batch_number}</td>
+                                  <td className="p-2">{String(batch.received_date || '').slice(0, 10)}</td>
+                                  <td className="p-2 text-center">{batch.original_quantity}</td>
+                                  <td className="p-2 text-center font-bold">{batch.remaining_quantity}</td>
+                                  <td className="p-2 text-center">
+                                    <input
+                                      type="number"
+                                      min="0"
+                                      max={batch.remaining_quantity}
+                                      step="any"
+                                      placeholder="0"
+                                      value={batchReturnQty[batch.batch_id] ?? ''}
+                                      onChange={(e) =>
+                                        setBatchReturnQty((prev) => ({
+                                          ...prev,
+                                          [batch.batch_id]: e.target.value,
+                                        }))
+                                      }
+                                      className={`w-20 px-2 py-1 border rounded text-xs font-bold text-center ${
+                                        over ? 'border-rose-500 bg-rose-50' : 'border-stone-300'
+                                      }`}
+                                    />
+                                  </td>
+                                  <td className="p-2 text-right">Rs. {fmt(batch.unit_cost)}</td>
+                                  <td className="p-2 text-right font-bold">
+                                    {qty > 0 ? `Rs. ${fmt(qty * Number(batch.unit_cost || 0))}` : '-'}
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      )}
+                    </div>
+                  ))}
+                  <div className="flex justify-end text-xs font-black text-stone-800">
+                    Total credit preview: Rs.{' '}
+                    {fmt(
+                      (returnBatches.items || []).reduce(
+                        (sum, item) =>
+                          sum +
+                          (item.batches || []).reduce(
+                            (batchSum, batch) =>
+                              batchSum +
+                              Number(batchReturnQty[batch.batch_id] || 0) *
+                                Number(batch.unit_cost || 0),
+                            0
+                          ),
+                        0
+                      )
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {!returnBatches && !isLoadingBatches && (
               <table className="w-full text-left text-xs border border-stone-200">
                 <thead className="bg-stone-100 text-stone-700 font-bold uppercase text-[10px]">
                   <tr>
@@ -1066,6 +1224,7 @@ export const PurchasesView: React.FC = () => {
                   )}
                 </tbody>
               </table>
+              )}
 
               <div>
                 <label className="block text-xs font-semibold text-stone-700 mb-1">
