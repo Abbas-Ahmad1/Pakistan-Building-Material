@@ -345,6 +345,9 @@ export interface Sale {
   cogs_total?: number;
   gross_profit?: number;
   paid_amount: number;
+  tendered_amount?: number;
+  change_amount?: number;
+  advance_applied?: number;
   due_amount: number;
   returned_amount?: number;
   payment_method: string;

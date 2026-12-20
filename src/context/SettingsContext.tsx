@@ -1,16 +1,19 @@
 import React, { createContext, useContext, useState, useEffect } from 'react';
 import { StoreSettings } from '../types';
+import { useAuth } from './AuthContext';
 import { apiRequest } from '../services/api';
 
+// Neutral defaults only: real shop identity (name/owner/address/phone)
+// comes from the settings table after login, never hard-coded here.
 const defaultSettings: StoreSettings = {
-  store_name: 'Pakistan Building Materials & paint store',
-  owner_name: 'Imtayaz Ali',
-  tagline: 'Wholesale & Retail Hardware, Sanitary, Building Materials & Paints',
-  address: 'Kumber Bazar Lower Dir Maidan',
-  phone: '+92 300 5936652 / +92 300 1801818',
-  phone_primary: '+92 300 5936652',
-  phone_secondary: '+92 300 1801818',
-  email: 'imtayazautos@gmail.com',
+  store_name: 'Store',
+  owner_name: '',
+  tagline: '',
+  address: '',
+  phone: '',
+  phone_primary: '',
+  phone_secondary: '',
+  email: '',
   currency: 'Rs.',
   invoice_prefix: 'INV-',
   tax_rate: 0,
@@ -30,20 +33,32 @@ interface SettingsContextType {
 const SettingsContext = createContext<SettingsContextType | undefined>(undefined);
 
 export const SettingsProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const { user } = useAuth();
   const [settings, setSettings] = useState<StoreSettings>(defaultSettings);
   const [isLoading, setIsLoading] = useState<boolean>(true);
 
   const refreshSettings = async () => {
     const res = await apiRequest('/api/settings');
     if (res.success && res.data) {
-      setSettings((prev) => ({ ...prev, ...res.data }));
+      const data: any = { ...res.data };
+      for (const key of ['tax_rate', 'default_discount', 'low_stock_threshold', 'zakat_rate']) {
+        if (data[key] !== undefined) data[key] = Number(data[key]) || 0;
+      }
+      setSettings((prev) => ({ ...prev, ...data }));
     }
     setIsLoading(false);
   };
 
+  // Settings endpoint needs auth, so (re)load after login/session restore
+  // and whenever the signed-in user changes.
   useEffect(() => {
-    refreshSettings();
-  }, []);
+    if (user) {
+      refreshSettings();
+    } else {
+      setIsLoading(false);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user?.id]);
 
   const formatCurrency = (amount: number = 0): string => {
     return `${settings.currency} ${Number(amount || 0).toLocaleString('en-US', {

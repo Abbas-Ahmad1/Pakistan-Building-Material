@@ -11,7 +11,7 @@ interface ShiftThermalSlipProps {
 export const ShiftThermalSlip: React.FC<ShiftThermalSlipProps> = ({ shift, settings, onClose }) => {
   const storeName = settings?.store_name || 'Pakistan Building Materials & paint store';
   const storeAddress = shift.branch_address || settings?.address || 'Kumber Bazar Lower Dir Maidan';
-  const storePhone = shift.branch_phone || settings?.phone || '+92 300 5936652 / +92 300 1801818';
+  const storePhone = shift.branch_phone || settings?.phone || '';
   const branchName = shift.branch_name || 'Branch 1 - Main Store';
   const currency = settings?.currency || 'Rs.';
 

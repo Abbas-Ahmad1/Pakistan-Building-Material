@@ -1,10 +1,11 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Printer, X, CheckCircle2, FileDown, Share2, Copy, Check, ExternalLink } from 'lucide-react';
 import { Sale } from '../../types';
 import { BarcodeSvg } from '../common/BarcodeSvg';
 import { QrCodeSvg } from '../common/QrCodeSvg';
 import { generateBarcodeBase64Png, generateQrCodeBase64Png } from '../../utils/receiptBarcodeGenerator';
 import { apiRequest } from '../../services/api';
+import { useSettings } from '../../context/SettingsContext';
 
 interface ReceiptModalProps {
   sale: Sale;
@@ -24,15 +25,14 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
     htmlContent: string;
   } | null>(null);
 
-  const settings = sale.settings || {
-    store_name: 'Pakistan Building Materials & paint store',
-    owner_name: 'Imtayaz Ali',
-    address: 'Main Wholesale Market, Building Materials Boulevard, Shop #14-18',
-    phone: '+92 300 5936652 / +92 300 1801818',
-    email: 'imtayazautos@gmail.com',
-    currency: 'Rs.',
-    invoice_footer: 'Thank you for your business! Goods once sold can be exchanged within 7 days with original invoice.',
-  };
+  // Receipt identity comes from settings (sale payload first, then the
+  // settings context refreshed after login) — never hard-coded here.
+  const { settings: contextSettings, refreshSettings } = useSettings();
+  useEffect(() => { refreshSettings(); }, []);
+  const settings: Record<string, any> = { ...contextSettings, ...(sale.settings || {}) };
+  const tenderedAmount = Number(sale.tendered_amount || 0);
+  const changeAmount = Number(sale.change_amount || 0);
+  const advanceApplied = Number(sale.advance_applied || 0);
 
   // Financial calculations for returns & Net Payable Amount
   const returnedAmount = Number(sale.returned_amount || 0);
@@ -76,10 +76,10 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
 
   // Build clean, standalone HTML document for printing / PDF saving (0 dependencies, 100% reliable)
   const generateReceiptHtml = (format: 'thermal' | 'a4') => {
-    const storeName = settings.store_name || 'Pakistan Building Materials & Paint Store';
-    const ownerName = settings.owner_name || 'Imtayaz Ali';
+    const storeName = settings.store_name || 'Store';
+    const ownerName = settings.owner_name || '';
     const address = settings.address || '';
-    const phone = settings.phone || '+92 300 5936652';
+    const phone = settings.phone || '';
     const email = settings.email || '';
     const footer = settings.invoice_footer || 'Thank you for your business! Goods once sold can be exchanged within 7 days with original invoice.';
     const saleDateObj = new Date(sale.sale_date);
@@ -292,7 +292,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
       </tr>
       <tr>
         <td><strong>Phone:</strong> ${sale.customer_phone || 'N/A'}</td>
-        <td><strong>Cashier:</strong> ${sale.cashier_name || 'Imtayaz Ali'}</td>
+        <td><strong>Cashier:</strong> ${sale.cashier_name || ''}</td>
       </tr>
       <tr>
         <td><strong>Delivery Status:</strong> ${deliveryStatus}</td>
@@ -328,7 +328,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
     </tr>` : ''}
     ${sale.tax_amount > 0 ? `
     <tr>
-      <td>Tax:</td>
+      <td>Included Tax:</td>
       <td style="text-align: right;">Rs. ${sale.tax_amount.toLocaleString()}</td>
     </tr>` : ''}
     ${loadingFee > 0 ? `
@@ -344,6 +344,9 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
       <td>Paid Amount:</td>
       <td style="text-align: right;">Rs. ${(sale.paid_amount || 0).toLocaleString()}</td>
     </tr>
+    ${advanceApplied > 0 ? `<tr><td>Advance Applied:</td><td style="text-align: right;">Rs. ${advanceApplied.toLocaleString()}</td></tr>` : ''}
+    ${tenderedAmount > 0 ? `<tr><td>Cash Tendered:</td><td style="text-align: right;">Rs. ${tenderedAmount.toLocaleString()}</td></tr>` : ''}
+    ${changeAmount > 0 ? `<tr><td>Change Returned:</td><td style="text-align: right;">Rs. ${changeAmount.toLocaleString()}</td></tr>` : ''}
     ${effectiveDueAmount > 0 ? `
     <tr class="due-row">
       <td>Current Balance Due:</td>
@@ -381,7 +384,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
       </td>
       <td style="vertical-align: middle; width: 38%; text-align: right; border: none; padding: 0;">
         <div style="font-size: 12px; font-weight: bold; color: #111827;">INVOICE: ${sale.invoice_number}</div>
-        <div style="font-size: 10px; color: #6b7280; margin-top: 2px;">Pakistan Building Materials & Paint Store</div>
+        <div style="font-size: 10px; color: #6b7280; margin-top: 2px;">${storeName}</div>
         <div style="font-size: 9.5px; color: #047857; font-weight: bold; margin-top: 2px;">✓ Verified Genuine Digital Receipt</div>
       </td>
     </tr>
@@ -483,7 +486,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
     <tr><td>Inv #: <span class="bold">${sale.invoice_number}</span></td><td class="right">${invoiceDate}</td></tr>
     <tr><td>Time: <span class="bold">${invoiceTime}</span></td><td class="right">${sale.payment_method}</td></tr>
     <tr><td>Cust: <span class="bold">${sale.customer_name || 'Walk-in'}</span></td><td class="right">${sale.customer_phone || ''}</td></tr>
-    <tr><td>Cashier: ${sale.cashier_name || 'Imtayaz Ali'}</td><td class="right">${sale.branch_name || 'Main Store'}</td></tr>
+    <tr><td>Cashier: ${sale.cashier_name || ''}</td><td class="right">${sale.branch_name || 'Main Store'}</td></tr>
   </table>
 
   <div class="divider"></div>
@@ -497,10 +500,13 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
   <table>
     <tr><td>Subtotal:</td><td class="right">Rs. ${(sale.subtotal || 0).toLocaleString()}</td></tr>
     ${sale.discount_amount > 0 ? `<tr><td>Discount:</td><td class="right">-Rs. ${sale.discount_amount.toLocaleString()}</td></tr>` : ''}
-    ${sale.tax_amount > 0 ? `<tr><td>Tax:</td><td class="right">Rs. ${sale.tax_amount.toLocaleString()}</td></tr>` : ''}
+    ${sale.tax_amount > 0 ? `<tr><td>Included Tax:</td><td class="right">Rs. ${sale.tax_amount.toLocaleString()}</td></tr>` : ''}
     ${loadingFee > 0 ? `<tr><td class="bold">Loading Fee:</td><td class="right bold">Rs. ${loadingFee.toLocaleString()}</td></tr>` : ''}
     <tr style="font-size: 12.5px; font-weight: 900;"><td>GRAND TOTAL:</td><td class="right">Rs. ${effectiveGrandTotal.toLocaleString()}</td></tr>
     <tr><td>Paid:</td><td class="right">Rs. ${(sale.paid_amount || 0).toLocaleString()}</td></tr>
+    ${advanceApplied > 0 ? `<tr><td>Advance Applied:</td><td class="right">Rs. ${advanceApplied.toLocaleString()}</td></tr>` : ''}
+    ${tenderedAmount > 0 ? `<tr><td>Cash Tendered:</td><td class="right">Rs. ${tenderedAmount.toLocaleString()}</td></tr>` : ''}
+    ${changeAmount > 0 ? `<tr><td>Change Returned:</td><td class="right">Rs. ${changeAmount.toLocaleString()}</td></tr>` : ''}
     ${effectiveDueAmount > 0 ? `<tr class="bold" style="color: #b91c1c;"><td>DUE BALANCE:</td><td class="right">Rs. ${effectiveDueAmount.toLocaleString()}</td></tr>` : `<tr><td class="bold">STATUS:</td><td class="right bold">FULL PAID</td></tr>`}
   </table>
 
@@ -762,8 +768,8 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
 
   // Generate formatted invoice summary for WhatsApp
   const generateWhatsAppMessage = () => {
-    const storeName = settings.store_name || 'Pakistan Building Materials & Paint Store';
-    const storePhone = settings.phone || '+92 300 5936652';
+    const storeName = settings.store_name || 'Store';
+    const storePhone = settings.phone || '';
     const invoiceNum = sale.invoice_number;
     const customerName = sale.customer_name || 'Valued Customer';
     const customerPhone = sale.customer_phone || '';
@@ -792,7 +798,13 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
       ? `*Discount:* -Rs. ${sale.discount_amount.toLocaleString()}\n` 
       : '';
     const taxLine = sale.tax_amount > 0 
-      ? `*Tax:* Rs. ${sale.tax_amount.toLocaleString()}\n` 
+      ? `*Included Tax:* Rs. ${sale.tax_amount.toLocaleString()}\n`
+      : '';
+    const tenderedLine = tenderedAmount > 0
+      ? `*Cash Tendered:* Rs. ${tenderedAmount.toLocaleString()}${changeAmount > 0 ? ` | *Change Returned:* Rs. ${changeAmount.toLocaleString()}` : ''}\n`
+      : '';
+    const advanceLine = advanceApplied > 0
+      ? `*Advance Applied:* Rs. ${advanceApplied.toLocaleString()}\n`
       : '';
     const dueLine = effectiveDueAmount > 0 
       ? `*Pending Balance (Khata):* Rs. ${effectiveDueAmount.toLocaleString()}\n` 
@@ -819,7 +831,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
 *Sales Invoice:* #${invoiceNum}
 *Date:* ${dateFormatted}
 *Customer:* ${customerName}${customerPhone ? ` (${customerPhone})` : ''}
-*Cashier:* ${sale.cashier_name || 'Imtayaz Ali'} | *Branch:* ${sale.branch_name || 'Main Store'}
+*Cashier:* ${sale.cashier_name || ''} | *Branch:* ${sale.branch_name || 'Main Store'}
 ━━━━━━━━━━━━━━━━━━━━
 *ITEMS LIST:*
 ${itemsLines}
@@ -827,7 +839,7 @@ ${itemsLines}
 *Subtotal:* Rs. ${sale.subtotal?.toLocaleString()}
 ${discountLine}${taxLine}${feeLine}*GRAND TOTAL:* Rs. ${effectiveGrandTotal.toLocaleString()}
 *Paid:* Rs. ${sale.paid_amount?.toLocaleString()} (${sale.payment_method})
-${dueLine}━━━━━━━━━━━━━━━━━━━━${remainingStockSection}━━━━━━━━━━━━━━━━━━━━
+${advanceLine}${tenderedLine}${dueLine}━━━━━━━━━━━━━━━━━━━━${remainingStockSection}━━━━━━━━━━━━━━━━━━━━
 _Thank you for your business!_
 _${settings.invoice_footer || 'Goods once sold can be exchanged within 7 days.'}_
 _Store Contact: ${storePhone}_`;
@@ -986,7 +998,7 @@ _Store Contact: ${storePhone}_`;
 
                 {/* Cashier & Branch Badge on Slip */}
                 <div className="mt-1.5 py-1 px-2 bg-stone-100 rounded border border-stone-200 text-[10px] font-sans">
-                  <span className="font-bold text-stone-900">Served by: {sale.cashier_name || 'Ali'}</span>
+                  <span className="font-bold text-stone-900">Served by: {sale.cashier_name || ''}</span>
                   <span className="text-stone-400 mx-1.5">•</span>
                   <span className="font-medium text-stone-700">Branch: {sale.branch_name || 'Main Store'}</span>
                 </div>
@@ -1016,7 +1028,7 @@ _Store Contact: ${storePhone}_`;
                 </div>
                 <div className="flex justify-between">
                   <span className="text-stone-600">Cashier:</span>
-                  <span className="font-bold">{sale.cashier_name || 'Imtayaz Ali'}</span>
+                  <span className="font-bold">{sale.cashier_name || ''}</span>
                 </div>
                 <div className="flex justify-between">
                   <span className="text-stone-600">Customer:</span>
@@ -1168,7 +1180,7 @@ _Store Contact: ${storePhone}_`;
                 )}
                 {sale.tax_amount > 0 && (
                   <div className="flex justify-between text-stone-600">
-                    <span>Tax:</span>
+                    <span>Included Tax:</span>
                     <span>Rs. {sale.tax_amount?.toLocaleString()}</span>
                   </div>
                 )}
@@ -1203,6 +1215,24 @@ _Store Contact: ${storePhone}_`;
                   <span>Paid ({sale.payment_method}):</span>
                   <span className="font-bold text-emerald-700">Rs. {sale.paid_amount?.toLocaleString()}</span>
                 </div>
+                {advanceApplied > 0 && (
+                  <div className="flex justify-between text-stone-600">
+                    <span>Advance Applied:</span>
+                    <span>Rs. {advanceApplied.toLocaleString()}</span>
+                  </div>
+                )}
+                {tenderedAmount > 0 && (
+                  <div className="flex justify-between text-stone-600">
+                    <span>Cash Tendered:</span>
+                    <span>Rs. {tenderedAmount.toLocaleString()}</span>
+                  </div>
+                )}
+                {changeAmount > 0 && (
+                  <div className="flex justify-between text-emerald-700 font-bold">
+                    <span>Change Returned:</span>
+                    <span>Rs. {changeAmount.toLocaleString()}</span>
+                  </div>
+                )}
                 {effectiveDueAmount > 0 ? (
                   <div className="flex justify-between text-rose-700 font-bold">
                     <span>Balance Due (Khata):</span>
@@ -1290,7 +1320,7 @@ _Store Contact: ${storePhone}_`;
                     {settings.store_name}
                   </h1>
                   <p className="text-stone-700 text-xs font-semibold mt-0.5">
-                    Proprietor: {settings.owner_name || 'Imtayaz Ali'}
+                    Proprietor: {settings.owner_name || ''}
                   </p>
                   <p className="text-stone-600 text-xs mt-0.5">Hardware, Sanitary, Pipes, Paints & Building Materials</p>
                   <p className="text-stone-500 text-xs mt-0.5">{settings.address}</p>
@@ -1319,7 +1349,7 @@ _Store Contact: ${storePhone}_`;
                   <div className="font-bold text-sm text-stone-900">{sale.customer_name}</div>
                   {sale.customer_phone && <div className="text-stone-600 text-xs">Phone: {sale.customer_phone}</div>}
                   {sale.customer_address && <div className="text-stone-600 text-xs">Address: {sale.customer_address}</div>}
-                  
+
                   {/* Branch Details */}
                   <div className="mt-2 text-xs text-stone-600">
                     <span className="font-semibold text-stone-700">Billing Branch: </span>
@@ -1366,7 +1396,7 @@ _Store Contact: ${storePhone}_`;
                   </div>
                   <div>
                     <span className="text-stone-500">Served by (Cashier): </span>
-                    <span className="font-bold text-stone-900">{sale.cashier_name || 'Imtayaz Ali'}</span>
+                    <span className="font-bold text-stone-900">{sale.cashier_name || ''}</span>
                   </div>
                   <div>
                     <span className="text-stone-500">Branch Location: </span>
@@ -1399,7 +1429,7 @@ _Store Contact: ${storePhone}_`;
                         : Math.max(0, Number(item.quantity) - returnedQty);
                       const isFullyReturned = returnedQty >= item.quantity && item.quantity > 0;
                       const isPartiallyReturned = returnedQty > 0 && !isFullyReturned;
-                      
+
                       const activeLineTotal = isFullyReturned 
                         ? 0 
                         : isPartiallyReturned 
@@ -1553,7 +1583,7 @@ _Store Contact: ${storePhone}_`;
                   )}
                   {sale.tax_amount > 0 && (
                     <div className="flex justify-between">
-                      <span>Sales Tax:</span>
+                      <span>Included Tax:</span>
                       <span className="font-medium">Rs. {sale.tax_amount?.toLocaleString()}</span>
                     </div>
                   )}
@@ -1588,6 +1618,24 @@ _Store Contact: ${storePhone}_`;
                     <span>Amount Received:</span>
                     <span className="font-bold text-emerald-700">Rs. {sale.paid_amount?.toLocaleString()}</span>
                   </div>
+                  {advanceApplied > 0 && (
+                    <div className="flex justify-between">
+                      <span>Advance Applied:</span>
+                      <span>Rs. {advanceApplied.toLocaleString()}</span>
+                    </div>
+                  )}
+                  {tenderedAmount > 0 && (
+                    <div className="flex justify-between">
+                      <span>Cash Tendered:</span>
+                      <span>Rs. {tenderedAmount.toLocaleString()}</span>
+                    </div>
+                  )}
+                  {changeAmount > 0 && (
+                    <div className="flex justify-between text-emerald-700 font-bold">
+                      <span>Change Returned:</span>
+                      <span>Rs. {changeAmount.toLocaleString()}</span>
+                    </div>
+                  )}
                   <div className="flex justify-between text-rose-700 font-bold">
                     <span>Current Due (Khata):</span>
                     <span>Rs. {effectiveDueAmount.toLocaleString()}</span>

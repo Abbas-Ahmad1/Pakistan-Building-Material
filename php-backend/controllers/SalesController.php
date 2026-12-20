@@ -51,6 +51,8 @@ class SalesController
                 COALESCE(s.net_total, s.grand_total) as net_total,
                 COALESCE(s.returned_amount, 0.00) as returned_amount,
                 s.paid_amount,
+                s.tendered_amount,
+                s.change_amount,
                 s.due_amount,
                 s.payment_method,
                 s.payment_status,
@@ -139,6 +141,8 @@ class SalesController
             $s['net_total'] = (float)$s['net_total'];
             $s['returned_amount'] = (float)$s['returned_amount'];
             $s['paid_amount'] = (float)$s['paid_amount'];
+            $s['tendered_amount'] = (float)($s['tendered_amount'] ?? 0);
+            $s['change_amount'] = (float)($s['change_amount'] ?? 0);
             $s['due_amount'] = (float)$s['due_amount'];
             $s['loading_fee'] = (float)$s['loading_fee'];
             $s['cogs_total'] = (float)$s['cogs_total'];
@@ -181,6 +185,8 @@ class SalesController
                 c.name as customer_name,
                 c.phone as customer_phone,
                 c.address as customer_address,
+                c.outstanding_balance as customer_current_balance,
+                c.is_walk_in,
                 u.name as cashier_name,
                 b.name as branch_name,
                 b.address as branch_address,
@@ -207,6 +213,16 @@ class SalesController
         if (!$isAdmin) {
             $sale['cogs_total'] = 0.00;
             $sale['gross_profit'] = 0.00;
+        }
+        foreach (['subtotal','tax_amount','discount_amount','grand_total','paid_amount','tendered_amount','change_amount','due_amount','loading_fee','customer_current_balance'] as $moneyField) {
+            $sale[$moneyField] = (float)($sale[$moneyField] ?? 0);
+        }
+        $sale['is_walk_in'] = (int)($sale['is_walk_in'] ?? 0);
+        // Receipt identity always comes from settings, never hard-coded UI.
+        $settingsRows = $pdo->query("SELECT `key`, `value` FROM settings")->fetchAll(PDO::FETCH_ASSOC);
+        $sale['settings'] = [];
+        foreach ($settingsRows as $row) {
+            $sale['settings'][$row['key']] = $row['value'];
         }
 
         // Fetch items
@@ -303,18 +319,34 @@ class SalesController
             return;
         }
 
-        // Client-sent subtotal is ignored: totals are recalculated on the
-        // server from database product prices (see item processing below).
-        $taxAmount = round((float)$request->body('tax_amount', 0), 2);
+        // Client-sent subtotal and tax_amount are ignored: totals are
+        // recalculated on the server from database product prices, and
+        // prices are tax-included (Stage C). tax_amount stored on the
+        // sale is only the included-tax portion for the receipt breakdown.
         $discountAmount = round((float)$request->body('discount_amount', 0), 2);
         $loadingFee = round((float)$request->body('loading_fee', 0), 2);
         $paidAmount = round((float)$request->body('paid_amount', 0), 2);
+        $tenderedRaw = $request->body('tendered_amount');
+        $tenderedAmount = $tenderedRaw === null ? null : round((float)$tenderedRaw, 2);
         $paymentMethod = trim((string)$request->body('payment_method', 'Cash'));
+        // Canonical casing so shift/drawer checks cannot be bypassed
+        // with e.g. 'cash'.
+        foreach (['Cash', 'Card', 'Bank Transfer', 'EasyPaisa/JazzCash', 'Cheque', 'Credit', 'Credit/Khata'] as $knownMethod) {
+            if (strcasecmp($paymentMethod, $knownMethod) === 0) {
+                $paymentMethod = $knownMethod;
+                break;
+            }
+        }
         $deliveryStatus = trim((string)$request->body('delivery_status', 'DELIVERED'));
-        $shiftId = $request->body('shift_id') ? (int)$request->body('shift_id') : null;
+        $requestedShiftId = $request->body('shift_id') ? (int)$request->body('shift_id') : null;
+        $creditOverrideReason = trim((string)$request->body('credit_limit_override_reason', ''));
 
-        if ($taxAmount < 0 || $discountAmount < 0 || $loadingFee < 0 || $paidAmount < 0) {
-            Response::error('Tax, discount, loading fee and paid amount cannot be negative.', 422);
+        if ($discountAmount < 0 || $loadingFee < 0 || $paidAmount < 0 || ($tenderedAmount !== null && $tenderedAmount < 0)) {
+            Response::error('Discount, loading fee, paid amount and tendered amount cannot be negative.', 422);
+            return;
+        }
+        if ($paymentMethod === 'Cash' && $tenderedAmount !== null && $tenderedAmount + 0.01 < $paidAmount) {
+            Response::error('Tendered amount cannot be less than the paid amount.', 422);
             return;
         }
 
@@ -360,7 +392,7 @@ class SalesController
             // order) so advance consumption at the end of this sale cannot
             // race a concurrent khata payment for the same customer.
             $customerLockStmt = $pdo->prepare(
-                'SELECT id, is_walk_in FROM customers WHERE id = ? FOR UPDATE'
+                'SELECT id, is_walk_in, outstanding_balance, credit_limit FROM customers WHERE id = ? FOR UPDATE'
             );
             $customerLockStmt->execute([$customerId]);
             $lockedCustomer = $customerLockStmt->fetch(PDO::FETCH_ASSOC);
@@ -369,16 +401,31 @@ class SalesController
             }
             $isWalkInCustomer = (int)$lockedCustomer['is_walk_in'] === 1;
 
-            // A supplied shift must be the cashier's own OPEN shift in the
-            // session branch.
-            if ($shiftId) {
+            // Stage C shift linkage: a Cash sale with money received
+            // requires the cashier's own OPEN shift in the session branch,
+            // exactly like a cash khata payment. The shift is resolved
+            // server-side; a conflicting body shift_id is rejected.
+            // Non-cash / credit sales need no shift, but a supplied shift
+            // must still be the cashier's own OPEN shift.
+            $shiftId = null;
+            $needsShift = $paymentMethod === 'Cash' && $paidAmount > 0;
+            if ($needsShift || $requestedShiftId) {
                 $shiftStmt = $pdo->prepare(
                     "SELECT id FROM cash_drawer_shifts
-                     WHERE id = ? AND cashier_id = ? AND branch_id = ? AND status = 'OPEN'
+                     WHERE cashier_id = ? AND branch_id = ? AND status = 'OPEN'
+                     ORDER BY id DESC LIMIT 1
                      FOR UPDATE"
                 );
-                $shiftStmt->execute([$shiftId, $userId, $branchId]);
-                if (!$shiftStmt->fetchColumn()) {
+                $shiftStmt->execute([$userId, $branchId]);
+                $openShiftId = $shiftStmt->fetchColumn();
+                if (!$openShiftId) {
+                    if ($needsShift) {
+                        throw new \Exception('OPEN_SHIFT_REQUIRED: Open your cash drawer shift before taking a cash sale.');
+                    }
+                    throw new \Exception('Invalid shift: shift must be your own open shift in the active branch.');
+                }
+                $shiftId = (int)$openShiftId;
+                if ($requestedShiftId && $requestedShiftId !== $shiftId) {
                     throw new \Exception('Invalid shift: shift must be your own open shift in the active branch.');
                 }
             }
@@ -472,27 +519,82 @@ class SalesController
                 ];
             }
 
-            // Server-calculated totals. Discount is recorded as entered
-            // but cannot exceed the subtotal; tax cannot exceed subtotal.
+            // Server-calculated totals. Prices are tax-included: tax is
+            // never added on top. The stored tax_amount is only the
+            // included portion (grand_total * rate / (100 + rate)) shown
+            // as a receipt breakdown when settings tax_rate > 0.
             $subtotal = round($subtotal ?? 0, 2);
             if ($discountAmount > $subtotal) {
                 throw new \Exception('Discount cannot exceed the subtotal.');
-            }
-            if ($taxAmount > $subtotal) {
-                throw new \Exception('Tax amount cannot exceed the subtotal.');
             }
             $itemDiscountTotal = 0.00;
             foreach ($processedItems as $piCheck) {
                 $itemDiscountTotal += (float)$piCheck['discount'];
             }
-            $grandTotal = round($subtotal - $itemDiscountTotal + $taxAmount - $discountAmount + $loadingFee, 2);
+            $grandTotal = round($subtotal - $itemDiscountTotal - $discountAmount + $loadingFee, 2);
             if ($grandTotal < 0) {
                 throw new \Exception('Sale total cannot be negative.');
             }
+            $taxRateStmt = $pdo->query("SELECT `value` FROM settings WHERE `key` = 'tax_rate' LIMIT 1");
+            $taxRate = max(0.00, (float)($taxRateStmt ? $taxRateStmt->fetchColumn() : 0));
+            $taxAmount = $taxRate > 0 ? round($grandTotal * $taxRate / (100 + $taxRate), 2) : 0.00;
             if ($paidAmount > $grandTotal + 0.01) {
                 throw new \Exception('Paid amount cannot exceed the sale total.');
             }
             $dueAmount = round(max(0.00, $grandTotal - $paidAmount), 2);
+
+            // Tendered/change are record-only: paid_amount stays capped at
+            // the bill, so the drawer counts the bill amount, never the
+            // tendered note. Non-cash sales record tendered = paid.
+            if ($paymentMethod === 'Cash') {
+                $tenderedAmount = $tenderedAmount === null ? $paidAmount : $tenderedAmount;
+                $changeAmount = round(max(0.00, $tenderedAmount - $paidAmount), 2);
+            } else {
+                $tenderedAmount = $paidAmount;
+                $changeAmount = 0.00;
+            }
+
+            // Walk-in customers cannot carry udhaar: any due portion needs
+            // a named customer so the money is traceable in the khata.
+            if ($isWalkInCustomer && $dueAmount > 0.01) {
+                throw new \Exception('Walk-in customers cannot take udhaar (credit). Select or create a named customer, or collect the full bill.');
+            }
+
+            // Credit limit: checked on the due that remains AFTER advance
+            // consumption, before the sale is written. Advance available
+            // is same-branch COMPLETED payments minus net allocations
+            // (the customer row is already locked, so this cannot race a
+            // concurrent khata payment). Limit 0/unset means no limit.
+            $creditLimitOverrideUsed = false;
+            $creditLimit = round((float)($lockedCustomer['credit_limit'] ?? 0), 2);
+            if (!$isWalkInCustomer && $creditLimit > 0 && $dueAmount > 0.01) {
+                $advanceStmt = $pdo->prepare(
+                    "SELECT
+                        COALESCE((SELECT SUM(amount) FROM customer_payments
+                                  WHERE customer_id = ? AND branch_id = ? AND status = 'COMPLETED'), 0)
+                        - COALESCE((SELECT SUM(CASE WHEN entry_type = 'REVERSAL' THEN -amount ELSE amount END)
+                                    FROM customer_payment_allocations
+                                    WHERE customer_id = ? AND branch_id = ?), 0) AS available_advance"
+                );
+                $advanceStmt->execute([$customerId, $branchId, $customerId, $branchId]);
+                $availableAdvance = max(0.00, round((float)$advanceStmt->fetchColumn(), 2));
+                $dueAfterAdvance = round(max(0.00, $dueAmount - min($dueAmount, $availableAdvance)), 2);
+                $currentBalance = round((float)($lockedCustomer['outstanding_balance'] ?? 0), 2);
+                $projectedBalance = round($currentBalance + $dueAfterAdvance, 2);
+                if ($projectedBalance > $creditLimit + 0.01) {
+                    if ($creditOverrideReason === '') {
+                        throw new \Exception(sprintf(
+                            'CREDIT_LIMIT_EXCEEDED: Credit limit Rs. %s exceeded. Current balance Rs. %s, this sale adds Rs. %s udhaar (projected Rs. %s). Collect payment or ask an ADMIN to override with a reason.',
+                            number_format($creditLimit, 2), number_format($currentBalance, 2),
+                            number_format($dueAfterAdvance, 2), number_format($projectedBalance, 2)
+                        ));
+                    }
+                    if (($session['role'] ?? '') !== 'ADMIN') {
+                        throw new \Exception('CREDIT_OVERRIDE_FORBIDDEN: Only an ADMIN can override the credit limit.');
+                    }
+                    $creditLimitOverrideUsed = true;
+                }
+            }
             $paymentStatus = 'PAID';
             if ($dueAmount > 0 && $paidAmount > 0) {
                 $paymentStatus = 'PARTIAL';
@@ -506,12 +608,12 @@ class SalesController
                 INSERT INTO sales (
                     invoice_number, customer_id, sale_date, subtotal, tax_amount, discount_amount,
                     grand_total, original_grand_total, net_total, returned_amount, cogs_total,
-                    gross_profit, paid_amount, due_amount, payment_method, payment_status,
+                    gross_profit, paid_amount, tendered_amount, change_amount, due_amount, payment_method, payment_status,
                     cashier_id, cashier_name, branch_id, shift_id, delivery_status, loading_fee
                 ) VALUES (
                     ?, ?, NOW(), ?, ?, ?,
                     ?, ?, ?, 0.00, 0.00,
-                    ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?, ?, ?,
                     ?, ?, ?, ?, ?, ?
                 )
             ");
@@ -519,7 +621,7 @@ class SalesController
             $saleInsert->execute([
                 $invoiceNumber, $customerId, $subtotal, $taxAmount, $discountAmount,
                 $grandTotal, $grandTotal, $grandTotal,
-                $grandTotal, $paidAmount, $dueAmount, $paymentMethod, $paymentStatus,
+                $grandTotal, $paidAmount, $tenderedAmount, $changeAmount, $dueAmount, $paymentMethod, $paymentStatus,
                 $userId, $session['name'], $branchId, $shiftId, $deliveryStatus, $loadingFee
             ]);
 
@@ -679,6 +781,21 @@ class SalesController
                 $request->getClientIp()
             );
 
+            if ($creditLimitOverrideUsed) {
+                // Direct insert (not Auth::logAudit, which swallows
+                // failures) so the override audit is part of this
+                // transaction and rolls back with the sale.
+                $pdo->prepare(
+                    "INSERT INTO audit_logs (user_id, action, module, record_id, details, ip_address)
+                     VALUES (?, 'CREDIT_LIMIT_OVERRIDE', 'Sales', ?, ?, ?)"
+                )->execute([
+                    $userId, $saleId,
+                    "ADMIN overrode credit limit Rs. " . number_format($creditLimit, 2)
+                        . " for invoice #{$invoiceNumber}. Reason: {$creditOverrideReason}",
+                    $request->getClientIp(),
+                ]);
+            }
+
             Database::commit();
 
             Response::success([
@@ -686,6 +803,10 @@ class SalesController
                 'invoice_number' => $invoiceNumber,
                 'grand_total'    => $grandTotal,
                 'paid_amount'    => $paidAmount,
+                'tendered_amount' => $tenderedAmount,
+                'change_amount'  => $changeAmount,
+                'tax_amount'     => $taxAmount,
+                'tax_rate'       => $taxRate,
                 'due_amount'     => $dueAmount,
                 'payment_status' => $paymentStatus,
                 'advance_applied' => $advanceApplied,
@@ -694,10 +815,22 @@ class SalesController
         } catch (\Throwable $e) {
             Database::rollBack();
             $msg = $e->getMessage();
+            if (str_contains($msg, 'OPEN_SHIFT_REQUIRED:')) {
+                Response::error(trim(str_replace('OPEN_SHIFT_REQUIRED:', '', $msg)), 409);
+                return;
+            }
+            if (str_contains($msg, 'CREDIT_OVERRIDE_FORBIDDEN:')) {
+                Response::error(trim(str_replace('CREDIT_OVERRIDE_FORBIDDEN:', '', $msg)), 403);
+                return;
+            }
+            if (str_contains($msg, 'CREDIT_LIMIT_EXCEEDED:')) {
+                Response::error(trim(str_replace('CREDIT_LIMIT_EXCEEDED:', '', $msg)), 422);
+                return;
+            }
             $known = ['Insufficient stock', 'Price mismatch', 'Invalid discount',
-                      'Invalid shift', 'Discount cannot', 'Tax amount cannot',
+                      'Invalid shift', 'Discount cannot',
                       'Paid amount cannot', 'Sale total cannot', 'valid product',
-                      'not found in catalog', 'not found.'];
+                      'Walk-in customers cannot', 'not found in catalog', 'not found.'];
             foreach ($known as $needle) {
                 if (str_contains($msg, $needle)) {
                     Response::error($msg, 422);

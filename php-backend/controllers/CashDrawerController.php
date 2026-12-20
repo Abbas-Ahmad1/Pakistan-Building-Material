@@ -377,6 +377,10 @@ class CashDrawerController
      * the payment, and a non-cash settlement of a Cash invoice adds no
      * drawer cash. Initial checkout payments keep shift_id NULL and are
      * represented by the sale itself, never by customer_payments.
+     * Stage C: cash checkout now always carries the cashier's OPEN
+     * shift_id, and paid_amount is capped at the bill total while
+     * tendered/change are record-only — so a Rs. 620 bill paid with a
+     * Rs. 1,000 note adds exactly Rs. 620 here, never Rs. 1,000.
      * Legacy settlements recorded before allocations existed have no
      * allocation row and remain counted through paid_amount, as before.
      */

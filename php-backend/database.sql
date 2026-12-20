@@ -385,6 +385,8 @@ CREATE TABLE `sales` (
   `cogs_total` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
   `gross_profit` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
   `paid_amount` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+  `tendered_amount` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+  `change_amount` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
   `due_amount` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
   `payment_method` VARCHAR(50) NOT NULL,
   `payment_status` ENUM('PAID', 'PARTIAL', 'DUE') NOT NULL,
@@ -776,7 +778,7 @@ CREATE TABLE `login_attempts` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- 33. SCHEMA MIGRATIONS (Migration tracking)
--- NOTE: Migrations 001-007 are pre-applied in fresh installs: their schema changes
+-- NOTE: Migrations 001-008 are pre-applied in fresh installs: their schema changes
 -- are already reflected in the table definitions above and their data changes in
 -- seed.sql, so they are recorded here as applied to keep the migrator in sync.
 CREATE TABLE IF NOT EXISTS `schema_migrations` (
@@ -792,7 +794,8 @@ INSERT INTO `schema_migrations` (`migration`) VALUES
   ('004_add_batch_selling_prices.sql'),
   ('005_customer_opening_debt_settlement.sql'),
   ('006_payment_reversal.sql'),
-  ('007_security_hardening.sql')
+  ('007_security_hardening.sql'),
+  ('008_checkout_tendered_change.sql')
 ON DUPLICATE KEY UPDATE `migration` = `migration`;
 
 SET FOREIGN_KEY_CHECKS = 1;

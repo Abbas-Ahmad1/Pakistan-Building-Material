@@ -37,9 +37,12 @@ import { InvoiceLookupModal } from '../components/pos/InvoiceLookupModal';
 import { CashDrawerModal } from '../components/pos/CashDrawerModal';
 import { BarcodeSvg } from '../components/common/BarcodeSvg';
 import { useAuth } from '../context/AuthContext';
+import { useSettings } from '../context/SettingsContext';
 
 export const PosTerminal: React.FC = () => {
   const { user, branches, currentBranch, switchBranch } = useAuth();
+  const { settings } = useSettings();
+  const isAdmin = user?.role === 'ADMIN';
 
   // Products & Categories
   const [products, setProducts] = useState<Product[]>([]);
@@ -56,7 +59,6 @@ export const PosTerminal: React.FC = () => {
   // Customers & Contractor Khata State
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [selectedCustomerId, setSelectedCustomerId] = useState<number>(1);
-  const [cashierName, setCashierName] = useState<string>('Imtayaz Ali');
   const [showAddCustomerModal, setShowAddCustomerModal] = useState(false);
   const [isContractorDropdownOpen, setIsContractorDropdownOpen] = useState(false);
   const [contractorSearchQuery, setContractorSearchQuery] = useState('');
@@ -71,6 +73,7 @@ export const PosTerminal: React.FC = () => {
   // Payment State
   const [paymentMethod, setPaymentMethod] = useState<'Cash' | 'Credit' | 'Bank Transfer' | 'Card'>('Cash');
   const [paidAmount, setPaidAmount] = useState<string>('');
+  const [creditOverrideReason, setCreditOverrideReason] = useState<string>('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -382,9 +385,22 @@ export const PosTerminal: React.FC = () => {
     }
   }, [grandTotal, paymentMethod]);
 
+  // paidAmount input is the cash tendered by the customer. The bill is
+  // paid only up to the grand total; the rest is change returned and
+  // never enters the drawer count.
   const numPaid = Number(paidAmount) || 0;
-  const changeToReturn = Math.max(0, Math.round((numPaid - grandTotal) * 100) / 100);
-  const remainingDue = Math.max(0, Math.round((grandTotal - numPaid) * 100) / 100);
+  const paidForBill = Math.min(numPaid, grandTotal);
+  const changeToReturn = paymentMethod === 'Cash' ? Math.max(0, Math.round((numPaid - grandTotal) * 100) / 100) : 0;
+  const remainingDue = Math.max(0, Math.round((grandTotal - paidForBill) * 100) / 100);
+  // Prices are tax-included; this is only the included portion breakdown.
+  const includedTax = settings.tax_rate > 0
+    ? Math.round((grandTotal * settings.tax_rate / (100 + settings.tax_rate)) * 100) / 100
+    : 0;
+  const creditLimit = selectedCustomer && !selectedCustomer.is_walk_in ? Number(selectedCustomer.credit_limit || 0) : 0;
+  const projectedBalance = selectedCustomer
+    ? Math.round((Number(selectedCustomer.outstanding_balance || 0) + remainingDue) * 100) / 100
+    : 0;
+  const creditLimitExceeded = creditLimit > 0 && remainingDue > 0 && projectedBalance > creditLimit;
 
   // Filtered Contractors for the Contractor & Khata section
   const filteredCustomers = useMemo(() => {
@@ -434,10 +450,21 @@ export const PosTerminal: React.FC = () => {
       return;
     }
 
-    if (selectedCustomer?.is_walk_in && remainingDue > 0 && paymentMethod === 'Cash') {
-      setErrorMsg('Walk-in cash customers must pay the full bill. Select or create a contractor customer for Udhaar (Credit).');
+    if (selectedCustomer?.is_walk_in && remainingDue > 0) {
+      setErrorMsg('Walk-in customers cannot take udhaar. Select or create a named customer for Khata, or collect the full bill.');
       return;
     }
+
+    if (paymentMethod === 'Cash' && paidForBill > 0 && !activeShift) {
+      setErrorMsg('Open your cash drawer shift before taking a cash sale.');
+      setShowCashDrawerModal(true);
+      return;
+    }
+
+    // Credit limit is enforced by the backend after advance consumption
+    // (the frontend projection cannot see advance), so checkout is not
+    // hard-blocked here; the warning + ADMIN override reason above are
+    // sent and the backend 422/403 message is shown if it still exceeds.
 
     setIsSubmitting(true);
     try {
@@ -445,7 +472,7 @@ export const PosTerminal: React.FC = () => {
       const payload = {
         branch_id: activeBranchId,
         customer_id: selectedCustomerId,
-        cashier_name: cashierName.trim() || 'Imtayaz Ali',
+        shift_id: activeShift?.id,
         items: cart.map((item) => ({
           product_id: item.product.id,
           quantity: item.quantity,
@@ -455,7 +482,9 @@ export const PosTerminal: React.FC = () => {
         })),
         discount_amount: Number(orderDiscount) || 0,
         loading_fee: Number(loadingFee) || 0,
-        paid_amount: numPaid,
+        paid_amount: paidForBill,
+        tendered_amount: paymentMethod === 'Cash' ? numPaid : paidForBill,
+        credit_limit_override_reason: creditOverrideReason.trim() || undefined,
         payment_method: paymentMethod,
       };
 
@@ -467,6 +496,10 @@ export const PosTerminal: React.FC = () => {
         invoice_number: string;
         grand_total: number;
         paid_amount: number;
+        tendered_amount?: number;
+        change_amount?: number;
+        advance_applied?: number;
+        tax_amount?: number;
         due_amount: number;
         payment_status: Sale['payment_status'];
       }>('/api/sales', {
@@ -491,10 +524,12 @@ export const PosTerminal: React.FC = () => {
             net_total:
               lookupRes.data.net_total === undefined ? undefined : Number(lookupRes.data.net_total),
             paid_amount: Number(lookupRes.data.paid_amount || 0),
+            tendered_amount: Number(lookupRes.data.tendered_amount ?? res.data.tendered_amount ?? 0),
+            change_amount: Number(lookupRes.data.change_amount ?? res.data.change_amount ?? 0),
+            advance_applied: Number(res.data.advance_applied || 0),
             due_amount: Number(lookupRes.data.due_amount || 0),
             returned_amount: Number(lookupRes.data.returned_amount || 0),
-            cashier_name:
-              lookupRes.data.cashier_name || cashierName.trim() || user?.name || 'Terminal Cashier',
+            cashier_name: lookupRes.data.cashier_name || user?.name || '',
           };
         } else {
           // Receipt fallback from the flat summary + cart if lookup fails.
@@ -511,16 +546,19 @@ export const PosTerminal: React.FC = () => {
                 (Number(orderDiscount) || 0) -
                 (Number(loadingFee) || 0)
             ),
-            tax_amount: 0,
+            tax_amount: Number(res.data.tax_amount || 0),
             discount_amount: Number(orderDiscount) || 0,
             loading_fee: Number(loadingFee) || 0,
             grand_total: Number(res.data.grand_total || 0),
             paid_amount: Number(res.data.paid_amount || 0),
+            tendered_amount: Number(res.data.tendered_amount || 0),
+            change_amount: Number(res.data.change_amount || 0),
+            advance_applied: Number(res.data.advance_applied || 0),
             due_amount: Number(res.data.due_amount || 0),
             payment_method: paymentMethod,
             payment_status: res.data.payment_status,
             cashier_id: user?.id || 0,
-            cashier_name: cashierName.trim() || user?.name || 'Terminal Cashier',
+            cashier_name: user?.name || '',
             branch_id: activeBranchId,
             branch_name: currentBranch?.name,
             items: cart.map((item) => ({
@@ -542,6 +580,7 @@ export const PosTerminal: React.FC = () => {
 
         // Reset cart
         setCart([]);
+        setCreditOverrideReason('');
         setOrderDiscount(0);
         setLoadingFee(0);
         setIsMobileCartOpen(false);
@@ -916,16 +955,7 @@ export const PosTerminal: React.FC = () => {
                   <span>Cashier / Billed By</span>
                 </label>
                 <div className="flex items-center space-x-1.5 text-[10px]">
-                  {cashierName !== 'Imtayaz Ali' && (
-                    <button
-                      type="button"
-                      onClick={() => setCashierName('Imtayaz Ali')}
-                      className="text-amber-700 hover:text-amber-900 font-bold underline"
-                      title="Reset to default (Imtayaz Ali)"
-                    >
-                      Reset (Imtayaz Ali)
-                    </button>
-                  )}
+
                   <span className="text-stone-400 font-medium">Prints on Bill</span>
                 </div>
               </div>
@@ -933,10 +963,10 @@ export const PosTerminal: React.FC = () => {
                 <input
                   id="cashier-name-desktop"
                   type="text"
-                  value={cashierName}
-                  onChange={(e) => setCashierName(e.target.value)}
-                  placeholder="Cashier Name (e.g. Imtayaz Ali)"
-                  className="w-full px-3 py-1.5 bg-white border border-stone-300 rounded-lg text-xs font-bold text-stone-900 placeholder-stone-400 focus:outline-none focus:ring-2 focus:ring-amber-500 focus:border-amber-500 transition-all shadow-2xs"
+                  value={user?.name || ''}
+                  readOnly
+                  title="Cashier is the logged-in user and prints on the bill"
+                  className="w-full px-3 py-1.5 bg-stone-100 border border-stone-300 rounded-lg text-xs font-bold text-stone-900 shadow-2xs"
                 />
               </div>
             </div>
@@ -1398,6 +1428,32 @@ export const PosTerminal: React.FC = () => {
               </div>
             </div>
 
+            {includedTax > 0 && (
+              <div className="flex justify-between text-[11px] text-stone-500 px-1">
+                <span>Included Tax ({settings.tax_rate}%):</span>
+                <span>Rs. {includedTax.toLocaleString()} (already in total)</span>
+              </div>
+            )}
+
+            {creditLimitExceeded && (
+              <div className="p-2.5 bg-rose-50 border border-rose-300 rounded-xl text-rose-900 text-xs space-y-2">
+                <div className="font-bold">
+                  Credit limit exceeded: limit Rs. {creditLimit.toLocaleString()}, projected balance Rs. {projectedBalance.toLocaleString()}.
+                </div>
+                {isAdmin ? (
+                  <input
+                    type="text"
+                    value={creditOverrideReason}
+                    onChange={(e) => setCreditOverrideReason(e.target.value)}
+                    placeholder="ADMIN override reason (required, audit logged)"
+                    className="w-full px-2.5 py-1.5 bg-white border border-rose-300 rounded-lg text-xs font-semibold focus:outline-none focus:ring-1 focus:ring-rose-500"
+                  />
+                ) : (
+                  <div>Collect payment or ask an ADMIN to override.</div>
+                )}
+              </div>
+            )}
+
             {/* Payment Method Selector */}
             <div>
               <label className="block text-[10px] uppercase font-bold text-stone-500 tracking-wider mb-1.5">
@@ -1435,7 +1491,7 @@ export const PosTerminal: React.FC = () => {
             <div className="grid grid-cols-2 gap-2 text-xs">
               <div>
                 <label className="block text-[10px] uppercase font-bold text-stone-500 mb-1">
-                  Paid Amount (Rs.)
+                  Cash Received / Tendered (Rs.)
                 </label>
                 <input
                   type="number"
@@ -1540,16 +1596,7 @@ export const PosTerminal: React.FC = () => {
                       <span>Cashier / Billed By</span>
                     </label>
                     <div className="flex items-center space-x-1.5 text-[10px]">
-                      {cashierName !== 'Imtayaz Ali' && (
-                        <button
-                          type="button"
-                          onClick={() => setCashierName('Imtayaz Ali')}
-                          className="text-amber-700 hover:text-amber-900 font-bold underline"
-                          title="Reset to default (Imtayaz Ali)"
-                        >
-                          Reset (Imtayaz Ali)
-                        </button>
-                      )}
+
                       <span className="text-stone-400 font-medium">Prints on Bill</span>
                     </div>
                   </div>
@@ -1557,10 +1604,10 @@ export const PosTerminal: React.FC = () => {
                     <input
                       id="cashier-name-mobile"
                       type="text"
-                      value={cashierName}
-                      onChange={(e) => setCashierName(e.target.value)}
-                      placeholder="Cashier Name (e.g. Imtayaz Ali)"
-                      className="w-full px-3 py-1.5 bg-white border border-stone-300 rounded-lg text-xs font-bold text-stone-900 placeholder-stone-400 focus:outline-none focus:ring-2 focus:ring-amber-500 focus:border-amber-500 transition-all shadow-2xs"
+                      value={user?.name || ''}
+                  readOnly
+                  title="Cashier is the logged-in user and prints on the bill"
+                      className="w-full px-3 py-1.5 bg-stone-100 border border-stone-300 rounded-lg text-xs font-bold text-stone-900 shadow-2xs"
                     />
                   </div>
                 </div>
@@ -1847,6 +1894,30 @@ export const PosTerminal: React.FC = () => {
                   </div>
                 </div>
 
+                {includedTax > 0 && (
+                  <div className="flex justify-between text-[11px] text-stone-500 px-1">
+                    <span>Included Tax ({settings.tax_rate}%):</span>
+                    <span>Rs. {includedTax.toLocaleString()} (already in total)</span>
+                  </div>
+                )}
+                {creditLimitExceeded && (
+                  <div className="p-2.5 bg-rose-50 border border-rose-300 rounded-xl text-rose-900 text-xs space-y-2">
+                    <div className="font-bold">
+                      Credit limit exceeded: limit Rs. {creditLimit.toLocaleString()}, projected Rs. {projectedBalance.toLocaleString()}.
+                    </div>
+                    {isAdmin ? (
+                      <input
+                        type="text"
+                        value={creditOverrideReason}
+                        onChange={(e) => setCreditOverrideReason(e.target.value)}
+                        placeholder="ADMIN override reason (required)"
+                        className="w-full px-2.5 py-1.5 bg-white border border-rose-300 rounded-lg text-xs font-semibold"
+                      />
+                    ) : (
+                      <div>Collect payment or ask an ADMIN to override.</div>
+                    )}
+                  </div>
+                )}
                 <div>
                   <label className="block text-[10px] uppercase font-bold text-stone-500 mb-1">
                     Payment Method
@@ -1871,7 +1942,7 @@ export const PosTerminal: React.FC = () => {
 
                 <div className="grid grid-cols-2 gap-2 text-xs">
                   <div>
-                    <label className="block text-[10px] font-bold text-stone-500 mb-0.5">Paid (Rs.)</label>
+                    <label className="block text-[10px] font-bold text-stone-500 mb-0.5">Cash Received (Rs.)</label>
                     <input
                       type="number"
                       value={paidAmount}
