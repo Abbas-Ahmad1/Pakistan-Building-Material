@@ -556,7 +556,7 @@ export const PosTerminal: React.FC = () => {
     }
 
     if (isNewMobileCustomer && !customerNameInput.trim()) {
-      setErrorMsg('Ye number naya hai, customer ka naam bhi likhein taake khata ban jaye. (New number: customer name is required.)');
+      setErrorMsg('New number: customer name is required to create the account.');
       return;
     }
 
@@ -714,8 +714,8 @@ export const PosTerminal: React.FC = () => {
 
   // Mandatory customer mobile identity fields (desktop + mobile cart).
   const renderCustomerMobileFields = (idSuffix: string) => (
-    <div className="p-3 bg-amber-50 border border-amber-300 rounded-xl space-y-2">
-      <label htmlFor={`customer-mobile-${idSuffix}`} className="block text-[11px] font-black uppercase tracking-wide text-amber-900">
+    <div className="p-3.5 bg-stone-50 border border-stone-200 border-l-4 border-l-amber-600 rounded-xl space-y-2.5">
+      <label htmlFor={`customer-mobile-${idSuffix}`} className="block text-[11px] font-bold uppercase tracking-wide text-stone-700">
         Customer Mobile Number * (lazmi)
       </label>
       <input
@@ -726,7 +726,7 @@ export const PosTerminal: React.FC = () => {
         placeholder="03001234567"
         value={customerMobile}
         onChange={(e) => setCustomerMobile(e.target.value)}
-        className="w-full px-3 py-2 bg-white border border-amber-300 rounded-lg text-sm font-bold text-stone-900 placeholder-stone-400 focus:outline-none focus:ring-2 focus:ring-amber-500"
+        className="w-full px-3 py-2.5 bg-white border border-stone-300 rounded-lg text-sm font-bold tracking-wide text-stone-900 placeholder-stone-400 focus:outline-none focus:border-amber-600 focus:ring-2 focus:ring-amber-600/20"
       />
       {customerMobile.trim() !== '' && !canonicalMobile && (
         <p className="text-[11px] font-semibold text-rose-700">
@@ -735,9 +735,9 @@ export const PosTerminal: React.FC = () => {
       )}
       {matchedCustomer && (
         <div className="text-[11px] font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg px-2.5 py-2 space-y-0.5">
-          <div>Customer mil gaya: <span className="font-black">{matchedCustomer.name}</span> — bill isi ke khate mein jayega.</div>
+          <div>Customer found: <span className="font-black">{matchedCustomer.name}</span> — bill will be added to this customer's account.</div>
           <div>
-            Khata due: Rs. {Number(matchedCustomer.outstanding_balance || 0).toLocaleString()}
+            Account due: Rs. {Number(matchedCustomer.outstanding_balance || 0).toLocaleString()}
             {Number(matchedCustomer.advance_amount || 0) > 0 &&
               ` • Advance: Rs. ${Number(matchedCustomer.advance_amount).toLocaleString()}`}
           </div>
@@ -746,7 +746,7 @@ export const PosTerminal: React.FC = () => {
       {isNewMobileCustomer && (
         <div className="space-y-1.5">
           <p className="text-[11px] font-semibold text-amber-900">
-            Ye number naya hai — naam likhein, checkout par naya khata ban jayega.
+            New number — enter the name, a new account will be created at checkout.
           </p>
           <input
             id={`customer-name-${idSuffix}`}
@@ -755,7 +755,7 @@ export const PosTerminal: React.FC = () => {
             placeholder="Customer ka naam *"
             value={customerNameInput}
             onChange={(e) => setCustomerNameInput(e.target.value)}
-            className="w-full px-3 py-2 bg-white border border-amber-300 rounded-lg text-sm font-bold text-stone-900 placeholder-stone-400 focus:outline-none focus:ring-2 focus:ring-amber-500"
+            className="w-full px-3 py-2.5 bg-white border border-stone-300 rounded-lg text-sm font-bold tracking-wide text-stone-900 placeholder-stone-400 focus:outline-none focus:border-amber-600 focus:ring-2 focus:ring-amber-600/20"
           />
         </div>
       )}
@@ -1112,7 +1112,7 @@ export const PosTerminal: React.FC = () => {
         <button
           type="button"
           onClick={() => setIsMobileCartOpen(true)}
-          className="px-4 py-2.5 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 active:scale-95 text-white rounded-xl text-xs font-black shadow-md flex items-center space-x-2 transition-all"
+          className="px-4 py-2.5 bg-amber-600 hover:bg-amber-500 active:scale-[0.98] text-white rounded-lg text-xs font-bold shadow-sm flex items-center space-x-2 transition-colors focus:outline-none focus:ring-2 focus:ring-amber-500 focus:ring-offset-2 focus:ring-offset-stone-900"
         >
           <span>View Cart & Pay</span>
           <ArrowRight className="w-4 h-4" />
@@ -1344,7 +1344,7 @@ export const PosTerminal: React.FC = () => {
 
             {/* Roomy Contractor Khata Active Ledger Details Card */}
             {selectedCustomer && !selectedCustomer.is_walk_in && (
-              <div className="p-3.5 bg-gradient-to-br from-amber-50 to-orange-50/60 border border-amber-300 rounded-xl space-y-2 text-amber-950 shadow-2xs">
+              <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-xl space-y-2 text-stone-900">
                 <div className="flex items-center justify-between text-xs">
                   <div className="flex items-center space-x-1.5 font-bold">
                     <ShieldAlert className="w-4 h-4 text-amber-700 shrink-0" />
@@ -1356,14 +1356,14 @@ export const PosTerminal: React.FC = () => {
                 </div>
 
                 <div className="grid grid-cols-2 gap-2.5 pt-1 border-t border-amber-200/80 text-xs">
-                  <div className="bg-white/80 p-2 rounded-lg border border-amber-200">
+                  <div className="bg-white p-2.5 rounded-lg border border-stone-200">
                     <span className="block text-[10px] uppercase font-bold text-stone-500">Current Due (Khata)</span>
                     <span className="text-sm font-black text-rose-700">
                       Rs. {selectedCustomer.outstanding_balance?.toLocaleString()}
                     </span>
                   </div>
 
-                  <div className="bg-white/80 p-2 rounded-lg border border-amber-200">
+                  <div className="bg-white p-2.5 rounded-lg border border-stone-200">
                     <span className="block text-[10px] uppercase font-bold text-stone-500">Credit Limit</span>
                     <span className="text-xs font-bold text-stone-800">
                       {selectedCustomer.credit_limit > 0
@@ -1538,7 +1538,7 @@ export const PosTerminal: React.FC = () => {
                           onClick={() => togglePriceTier(item.product.id)}
                           className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase transition-colors ${
                             item.priceTier === 'wholesale'
-                              ? 'bg-blue-100 text-blue-800'
+                              ? 'bg-amber-100 text-amber-800 border border-amber-200'
                               : 'bg-stone-100 text-stone-700 hover:bg-stone-200'
                           }`}
                           title="Toggle Retail / Wholesale Price"
@@ -1619,7 +1619,7 @@ export const PosTerminal: React.FC = () => {
 
               <div className="flex justify-between text-sm font-black text-stone-900 pt-2 border-t border-stone-200">
                 <span>Grand Total:</span>
-                <span className="text-amber-600 text-base">Rs. {grandTotal.toLocaleString()}</span>
+                <span className="text-stone-900 text-lg tracking-tight">Rs. {grandTotal.toLocaleString()}</span>
               </div>
             </div>
 
@@ -1670,8 +1670,8 @@ export const PosTerminal: React.FC = () => {
                       onClick={() => setPaymentMethod(m.id as any)}
                       className={`py-2 px-1 rounded-xl text-[11px] font-bold flex flex-col items-center justify-center transition-all ${
                         isSelected
-                          ? 'bg-amber-600 text-white shadow-xs'
-                          : 'bg-stone-100 text-stone-700 hover:bg-stone-200'
+                          ? 'bg-stone-900 text-white border border-stone-900 shadow-sm'
+                          : 'bg-white text-stone-600 border border-stone-200 hover:border-amber-400 hover:text-stone-900'
                       }`}
                     >
                       <Icon className="w-3.5 h-3.5 mb-0.5" />
@@ -1694,7 +1694,7 @@ export const PosTerminal: React.FC = () => {
                   value={paidAmount}
                   onChange={(e) => setPaidAmount(e.target.value)}
                   placeholder="0"
-                  className="w-full px-2.5 py-2 font-bold text-stone-900 border border-stone-300 rounded-lg focus:outline-none focus:ring-1 focus:ring-amber-500"
+                  className="w-full px-2.5 py-2.5 text-sm font-bold text-stone-900 border border-stone-300 rounded-lg focus:outline-none focus:border-amber-600 focus:ring-2 focus:ring-amber-600/20"
                 />
               </div>
 
@@ -1703,11 +1703,11 @@ export const PosTerminal: React.FC = () => {
                   {changeToReturn > 0 ? 'Change Return' : 'Khata / Due'}
                 </label>
                 {changeToReturn > 0 ? (
-                  <div className="py-2 px-2.5 bg-emerald-50 border border-emerald-200 rounded-lg text-emerald-800 text-center">
+                  <div className="py-2.5 px-2.5 bg-emerald-50 border border-emerald-200 rounded-lg text-emerald-800 text-center">
                     <span className="text-xs font-black">Rs. {changeToReturn.toLocaleString()}</span>
                   </div>
                 ) : (
-                  <div className="py-2 px-2.5 bg-rose-50 border border-rose-200 rounded-lg text-rose-800 text-center">
+                  <div className="py-2.5 px-2.5 bg-amber-50 border border-amber-200 rounded-lg text-amber-900 text-center">
                     <span className="text-xs font-black">Rs. {remainingDue.toLocaleString()}</span>
                   </div>
                 )}
@@ -1717,12 +1717,12 @@ export const PosTerminal: React.FC = () => {
         </div>
 
         {/* ================= 4. STICKY / FIXED BOTTOM CHECKOUT BUTTON ================= */}
-        <div className="sticky bottom-0 z-20 bg-white/95 backdrop-blur-md p-3.5 md:p-4 border-t border-stone-200 shadow-[0_-4px_20px_rgba(0,0,0,0.08)] shrink-0 flex items-center space-x-2.5">
+        <div className="sticky bottom-0 z-20 bg-white p-3.5 md:p-4 border-t border-stone-200 shadow-[0_-2px_10px_rgba(0,0,0,0.05)] shrink-0 flex items-center space-x-2.5">
           <button
             type="button"
             disabled={cart.length === 0}
             onClick={() => setCart([])}
-            className="px-3 py-3 bg-stone-100 hover:bg-rose-50 hover:text-rose-700 hover:border-rose-200 border border-stone-200 disabled:opacity-40 disabled:hover:bg-stone-100 disabled:hover:text-stone-400 text-stone-600 font-bold rounded-2xl text-xs transition-colors shrink-0 flex flex-col items-center justify-center min-w-[52px]"
+            className="px-3 py-3 bg-stone-100 hover:bg-rose-50 hover:text-rose-700 hover:border-rose-200 border border-stone-200 disabled:opacity-40 disabled:hover:bg-stone-100 disabled:hover:text-stone-400 text-stone-600 font-bold rounded-xl text-xs transition-colors shrink-0 flex flex-col items-center justify-center min-w-[56px] min-h-[56px]"
             title="Clear Cart"
           >
             <Trash2 className="w-4 h-4 mb-0.5" />
@@ -1733,27 +1733,27 @@ export const PosTerminal: React.FC = () => {
             type="button"
             disabled={cart.length === 0 || isSubmitting}
             onClick={handleCheckout}
-            className="flex-1 py-3.5 px-4 bg-gradient-to-r from-emerald-600 via-emerald-700 to-teal-700 hover:from-emerald-500 hover:to-teal-600 active:scale-[0.98] disabled:from-stone-300 disabled:to-stone-400 disabled:opacity-60 disabled:cursor-not-allowed text-white font-black rounded-2xl text-xs md:text-sm flex items-center justify-between shadow-lg shadow-emerald-700/25 border border-emerald-500/30 transition-all group"
+            className="flex-1 min-h-[56px] py-3 px-4 bg-stone-900 hover:bg-stone-800 active:scale-[0.99] disabled:bg-stone-200 disabled:text-stone-400 disabled:cursor-not-allowed text-white font-bold rounded-xl text-xs md:text-sm flex items-center justify-between shadow-sm border border-stone-900 disabled:border-stone-200 transition-colors focus:outline-none focus:ring-2 focus:ring-amber-500 focus:ring-offset-2 group"
           >
             <div className="flex items-center space-x-2.5 min-w-0">
-              <div className="w-8 h-8 rounded-xl bg-white/15 flex items-center justify-center shrink-0 group-hover:scale-105 transition-transform">
+              <div className="w-8 h-8 rounded-lg bg-white/10 flex items-center justify-center shrink-0">
                 {isSubmitting ? (
                   <RefreshCw className="w-4 h-4 animate-spin text-white" />
                 ) : (
-                  <Printer className="w-4 h-4 text-emerald-100" />
+                  <Printer className="w-4 h-4 text-amber-400" />
                 )}
               </div>
               <div className="text-left truncate">
-                <div className="text-[11px] sm:text-xs font-black tracking-wide uppercase leading-tight">
+                <div className="text-xs sm:text-sm font-bold tracking-wide leading-tight">
                   {isSubmitting ? 'Processing Bill...' : 'Payment / Confirm Order'}
                 </div>
-                <div className="text-[10px] text-emerald-100/90 font-medium leading-tight mt-0.5">
+                <div className="text-[10px] text-stone-300 font-medium leading-tight mt-0.5">
                   {cart.length} {cart.length === 1 ? 'item' : 'items'} • {paymentMethod}
                 </div>
               </div>
             </div>
 
-            <div className="px-2.5 py-1 bg-white text-emerald-900 rounded-xl font-black text-xs sm:text-sm shadow-xs shrink-0 ml-2">
+            <div className="px-3 py-1.5 bg-amber-500 text-stone-950 rounded-lg font-black text-sm sm:text-base tracking-tight shrink-0 ml-2">
               Rs. {grandTotal.toLocaleString()}
             </div>
           </button>
@@ -2086,7 +2086,7 @@ export const PosTerminal: React.FC = () => {
                   </div>
                   <div className="flex justify-between text-sm font-black text-stone-900 pt-1 border-t border-stone-200">
                     <span>Grand Total:</span>
-                    <span className="text-amber-600">Rs. {grandTotal.toLocaleString()}</span>
+                    <span className="text-stone-900 text-base tracking-tight">Rs. {grandTotal.toLocaleString()}</span>
                   </div>
                 </div>
 
@@ -2124,10 +2124,10 @@ export const PosTerminal: React.FC = () => {
                         key={pm}
                         type="button"
                         onClick={() => setPaymentMethod(pm as any)}
-                        className={`py-1.5 rounded-lg text-[10px] font-bold ${
+                        className={`py-2 rounded-lg text-[10px] font-bold transition-colors ${
                           paymentMethod === pm
-                            ? 'bg-amber-600 text-white shadow-xs'
-                            : 'bg-stone-100 text-stone-700'
+                            ? 'bg-stone-900 text-white border border-stone-900 shadow-sm'
+                            : 'bg-white text-stone-600 border border-stone-200 hover:border-amber-400 hover:text-stone-900'
                         }`}
                       >
                         {pm === 'Credit' ? 'Khata' : pm === 'Bank Transfer' ? 'Bank' : pm}
@@ -2159,12 +2159,12 @@ export const PosTerminal: React.FC = () => {
             </div>
 
             {/* Mobile Drawer Sticky Checkout Button */}
-            <div className="sticky bottom-0 z-30 bg-white/95 backdrop-blur-md p-3.5 sm:p-4 border-t border-stone-200 shadow-[0_-4px_20px_rgba(0,0,0,0.12)] shrink-0 flex items-center space-x-2.5">
+            <div className="sticky bottom-0 z-30 bg-white p-3.5 sm:p-4 border-t border-stone-200 shadow-[0_-2px_10px_rgba(0,0,0,0.06)] shrink-0 flex items-center space-x-2.5">
               <button
                 type="button"
                 disabled={cart.length === 0}
                 onClick={() => setCart([])}
-                className="px-3 py-3 bg-stone-100 hover:bg-rose-50 hover:text-rose-700 hover:border-rose-200 border border-stone-200 disabled:opacity-40 disabled:hover:bg-stone-100 disabled:hover:text-stone-400 text-stone-600 font-bold rounded-2xl text-xs transition-colors shrink-0 flex flex-col items-center justify-center min-w-[52px]"
+                className="px-3 py-3 bg-stone-100 hover:bg-rose-50 hover:text-rose-700 hover:border-rose-200 border border-stone-200 disabled:opacity-40 disabled:hover:bg-stone-100 disabled:hover:text-stone-400 text-stone-600 font-bold rounded-xl text-xs transition-colors shrink-0 flex flex-col items-center justify-center min-w-[56px] min-h-[56px]"
                 title="Clear Cart"
               >
                 <Trash2 className="w-4 h-4 mb-0.5" />
@@ -2175,27 +2175,27 @@ export const PosTerminal: React.FC = () => {
                 type="button"
                 disabled={cart.length === 0 || isSubmitting}
                 onClick={handleCheckout}
-                className="flex-1 py-3.5 px-4 bg-gradient-to-r from-emerald-600 via-emerald-700 to-teal-700 hover:from-emerald-500 hover:to-teal-600 active:scale-[0.98] disabled:from-stone-300 disabled:to-stone-400 disabled:opacity-60 disabled:cursor-not-allowed text-white font-black rounded-2xl text-xs sm:text-sm flex items-center justify-between shadow-lg shadow-emerald-700/25 border border-emerald-500/30 transition-all group"
+                className="flex-1 min-h-[56px] py-3 px-4 bg-stone-900 hover:bg-stone-800 active:scale-[0.99] disabled:bg-stone-200 disabled:text-stone-400 disabled:cursor-not-allowed text-white font-bold rounded-xl text-xs sm:text-sm flex items-center justify-between shadow-sm border border-stone-900 disabled:border-stone-200 transition-colors focus:outline-none focus:ring-2 focus:ring-amber-500 focus:ring-offset-2 group"
               >
                 <div className="flex items-center space-x-2.5 min-w-0">
-                  <div className="w-8 h-8 rounded-xl bg-white/15 flex items-center justify-center shrink-0 group-hover:scale-105 transition-transform">
+                  <div className="w-8 h-8 rounded-lg bg-white/10 flex items-center justify-center shrink-0">
                     {isSubmitting ? (
                       <RefreshCw className="w-4 h-4 animate-spin text-white" />
                     ) : (
-                      <Printer className="w-4 h-4 text-emerald-100" />
+                      <Printer className="w-4 h-4 text-amber-400" />
                     )}
                   </div>
                   <div className="text-left truncate">
-                    <div className="text-[11px] sm:text-xs font-black tracking-wide uppercase leading-tight">
+                    <div className="text-xs sm:text-sm font-bold tracking-wide leading-tight">
                       {isSubmitting ? 'Processing Bill...' : 'Payment / Confirm Order'}
                     </div>
-                    <div className="text-[10px] text-emerald-100/90 font-medium leading-tight mt-0.5">
+                    <div className="text-[10px] text-stone-300 font-medium leading-tight mt-0.5">
                       {cart.length} {cart.length === 1 ? 'item' : 'items'} • {paymentMethod}
                     </div>
                   </div>
                 </div>
 
-                <div className="px-2.5 py-1 bg-white text-emerald-900 rounded-xl font-black text-xs sm:text-sm shadow-xs shrink-0 ml-2">
+                <div className="px-3 py-1.5 bg-amber-500 text-stone-950 rounded-lg font-black text-sm sm:text-base tracking-tight shrink-0 ml-2">
                   Rs. {grandTotal.toLocaleString()}
                 </div>
               </button>
