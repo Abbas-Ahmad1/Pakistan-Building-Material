@@ -73,6 +73,8 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
     auto_price_update: false,
   });
 
+  const [branches, setBranches] = useState<Array<{ id: number; name: string }>>([]);
+  const [openingStock, setOpeningStock] = useState<Record<number, string>>({});
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -125,6 +127,14 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
       });
     }
     setError(null);
+    setOpeningStock({});
+    if (isOpen && !productToEdit) {
+      apiRequest('/api/branches').then((res) => {
+        if (res.success && Array.isArray(res.data)) {
+          setBranches(res.data.filter((b: any) => !b.status || b.status === 'ACTIVE'));
+        }
+      });
+    }
   }, [productToEdit, isOpen, categories, suppliers, settings]);
 
   if (!isOpen) return null;
@@ -185,7 +195,14 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
       purchase_price: cost,
       selling_price: selling,
       wholesale_price: wholesale,
-      current_stock: Number(formData.current_stock) || 0,
+      current_stock: isEditing
+        ? Number(formData.current_stock) || 0
+        : branches.reduce((sum, b) => sum + (Number(openingStock[b.id]) || 0), 0) || Number(formData.current_stock) || 0,
+      opening_stock: isEditing
+        ? undefined
+        : branches
+            .map((b) => ({ branch_id: b.id, quantity: Number(openingStock[b.id]) || 0 }))
+            .filter((row) => row.quantity > 0),
       minimum_stock: Number(formData.minimum_stock) || 5,
       pricing_mode: formData.pricing_mode,
       markup_percentage: formData.markup_percentage ? Number(formData.markup_percentage) : null,
@@ -690,6 +707,25 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
                   <span className="text-[10px] text-stone-400 mt-0.5 block">
                     Use &ldquo;Adjust Stock&rdquo; to modify physical inventory.
                   </span>
+                )}
+                {!isEditing && branches.length > 0 && (
+                  <div className="mt-2 space-y-1.5">
+                    <span className="text-[10px] text-stone-500 block">
+                      Opening stock per branch (register se har branch ka maal alag):
+                    </span>
+                    {branches.map((b) => (
+                      <div key={b.id} className="flex items-center gap-2">
+                        <span className="text-[11px] text-stone-600 flex-1 truncate">{b.name}</span>
+                        <input
+                          type="number" step="any" min="0"
+                          value={openingStock[b.id] || ''}
+                          onChange={(e) => setOpeningStock({ ...openingStock, [b.id]: e.target.value })}
+                          placeholder="0"
+                          className="w-24 px-2 py-1.5 border border-stone-300 rounded-lg text-xs font-mono focus:ring-2 focus:ring-amber-600 focus:outline-none"
+                        />
+                      </div>
+                    ))}
+                  </div>
                 )}
               </div>
 

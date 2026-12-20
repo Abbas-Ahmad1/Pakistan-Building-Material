@@ -21,6 +21,7 @@ import {
 } from 'lucide-react';
 import { apiRequest } from '../services/api';
 import { Customer, Supplier, Product, DailyBranchReport, DailyBranchReportTotal } from '../types';
+import { useAuth } from '../context/AuthContext';
 
 // Local (not UTC) today as YYYY-MM-DD for the daily report date picker.
 const todayLocal = () => {
@@ -32,6 +33,8 @@ const todayLocal = () => {
 const fmtRs = (v: any) => `Rs. ${(Number(v) || 0).toLocaleString()}`;
 
 export const BusinessReportsView: React.FC = () => {
+  const { user } = useAuth();
+  const isAdmin = (user as any)?.role === 'ADMIN' || (user as any)?.role_name === 'ADMIN';
   const [activeTab, setActiveTab] = useState<'summary' | 'inventory' | 'receivables' | 'payables' | 'price_alerts'>('summary');
   const [isLoading, setIsLoading] = useState(true);
   const [summaryData, setSummaryData] = useState<any>(null);
@@ -60,8 +63,32 @@ export const BusinessReportsView: React.FC = () => {
     { label: 'Supplier Cash Paid', key: 'supplier_cash_paid', money: true },
     { label: 'Expenses Total', key: 'expenses_total', money: true },
     { label: 'Cash Expenses', key: 'cash_expenses', money: true },
+    { label: 'Opening Cash', key: 'opening_cash', money: true },
+    { label: 'Opening Bank', key: 'opening_bank', money: true },
     { label: 'Net Cash Movement', key: 'net_cash_movement', money: true },
   ];
+
+  const [openingForm, setOpeningForm] = useState({ branch_id: '', account_type: 'CASH', amount: '', notes: '' });
+  const [openingMsg, setOpeningMsg] = useState<string | null>(null);
+  const saveOpeningBalance = async () => {
+    setOpeningMsg(null);
+    const res = await apiRequest('/api/opening-balances', {
+      method: 'POST',
+      body: JSON.stringify({
+        branch_id: Number(openingForm.branch_id),
+        account_type: openingForm.account_type,
+        amount: Number(openingForm.amount),
+        balance_date: dailyDate,
+        notes: openingForm.notes || undefined,
+      }),
+    });
+    if (res.success) {
+      setOpeningMsg('Opening balance saved.');
+      fetchDailyReport(dailyDate);
+    } else {
+      setOpeningMsg(res.message || 'Opening balance save nahi hua.');
+    }
+  };
 
   const fetchDailyReport = async (date: string) => {
     setIsLoadingDaily(true);
@@ -453,6 +480,26 @@ export const BusinessReportsView: React.FC = () => {
                     </button>
                   </div>
                 </div>
+
+                {isAdmin && (
+                  <div className="m-4 p-3 rounded-lg bg-amber-50 border border-amber-200 text-xs flex flex-wrap items-end gap-2">
+                    <span className="font-bold text-stone-700 w-full">Opening Cash/Bank Balance (fresh start, register se)</span>
+                    <select value={openingForm.branch_id} onChange={(e) => setOpeningForm({ ...openingForm, branch_id: e.target.value })} className="px-2 py-1.5 bg-white border border-stone-300 rounded">
+                      <option value="">Branch select karein</option>
+                      {(dailyReport?.branches || []).filter((b) => b.branch_id).map((b) => (
+                        <option key={b.branch_id} value={b.branch_id as number}>{b.branch_name}</option>
+                      ))}
+                    </select>
+                    <select value={openingForm.account_type} onChange={(e) => setOpeningForm({ ...openingForm, account_type: e.target.value })} className="px-2 py-1.5 bg-white border border-stone-300 rounded">
+                      <option value="CASH">Cash</option>
+                      <option value="BANK">Bank</option>
+                    </select>
+                    <input type="number" min="0" step="any" placeholder="Amount" value={openingForm.amount} onChange={(e) => setOpeningForm({ ...openingForm, amount: e.target.value })} className="px-2 py-1.5 bg-white border border-stone-300 rounded w-32" />
+                    <input type="text" placeholder="Notes (optional)" value={openingForm.notes} onChange={(e) => setOpeningForm({ ...openingForm, notes: e.target.value })} className="px-2 py-1.5 bg-white border border-stone-300 rounded" />
+                    <button type="button" onClick={saveOpeningBalance} className="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white font-bold rounded">Save Opening Balance</button>
+                    {openingMsg && <span className="font-semibold text-stone-700">{openingMsg}</span>}
+                  </div>
+                )}
 
                 {dailyError && (
                   <div className="m-4 p-3.5 rounded-lg bg-red-50 border border-red-200 text-red-800 text-xs font-semibold flex items-center space-x-2">

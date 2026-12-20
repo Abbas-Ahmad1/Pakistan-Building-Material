@@ -36,15 +36,17 @@ php-backend/
 ├── uploads/                # Permanent storage for uploaded product images
 ├── .htaccess               # Apache URL rewrite rules & security headers
 ├── database.sql            # MySQL 8+ table definitions & foreign keys
-├── seed.sql                # Initial data (roles, branches, categories; NO users)
+├── seed.sql                # CLEAN fresh-start seed (roles, 1 branch, categories, walk-in, neutral settings; NO users/demo data)
+├── seed-demo.sql           # DEMO/TEST data only - never import into a client database
+├── scripts/backup.php      # CLI-only timestamped mysqldump backup
 ├── migrate.php             # One-time SQLite to MySQL script (CLI only, never deploy web-accessible)
 └── index.php               # Single entry point for all API requests
 ```
 
 ## Setup Instructions
 1. Import `database.sql` into your MySQL 8+ database.
-2. Import `seed.sql` for initial configuration and sample data.
-3. Verify the fresh install: `cd php-backend && php migrate_schema.php --status` — migrations 001–010 are pre-applied by `database.sql`/`seed.sql` and should show as applied with 0 pending.
+2. Import `seed.sql` (clean fresh-start seed). For disposable test databases only, additionally import `seed-demo.sql` for demo products/customers.
+3. Verify the fresh install: `cd php-backend && php migrate_schema.php --status` — migrations 001–011 are pre-applied by `database.sql`/`seed.sql` and should show as applied with 0 pending.
 4. Configure database credentials in `.env` (see `.env.example`); with
    `APP_ENV=production`, `DB_NAME`, `DB_USER` and `DB_PASS` are required.
 5. Open the app and create the first administrator via the one-time setup

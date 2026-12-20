@@ -354,6 +354,8 @@ class ReportsController
      *   branch_id (drawer petty-cash mirrors into expenses, counted once).
      * - net_cash_movement = checkout_cash_received + khata_cash_received
      *   - supplier_cash_paid - cash_expenses.
+     * - opening_cash / opening_bank: Stage F opening balances, shown as an
+     *   informational opening figure only; excluded from net movement.
      * Legacy NULL-branch activity appears as a separate "Branch unknown"
      * row (ADMIN only) and is included in the grand total; no branch is
      * ever fabricated. Cashier sees only their own branch row, total null.
@@ -386,7 +388,7 @@ class ReportsController
         $fields = ['sales_count', 'sales_total', 'checkout_cash_received',
             'khata_received', 'khata_cash_received', 'supplier_payments_paid',
             'supplier_cash_paid', 'expenses_total', 'cash_expenses',
-            'net_cash_movement'];
+            'opening_cash', 'opening_bank', 'net_cash_movement'];
         $rows = [];
         $ensure = function ($branchId) use (&$rows, $fields) {
             $key = $branchId === null ? 'unknown' : (string)(int)$branchId;
@@ -471,6 +473,20 @@ class ReportsController
                         FROM expenses WHERE DATE(expense_date) = ? GROUP BY branch_id") as $r) {
             $add($r['branch_id'], 'expenses_total', $cents($r['t']));
             $add($r['branch_id'], 'cash_expenses', $cents($r['cash_t']));
+        }
+
+        // Opening cash/bank (Stage F): informational opening figure per
+        // branch, shown on every daily report; never part of net movement.
+        try {
+            foreach ($pdo->query(
+                "SELECT branch_id, account_type, amount FROM opening_balances"
+            )->fetchAll(PDO::FETCH_ASSOC) as $r) {
+                $add($r['branch_id'],
+                    $r['account_type'] === 'BANK' ? 'opening_bank' : 'opening_cash',
+                    $cents($r['amount']));
+            }
+        } catch (\Throwable $e) {
+            // Pre-011 database: opening figures simply absent.
         }
 
         $out = [];

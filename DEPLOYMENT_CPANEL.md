@@ -43,9 +43,10 @@ This guide provides step-by-step instructions for deploying the Hardware Store P
 6. Open **phpMyAdmin** from cPanel:
    - Select your new database.
    - Click the **Import** tab.
-   - Choose `php-backend/database.sql` from your local machine and click **Go** (creates all 41 relational tables with indexes and foreign keys).
-   - Next, import `php-backend/seed.sql` to populate default roles, users, categories, settings, and starter inventory.
-   - Note: migrations 001–010 are pre-applied in a fresh install (`database.sql` records them in `schema_migrations` and `seed.sql` applies their data changes). Verify with `cd php-backend && php migrate_schema.php --status` — it should show 0 pending migrations. Note: seed supplier/customer balances are folded demo numbers with no ledger entries, so their ledgers show a reconciliation difference until real opening entries are recorded; nothing is backfilled automatically.
+   - Choose `php-backend/database.sql` from your local machine and click **Go** (creates all 42 relational tables with indexes and foreign keys).
+   - Next, import `php-backend/seed.sql` — the CLEAN fresh-start seed: roles, one main branch, building-material categories/subcategories, walk-in customer and neutral settings only. No demo products, customers, suppliers, stock or balances, and no users.
+   - NEVER import `php-backend/seed-demo.sql` into a client database. It contains demo data for disposable test databases only.
+   - Note: migrations 001–011 are pre-applied in a fresh install (`database.sql` records them in `schema_migrations`). Verify with `cd php-backend && php migrate_schema.php --status` — it should show 0 pending migrations.
 
 ---
 
@@ -121,7 +122,7 @@ The most common cPanel setup is hosting both the React frontend and PHP API on t
 ```
 public_html/
 │
-├── api/                             <-- Upload php-backend contents here
+├── php-backend/                     <-- Upload the php-backend folder here
 │   ├── config/
 │   │   ├── config.php
 │   │   └── database.php
@@ -151,24 +152,10 @@ public_html/
 ```
 
 #### Frontend Root `.htaccess` (`public_html/.htaccess`):
-To enable React client-side routing (so refreshing on `/sales` or `/inventory` doesn't 404):
-```apache
-<IfModule mod_rewrite.c>
-    RewriteEngine On
-    RewriteBase /
-
-    # Allow direct access to the /api folder
-    RewriteRule ^api/ - [L]
-
-    # Serve existing files directly
-    RewriteCond %{REQUEST_FILENAME} -f [OR]
-    RewriteCond %{REQUEST_FILENAME} -d
-    RewriteRule ^ - [L]
-
-    # Route all other URLs to the React index.html
-    RewriteRule ^ index.html [L]
-</IfModule>
-```
+The repo ships `public/.htaccess`; Vite copies it into `dist/` automatically.
+It routes `/api/*` to `php-backend/index.php` and falls back to `index.html`
+for React client-side routing (so refreshing on `/sales` doesn't 404).
+Single-domain setup needs no `VITE_API_BASE_URL` build variable.
 
 ---
 
@@ -239,6 +226,38 @@ settings and catalog data, but no user accounts.
    returns 409 once any user exists).
 4. Sign in and create cashier accounts from **Users Management**, assigning
    each cashier to their branch. Cashiers cannot switch branches.
+5. Set real shop name/address/phone in **Settings** (clean seed is neutral).
+
+#### Opening data entry order (register se fresh start)
+1. Branches: rename Main Branch, add other branches.
+2. Users: cashiers with branch assignment.
+3. Products with per-branch opening stock + cost (product form), or Stock
+   Adjustment IN per branch afterwards.
+4. Customers, then ADMIN **Opening Udhaar** per customer/branch (leave the
+   original date blank if unknown — never invent a date).
+5. Suppliers, then ADMIN **Opening Payable** per supplier/branch.
+6. Opening cash/bank per branch: Business Reports > Daily Branch Report >
+   Opening Cash/Bank Balance form (ADMIN). Shown as an opening figure in
+   the daily report; it is not part of net cash movement.
+
+#### Backup & restore
+- Daily backup (server shell or cPanel cron, CLI only):
+  `php php-backend/scripts/backup.php /home/USER/backups`
+  It reads DB credentials from `php-backend/.env` and writes a timestamped
+  SQL dump. Store backups OUTSIDE `public_html`, keep 14 days, copy one
+  off-server weekly.
+- Restore test (monthly): create a disposable database, import the dump
+  (`mysql -u USER -p disposable_db < backup.sql`), compare table/row counts.
+- There is deliberately no web-accessible backup endpoint.
+
+#### Never upload to production
+`seed-demo.sql`, legacy Node `server/`, `test_e2e.py`, `hardware_store.db`,
+your local `.env` values in git, backup `.sql` files, `node_modules/`.
+
+#### Post-deploy checks
+Login/setup, create cashier, open shift, one cash sale with change, one
+khata payment, daily branch report figures, product image upload, backup
+script run + restore into a disposable database.
 
 Security notes:
 - Set `APP_ENV=production` and real `DB_NAME`/`DB_USER`/`DB_PASS` in
@@ -247,8 +266,8 @@ Security notes:
 - Web access to `migrate_schema.php` is disabled unless `MIGRATION_KEY` is
   set in `.env` and sent via the `X-Migration-Key` header. Prefer the CLI
   or the ADMIN-only `/api/system/migrations/run` route.
-- Do not deploy the legacy Node `server/` folder, `hardware_store.db`, or
-  `test_e2e.py` to production.
+- Do not deploy the legacy Node `server/` folder, `hardware_store.db`,
+  `seed-demo.sql`, or `test_e2e.py` to production.
 
 ---
 

@@ -66,6 +66,7 @@ use App\Controllers\CustomersController;
 use App\Controllers\OpeningReceivablesController;
 use App\Controllers\SuppliersController;
 use App\Controllers\OpeningPayablesController;
+use App\Controllers\OpeningBalancesController;
 use App\Controllers\PurchasesController;
 use App\Controllers\CashDrawerController;
 use App\Controllers\BranchesController;
@@ -265,6 +266,8 @@ $router->get('/api/reports/profit-loss', [ReportsController::class, 'profitLoss'
 $router->get('/api/reports/bestsellers', [ReportsController::class, 'bestsellers']);
 $router->get('/api/reports/summary', [ReportsController::class, 'summary']);
 $router->get('/api/reports/daily', [ReportsController::class, 'daily']);
+$router->get('/api/opening-balances', [OpeningBalancesController::class, 'index']);
+$router->post('/api/opening-balances', [OpeningBalancesController::class, 'store']);
 $router->get('/api/reports/dead-stock', [ReportsController::class, 'deadStock']);
 $router->get('/api/reports/price-change-alerts', [ReportsController::class, 'priceChangeAlerts']);
 

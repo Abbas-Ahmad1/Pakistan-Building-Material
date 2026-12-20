@@ -937,8 +937,27 @@ CREATE TABLE `login_attempts` (
   INDEX `idx_login_attempts_time` (`attempted_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+
+-- OPENING BALANCES (Stage F; migration 011)
+DROP TABLE IF EXISTS `opening_balances`;
+CREATE TABLE `opening_balances` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `branch_id` INT NOT NULL,
+  `account_type` ENUM('CASH','BANK') NOT NULL DEFAULT 'CASH',
+  `amount` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+  `balance_date` DATE NOT NULL,
+  `notes` VARCHAR(500) DEFAULT NULL,
+  `created_by` INT DEFAULT NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  UNIQUE KEY `uq_opening_branch_type` (`branch_id`, `account_type`),
+  INDEX `idx_opening_branch` (`branch_id`),
+  CONSTRAINT `fk_opening_branch` FOREIGN KEY (`branch_id`) REFERENCES `branches`(`id`) ON DELETE CASCADE,
+  CONSTRAINT `fk_opening_user` FOREIGN KEY (`created_by`) REFERENCES `users`(`id`) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 -- 33. SCHEMA MIGRATIONS (Migration tracking)
--- NOTE: Migrations 001-010 are pre-applied in fresh installs: their schema changes
+-- NOTE: Migrations 001-011 are pre-applied in fresh installs: their schema changes
 -- are already reflected in the table definitions above and their data changes in
 -- seed.sql, so they are recorded here as applied to keep the migrator in sync.
 CREATE TABLE IF NOT EXISTS `schema_migrations` (
@@ -957,7 +976,8 @@ INSERT INTO `schema_migrations` (`migration`) VALUES
   ('007_security_hardening.sql'),
   ('008_checkout_tendered_change.sql'),
   ('009_supplier_ledger_purchase_returns.sql'),
-  ('010_expenses_branch.sql')
+  ('010_expenses_branch.sql'),
+  ('011_opening_balances.sql')
 ON DUPLICATE KEY UPDATE `migration` = `migration`;
 
 SET FOREIGN_KEY_CHECKS = 1;

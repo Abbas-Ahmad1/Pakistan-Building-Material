@@ -291,6 +291,37 @@ class ProductsController
         $purchasePrice = (float)$request->body('purchase_price', 0);
         $wholesalePrice = (float)$request->body('wholesale_price', 0);
         $initialStock = (float)$request->body('current_stock', 0);
+        // Stage F per-branch opening stock: optional opening_stock array
+        // [{branch_id, quantity, unit_cost?}]. Legacy current_stock maps to
+        // the session branch (never hard-coded branch 1).
+        $openingStockInput = $request->body('opening_stock');
+        $openingByBranch = [];
+        if (is_array($openingStockInput) && $openingStockInput !== []) {
+            foreach ($openingStockInput as $row) {
+                if (!is_array($row)) {
+                    Response::error('Opening stock rows must be objects with branch_id and quantity.', 422);
+                    return;
+                }
+                $bId = (int)($row['branch_id'] ?? 0);
+                $qty = (float)($row['quantity'] ?? 0);
+                $cost = isset($row['unit_cost']) && $row['unit_cost'] !== ''
+                    ? (float)$row['unit_cost'] : null;
+                if ($bId <= 0 || $qty < 0 || ($cost !== null && $cost < 0)) {
+                    Response::error('Opening stock needs a valid branch, quantity >= 0 and cost >= 0.', 422);
+                    return;
+                }
+                if ($qty > 0) {
+                    $openingByBranch[$bId] = ['quantity' => $qty, 'unit_cost' => $cost];
+                }
+            }
+            $initialStock = array_sum(array_column($openingByBranch, 'quantity'));
+        } elseif ($initialStock > 0) {
+            $openingByBranch[(int)$session['branchId']] = ['quantity' => $initialStock, 'unit_cost' => null];
+        }
+        if ($initialStock < 0) {
+            Response::error('Opening stock cannot be negative.', 422);
+            return;
+        }
         $minStock = (float)$request->body('minimum_stock', 5);
         $imageUrl = trim((string)$request->body('image_url', '')) ?: null;
         $status = $request->body('status', 'active');
@@ -360,36 +391,40 @@ class ProductsController
                 VALUES (?, ?, ?, ?)
             ");
 
+            foreach ($openingByBranch as $bId => $row) {
+                if (!in_array($bId, array_map('intval', $branches), true)) {
+                    throw new \Exception('Opening stock branch must be an ACTIVE branch.');
+                }
+            }
             foreach ($branches as $bId) {
-                $stockForBranch = ($bId == 1) ? $initialStock : 0.00;
+                $stockForBranch = $openingByBranch[(int)$bId]['quantity'] ?? 0.00;
                 $bsInsert->execute([$bId, $productId, $stockForBranch, $minStock]);
             }
 
-            // Create initial batch layer and audit log if stock > 0
-            if ($initialStock > 0) {
-                $batchNum = "BATCH-INIT-1-{$productId}";
+            // Initial batch layer + audit per branch with opening stock.
+            foreach ($openingByBranch as $bId => $row) {
+                $qty = (float)$row['quantity'];
+                $cost = $row['unit_cost'] ?? $purchasePrice;
+                $batchNum = "BATCH-INIT-{$bId}-{$productId}";
                 $pdo->prepare("
                     INSERT INTO inventory_batches (
                         product_id, branch_id, supplier_id, batch_number,
                         unit_cost, initial_quantity, remaining_quantity, received_date, notes
-                    ) VALUES (?, 1, ?, ?, ?, ?, ?, NOW(), 'Initial opening stock')
-                ")->execute([$productId, $supplierId, $batchNum, $purchasePrice, $initialStock, $initialStock]);
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, NOW(), 'Initial opening stock')
+                ")->execute([$productId, $bId, $supplierId, $batchNum, $cost, $qty, $qty]);
                 $batchId = (int)$pdo->lastInsertId();
-
                 $pdo->prepare("
                     INSERT INTO inventory_batch_transactions (
                         batch_id, transaction_type, reference_type, reference_id,
                         quantity, unit_cost, remaining_quantity_after
                     ) VALUES (?, 'PURCHASE', 'OPENING_STOCK', NULL, ?, ?, ?)
-                ")->execute([$batchId, $initialStock, $purchasePrice, $initialStock]);
-
-                $txStmt = $pdo->prepare("
+                ")->execute([$batchId, $qty, $cost, $qty]);
+                $pdo->prepare("
                     INSERT INTO inventory_transactions (
                         product_id, transaction_type, reference_type, reference_id,
                         quantity, unit_cost, stock_before, stock_after, notes, created_by, branch_id
-                    ) VALUES (?, 'ADJUSTMENT_IN', 'OPENING_STOCK', NULL, ?, ?, 0.00, ?, 'Opening initial stock', ?, 1)
-                ");
-                $txStmt->execute([$productId, $initialStock, $purchasePrice, $initialStock, $session['userId']]);
+                    ) VALUES (?, 'ADJUSTMENT_IN', 'OPENING_STOCK', NULL, ?, ?, 0.00, ?, 'Opening initial stock', ?, ?)
+                ")->execute([$productId, $qty, $cost, $qty, $session['userId'], $bId]);
             }
 
             // Initial price history record

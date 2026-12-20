@@ -230,6 +230,9 @@ export interface DailyBranchReportRow {
   supplier_cash_paid: number;
   expenses_total: number;
   cash_expenses: number;
+  // Stage F opening balances: informational, excluded from net movement.
+  opening_cash: number;
+  opening_bank: number;
   net_cash_movement: number;
 }
 
