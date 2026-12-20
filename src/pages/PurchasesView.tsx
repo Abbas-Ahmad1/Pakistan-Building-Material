@@ -61,6 +61,10 @@ export const PurchasesView: React.FC = () => {
   >([]);
   const [discountAmount, setDiscountAmount] = useState<number>(0);
   const [paidAmount, setPaidAmount] = useState<string>('');
+  // Audit item 18: auto-fill paid amount from the bill total only until
+  // the user types it by hand; item/discount changes after that must not
+  // overwrite the amount actually paid to the supplier.
+  const [paidAmountTouched, setPaidAmountTouched] = useState(false);
   const [notes, setNotes] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -199,12 +203,12 @@ export const PurchasesView: React.FC = () => {
   const modalSubtotal = inwardItems.reduce((sum, item) => sum + item.quantity * item.unit_cost, 0);
   const modalGrandTotal = Math.max(0, modalSubtotal - (Number(discountAmount) || 0));
 
-  // Auto-sync paid amount default
+  // Auto-sync paid amount default until manually edited (item 18).
   useEffect(() => {
-    if (showInwardModal) {
+    if (showInwardModal && !paidAmountTouched) {
       setPaidAmount(modalGrandTotal.toString());
     }
-  }, [modalGrandTotal, showInwardModal]);
+  }, [modalGrandTotal, showInwardModal, paidAmountTouched]);
 
   // Submit Inward Bill
   const handleSubmitInward = async (e: React.FormEvent) => {
@@ -242,6 +246,9 @@ export const PurchasesView: React.FC = () => {
       if (res.success) {
         purchaseIdempotencyKeyRef.current = null;
         setShowInwardModal(false);
+        setPaidAmount('');
+        setPaidAmountTouched(false);
+        setDiscountAmount(0);
         setInwardItems([]);
         setSelectedSupplierId('');
         setNotes('');
@@ -451,6 +458,8 @@ export const PurchasesView: React.FC = () => {
           type="button"
           onClick={() => {
             purchaseIdempotencyKeyRef.current = newIdempotencyKey('purchase');
+            // New bill: paid amount auto-fills again until typed by hand.
+            setPaidAmountTouched(false);
             setShowInwardModal(true);
             if (inwardItems.length === 0 && products.length > 0) {
               setInwardItems([
@@ -882,7 +891,10 @@ export const PurchasesView: React.FC = () => {
                       type="number"
                       min="0"
                       value={paidAmount}
-                      onChange={(e) => setPaidAmount(e.target.value)}
+                      onChange={(e) => {
+                        setPaidAmountTouched(true);
+                        setPaidAmount(e.target.value);
+                      }}
                       className="w-full p-1.5 border border-stone-300 rounded font-bold"
                     />
                   </div>

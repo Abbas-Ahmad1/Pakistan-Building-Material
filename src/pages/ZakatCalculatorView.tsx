@@ -19,11 +19,16 @@ export const ZakatCalculatorView: React.FC = () => {
   const [isLoading, setIsLoading] = useState(true);
   const [isSaving, setIsSaving] = useState(false);
   const [saveSuccess, setSaveSuccess] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
 
   // Form State
   const [fiscalYear, setFiscalYear] = useState('1447 AH / 2026');
-  const [cashBalance, setCashBalance] = useState(25000);
-  const [bankBalance, setBankBalance] = useState(150000);
+  // No hard-coded cash/bank figures (audit item 13): these start at 0 and
+  // are filled from the backend baseline; the owner can still edit them
+  // to the actual drawer/bank position on the Zakat date.
+  const [cashBalance, setCashBalance] = useState(0);
+  const [bankBalance, setBankBalance] = useState(0);
   const [inventoryValue, setInventoryValue] = useState(0);
   const [receivablesValue, setReceivablesValue] = useState(0);
   const [liabilitiesValue, setLiabilitiesValue] = useState(0);
@@ -38,6 +43,7 @@ export const ZakatCalculatorView: React.FC = () => {
 
   const fetchBaseline = async () => {
     setIsLoading(true);
+    setLoadError(null);
     try {
       const [baseRes, histRes] = await Promise.all([
         apiRequest<any>('/api/zakat/calculate'),
@@ -46,13 +52,26 @@ export const ZakatCalculatorView: React.FC = () => {
 
       if (baseRes.success && baseRes.data) {
         const d = baseRes.data;
-        setInventoryValue(d.inventory_value || 0);
-        setReceivablesValue(d.receivables_value || 0);
-        setLiabilitiesValue(d.liabilities_value || 0);
-        if (d.suggested_cash) setCashBalance(d.suggested_cash);
-        if (d.suggested_bank) setBankBalance(d.suggested_bank);
-        if (d.nisab_silver_pkr) setNisabSilver(d.nisab_silver_pkr);
-        if (d.zakat_rate) setZakatRate(d.zakat_rate);
+        // Real backend field names (receivables / liabilities / cash /
+        // bank), with the legacy *_value / suggested_* aliases as
+        // fallback. `??` (not `||`) so a genuine 0 from the backend is
+        // shown as 0 instead of keeping a stale figure.
+        const num = (v: any) => {
+          const n = Number(v);
+          return Number.isFinite(n) ? n : 0;
+        };
+        setInventoryValue(num(d.inventory_value ?? d.inventory));
+        setReceivablesValue(num(d.receivables ?? d.receivables_value));
+        setLiabilitiesValue(num(d.liabilities ?? d.liabilities_value));
+        setCashBalance(num(d.cash ?? d.cash_balance ?? d.suggested_cash));
+        setBankBalance(num(d.bank ?? d.bank_balance ?? d.suggested_bank));
+        if (d.nisab_silver_pkr ?? d.nisab) setNisabSilver(num(d.nisab_silver_pkr ?? d.nisab));
+        if (d.zakat_rate) setZakatRate(num(d.zakat_rate));
+      } else {
+        setLoadError(
+          baseRes.message ||
+            'Store figures could not be loaded. Values below are NOT from your records — do not save until this loads.'
+        );
       }
 
       if (histRes.success && histRes.data) {
@@ -60,6 +79,9 @@ export const ZakatCalculatorView: React.FC = () => {
       }
     } catch (err) {
       console.error('Error fetching Zakat baseline:', err);
+      setLoadError(
+        'Store figures could not be loaded. Values below are NOT from your records — do not save until this loads.'
+      );
     } finally {
       setIsLoading(false);
     }
@@ -84,6 +106,7 @@ export const ZakatCalculatorView: React.FC = () => {
     e.preventDefault();
     setIsSaving(true);
     setSaveSuccess(false);
+    setSaveError(null);
 
     try {
       const res = await apiRequest('/api/zakat/save', {
@@ -109,9 +132,12 @@ export const ZakatCalculatorView: React.FC = () => {
           setHistoryRecords(histRes.data);
         }
         setTimeout(() => setSaveSuccess(false), 4000);
+      } else {
+        setSaveError(res.message || 'Zakat record could not be saved. Please try again.');
       }
     } catch (err) {
       console.error('Error saving Zakat record:', err);
+      setSaveError('Zakat record could not be saved. Please try again.');
     } finally {
       setIsSaving(false);
     }
@@ -173,6 +199,22 @@ export const ZakatCalculatorView: React.FC = () => {
           </p>
         </div>
       </div>
+
+      {loadError && !isLoading && (
+        <div className="p-3.5 bg-amber-50 border border-amber-300 rounded-xl text-xs text-amber-900 flex items-center justify-between gap-3">
+          <span className="flex items-center space-x-2">
+            <AlertCircle className="w-4 h-4 text-amber-700 shrink-0" />
+            <span className="font-semibold">{loadError}</span>
+          </span>
+          <button
+            type="button"
+            onClick={fetchBaseline}
+            className="shrink-0 px-3 py-1.5 bg-amber-700 hover:bg-amber-800 text-white rounded-lg text-xs font-bold"
+          >
+            Retry
+          </button>
+        </div>
+      )}
 
       {isLoading ? (
         <div className="py-16 text-center text-stone-400 bg-white rounded-xl border border-stone-200">
@@ -240,7 +282,7 @@ export const ZakatCalculatorView: React.FC = () => {
                       className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs font-bold text-stone-900 focus:ring-1 focus:ring-emerald-500"
                     />
                     <span className="text-[10px] text-stone-400">
-                      Contractor balances expected to be recovered
+                      Loaded from customer khata balances — edit if some udhaar is not recoverable
                     </span>
                   </div>
 
@@ -258,7 +300,7 @@ export const ZakatCalculatorView: React.FC = () => {
                       className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs font-bold text-stone-900 focus:ring-1 focus:ring-emerald-500"
                     />
                     <span className="text-[10px] text-stone-400">
-                      Physical currency in store on Zakat anniversary date
+                      Loaded from store cash records — edit to the actual drawer/safe cash on the Zakat date
                     </span>
                   </div>
 
@@ -276,7 +318,7 @@ export const ZakatCalculatorView: React.FC = () => {
                       className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs font-bold text-stone-900 focus:ring-1 focus:ring-emerald-500"
                     />
                     <span className="text-[10px] text-stone-400">
-                      Combined bank balances (Meezan, HBL, etc.)
+                      Loaded from store bank records — edit to the actual combined bank balance (Meezan, HBL, etc.)
                     </span>
                   </div>
                 </div>
@@ -308,7 +350,7 @@ export const ZakatCalculatorView: React.FC = () => {
                     className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs font-bold text-rose-700 focus:ring-1 focus:ring-emerald-500"
                   />
                   <span className="text-[10px] text-stone-400">
-                    Owed to cement mills, pipe factories & sanitary distributors
+                    Loaded from supplier payables — edit if needed (cement mills, pipe factories & distributors)
                   </span>
                 </div>
               </div>
@@ -328,7 +370,12 @@ export const ZakatCalculatorView: React.FC = () => {
               </div>
 
               <div className="flex items-center justify-between pt-3 border-t border-stone-200">
-                {saveSuccess ? (
+                {saveError ? (
+                  <span className="text-xs font-bold text-rose-700 flex items-center space-x-1">
+                    <AlertCircle className="w-4 h-4" />
+                    <span>{saveError}</span>
+                  </span>
+                ) : saveSuccess ? (
                   <span className="text-xs font-bold text-emerald-700 flex items-center space-x-1">
                     <CheckCircle2 className="w-4 h-4" />
                     <span>Assessment saved to permanent records!</span>

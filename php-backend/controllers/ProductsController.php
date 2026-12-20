@@ -990,21 +990,58 @@ class ProductsController
 
         $pdo = Database::getConnection();
 
-        // Check if product is tied to sales
-        $saleCheck = $pdo->prepare("SELECT COUNT(*) FROM sale_items WHERE product_id = ?");
-        $saleCheck->execute([$id]);
-        if ((int)$saleCheck->fetchColumn() > 0) {
-            // Soft-delete to discontinued to preserve historical accounting
-            $pdo->prepare("UPDATE products SET status = 'discontinued' WHERE id = ?")->execute([$id]);
-            Response::success(null, 'Product has historical sales transactions. Status changed to "discontinued" to preserve accounting integrity.');
-            return;
+        // Batch 2 audit item 34: the whole delete is one transaction.
+        // Before, branch_stocks was deleted first and a later FK failure
+        // on products (purchase/quotation/transfer/return history) left
+        // a partial delete: stock rows gone, product still present.
+        Database::beginTransaction();
+        try {
+            $productStmt = $pdo->prepare("SELECT id FROM products WHERE id = ? FOR UPDATE");
+            $productStmt->execute([$id]);
+            if (!$productStmt->fetch(PDO::FETCH_ASSOC)) {
+                Database::rollBack();
+                Response::error('Product not found.', 404);
+                return;
+            }
+
+            // Check if product is tied to sales
+            $saleCheck = $pdo->prepare("SELECT COUNT(*) FROM sale_items WHERE product_id = ?");
+            $saleCheck->execute([$id]);
+            if ((int)$saleCheck->fetchColumn() > 0) {
+                // Soft-delete to discontinued to preserve historical accounting
+                $pdo->prepare("UPDATE products SET status = 'discontinued' WHERE id = ?")->execute([$id]);
+                Database::commit();
+                Response::success(null, 'Product has historical sales transactions. Status changed to "discontinued" to preserve accounting integrity.');
+                return;
+            }
+
+            $pdo->prepare("DELETE FROM branch_stocks WHERE product_id = ?")->execute([$id]);
+            $pdo->prepare("DELETE FROM products WHERE id = ?")->execute([$id]);
+
+            // Direct audit insert (not Auth::logAudit, which swallows
+            // failures) so the audit row commits/rolls back with the delete.
+            $pdo->prepare(
+                'INSERT INTO audit_logs (user_id, action, module, record_id, details, ip_address)
+                 VALUES (?, ?, ?, ?, ?, ?)'
+            )->execute([
+                (int)$session['userId'],
+                'DELETE_PRODUCT',
+                'Products',
+                $id,
+                "Deleted product ID: {$id}",
+                substr($request->getClientIp(), 0, 45),
+            ]);
+
+            Database::commit();
+            Response::success(null, 'Product deleted successfully');
+        } catch (\Throwable $e) {
+            Database::rollBack();
+            error_log('Failed to delete product: ' . $e->getMessage());
+            if ($e instanceof \PDOException && (string)$e->getCode() === '23000') {
+                Response::error('Cannot delete this product because linked records exist (purchases, quotations, transfers or returns). Nothing was deleted. You can set its status to discontinued instead.', 409);
+                return;
+            }
+            Response::error('Unable to delete product. Nothing was deleted. Please try again.', 500);
         }
-
-        $pdo->prepare("DELETE FROM branch_stocks WHERE product_id = ?")->execute([$id]);
-        $pdo->prepare("DELETE FROM products WHERE id = ?")->execute([$id]);
-
-        Auth::logAudit($session['userId'], 'DELETE_PRODUCT', 'Products', $id, "Deleted product ID: {$id}", $request->getClientIp());
-
-        Response::success(null, 'Product deleted successfully');
     }
 }

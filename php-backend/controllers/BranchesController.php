@@ -184,19 +184,56 @@ class BranchesController
 
         $pdo = Database::getConnection();
 
-        $saleCheck = $pdo->prepare("SELECT COUNT(*) FROM sales WHERE branch_id = ?");
-        $saleCheck->execute([$id]);
-        if ((int)$saleCheck->fetchColumn() > 0) {
-            Response::error('Cannot delete branch with historical sales. You can change its status to INACTIVE.', 400);
-            return;
+        // Batch 2 audit item 34: the whole delete is one transaction.
+        // Before, branch_stocks was deleted first and a later FK failure
+        // on branches (transfers, shifts, purchases, opening balances...)
+        // left a partial delete: stock rows gone, branch still present.
+        Database::beginTransaction();
+        try {
+            $branchStmt = $pdo->prepare("SELECT id FROM branches WHERE id = ? FOR UPDATE");
+            $branchStmt->execute([$id]);
+            if (!$branchStmt->fetch(PDO::FETCH_ASSOC)) {
+                Database::rollBack();
+                Response::error('Branch not found.', 404);
+                return;
+            }
+
+            $saleCheck = $pdo->prepare("SELECT COUNT(*) FROM sales WHERE branch_id = ?");
+            $saleCheck->execute([$id]);
+            if ((int)$saleCheck->fetchColumn() > 0) {
+                Database::rollBack();
+                Response::error('Cannot delete branch with historical sales. You can change its status to INACTIVE.', 400);
+                return;
+            }
+
+            $pdo->prepare("DELETE FROM branch_stocks WHERE branch_id = ?")->execute([$id]);
+            $pdo->prepare("DELETE FROM branches WHERE id = ?")->execute([$id]);
+
+            // Direct audit insert (not Auth::logAudit, which swallows
+            // failures) so the audit row commits/rolls back with the delete.
+            $pdo->prepare(
+                'INSERT INTO audit_logs (user_id, action, module, record_id, details, ip_address)
+                 VALUES (?, ?, ?, ?, ?, ?)'
+            )->execute([
+                (int)$session['userId'],
+                'DELETE_BRANCH',
+                'Branches',
+                $id,
+                "Deleted branch ID: {$id}",
+                substr($request->getClientIp(), 0, 45),
+            ]);
+
+            Database::commit();
+            Response::success(null, 'Branch deleted successfully');
+        } catch (\Throwable $e) {
+            Database::rollBack();
+            error_log('Failed to delete branch: ' . $e->getMessage());
+            if ($e instanceof \PDOException && (string)$e->getCode() === '23000') {
+                Response::error('Cannot delete this branch because linked records exist (transfers, shifts, purchases or balances). Nothing was deleted. You can change its status to INACTIVE instead.', 409);
+                return;
+            }
+            Response::error('Unable to delete branch. Nothing was deleted. Please try again.', 500);
         }
-
-        $pdo->prepare("DELETE FROM branch_stocks WHERE branch_id = ?")->execute([$id]);
-        $pdo->prepare("DELETE FROM branches WHERE id = ?")->execute([$id]);
-
-        Auth::logAudit($session['userId'], 'DELETE_BRANCH', 'Branches', $id, "Deleted branch ID: {$id}", $request->getClientIp());
-
-        Response::success(null, 'Branch deleted successfully');
     }
 
     /**

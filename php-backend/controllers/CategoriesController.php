@@ -182,7 +182,6 @@ class CategoriesController
         $categoryId = (int)($params['id'] ?? 0);
 
         $name = trim((string)$request->body('name', ''));
-        $description = trim((string)$request->body('description', '')) ?: null;
 
         if ($name === '') {
             Response::error('Subcategory name is required.', 400);
@@ -190,8 +189,18 @@ class CategoriesController
         }
 
         $pdo = Database::getConnection();
-        $stmt = $pdo->prepare("INSERT INTO subcategories (category_id, name, description) VALUES (?, ?, ?)");
-        $stmt->execute([$categoryId, $name, $description]);
+        // subcategories has no description column in database.sql or any
+        // migration 001-016 (only id, category_id, name, created_at);
+        // inserting one made every subcategory add fail with a 500.
+        // A description sent by the client is accepted and ignored.
+        $categoryCheck = $pdo->prepare("SELECT id FROM categories WHERE id = ?");
+        $categoryCheck->execute([$categoryId]);
+        if (!$categoryCheck->fetch(PDO::FETCH_ASSOC)) {
+            Response::error('Category not found.', 404);
+            return;
+        }
+        $stmt = $pdo->prepare("INSERT INTO subcategories (category_id, name) VALUES (?, ?)");
+        $stmt->execute([$categoryId, $name]);
         $id = (int)$pdo->lastInsertId();
 
         Response::success(['id' => $id, 'name' => $name], 'Subcategory added successfully', 201);

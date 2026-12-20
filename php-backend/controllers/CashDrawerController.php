@@ -164,36 +164,82 @@ class CashDrawerController
 
         $pdo = Database::getConnection();
 
-        // Check if there is already an open shift for this cashier
-        $exist = $pdo->prepare("SELECT id, shift_code FROM cash_drawer_shifts WHERE status = 'OPEN' AND cashier_id = ? AND branch_id = ?");
-        $exist->execute([$cashierId, $branchId]);
-        $existingShift = $exist->fetch(PDO::FETCH_ASSOC);
+        // One OPEN shift per cashier, race-safe (Batch 2, audit item
+        // 29): the check-then-insert used to run unlocked, so two
+        // simultaneous opens (double-click / two tabs) both passed
+        // the check and created two OPEN shifts. The cashier's user
+        // row is now locked FOR UPDATE inside a transaction, which
+        // serializes opens for that cashier without any migration
+        // (migration 017 will add the database-level guarantee).
+        // The rule is per cashier across ALL branches: an old shift
+        // left open in another branch must be closed first, so cash
+        // responsibility is never split between two drawers.
+        Database::beginTransaction();
+        try {
+            $userLock = $pdo->prepare("SELECT id FROM users WHERE id = ? FOR UPDATE");
+            $userLock->execute([$cashierId]);
+            if (!$userLock->fetchColumn()) {
+                Database::rollBack();
+                Response::error('User not found.', 404);
+                return;
+            }
 
-        if ($existingShift) {
-            Response::error("You already have an open shift ({$existingShift['shift_code']}). Please close it first.", 400);
+            $exist = $pdo->prepare(
+                "SELECT id, shift_code, branch_id FROM cash_drawer_shifts
+                 WHERE status = 'OPEN' AND cashier_id = ?
+                 ORDER BY id DESC LIMIT 1 FOR UPDATE"
+            );
+            $exist->execute([$cashierId]);
+            $existingShift = $exist->fetch(PDO::FETCH_ASSOC);
+
+            if ($existingShift) {
+                Database::rollBack();
+                Response::error("You already have an open shift ({$existingShift['shift_code']}). Please close it first.", 400);
+                return;
+            }
+
+            // Shift code allocation is serialized across cashiers with
+            // a named lock (held to request end, like InvoiceHelper),
+            // so concurrent opens cannot collide on the UNIQUE
+            // shift_code either.
+            $datePrefix = date('Ymd');
+            $lockStmt = $pdo->prepare('SELECT GET_LOCK(?, 30)');
+            $lockStmt->execute(['shift_code_' . $datePrefix]);
+            if ((int)$lockStmt->fetchColumn() !== 1) {
+                throw new \RuntimeException('Shift opening is busy, please try again.');
+            }
+            $seqStmt = $pdo->prepare(
+                "SELECT COALESCE(MAX(CAST(SUBSTRING(shift_code, ?) AS UNSIGNED)), 0)
+                 FROM cash_drawer_shifts WHERE shift_code LIKE ?"
+            );
+            $codePrefix = "SHIFT-{$datePrefix}-";
+            $seqStmt->execute([strlen($codePrefix) + 1, $codePrefix . '%']);
+            $shiftCode = sprintf('%s%03d', $codePrefix, (int)$seqStmt->fetchColumn() + 1);
+
+            $stmt = $pdo->prepare("
+                INSERT INTO cash_drawer_shifts (
+                    shift_code, branch_id, cashier_id, cashier_name, opened_at, status, opening_balance
+                ) VALUES (?, ?, ?, ?, NOW(), 'OPEN', ?)
+            ");
+            $stmt->execute([$shiftCode, $branchId, $cashierId, $session['name'], $openingFloat]);
+            $shiftId = (int)$pdo->lastInsertId();
+
+            Auth::logAudit(
+                $cashierId,
+                'OPEN_DRAWER_SHIFT',
+                'CashDrawer',
+                $shiftId,
+                "Opened cash drawer {$shiftCode} with float Rs. " . number_format($openingFloat, 2),
+                $request->getClientIp()
+            );
+
+            Database::commit();
+        } catch (\Throwable $e) {
+            Database::rollBack();
+            error_log('Failed to open cash drawer shift: ' . $e->getMessage());
+            Response::error('Unable to open shift. Please try again.', 500);
             return;
         }
-
-        $datePrefix = date('Ymd');
-        $shiftCount = (int)$pdo->query("SELECT COUNT(*) FROM cash_drawer_shifts WHERE shift_code LIKE 'SHIFT-{$datePrefix}-%'")->fetchColumn() + 1;
-        $shiftCode = sprintf("SHIFT-%s-%03d", $datePrefix, $shiftCount);
-
-        $stmt = $pdo->prepare("
-            INSERT INTO cash_drawer_shifts (
-                shift_code, branch_id, cashier_id, cashier_name, opened_at, status, opening_balance
-            ) VALUES (?, ?, ?, ?, NOW(), 'OPEN', ?)
-        ");
-        $stmt->execute([$shiftCode, $branchId, $cashierId, $session['name'], $openingFloat]);
-        $shiftId = (int)$pdo->lastInsertId();
-
-        Auth::logAudit(
-            $cashierId,
-            'OPEN_DRAWER_SHIFT',
-            'CashDrawer',
-            $shiftId,
-            "Opened cash drawer {$shiftCode} with float Rs. " . number_format($openingFloat, 2),
-            $request->getClientIp()
-        );
 
         Response::success([
             'shift_id'        => $shiftId,
@@ -743,7 +789,14 @@ class CashDrawerController
         $shift['expenses_list'] = $expStmt->fetchAll(PDO::FETCH_ASSOC);
         $settings = [];
         try {
+            // Batch 2 (audit item 26): a cashier reprinting a Z-report
+            // gets the same masked settings subset as GET /api/settings,
+            // never the full settings table.
+            $allowed = ['store_name','currency','invoice_prefix','tax_rate','default_discount','invoice_footer','address','phone','phone_primary','phone_secondary','allow_negative_stock'];
             foreach ($pdo->query("SELECT `key`, `value` FROM settings")->fetchAll(PDO::FETCH_ASSOC) as $row) {
+                if (!self::isAdmin($session) && !in_array($row['key'], $allowed, true)) {
+                    continue;
+                }
                 $settings[$row['key']] = $row['value'];
             }
         } catch (\Throwable $e) {

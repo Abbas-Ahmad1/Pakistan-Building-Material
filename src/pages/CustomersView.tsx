@@ -44,6 +44,14 @@ export const CustomersView: React.FC = () => {
   const [branchOptions, setBranchOptions] = useState<Branch[]>([]);
   const isAdmin = user?.role === 'ADMIN';
   const [customers, setCustomers] = useState<Customer[]>([]);
+  // Audit item 39: KPI totals come from the UNFILTERED directory (and the
+  // backend summary), never from search/dues-filtered rows. Null until
+  // the first unfiltered load succeeds.
+  const [kpiTotals, setKpiTotals] = useState<{
+    totalAccounts: number;
+    accountsWithDue: number;
+    totalMarketDue: number;
+  } | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [search, setSearch] = useState('');
   const [hasDuesOnly, setHasDuesOnly] = useState(false);
@@ -116,13 +124,35 @@ export const CustomersView: React.FC = () => {
     try {
       let url = `/api/customers?search=${encodeURIComponent(search)}`;
       if (hasDuesOnly) url += `&balance_filter=due`;
-      const res = await apiRequest<Customer[]>(url);
+      const isFiltered = search.trim() !== '' || hasDuesOnly;
+      // Filtered rows for the table + unfiltered directory for KPIs.
+      // When nothing is filtered one request serves both.
+      const [res, kpiRes] = await Promise.all([
+        apiRequest<Customer[]>(url),
+        isFiltered ? apiRequest<Customer[]>('/api/customers') : Promise.resolve(null),
+      ]);
       if (res.success && res.data) {
         setCustomers(res.data);
         setListError('');
       } else {
         setListError(res.message || 'Customers could not be loaded. Please try again.');
       }
+      const unfiltered = isFiltered ? kpiRes : res;
+      if (unfiltered && unfiltered.success && Array.isArray(unfiltered.data)) {
+        const rows = unfiltered.data;
+        const summary = (unfiltered as any).summary || {};
+        const summaryAccounts = Number(summary.total_customers);
+        const summaryDue = Number(summary.total_receivables);
+        setKpiTotals({
+          totalAccounts: Number.isFinite(summaryAccounts) ? summaryAccounts : rows.length,
+          accountsWithDue: rows.filter((c) => Number(c.outstanding_balance || 0) > 0).length,
+          totalMarketDue: Number.isFinite(summaryDue)
+            ? summaryDue
+            : rows.reduce((sum, c) => sum + (Number(c.outstanding_balance) || 0), 0),
+        });
+      }
+      // If the unfiltered load fails, keep the previous KPI totals
+      // rather than replacing them with search-result numbers.
     } catch (err) {
       console.error('Error fetching customers:', err);
       setListError('Customers could not be loaded. Please try again.');
@@ -449,9 +479,10 @@ export const CustomersView: React.FC = () => {
     }
   };
 
-  // Stats
-  const totalMarketDue = customers.reduce((sum, c) => sum + (c.outstanding_balance || 0), 0);
-  const customersWithDueCount = customers.filter((c) => c.outstanding_balance > 0).length;
+  // Stats: unfiltered KPI totals only (item 39); '—' until first load.
+  const totalMarketDue = kpiTotals?.totalMarketDue;
+  const customersWithDueCount = kpiTotals?.accountsWithDue;
+  const totalAccounts = kpiTotals?.totalAccounts;
 
   return (
     <div className="flex-1 p-6 lg:p-8 bg-stone-50 overflow-y-auto space-y-6">
@@ -492,7 +523,7 @@ export const CustomersView: React.FC = () => {
             <span className="text-xs font-bold text-stone-500 uppercase tracking-wider">Total Accounts</span>
             <Users className="w-4 h-4 text-amber-600" />
           </div>
-          <div className="mt-2 text-2xl font-black text-stone-900">{customers.length}</div>
+          <div className="mt-2 text-2xl font-black text-stone-900">{totalAccounts ?? '—'}</div>
           <span className="text-[11px] text-stone-500">Contractors, builders & walk-ins</span>
         </div>
 
@@ -501,7 +532,7 @@ export const CustomersView: React.FC = () => {
             <span className="text-xs font-bold text-stone-500 uppercase tracking-wider">Accounts With Dues</span>
             <AlertCircle className="w-4 h-4 text-rose-600" />
           </div>
-          <div className="mt-2 text-2xl font-black text-rose-700">{customersWithDueCount}</div>
+          <div className="mt-2 text-2xl font-black text-rose-700">{customersWithDueCount ?? '—'}</div>
           <span className="text-[11px] text-stone-500">Contractors with active credit</span>
         </div>
 
@@ -511,7 +542,7 @@ export const CustomersView: React.FC = () => {
             <DollarSign className="w-4 h-4 text-emerald-600" />
           </div>
           <div className="mt-2 text-2xl font-black text-amber-600">
-            Rs. {totalMarketDue.toLocaleString()}
+            {totalMarketDue === undefined ? '—' : `Rs. ${totalMarketDue.toLocaleString()}`}
           </div>
           <span className="text-[11px] text-stone-500">Uncollected market credit</span>
         </div>
@@ -537,7 +568,7 @@ export const CustomersView: React.FC = () => {
             onChange={(e) => setHasDuesOnly(e.target.checked)}
             className="rounded border-stone-300 text-amber-600 focus:ring-amber-500"
           />
-          <span>Show Dues Only ({customersWithDueCount})</span>
+          <span>Show Dues Only ({customersWithDueCount ?? '—'})</span>
         </label>
       </div>
 

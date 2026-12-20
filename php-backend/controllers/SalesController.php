@@ -177,7 +177,7 @@ class SalesController
         $summaryStmt = $pdo->prepare("
             SELECT 
                 COUNT(*) as total_invoices,
-                COALESCE(SUM(grand_total), 0) as total_sales,
+                COALESCE(SUM(COALESCE(net_total, grand_total)), 0) as total_sales,
                 COALESCE(SUM(paid_amount), 0) as total_paid,
                 COALESCE(SUM(due_amount), 0) as total_due,
                 COALESCE(SUM(returned_amount), 0) as total_returned,
@@ -246,9 +246,15 @@ class SalesController
         $sale['voided_by'] = ($sale['voided_by'] ?? null) !== null ? (int)$sale['voided_by'] : null;
         $sale['void_shift_id'] = ($sale['void_shift_id'] ?? null) !== null ? (int)$sale['void_shift_id'] : null;
         // Receipt identity always comes from settings, never hard-coded UI.
+        // Batch 2 (audit item 26): a cashier gets the same masked
+        // settings subset as GET /api/settings, never the full table.
         $settingsRows = $pdo->query("SELECT `key`, `value` FROM settings")->fetchAll(PDO::FETCH_ASSOC);
         $sale['settings'] = [];
+        $allowedSettings = ['store_name','currency','invoice_prefix','tax_rate','default_discount','invoice_footer','address','phone','phone_primary','phone_secondary','allow_negative_stock'];
         foreach ($settingsRows as $row) {
+            if (!$isAdmin && !in_array($row['key'], $allowedSettings, true)) {
+                continue;
+            }
             $sale['settings'][$row['key']] = $row['value'];
         }
 
@@ -355,14 +361,40 @@ class SalesController
         $paidAmount = round((float)$request->body('paid_amount', 0), 2);
         $tenderedRaw = $request->body('tendered_amount');
         $tenderedAmount = $tenderedRaw === null ? null : round((float)$tenderedRaw, 2);
-        $paymentMethod = trim((string)$request->body('payment_method', 'Cash'));
-        // Canonical casing so shift/drawer checks cannot be bypassed
-        // with e.g. 'cash'.
-        foreach (['Cash', 'Card', 'Bank Transfer', 'EasyPaisa/JazzCash', 'Cheque', 'Credit', 'Credit/Khata'] as $knownMethod) {
-            if (strcasecmp($paymentMethod, $knownMethod) === 0) {
-                $paymentMethod = $knownMethod;
-                break;
-            }
+        // Payment method validation (Batch 2, audit item 27): only
+        // known methods, stored canonically. An unknown value like
+        // "cashh" used to pass through untouched and bypass the
+        // cash-shift rule; it is now a 422. Aliases match the khata
+        // payment services; Credit/Khata canonicalizes to Credit.
+        $methodKey = strtolower(trim((string)$request->body('payment_method', 'Cash')));
+        $knownMethods = [
+            'cash' => 'Cash',
+            'card' => 'Card',
+            'bank' => 'Bank Transfer',
+            'bank transfer' => 'Bank Transfer',
+            'bank_transfer' => 'Bank Transfer',
+            'bank-transfer' => 'Bank Transfer',
+            'cheque' => 'Cheque',
+            'check' => 'Cheque',
+            'easypaisa' => 'EasyPaisa/JazzCash',
+            'jazzcash' => 'EasyPaisa/JazzCash',
+            'easypaisa/jazzcash' => 'EasyPaisa/JazzCash',
+            'easypaisa / jazzcash' => 'EasyPaisa/JazzCash',
+            'credit' => 'Credit',
+            'credit/khata' => 'Credit',
+            'khata' => 'Credit',
+        ];
+        if (!isset($knownMethods[$methodKey])) {
+            Response::error('Payment method must be Cash, Card, Bank Transfer, EasyPaisa/JazzCash, Cheque, or Credit.', 422);
+            return;
+        }
+        $paymentMethod = $knownMethods[$methodKey];
+        if ($paymentMethod === 'Credit' && $paidAmount > 0.005) {
+            // Credit means nothing received now; a part-paid khata
+            // bill records the received part's real method instead,
+            // so the checkout payment row is never labelled Credit.
+            Response::error('Credit (khata) sale par paid amount 0 hona chahiye. Kuch paisay mile hain to un ka method (Cash/Bank waghera) chunein. (A Credit sale cannot carry a paid amount.)', 422);
+            return;
         }
         // Loading fee is ADMIN-only (Batch 1, audit item 8): there is no
         // configured default fee, so a cashier sale must carry fee 0.
@@ -2818,11 +2850,25 @@ class SalesController
     }
 
     /**
-     * PATCH /api/sales/{id}/loading-fee (ADMIN only, audit item 8)
+     * PATCH /api/sales/{id}/loading-fee (ADMIN only)
      *
-     * Cashiers get 403 here and cannot set a fee at checkout either
-     * (store()), so the printed bill can never diverge from the
-     * database through a cashier fee change.
+     * Batch 2 (audit item 32): reducing the fee on a fully-paid bill
+     * used to push the customer's outstanding_balance negative (the
+     * full reduction was subtracted from the khata) and left
+     * paid_amount above the bill total with no trace of the money
+     * owed back. Now, in one transaction with the sale and customer
+     * rows locked:
+     * - a reduction first cancels the bill's due; only that part
+     *   reduces outstanding_balance, so the khata can never go
+     *   negative from a fee change;
+     * - any excess over the due (money already received) becomes a
+     *   traceable Store Credit customer payment in the sale branch
+     *   (usable advance on the khata, same record a sales return
+     *   creates), and paid_amount drops by the excess so
+     *   paid + due = net_total always holds;
+     * - an increase adds to due / outstanding as before;
+     * - gross_profit moves with the fee (it is revenue) and the
+     *   included-tax portion is rescaled like a sales return does.
      */
     public function updateLoadingFee(Request $request, array $params = []): void
     {
@@ -2837,72 +2883,143 @@ class SalesController
         $newFee = round((float)$feeRaw, 2);
 
         $pdo = Database::getConnection();
-        $saleStmt = $pdo->prepare("SELECT * FROM sales WHERE id = ?");
-        $saleStmt->execute([$saleId]);
-        $sale = $saleStmt->fetch(PDO::FETCH_ASSOC);
-
-        if (!$sale) {
-            Response::error('Invoice not found.', 404);
-            return;
-        }
-        if (($sale['status'] ?? 'COMPLETED') === 'VOID') {
-            Response::error('This sale has been voided; its loading fee cannot be changed.', 409);
-            return;
-        }
-
-        $currentFee = (float)($sale['loading_fee'] ?? 0);
-        $diff = $newFee - $currentFee;
-
-        $newGrandTotal = max(0.0, round(((float)$sale['grand_total'] + $diff), 2));
-        $newNetTotal = max(0.0, round(((float)($sale['net_total'] ?? $sale['grand_total']) + $diff), 2));
-        $newOriginalTotal = max(0.0, round(((float)($sale['original_grand_total'] ?? $sale['grand_total']) + $diff), 2));
-        $newDue = max(0.0, round(($newGrandTotal - (float)$sale['paid_amount']), 2));
-
-        $newPaymentStatus = $sale['payment_status'];
-        if ($newDue <= 0.01) {
-            $newPaymentStatus = 'PAID';
-        } elseif ((float)$sale['paid_amount'] > 0) {
-            $newPaymentStatus = 'PARTIAL';
-        } else {
-            $newPaymentStatus = 'DUE';
-        }
-
         Database::beginTransaction();
-
         try {
+            $saleStmt = $pdo->prepare("SELECT * FROM sales WHERE id = ? FOR UPDATE");
+            $saleStmt->execute([$saleId]);
+            $sale = $saleStmt->fetch(PDO::FETCH_ASSOC);
+
+            if (!$sale) {
+                Database::rollBack();
+                Response::error('Invoice not found.', 404);
+                return;
+            }
+            if (($sale['status'] ?? 'COMPLETED') === 'VOID') {
+                Database::rollBack();
+                Response::error('This sale has been voided; its loading fee cannot be changed.', 409);
+                return;
+            }
+
+            $customerId = !empty($sale['customer_id']) ? (int)$sale['customer_id'] : null;
+            if ($customerId !== null) {
+                $custStmt = $pdo->prepare(
+                    "SELECT id, outstanding_balance FROM customers WHERE id = ? FOR UPDATE"
+                );
+                $custStmt->execute([$customerId]);
+                if (!$custStmt->fetch(PDO::FETCH_ASSOC)) {
+                    $customerId = null;
+                }
+            }
+
+            $currentFee = round((float)($sale['loading_fee'] ?? 0), 2);
+            $diff = round($newFee - $currentFee, 2);
+            $paidBefore = round((float)$sale['paid_amount'], 2);
+            $dueBefore = round((float)$sale['due_amount'], 2);
+            $netBefore = round((float)($sale['net_total'] ?? $sale['grand_total']), 2);
+
+            $newGrandTotal = max(0.0, round(((float)$sale['grand_total'] + $diff), 2));
+            $newNetTotal = max(0.0, round(($netBefore + $diff), 2));
+            $newOriginalTotal = max(0.0, round(((float)($sale['original_grand_total'] ?? $sale['grand_total']) + $diff), 2));
+
+            $dueOffset = 0.00;    // reduction cancelling udhaar
+            $storeCredit = 0.00;  // reduction owed back as khata advance
+            if ($diff < 0) {
+                $reduction = round(-$diff, 2);
+                $dueOffset = round(min($reduction, $dueBefore), 2);
+                $storeCredit = round($reduction - $dueOffset, 2);
+                // Never credit back more than was actually received.
+                $storeCredit = round(min($storeCredit, $paidBefore), 2);
+            }
+            $newPaid = round($paidBefore - $storeCredit, 2);
+            $newDue = round(max(0.0, $newNetTotal - $newPaid), 2);
+            $newPaymentStatus = $newDue > 0.005
+                ? ($newPaid > 0.005 ? 'PARTIAL' : 'DUE')
+                : 'PAID';
+            $taxBefore = round((float)($sale['tax_amount'] ?? 0), 2);
+            $taxAfter = $netBefore > 0.005
+                ? round($taxBefore * $newNetTotal / $netBefore, 2) : 0.00;
+
             $pdo->prepare("
                 UPDATE sales
                 SET loading_fee = ?,
                     grand_total = ?,
                     original_grand_total = ?,
                     net_total = ?,
+                    paid_amount = ?,
                     due_amount = ?,
-                    payment_status = ?
+                    payment_status = ?,
+                    tax_amount = ?,
+                    gross_profit = gross_profit + ?
                 WHERE id = ? AND status <> 'VOID'
-            ")->execute([$newFee, $newGrandTotal, $newOriginalTotal, $newNetTotal, $newDue, $newPaymentStatus, $saleId]);
+            ")->execute([
+                $newFee, $newGrandTotal, $newOriginalTotal, $newNetTotal,
+                $newPaid, $newDue, $newPaymentStatus, $taxAfter, $diff, $saleId,
+            ]);
 
-            if (!empty($sale['customer_id'])) {
+            $storeCreditPaymentId = null;
+            if ($customerId !== null) {
+                // total_purchases follows the bill total; outstanding
+                // moves only by the due part (increase adds udhaar, a
+                // reduction cancels at most the due that existed).
+                $outstandingDelta = $diff > 0 ? $diff : -$dueOffset;
                 $pdo->prepare("
                     UPDATE customers
-                    SET total_purchases = total_purchases + ?,
-                        outstanding_balance = outstanding_balance + ?
+                    SET total_purchases = GREATEST(0, total_purchases + ?),
+                        outstanding_balance = GREATEST(0, outstanding_balance + ?)
                     WHERE id = ?
-                ")->execute([$diff, $diff, $sale['customer_id']]);
+                ")->execute([$diff, $outstandingDelta, $customerId]);
+
+                if ($storeCredit > 0.005) {
+                    $pdo->prepare(
+                        "INSERT INTO customer_payments (
+                            customer_id, branch_id, shift_id, sale_id, amount, payment_method,
+                            status, reference_no, notes, received_by
+                         ) VALUES (?, ?, NULL, NULL, ?, 'Store Credit', 'COMPLETED', ?, ?, ?)"
+                    )->execute([
+                        $customerId,
+                        $sale['branch_id'] !== null ? (int)$sale['branch_id'] : null,
+                        $storeCredit,
+                        (string)$sale['invoice_number'],
+                        "Khata credit from loading fee reduction on invoice #{$sale['invoice_number']} (fee Rs. "
+                            . number_format($currentFee, 2) . " -> Rs. " . number_format($newFee, 2) . ")",
+                        (int)$session['userId'],
+                    ]);
+                    $storeCreditPaymentId = (int)$pdo->lastInsertId();
+                }
             }
+
+            $pdo->prepare(
+                "INSERT INTO audit_logs (user_id, action, module, record_id, details, ip_address)
+                 VALUES (?, 'UPDATE_LOADING_FEE', 'Sales', ?, ?, ?)"
+            )->execute([
+                (int)$session['userId'], $saleId,
+                "Loading fee on invoice #{$sale['invoice_number']} changed Rs. "
+                    . number_format($currentFee, 2) . " -> Rs. " . number_format($newFee, 2)
+                    . ($dueOffset > 0 ? "; due cancelled Rs. " . number_format($dueOffset, 2) : '')
+                    . ($storeCredit > 0 ? "; khata store credit Rs. " . number_format($storeCredit, 2) : ''),
+                $request->getClientIp(),
+            ]);
 
             Database::commit();
 
             Response::success([
-                'loading_fee'    => $newFee,
-                'grand_total'    => $newGrandTotal,
-                'net_total'      => $newNetTotal,
-                'due_amount'     => $newDue,
-                'payment_status' => $newPaymentStatus,
-            ], 'Loading fee updated successfully.');
+                'loading_fee'             => $newFee,
+                'grand_total'             => $newGrandTotal,
+                'net_total'               => $newNetTotal,
+                'paid_amount'             => $newPaid,
+                'due_amount'              => $newDue,
+                'payment_status'          => $newPaymentStatus,
+                'due_cancelled'           => $dueOffset,
+                'store_credit'            => $storeCredit,
+                'store_credit_payment_id' => $storeCreditPaymentId,
+            ], $storeCredit > 0.005
+                ? 'Loading fee updated. Excess amount customer ke khate mein advance (store credit) ban gaya hai.'
+                : 'Loading fee updated successfully.');
         } catch (\Throwable $e) {
             Database::rollBack();
             error_log('Failed to update loading fee: ' . $e->getMessage());
             Response::error('Failed to update loading fee. Please try again.', 500);
         }
     }
+
 }

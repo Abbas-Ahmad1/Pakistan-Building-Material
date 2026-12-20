@@ -15,51 +15,40 @@ import {
 } from 'lucide-react';
 import { apiRequest } from '../services/api';
 import { useSettings } from '../context/SettingsContext';
+import { BarcodeSvg } from '../components/common/BarcodeSvg';
 import { Product, Category } from '../types';
 
-// Simple SVG Barcode Generator (Code128 pattern simulator)
-const BarcodeSvg: React.FC<{ value: string; width?: number; height?: number }> = ({
+// Real Code 128-B encoding lives in components/common/BarcodeSvg (shared with
+// receipts/POS): Start-B (104), ASCII 32-126 mapped to code values 0-94,
+// weighted mod-103 checksum, standard 11-module bar/space patterns, stop
+// pattern 2331112, and a 10-module quiet zone on each side.
+// Self-check: "ABC123" -> values 33,34,35,17,18,19;
+// checksum = (104 + 33*1 + 34*2 + 35*3 + 17*4 + 18*5 + 19*6) mod 103
+//          = 582 mod 103 = 67 (pattern 141122).
+//
+// Code 128-B can only encode printable ASCII (32-126). The shared component
+// clamps anything outside that range, which would print a barcode that scans
+// as a DIFFERENT value than the text under it, so labels refuse to render a
+// barcode for such values instead of silently printing a wrong one.
+const isCode128BEncodable = (value: string): boolean =>
+  value.length > 0 && [...value].every((ch) => ch.charCodeAt(0) >= 32 && ch.charCodeAt(0) <= 126);
+
+const LabelBarcode: React.FC<{ value: string; width?: number; height?: number }> = ({
   value,
   width = 140,
   height = 40,
 }) => {
-  // Generate deterministic bar widths from string characters
-  const bars: { width: number; isBlack: boolean }[] = [];
-  bars.push({ width: 2, isBlack: true });
-  bars.push({ width: 1, isBlack: false });
-  bars.push({ width: 2, isBlack: true });
-  bars.push({ width: 1, isBlack: false });
-
-  for (let i = 0; i < value.length; i++) {
-    const charCode = value.charCodeAt(i);
-    const pattern = [(charCode % 3) + 1, ((charCode >> 1) % 2) + 1, ((charCode >> 2) % 3) + 1, 1];
-    pattern.forEach((w, idx) => {
-      bars.push({ width: w, isBlack: idx % 2 === 0 });
-    });
+  if (!isCode128BEncodable(value)) {
+    return (
+      <div
+        className="mx-auto flex items-center justify-center border border-dashed border-red-300 bg-red-50 px-1 text-center text-[9px] font-bold leading-tight text-red-700"
+        style={{ width, height }}
+      >
+        Barcode value has characters Code 128 cannot encode — fix the SKU/barcode
+      </div>
+    );
   }
-
-  // End pattern
-  bars.push({ width: 2, isBlack: true });
-  bars.push({ width: 1, isBlack: false });
-  bars.push({ width: 3, isBlack: true });
-
-  const totalWidthUnits = bars.reduce((acc, b) => acc + b.width, 0);
-  const unitPx = width / totalWidthUnits;
-
-  let currentX = 0;
-
-  return (
-    <svg width={width} height={height} viewBox={`0 0 ${width} ${height}`} className="mx-auto">
-      {bars.map((b, idx) => {
-        const barW = b.width * unitPx;
-        const elem = b.isBlack ? (
-          <rect key={idx} x={currentX} y={0} width={barW} height={height} fill="#000" />
-        ) : null;
-        currentX += barW;
-        return elem;
-      })}
-    </svg>
-  );
+  return <BarcodeSvg value={value} width={width} height={height} showText={false} />;
 };
 
 export const BarcodeGeneratorView: React.FC = () => {
@@ -68,6 +57,7 @@ export const BarcodeGeneratorView: React.FC = () => {
   const [products, setProducts] = useState<Product[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   // Filters
   const [search, setSearch] = useState('');
@@ -89,22 +79,31 @@ export const BarcodeGeneratorView: React.FC = () => {
         apiRequest<Product[]>('/api/products?limit=500'),
         apiRequest<Category[]>('/api/categories'),
       ]);
+      const errors: string[] = [];
       if (prodRes.success && prodRes.data) {
         setProducts(prodRes.data);
-        // Pre-populate queue with first 4 products for quick preview
+        // Pre-populate queue with first products for quick preview
+        // (guarded: a catalog with fewer than 3 products must not queue undefined)
         if (prodRes.data.length > 0 && printQueue.length === 0) {
-          setPrintQueue([
-            { product: prodRes.data[0], count: 2 },
-            { product: prodRes.data[1], count: 2 },
-            { product: prodRes.data[2], count: 1 },
-          ]);
+          setPrintQueue(
+            prodRes.data.slice(0, 3).map((product, idx) => ({
+              product,
+              count: idx < 2 ? 2 : 1,
+            }))
+          );
         }
+      } else {
+        errors.push(prodRes.message || 'Failed to load products.');
       }
       if (catRes.success && catRes.data) {
         setCategories(catRes.data);
+      } else {
+        errors.push(catRes.message || 'Failed to load categories.');
       }
+      setLoadError(errors.length > 0 ? errors.join(' ') : null);
     } catch (err) {
       console.error('Error fetching catalog:', err);
+      setLoadError('Failed to load the product catalog. Please try again.');
     } finally {
       setIsLoading(false);
     }
@@ -200,6 +199,27 @@ export const BarcodeGeneratorView: React.FC = () => {
           </button>
         </div>
       </div>
+
+      {loadError && (
+        <div
+          role="alert"
+          className="p-3 rounded-lg text-xs flex items-center justify-between gap-3 bg-red-50 text-red-800 border border-red-200"
+        >
+          <span>
+            <strong>Could not load data:</strong> {loadError} The list below may be empty or out of
+            date — this does not mean there are no products.
+          </span>
+          <button
+            type="button"
+            onClick={fetchCatalog}
+            disabled={isLoading}
+            className="inline-flex items-center space-x-1 px-3 py-1.5 bg-red-700 hover:bg-red-800 disabled:opacity-50 text-white rounded-lg font-bold shrink-0"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
+            <span>Retry</span>
+          </button>
+        </div>
+      )}
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         {/* Left Column: Product Selector & Queue (1 Col) */}
@@ -326,6 +346,17 @@ export const BarcodeGeneratorView: React.FC = () => {
 
             {/* Product list */}
             <div className="max-h-60 overflow-y-auto divide-y divide-stone-100 border border-stone-200 rounded-lg">
+              {isLoading ? (
+                <div className="p-4 text-center text-xs text-stone-400">Loading products…</div>
+              ) : filteredProducts.length === 0 ? (
+                <div className="p-4 text-center text-xs text-stone-400">
+                  {loadError
+                    ? 'Products failed to load — use Retry above.'
+                    : products.length === 0
+                    ? 'No products yet. Add products first, then print their labels here.'
+                    : 'No products match your search/filter.'}
+                </div>
+              ) : null}
               {filteredProducts.slice(0, 30).map((prod) => (
                 <div
                   key={prod.id}
@@ -459,7 +490,7 @@ export const BarcodeGeneratorView: React.FC = () => {
                       <div className="font-black text-xs leading-tight truncate">{prod.name}</div>
 
                       <div className="my-0.5">
-                        <BarcodeSvg value={codeValue} width={120} height={26} />
+                        <LabelBarcode value={codeValue} width={120} height={26} />
                       </div>
 
                       <div className="flex justify-between items-center text-[10px] font-bold px-1 border-t border-stone-200 pt-0.5">
@@ -510,7 +541,7 @@ export const BarcodeGeneratorView: React.FC = () => {
                       </div>
 
                       <div className="text-center">
-                        <BarcodeSvg value={codeValue} width={130} height={32} />
+                        <LabelBarcode value={codeValue} width={130} height={32} />
                         <span className="font-mono text-[10px] font-bold tracking-widest text-stone-700 block mt-0.5">
                           {codeValue}
                         </span>

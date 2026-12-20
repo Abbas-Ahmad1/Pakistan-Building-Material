@@ -28,7 +28,10 @@ class CustomersController
     // changes the value, is 403 for a cashier; resubmitting the same
     // value is allowed). A mismatched client branch_id is 403 on reads
     // and 422 on writes. ADMIN defaults to the global view and may pass
-    // ?branch_id= for one branch's figures.
+    // ?branch_id= for one branch's figures. The mobile number is the
+    // khata identity: a cashier may create a customer with one but may
+    // not change an existing customer's mobile (ADMIN only, item 23),
+    // and migration 017 adds a DB unique index on its canonical form.
 
     private static function isAdmin(array $session): bool
     {
@@ -230,6 +233,7 @@ class CustomersController
         }
 
         foreach ($customers as &$c) {
+            unset($c['phone_canonical']); // migration 017 internal column
             $c['id'] = (int)$c['id'];
             $c['credit_limit'] = (float)$c['credit_limit'];
             $c['total_purchases'] = (float)$c['total_purchases'];
@@ -291,6 +295,7 @@ class CustomersController
             return;
         }
 
+        unset($customer['phone_canonical']); // migration 017 internal column
         $customer['id'] = (int)$customer['id'];
         $customer['credit_limit'] = (float)$customer['credit_limit'];
         $customer['total_purchases'] = (float)$customer['total_purchases'];
@@ -422,7 +427,17 @@ class CustomersController
             INSERT INTO customers (name, phone, email, address, credit_limit, outstanding_balance, total_purchases)
             VALUES (?, ?, ?, ?, ?, 0, 0)
         ");
-        $stmt->execute([$name, $phone, $email, $address, $creditLimit]);
+        try {
+            $stmt->execute([$name, $phone, $email, $address, $creditLimit]);
+        } catch (\PDOException $e) {
+            // Migration 017 canonical-mobile unique index (race-safe
+            // backstop for the duplicate pre-check above).
+            if ((string)$e->getCode() === '23000') {
+                Response::error('A customer with this phone number already exists.', 400);
+                return;
+            }
+            throw $e;
+        }
         $id = (int)$pdo->lastInsertId();
 
         Auth::logAudit($session['userId'], 'CREATE_CUSTOMER', 'Customers', $id, "Created customer: {$name}", $request->getClientIp());
@@ -467,7 +482,22 @@ class CustomersController
             return;
         }
 
+        // Batch 2 audit item 23: the mobile number IS the khata identity,
+        // so a cashier must not change it (add, replace or clear it);
+        // only an ADMIN may. Resubmitting the same number in another
+        // format (+92... vs 03...) is not a change: identities are
+        // compared in canonical form when either side is a PK mobile,
+        // otherwise by the raw value.
+        $existingPhone = trim((string)($cust['phone'] ?? '')) ?: null;
+        $existingCanonical = $existingPhone ? PhoneNumber::normalizePkMobile($existingPhone) : null;
         $canonicalPhone = $phone ? PhoneNumber::normalizePkMobile($phone) : null;
+        $phoneChanged = ($existingCanonical !== null || $canonicalPhone !== null)
+            ? $existingCanonical !== $canonicalPhone
+            : $existingPhone !== $phone;
+        if (!self::isAdmin($session) && $phoneChanged) {
+            Response::error('Forbidden: Only an ADMIN can change a customer mobile number.', 403);
+            return;
+        }
         if ($canonicalPhone !== null) {
             $phone = $canonicalPhone;
             if (PhoneNumber::findCustomerIdByMobile($pdo, $canonicalPhone, $id) !== null) {
@@ -487,7 +517,18 @@ class CustomersController
             UPDATE customers SET name = ?, phone = ?, email = ?, address = ?, credit_limit = ?
             WHERE id = ?
         ");
-        $update->execute([$name, $phone, $email, $address, $creditLimit, $id]);
+        try {
+            $update->execute([$name, $phone, $email, $address, $creditLimit, $id]);
+        } catch (\PDOException $e) {
+            // Migration 017 unique index on the canonical mobile: the
+            // pre-check above can race a concurrent create/update, so a
+            // duplicate must surface as a clean 400, never a 500.
+            if ((string)$e->getCode() === '23000') {
+                Response::error('Another customer with this phone number already exists.', 400);
+                return;
+            }
+            throw $e;
+        }
 
         Auth::logAudit($session['userId'], 'UPDATE_CUSTOMER', 'Customers', $id, "Updated customer details: {$name}", $request->getClientIp());
 

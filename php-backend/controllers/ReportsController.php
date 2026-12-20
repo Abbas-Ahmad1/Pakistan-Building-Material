@@ -25,11 +25,16 @@ class ReportsController
 
         $pdo = Database::getConnection();
 
-        // 1. Sales & Gross Profit
+        // 1. Sales & Gross Profit. Batch 2 (audit item 31): revenue
+        // is net of sales returns — a return lowers the sale's
+        // net_total (and its cogs_total/gross_profit) in the return
+        // transaction, so revenue uses net_total and profit/COGS are
+        // already net; subtracting returns again would double-count.
+        // Attribution stays with the sale date, matching profit.
         $salesQuery = "
             SELECT 
                 COUNT(*) as total_sales_count,
-                COALESCE(SUM(grand_total), 0) as total_revenue,
+                COALESCE(SUM(COALESCE(net_total, grand_total)), 0) as total_revenue,
                 COALESCE(SUM(subtotal), 0) as gross_sales,
                 COALESCE(SUM(discount_amount), 0) as total_discounts,
                 COALESCE(SUM(returned_amount), 0) as total_sales_returns,
@@ -110,6 +115,11 @@ class ReportsController
 
         $pdo = Database::getConnection();
 
+        // Batch 2 (audit item 31): bestsellers are net of returns —
+        // units subtract sale_items.returned_quantity, revenue
+        // subtracts the actual refunded line value, and line_profit
+        // is already reduced by the return transaction. A product
+        // sold and fully returned no longer tops the list.
         $stmt = $pdo->prepare("
             SELECT 
                 p.id,
@@ -117,15 +127,22 @@ class ReportsController
                 p.sku,
                 p.unit,
                 c.name as category_name,
-                COALESCE(SUM(si.quantity), 0) as units_sold,
-                COALESCE(SUM(si.line_total), 0) as total_revenue,
+                COALESCE(SUM(si.quantity - si.returned_quantity), 0) as units_sold,
+                COALESCE(SUM(si.returned_quantity), 0) as units_returned,
+                COALESCE(SUM(si.line_total - COALESCE(ret.refunded, 0)), 0) as total_revenue,
                 COALESCE(SUM(si.line_profit), 0) as total_profit
             FROM sale_items si
             INNER JOIN sales s ON si.sale_id = s.id
             INNER JOIN products p ON si.product_id = p.id
             LEFT JOIN categories c ON p.category_id = c.id
+            LEFT JOIN (
+                SELECT sale_item_id, SUM(refund_line_total) AS refunded
+                FROM sales_return_items
+                GROUP BY sale_item_id
+            ) ret ON ret.sale_item_id = si.id
             WHERE DATE(s.sale_date) >= :d_from AND DATE(s.sale_date) <= :d_to AND s.status = 'COMPLETED'
             GROUP BY p.id, p.name, p.sku, p.unit, c.name
+            HAVING units_sold > 0
             ORDER BY units_sold DESC
             LIMIT :limit
         ");
@@ -171,7 +188,7 @@ class ReportsController
         $todayStmt = $pdo->prepare("
             SELECT 
                 COUNT(*) as count,
-                COALESCE(SUM(grand_total), 0) as revenue,
+                COALESCE(SUM(COALESCE(net_total, grand_total)), 0) as revenue,
                 COALESCE(SUM(paid_amount), 0) as paid,
                 " . ($isAdmin ? "COALESCE(SUM(gross_profit), 0) as profit" : "0 as profit") . "
             FROM sales WHERE DATE(sale_date) = ? AND status = 'COMPLETED'{$branchClause}
@@ -183,7 +200,7 @@ class ReportsController
         $monthStmt = $pdo->prepare("
             SELECT 
                 COUNT(*) as count,
-                COALESCE(SUM(grand_total), 0) as revenue,
+                COALESCE(SUM(COALESCE(net_total, grand_total)), 0) as revenue,
                 COALESCE(SUM(paid_amount), 0) as paid,
                 " . ($isAdmin ? "COALESCE(SUM(gross_profit), 0) as profit" : "0 as profit") . "
             FROM sales WHERE DATE(sale_date) >= ? AND status = 'COMPLETED'{$branchClause}
@@ -372,9 +389,12 @@ class ReportsController
      *
      * Figure definitions (all for the given Asia/Karachi calendar date;
      * stored timestamps are local time as everywhere else in the system):
-     * - sales_total / sales_count: SUM(grand_total) / COUNT of COMPLETED
+     * - sales_total / sales_count: SUM(net_total) / COUNT of COMPLETED
      *   sales whose sale_date is that date, grouped by sales.branch_id
-     *   (VOID sales excluded, migration 014).
+     *   (VOID sales excluded, migration 014). net_total is revenue
+     *   after sales returns (Batch 2, audit item 31), so a return
+     *   recorded later restates the sale day's revenue figure; the
+     *   cash fields below are unaffected and stay on their own dates.
      * - checkout_cash_received: customer_payments rows created at checkout
      *   (branch_id NULL, linked sale, method Cash) that date, grouped by
      *   the sale's branch. Advance applied at checkout is NOT included
@@ -469,7 +489,7 @@ class ReportsController
             return $stmt->fetchAll(PDO::FETCH_ASSOC);
         };
 
-        foreach ($run("SELECT branch_id, COUNT(*) AS c, COALESCE(SUM(grand_total),0) AS t
+        foreach ($run("SELECT branch_id, COUNT(*) AS c, COALESCE(SUM(COALESCE(net_total, grand_total)),0) AS t
                         FROM sales WHERE DATE(sale_date) = ? AND status = 'COMPLETED' GROUP BY branch_id") as $r) {
             $add($r['branch_id'], 'sales_count', (int)$r['c']);
             $add($r['branch_id'], 'sales_total', $cents($r['t']));

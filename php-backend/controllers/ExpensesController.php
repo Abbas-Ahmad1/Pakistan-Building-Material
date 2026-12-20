@@ -179,11 +179,58 @@ class ExpensesController
     }
 
     /**
+     * Canonical expense payment method, or null when unknown
+     * (Batch 2, audit item 27). Same accepted set as the khata
+     * payment services; an unknown value like "cashh" is a 422
+     * instead of silently bypassing the cash-drawer rules.
+     */
+    private static function canonicalMethod(mixed $raw): ?string
+    {
+        if (!is_string($raw) && !is_numeric($raw)) {
+            return null;
+        }
+        $key = strtolower(trim((string)$raw));
+        $methods = [
+            'cash' => 'Cash',
+            'card' => 'Card',
+            'bank' => 'Bank Transfer',
+            'bank transfer' => 'Bank Transfer',
+            'bank_transfer' => 'Bank Transfer',
+            'bank-transfer' => 'Bank Transfer',
+            'cheque' => 'Cheque',
+            'check' => 'Cheque',
+            'easypaisa' => 'EasyPaisa/JazzCash',
+            'jazzcash' => 'EasyPaisa/JazzCash',
+            'easypaisa/jazzcash' => 'EasyPaisa/JazzCash',
+            'easypaisa / jazzcash' => 'EasyPaisa/JazzCash',
+        ];
+        return $methods[$key] ?? null;
+    }
+
+    /**
      * POST /api/expenses
+     *
+     * Batch 2 (audit items 24 + 27):
+     * - payment_method must be a known method (422 otherwise), stored
+     *   in canonical casing so "cash"/"cashh" cannot dodge the rules.
+     * - A cashier cannot backdate (or future-date) an expense: the
+     *   expense date must be today. An ADMIN may backdate (rent paid
+     *   yesterday recorded today) but not future-date.
+     * - A CASH expense is drawer money: a cashier must have their
+     *   own OPEN shift in the session branch, and the expense is
+     *   mirrored into drawer_expenses + the shift total in the same
+     *   transaction (the reverse of the petty-cash mirror), so the
+     *   Z-report expected cash drops by the expense. An ADMIN cash
+     *   expense dated today links to the admin's own OPEN shift the
+     *   same way when one exists; with no open shift (or a backdated
+     *   date) the admin expense is recorded without a drawer entry,
+     *   as before — it did not come out of a live drawer.
+     * - Non-cash expenses never touch the drawer.
      */
     public function store(Request $request, array $params = []): void
     {
         $session = Auth::requireAuth($request);
+        $isAdmin = ($session['role'] ?? '') === 'ADMIN';
         $idempotencyKey = self::idempotencyKey($request);
         $pdo = Database::getConnection();
         if ($idempotencyKey !== null) {
@@ -192,15 +239,42 @@ class ExpensesController
 
         $title = trim((string)$request->body('title', ''));
         $category = trim((string)$request->body('category', 'Miscellaneous'));
-        $amount = (float)$request->body('amount', 0);
-        $expenseDate = $request->body('expense_date') ?: date('Y-m-d H:i:s');
-        $paymentMethod = trim((string)$request->body('payment_method', 'Cash'));
+        $amount = round((float)$request->body('amount', 0), 2);
+        $paymentMethod = self::canonicalMethod($request->body('payment_method', 'Cash'));
         $description = trim((string)$request->body('description', '')) ?: null;
 
         if ($title === '' || $amount <= 0) {
             Response::error('Title and a valid positive amount are required.', 400);
             return;
         }
+        if ($paymentMethod === null) {
+            Response::error('Payment method must be Cash, Card, Bank Transfer, EasyPaisa/JazzCash, or Cheque.', 422);
+            return;
+        }
+
+        // Expense date: today by default; must be a real date, never
+        // in the future, and a cashier may only record today's.
+        $rawDate = trim((string)($request->body('expense_date') ?: ''));
+        $expenseDate = $rawDate === '' ? date('Y-m-d H:i:s') : $rawDate;
+        $parsed = strtotime($expenseDate);
+        if ($parsed === false) {
+            Response::error('expense_date must be a valid date.', 422);
+            return;
+        }
+        $expenseDay = date('Y-m-d', $parsed);
+        $today = date('Y-m-d');
+        if ($expenseDay > $today) {
+            Response::error('Expense date cannot be in the future.', 422);
+            return;
+        }
+        if (!$isAdmin && $expenseDay !== $today) {
+            Response::error('Cashier expense sirf aaj ki date par record ho sakta hai. Backdated expense ke liye ADMIN se kahein. (Cashiers can only record expenses dated today.)', 422);
+            return;
+        }
+        // Normalize a bare date to that day's start; keep datetimes.
+        $expenseDate = preg_match('/^\d{4}-\d{2}-\d{2}$/', $expenseDate)
+            ? $expenseDate . ' 00:00:00'
+            : date('Y-m-d H:i:s', $parsed);
 
         // Branch is always the session branch; a conflicting body
         // branch_id is rejected, never silently honoured.
@@ -211,13 +285,63 @@ class ExpensesController
             return;
         }
 
+        $isCash = $paymentMethod === 'Cash';
+        $linkDrawer = $isCash && $expenseDay === $today;
+
+        Database::beginTransaction();
         try {
+            $shiftId = null;
+            $drawerExpenseId = null;
+            if ($linkDrawer) {
+                // Own OPEN shift in the session branch, locked so it
+                // cannot be closed between check and insert.
+                $shiftStmt = $pdo->prepare(
+                    "SELECT id FROM cash_drawer_shifts
+                     WHERE status = 'OPEN' AND cashier_id = ? AND branch_id = ?
+                     ORDER BY id DESC LIMIT 1 FOR UPDATE"
+                );
+                $shiftStmt->execute([(int)$session['userId'], $branchId]);
+                $shiftId = $shiftStmt->fetchColumn();
+                $shiftId = $shiftId ? (int)$shiftId : null;
+                if ($shiftId === null && !$isAdmin) {
+                    Database::rollBack();
+                    Response::error('Cash expense ke liye pehle apni cash drawer shift open karein. (Open your cash drawer shift before recording a cash expense.)', 409);
+                    return;
+                }
+            }
+
             $stmt = $pdo->prepare("
                 INSERT INTO expenses (title, category, amount, expense_date, payment_method, description, recorded_by, branch_id, idempotency_key)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             ");
             $stmt->execute([$title, $category, $amount, $expenseDate, $paymentMethod, $description, $session['userId'], $branchId, $idempotencyKey]);
+            $id = (int)$pdo->lastInsertId();
+
+            if ($shiftId !== null) {
+                // Mirror into the drawer so expected cash / Z-report
+                // include this payout (note = expense title, which is
+                // also how delete finds the mirror again).
+                $pdo->prepare("
+                    INSERT INTO drawer_expenses (
+                        shift_id, branch_id, cashier_id, cashier_name, category, amount, note, paid_to
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
+                ")->execute([
+                    $shiftId, $branchId, $session['userId'], $session['name'],
+                    $category, $amount, $title,
+                ]);
+                $drawerExpenseId = (int)$pdo->lastInsertId();
+                $pdo->prepare("
+                    UPDATE cash_drawer_shifts
+                    SET drawer_expenses_amount = drawer_expenses_amount + ?
+                    WHERE id = ?
+                ")->execute([$amount, $shiftId]);
+            }
+
+            Auth::logAudit($session['userId'], 'CREATE_EXPENSE', 'Expenses', $id, "Recorded expense: {$title} (Rs. " . number_format($amount, 2) . ", {$paymentMethod}" . ($shiftId !== null ? ", drawer shift #{$shiftId}" : '') . ")", $request->getClientIp());
+
+            Database::commit();
         } catch (\PDOException $e) {
+            Database::rollBack();
             // Lost a concurrent double-submit race on the unique key:
             // return the winner's expense instead of an error/duplicate.
             if ($idempotencyKey !== null
@@ -225,16 +349,36 @@ class ExpensesController
                 self::replayExpense($pdo, $idempotencyKey, $session);
             }
             throw $e;
+        } catch (\Throwable $e) {
+            Database::rollBack();
+            throw $e;
         }
-        $id = (int)$pdo->lastInsertId();
 
-        Auth::logAudit($session['userId'], 'CREATE_EXPENSE', 'Expenses', $id, "Recorded expense: {$title} (Rs. " . number_format($amount, 2) . ")", $request->getClientIp());
-
-        Response::success(['id' => $id, 'title' => $title, 'amount' => $amount, 'branch_id' => $branchId], 'Expense recorded successfully', 201);
+        Response::success([
+            'id' => $id,
+            'title' => $title,
+            'amount' => $amount,
+            'branch_id' => $branchId,
+            'payment_method' => $paymentMethod,
+            'shift_id' => $shiftId,
+            'drawer_expense_id' => $drawerExpenseId,
+        ], 'Expense recorded successfully', 201);
     }
 
     /**
      * DELETE /api/expenses/{id} (ADMIN only)
+     *
+     * Batch 2 (audit item 24): deleting a cash expense that was
+     * mirrored into a drawer removes the drawer entry and restores
+     * the shift total in the same transaction, so expected cash
+     * stays consistent. There is no link column between the two
+     * tables, so the mirror is matched on branch + cashier + amount
+     * + category + note/title, created within a few seconds of the
+     * expense (both directions of the mirror: expenses-first stores
+     * note = title; petty-cash-first stores title = "Petty Cash:
+     * {note}"). If that shift is already CLOSED, the delete is
+     * refused (409): a closed Z-report is never rewritten — record
+     * a correcting entry instead.
      */
     public function destroy(Request $request, array $params = []): void
     {
@@ -243,10 +387,82 @@ class ExpensesController
         $id = (int)($params['id'] ?? 0);
 
         $pdo = Database::getConnection();
-        $pdo->prepare("DELETE FROM expenses WHERE id = ?")->execute([$id]);
+        Database::beginTransaction();
+        try {
+            $stmt = $pdo->prepare("SELECT * FROM expenses WHERE id = ? FOR UPDATE");
+            $stmt->execute([$id]);
+            $expense = $stmt->fetch(PDO::FETCH_ASSOC);
+            if (!$expense) {
+                Database::rollBack();
+                Response::error('Expense not found.', 404);
+                return;
+            }
 
-        Auth::logAudit($session['userId'], 'DELETE_EXPENSE', 'Expenses', $id, "Deleted expense ID: {$id}", $request->getClientIp());
+            $drawerExpenseId = null;
+            $shiftId = null;
+            if (strcasecmp((string)$expense['payment_method'], 'Cash') === 0) {
+                $title = (string)$expense['title'];
+                $pettyNote = str_starts_with($title, 'Petty Cash: ')
+                    ? substr($title, strlen('Petty Cash: ')) : null;
+                $match = $pdo->prepare(
+                    "SELECT de.id, de.shift_id, cds.status AS shift_status
+                     FROM drawer_expenses de
+                     JOIN cash_drawer_shifts cds ON cds.id = de.shift_id
+                     WHERE de.branch_id <=> ?
+                       AND de.cashier_id <=> ?
+                       AND de.amount = ?
+                       AND de.category = ?
+                       AND (de.note = ? OR de.note = ?)
+                       AND ABS(TIMESTAMPDIFF(SECOND, de.created_at, ?)) <= 10
+                     ORDER BY ABS(TIMESTAMPDIFF(SECOND, de.created_at, ?)) ASC, de.id DESC
+                     LIMIT 1
+                     FOR UPDATE"
+                );
+                $match->execute([
+                    $expense['branch_id'] !== null ? (int)$expense['branch_id'] : null,
+                    $expense['recorded_by'] !== null ? (int)$expense['recorded_by'] : null,
+                    $expense['amount'],
+                    $expense['category'],
+                    $title,
+                    $pettyNote ?? $title,
+                    $expense['created_at'],
+                    $expense['created_at'],
+                ]);
+                $mirror = $match->fetch(PDO::FETCH_ASSOC);
+                if ($mirror) {
+                    if ($mirror['shift_status'] !== 'OPEN') {
+                        Database::rollBack();
+                        Response::error('This cash expense belongs to a closed drawer shift; its Z-report cannot be rewritten. Record a correcting entry instead of deleting.', 409);
+                        return;
+                    }
+                    $drawerExpenseId = (int)$mirror['id'];
+                    $shiftId = (int)$mirror['shift_id'];
+                    $pdo->prepare("DELETE FROM drawer_expenses WHERE id = ?")
+                        ->execute([$drawerExpenseId]);
+                    $pdo->prepare(
+                        "UPDATE cash_drawer_shifts
+                         SET drawer_expenses_amount = GREATEST(0, drawer_expenses_amount - ?)
+                         WHERE id = ?"
+                    )->execute([$expense['amount'], $shiftId]);
+                }
+            }
 
-        Response::success(null, 'Expense deleted successfully');
+            $pdo->prepare("DELETE FROM expenses WHERE id = ?")->execute([$id]);
+
+            Auth::logAudit($session['userId'], 'DELETE_EXPENSE', 'Expenses', $id, "Deleted expense ID: {$id} ({$expense['title']}, Rs. " . number_format((float)$expense['amount'], 2) . ")" . ($drawerExpenseId !== null ? "; drawer entry #{$drawerExpenseId} on shift #{$shiftId} removed" : ''), $request->getClientIp());
+
+            Database::commit();
+        } catch (\Throwable $e) {
+            Database::rollBack();
+            error_log('Failed to delete expense: ' . $e->getMessage());
+            Response::error('Unable to delete expense. Please try again.', 500);
+            return;
+        }
+
+        Response::success([
+            'id' => $id,
+            'drawer_expense_id' => $drawerExpenseId,
+            'shift_id' => $shiftId,
+        ], 'Expense deleted successfully');
     }
 }

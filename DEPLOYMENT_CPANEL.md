@@ -1,290 +1,327 @@
-# Complete Shared Hosting (cPanel) Deployment Guide
-## Hardware Store POS & ERP (PHP 8.2+ & MySQL 8+)
+# Deployment Guide — Hostinger (hPanel) & cPanel
+## Pakistan Building Materials POS (PHP 8+ / MySQL + React frontend)
 
-This guide provides step-by-step instructions for deploying the Hardware Store POS & ERP system to standard shared hosting platforms like **Hostinger**, **GoDaddy**, **Namecheap**, **Bluehost**, **cPanel**, or any standard Linux Apache/Nginx + PHP + MySQL environment.
+Production architecture:
 
----
+- **Frontend:** React/Vite static build (`dist/` contents) in `public_html/`.
+- **Backend:** PHP 8+ REST API in `public_html/php-backend/`, reached as
+  `https://your-domain.example/api/...` (the root `.htaccess` rewrites
+  `/api/*` to `php-backend/index.php`).
+- **Database:** MySQL 8+ (or MariaDB 10.5+) on the same hosting account.
+- The legacy Node/SQLite code in `server/` is **not** part of production.
+  `npm run build` builds the frontend only; never upload `server/`,
+  `node_modules/`, `src/`, or any `*.db` file to the hosting account.
 
-### Table of Contents
-1. [Prerequisites & Server Requirements](#1-prerequisites--server-requirements)
-2. [Database Setup (MySQL)](#2-database-setup-mysql)
-3. [Migrating Existing Data from SQLite to MySQL](#3-migrating-existing-data-from-sqlite-to-mysql)
-4. [Backend Deployment (`php-backend`)](#4-backend-deployment-php-backend)
-5. [Frontend Build & Deployment (React / Vite)](#5-frontend-build--deployment-react--vite)
-6. [Combined Single-Domain Setup (`public_html`)](#6-combined-single-domain-setup-public_html)
-7. [Subdomain / Separate Domain Setup (Optional)](#7-subdomain--separate-domain-setup-optional)
-8. [Apache `.htaccess` & Authorization Header Configuration](#8-apache-htaccess--authorization-header-configuration)
-9. [First Administrator Setup & Verification](#9-first-administrator-setup--verification)
-10. [Troubleshooting & FAQ](#10-troubleshooting--faq)
-
----
-
-### 1. Prerequisites & Server Requirements
-
-- **PHP Version:** PHP 8.2 or 8.3+ (available in cPanel under **Select PHP Version**).
-- **PHP Extensions Required:**
-  - `pdo_mysql` (PDO MySQL driver)
-  - `openssl` (for secure token generation)
-  - `mbstring` (for UTF-8 string handling)
-  - `json` (for JSON API requests and responses)
-  - `fileinfo` (for MIME-type image upload validation)
-- **MySQL Version:** MySQL 8.0+ or MariaDB 10.5+.
-- **Apache Modules:** `mod_rewrite`, `mod_headers`.
+> Replace `your-domain.example` with the real domain everywhere below.
+> Do the first deployment in this order: database → backend `.env` →
+> frontend upload → SSL/force-HTTPS → first admin → checks. Do not create
+> the first admin before HTTPS works, so the password is never sent over
+> plain HTTP.
 
 ---
 
-### 2. Database Setup (MySQL)
+## 1. Server requirements
 
-1. Log into your hosting **cPanel**.
-2. Go to **MySQL Database Wizard** (or **Databases** > **MySQL Databases**).
-3. **Step 1:** Create a new database name, e.g.: `u123456_hardware_store`.
-4. **Step 2:** Create a new database user, e.g.: `u123456_dbuser`, with a strong password.
-5. **Step 3:** Assign **ALL PRIVILEGES** to the user for this database.
-6. Open **phpMyAdmin** from cPanel:
-   - Select your new database.
-   - Click the **Import** tab.
-   - Choose `php-backend/database.sql` from your local machine and click **Go** (creates all 42 relational tables with indexes and foreign keys).
-   - Next, import `php-backend/seed.sql` — the CLEAN fresh-start seed: roles, one main branch, building-material categories/subcategories, walk-in customer and neutral settings only. No demo products, customers, suppliers, stock or balances, and no users.
-   - NEVER import `php-backend/seed-demo.sql` into a client database. It contains demo data for disposable test databases only.
-   - Note: migrations 001–016 are pre-applied in a fresh install (`database.sql` records them in `schema_migrations`). Verify with `cd php-backend && php migrate_schema.php --status` — it should show 0 pending migrations.
+- PHP **8.2 or newer** (8.1 minimum; use the newest 8.x the host offers)
+  with extensions: `pdo_mysql`, `mbstring`, `json`, `openssl`, `fileinfo`.
+- MySQL 8+ or MariaDB 10.5+, one database + one user with ALL PRIVILEGES
+  on that database only.
+- Apache/LiteSpeed with `mod_rewrite` and `.htaccess` enabled
+  (Hostinger and cPanel shared hosting both qualify).
+- An SSL certificate for the domain (free Let's Encrypt / AutoSSL).
 
----
+**Hostinger (hPanel):** Websites → Dashboard for the domain →
+*Advanced → PHP Configuration* to pick the PHP version and enable
+extensions. File Manager, MySQL Databases, SSL and Cron Jobs are in the
+same dashboard sidebar.
 
-### 3. Migrating Existing Data from SQLite to MySQL
+**cPanel:** *Select PHP Version* (or MultiPHP Manager) for PHP version +
+extensions, *MySQL Database Wizard*, *File Manager*, *SSL/TLS Status*,
+*Cron Jobs*.
 
-If you want to migrate all live data directly from your existing `hardware_store.db` file to MySQL:
+## 2. Build the frontend (on your own computer)
 
-1. Update your MySQL connection details in `php-backend/config/database.php`:
-   ```php
-   'host'     => 'localhost',
-   'database' => 'u123456_hardware_store',
-   'username' => 'u123456_dbuser',
-   'password' => 'YourStrongPasswordHere',
-   ```
-2. Run the migration script:
-   - **Via SSH Terminal:**
-     ```bash
-     cd php-backend
-     php migrate.php
-     ```
-   - **Or via Browser (temporary):**
-     Upload `migrate.php` to your server and open `https://yourdomain.com/api/migrate.php` in your browser.
-     *(Delete or protect `migrate.php` after migration completes).*
+```bash
+npm install
+npm run build        # frontend only -> dist/
+```
 
----
+- Single-domain setup (recommended, API on the same domain): build with
+  **no** `VITE_API_BASE_URL` set. The app calls `/api/...` on its own
+  origin.
+- Only if the API really lives on another origin (e.g.
+  `https://api.your-domain.example`), set it **before** building — Vite
+  bakes it into the bundle, changing it later needs a rebuild:
 
-### 4. Backend Deployment (`php-backend`)
+  ```bash
+  VITE_API_BASE_URL=https://api.your-domain.example npm run build
+  ```
 
-1. Open your cPanel **File Manager**.
-2. Upload the contents of the `php-backend` folder to your target directory on the server:
-   - **Option A (Inside an `/api` folder):** `public_html/api/`
-   - **Option B (Root of a subdomain):** e.g., `api.yourdomain.com` (`public_html/api_subdomain/`)
-3. Ensure the `uploads/` directory has write permissions (`chmod 755` or `chmod 775`).
-4. In `php-backend/config/database.php`, ensure your MySQL credentials match your cPanel database.
-5. Verify your backend health check by visiting:
-   ```
-   https://yourdomain.com/api/health
-   ```
-   You should receive:
-   ```json
-   {
-     "success": true,
-     "data": {
-       "status": "healthy",
-       "engine": "PHP 8.2.x",
-       "database": "MySQL 8+"
-     }
-   }
-   ```
+  (The variable is `VITE_API_BASE_URL`; there is no `VITE_API_URL`.)
+- `dist/` must contain `index.html`, `assets/`, `images/` and `.htaccess`
+  (Vite copies `public/.htaccess` automatically — if `.htaccess` is
+  missing from `dist/`, stop and fix that before uploading; without it
+  `/api/*` and page refreshes break).
 
----
+## 3. Create the database and import the schema
 
-### 5. Frontend Build & Deployment (React / Vite)
+**Hostinger:** hPanel → *Databases → MySQL Databases* → create database +
+user, grant ALL PRIVILEGES, note the full prefixed names
+(e.g. `u123456789_pos`).
 
-1. On your development machine, open the project directory in a terminal.
-2. If your PHP backend is in `/api` on the same domain, no build configuration changes are needed.
-3. If your PHP backend is hosted on a separate subdomain (e.g. `https://api.yourdomain.com`), set:
-   ```env
-   VITE_API_BASE_URL=https://api.yourdomain.com
-   ```
-4. Build the production React assets:
-   ```bash
-   npm run build
-   ```
-   This generates the static bundle in the `dist/` directory.
+**cPanel:** *MySQL Database Wizard* → database, user, ALL PRIVILEGES.
+Names get the account prefix (e.g. `cpaneluser_pos`).
 
----
+Then open **phpMyAdmin**, select the new database, *Import* tab, and
+import from your computer, in this order:
 
-### 6. Combined Single-Domain Setup (`public_html`)
+1. `php-backend/database.sql` — all tables. A fresh install already
+   includes and records **migrations 001–017** in `schema_migrations`;
+   do **not** import the individual files in `php-backend/migrations/`
+   on a fresh install.
+2. `php-backend/seed.sql` — clean fresh-start seed: roles, one main
+   branch, categories/subcategories, walk-in customer, neutral settings.
+   **No users, no demo products/stock/balances.**
 
-The most common cPanel setup is hosting both the React frontend and PHP API on the same domain:
+Never import `php-backend/seed-demo.sql` into a client database — it is
+demo data for disposable test databases only.
+
+## 4. Upload files (exact layout)
+
+Upload the **contents** of `dist/` (not the `dist` folder itself) plus
+the `php-backend/` folder, so the account looks like:
 
 ```
 public_html/
-│
-├── php-backend/                     <-- Upload the php-backend folder here
-│   ├── config/
-│   │   ├── config.php
-│   │   └── database.php
-│   ├── controllers/
-│   │   ├── AuthController.php
-│   │   ├── ProductsController.php
-│   │   ├── SalesController.php
-│   │   ├── CashDrawerController.php
-│   │   ├── BranchesController.php
-│   │   └── ... (all controllers)
-│   ├── core/
-│   │   ├── Database.php
-│   │   ├── Request.php
-│   │   ├── Response.php
-│   │   ├── Router.php
-│   │   └── Auth.php
-│   ├── uploads/                     <-- Writeable folder (chmod 755)
-│   ├── .htaccess                    <-- API route rewriting & authorization
-│   └── index.php                    <-- API entry point
-│
-├── assets/                          <-- From frontend dist/assets/
-│   ├── index-xxxx.js
-│   └── index-xxxx.css
-├── index.html                       <-- From frontend dist/index.html
-├── favicon.ico
-└── .htaccess                        <-- Frontend SPA route rewrite rules
+├── index.html              <- from dist/
+├── .htaccess               <- from dist/ (SPA fallback + /api rewrite)
+├── assets/                 <- from dist/
+├── images/                 <- from dist/ (storefront product pictures)
+└── php-backend/
+    ├── index.php           <- API entry point
+    ├── .htaccess           <- blocks config/.env/SQL/migration scripts
+    ├── .env                <- you create this in step 5 (not in git)
+    ├── config/  controllers/  core/  migrations/  scripts/
+    └── uploads/            <- product images, must be writable (step 6)
 ```
 
-#### Frontend Root `.htaccess` (`public_html/.htaccess`):
-The repo ships `public/.htaccess`; Vite copies it into `dist/` automatically.
-It routes `/api/*` to `php-backend/index.php` and falls back to `index.html`
-for React client-side routing (so refreshing on `/sales` doesn't 404).
-Single-domain setup needs no `VITE_API_BASE_URL` build variable.
+Rules:
 
----
+- Upload with File Manager (zip → extract is fastest) or FTP/SFTP.
+  **Extracting a zip overwrites `.htaccess` files** — after any
+  re-upload, confirm both `.htaccess` files above still exist, then test
+  a form submission (login), not just page loads. A redirect/rewrite
+  mistake can silently drop POST bodies while pages look fine.
+- Do not upload: `server/`, `src/`, `node_modules/`, `test_e2e.py`,
+  `hardware_store.db`, backup `.sql` dumps, or your local `.env` from
+  the repo root.
+- `database.sql`, `seed.sql`, `seed-demo.sql` and `migrate.php` are
+  blocked by `php-backend/.htaccess`, but safest is to delete them from
+  the server copy after import. Keep `migrations/` and
+  `migrate_schema.php` (needed for future upgrades; web access to them
+  is blocked — see step 8).
+- Never overwrite `php-backend/.env` or `php-backend/uploads/` when
+  uploading an update.
 
-### 7. Subdomain / Separate Domain Setup (Optional)
+## 5. Backend configuration (`php-backend/.env`)
 
-If you prefer hosting the backend on `api.yourhardwarestore.com` and the frontend on `yourhardwarestore.com`:
-1. In cPanel, create a subdomain: `api.yourhardwarestore.com` pointing to `/public_html/api/`.
-2. Upload `php-backend` contents directly into `/public_html/api/`.
-3. In `php-backend/config/config.php`, add your frontend domain to `cors_origins`:
-   ```php
-   'cors_origins' => [
-       'https://yourhardwarestore.com',
-       'https://www.yourhardwarestore.com',
-   ],
-   ```
-4. Build the frontend with `VITE_API_BASE_URL=https://api.yourhardwarestore.com`.
+Create `public_html/php-backend/.env` (copy `php-backend/.env.example`
+and edit). This file holds the database password — it must never be
+committed to git or shared in chat/screenshots.
 
----
-
-### 8. Apache `.htaccess` & Authorization Header Configuration
-
-In shared hosting environments running PHP via FastCGI or CGI (Hostinger, GoDaddy, etc.), Apache strips the `Authorization: Bearer <token>` header by default.
-
-The provided `php-backend/.htaccess` includes the fix:
-```apache
-<IfModule mod_rewrite.c>
-    RewriteEngine On
-    RewriteBase /
-
-    # Pass Authorization header to PHP
-    SetEnvIf Authorization "(.*)" HTTP_AUTHORIZATION=$1
-    <IfModule mod_authz_core.c>
-        CGIPassAuth On
-    </IfModule>
-
-    # Block direct access to configuration
-    RewriteRule ^config/.*$ - [F,L]
-    RewriteRule ^\.env.*$ - [F,L]
-    RewriteRule ^database\.sql$ - [F,L]
-    RewriteRule ^seed\.sql$ - [F,L]
-    RewriteRule ^migrate\.php$ - [F,L]
-
-    # Route API requests to index.php
-    RewriteCond %{REQUEST_FILENAME} !-f
-    RewriteCond %{REQUEST_FILENAME} !-d
-    RewriteRule ^(.*)$ index.php [QSA,L]
-</IfModule>
+```env
+APP_ENV=production
+DB_HOST=127.0.0.1
+DB_PORT=3306
+DB_NAME=u123456789_pos
+DB_USER=u123456789_posuser
+DB_PASS=<the database password>
+APP_TIMEZONE=Asia/Karachi
+SESSION_LIFETIME=86400
+# Single-domain setup: leave CORS_ORIGINS unset (same-origin is allowed).
+# Separate frontend origin only, exact origins, comma-separated, no
+# trailing slash, never * :
+# CORS_ORIGINS=https://your-domain.example,https://www.your-domain.example
 ```
 
-Additionally, `php-backend/core/Request.php` checks all fallback sources:
-- `$_SERVER['HTTP_AUTHORIZATION']`
-- `$_SERVER['REDIRECT_HTTP_AUTHORIZATION']`
-- `apache_request_headers()`
-- URL query parameter `?token=...`
+Notes:
 
----
+- In production there is **no fallback** database credential: if
+  `DB_NAME`/`DB_USER`/`DB_PASS` are missing the API refuses to start.
+- `DB_HOST` on Hostinger/cPanel shared hosting is `127.0.0.1` or
+  `localhost` (use the value shown on the MySQL Databases page).
+- Do not set `MIGRATION_KEY`. Leaving it unset disables web access to
+  the migration runner, which is what we want (step 8).
 
-### 9. First Administrator Setup & Verification
+Verify the API before continuing:
 
-There are **no default credentials**. The seed creates roles, branches,
-settings and catalog data, but no user accounts.
+```
+https://your-domain.example/api/health
+-> {"success":true,"data":{"status":"healthy"}}
+```
 
-1. Open the application. While no user exists, the login screen shows the
-   one-time **Create Administrator Account** setup form.
-2. Enter the owner's name, a username, email and a strong password
-   (minimum 8 characters). This creates the first ADMIN account.
-3. The setup form then disables itself permanently (`POST /api/auth/setup`
-   returns 409 once any user exists).
-4. Sign in and create cashier accounts from **Users Management**, assigning
-   each cashier to their branch. Cashiers cannot switch branches.
-5. Set real shop name/address/phone in **Settings** (clean seed is neutral).
+## 6. Uploads permissions
 
-#### Opening data entry order (register se fresh start)
-1. Branches: rename Main Branch, add other branches.
-2. Users: cashiers with branch assignment.
-3. Products with per-branch opening stock + cost (product form), or Stock
-   Adjustment IN per branch afterwards.
-4. Customers, then ADMIN **Opening Udhaar** per customer/branch (leave the
-   original date blank if unknown — never invent a date).
-5. Suppliers, then ADMIN **Opening Payable** per supplier/branch.
-6. Opening cash/bank per branch: Business Reports > Daily Branch Report >
-   Opening Cash/Bank Balance form (ADMIN). Shown as an opening figure in
-   the daily report; it is not part of net cash movement.
+`public_html/php-backend/uploads/` must be writable by PHP:
+permissions **755** (775 if the host runs PHP as a different group).
+Never 777. In File Manager: right-click `uploads` → Permissions.
+Uploaded product images live here and are **not** in the database dump —
+back this folder up separately (step 9) and preserve it on updates.
 
-#### Backup & restore
-- Daily backup (server shell or cPanel cron, CLI only):
-  `php php-backend/scripts/backup.php /home/USER/backups`
-  It reads DB credentials from `php-backend/.env` and writes a timestamped
-  SQL dump. Store backups OUTSIDE `public_html`, keep 14 days, copy one
-  off-server weekly.
-- Restore test (monthly): create a disposable database, import the dump
-  (`mysql -u USER -p disposable_db < backup.sql`), compare table/row counts.
-- There is deliberately no web-accessible backup endpoint.
+## 7. SSL and force HTTPS
 
-#### Never upload to production
-`seed-demo.sql`, legacy Node `server/`, `test_e2e.py`, `hardware_store.db`,
-your local `.env` values in git, backup `.sql` files, `node_modules/`.
+1. Install the free certificate:
+   - Hostinger: hPanel → *Security → SSL* → install Let's Encrypt for the
+     domain (and `www`), wait until it shows Active.
+   - cPanel: *SSL/TLS Status* → Run AutoSSL, wait for the green lock.
+2. Turn on the host's force-HTTPS switch:
+   - Hostinger: *Websites → Dashboard → SSL → Force HTTPS* (or
+     *Advanced → Force HTTPS* depending on plan).
+   - cPanel: *Domains* → Force HTTPS Redirect = On.
+3. Do **not** hand-write your own HTTP→HTTPS rewrite in `.htaccess`
+   unless you test POST forms afterwards: a blanket 301 redirect drops
+   POST bodies (login, quote/inquiry forms silently fail while pages
+   load). The panel switch plus always using the `https://` address
+   avoids this.
+4. Test after enabling: open `http://your-domain.example` (must land on
+   HTTPS), then log in and submit one form over HTTPS.
 
-#### Post-deploy checks
-Login/setup, create cashier, open shift, one cash sale with change, one
-khata payment, daily branch report figures, product image upload, backup
-script run + restore into a disposable database.
+## 8. Migrations and updates (CLI only — never in the browser)
 
-Security notes:
-- Set `APP_ENV=production` and real `DB_NAME`/`DB_USER`/`DB_PASS` in
-  `php-backend/.env`; production has no fallback database credentials.
-- Single-domain deployment needs no `CORS_ORIGINS` entry. Never use `*`.
-- Web access to `migrate_schema.php` is disabled unless `MIGRATION_KEY` is
-  set in `.env` and sent via the `X-Migration-Key` header. Prefer the CLI
-  or the ADMIN-only `/api/system/migrations/run` route.
-- Do not deploy the legacy Node `server/` folder, `hardware_store.db`,
-  `seed-demo.sql`, or `test_e2e.py` to production.
+- **Fresh install:** nothing to run; `database.sql` already records
+  migrations **001–017**. If you have shell access, confirm:
+  `cd ~/public_html/php-backend && php migrate_schema.php --status`
+  → `Pending Migrations: 0`.
+- **Updating an existing live database:** back up first (step 9), upload
+  the new `php-backend/` (preserving `.env` and `uploads/`), then run
+  pending migrations from the command line only:
 
----
+  ```bash
+  cd ~/public_html/php-backend
+  php migrate_schema.php --status   # see what is pending
+  php migrate_schema.php            # apply pending migrations
+  php migrate_schema.php --status   # must show 0 pending
+  ```
 
-### 10. Troubleshooting & FAQ
+  Shell access: Hostinger *Advanced → SSH Access* (plan-dependent);
+  cPanel *Terminal* if enabled. If the plan has no shell, ask the host
+  to enable it or run the migration during a maintenance window with
+  host support — do not work around it in the browser.
+- `migrate.php` is a one-time legacy SQLite→MySQL script that truncates
+  tables. It is CLI-only by design and must **never** be opened in a
+  browser or left reachable on the server; a fresh MySQL install does
+  not need it at all.
+- There is deliberately no browser-run migration or backup endpoint.
 
-#### Q: "Unauthorized: Invalid or expired authentication session" right after login
-- **Cause:** Apache stripped the `Authorization` header.
-- **Fix:** Ensure `php-backend/.htaccess` has `CGIPassAuth On` and `SetEnvIf Authorization "(.*)" HTTP_AUTHORIZATION=$1`.
+## 9. Backups (mysqldump) and restore
 
-#### Q: 404 Not Found on API endpoints like `/api/sales` or `/api/products`
-- **Cause:** `mod_rewrite` is disabled or `.htaccess` is not being read.
-- **Fix:** Verify `AllowOverride All` in Apache configuration, or ensure `.htaccess` is present in the API directory.
+Daily database backup via the bundled CLI script (reads credentials
+from `php-backend/.env`, password never appears in the process list):
 
-#### Q: Images fail to upload
-- **Cause:** `uploads/` directory permissions.
-- **Fix:** In cPanel File Manager, right click `php-backend/uploads/` > **Change Permissions** > Set to `755` (or `775`).
+```bash
+php ~/public_html/php-backend/scripts/backup.php ~/backups
+```
 
-#### Q: Database connection error: "SQLSTATE[HY000] [2002] Connection refused"
-- **Cause:** Wrong host or port.
-- **Fix:** On shared hosting, MySQL host is almost always `localhost` or `127.0.0.1`. Verify database name and user prefix (cPanel usually prefixes usernames like `cpaneluser_dbname`).
+- `~/backups` is **outside** `public_html` on purpose — dumps contain
+  full business data and must never be web-accessible or committed.
+- Schedule it: hPanel *Advanced → Cron Jobs* / cPanel *Cron Jobs*,
+  daily (e.g. 02:30), command as above (use the full PHP path the panel
+  shows, e.g. `/usr/bin/php`, if plain `php` is not found).
+- Keep at least 14 daily dumps, copy one off-server weekly, and also
+  copy `php-backend/uploads/` (images are not in the dump).
+- Manual equivalent if needed:
+
+  ```bash
+  mysqldump --single-transaction --routines --triggers \
+    -h 127.0.0.1 -u DB_USER -p DB_NAME > ~/backups/pos-$(date +%F).sql
+  ```
+
+**Restore** (test monthly into a *disposable* database first — never
+learn this during a real incident):
+
+```bash
+mysql -h 127.0.0.1 -u DB_USER -p disposable_db < ~/backups/pos-YYYY-MM-DD.sql
+```
+
+or phpMyAdmin → select disposable database → Import. Compare table/row
+counts with live. Restoring over the live database is a last resort:
+take a fresh backup of the current state first, put the shop in
+maintenance (nobody selling), restore, then run
+`php migrate_schema.php --status`.
+
+## 10. First administrator and opening setup
+
+There are **no default credentials**. While no user exists, the login
+screen shows a one-time **Create Administrator Account** form.
+
+1. Open `https://your-domain.example`, create the owner ADMIN account
+   (strong password, min. 8 characters). The form disables itself
+   permanently afterwards (`POST /api/auth/setup` returns 409 once any
+   user exists) — so do this immediately after deployment, before
+   sharing the link.
+2. Sign in → **Settings**: real store name, address, phone/WhatsApp
+   numbers (the seed is neutral on purpose).
+3. **Users Management**: create cashier accounts, each assigned to their
+   branch (cashiers cannot switch branches).
+4. Opening data, in order: branches → products with per-branch opening
+   stock + cost → customers + ADMIN Opening Udhaar (leave the original
+   date blank if unknown — never invent a date) → suppliers + Opening
+   Payable → opening cash/bank per branch.
+
+## 11. Public storefront and floating WhatsApp button
+
+- Logged-out visitors see the public storefront: product picture + name
+  cards only. Prices, stock, cost and purchase data are not sent to
+  logged-out visitors — verify this after deployment in a private/
+  incognito window (items must show; prices must not).
+- The floating green WhatsApp button (bottom-right) and the inquiry
+  drawer open a `wa.me` chat with the shop number built into the
+  frontend. After deployment, tap it and confirm it opens the correct
+  shop number; changing that number means editing the frontend and
+  redeploying (step 2 + 4), it is not a Settings field.
+- Submit one test inquiry from the storefront and confirm it reaches
+  the shop (this also proves POST forms survive the HTTPS/.htaccess
+  setup).
+
+## 12. Post-deploy checklist
+
+- [ ] `https://your-domain.example/api/health` → healthy
+- [ ] HTTP redirects to HTTPS; login works over HTTPS
+- [ ] First ADMIN created; setup form no longer appears
+- [ ] Cashier created, branch-assigned, can log in and open a shift
+- [ ] One cash sale with change, one khata payment, one bill print
+- [ ] Daily branch report figures look right
+- [ ] Product image upload works (`uploads/` writable)
+- [ ] Public storefront logged-out: items show, no prices/stock
+- [ ] Floating WhatsApp button opens the correct shop number;
+      test inquiry submitted successfully
+- [ ] Page refresh on an inner route (e.g. `/sales`) does not 404
+- [ ] `php migrate_schema.php --status` → 0 pending (001–017 applied)
+- [ ] Backup script run once by hand; dump exists outside `public_html`;
+      cron scheduled; one restore tested into a disposable database
+- [ ] `seed-demo.sql` / `migrate.php` / SQL dumps not reachable on server
+
+## 13. Troubleshooting
+
+- **"Unauthorized" right after login:** the `Authorization` header is
+  being stripped. Confirm `php-backend/.htaccess` exists with
+  `CGIPassAuth On` and the `SetEnvIf Authorization` line (zip extraction
+  can overwrite it — see step 4).
+- **404 on `/api/...` or on page refresh:** root `.htaccess` missing or
+  `mod_rewrite` off. Confirm `public_html/.htaccess` came from `dist/`.
+- **Storefront shows 0 items logged out, POS works logged in:** the
+  deployed backend/frontend are from different versions — redeploy both
+  from the same commit and hard-refresh.
+- **Login button does nothing / network error in console:** frontend was
+  built with a wrong `VITE_API_BASE_URL`, or `CORS_ORIGINS` does not
+  list the exact frontend origin (scheme + host, no trailing slash).
+  Single-domain builds must have no `VITE_API_BASE_URL`.
+- **Database connection error:** wrong prefixed DB name/user, or
+  `DB_HOST` should be `localhost` instead of `127.0.0.1` on this host.
+  Check `php-backend/.env` values against the MySQL Databases page.
+- **Image upload fails:** `uploads/` permissions (755/775, step 6) or
+  PHP `upload_max_filesize`/`post_max_size` too small (PHP Configuration
+  page in hPanel / MultiPHP INI Editor in cPanel).
+- **White page after update:** check the host error log (hPanel
+  *Advanced → Error Log* / cPanel *Errors*), confirm PHP version is
+  still 8.2+, and that `.env`/`uploads/` survived the upload.

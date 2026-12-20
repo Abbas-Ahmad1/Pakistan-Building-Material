@@ -13,6 +13,46 @@ class ZakatController
 {
     /**
      * GET /api/zakat/calculate (Shariah Wealth Calculation)
+     *
+     * Batch 2 (audit item 13): every figure is real and current.
+     * The old response used field names the frontend never read
+     * (trade_receivables / current_liabilities), so receivables and
+     * liabilities always showed 0 and cash/bank stayed at hard-coded
+     * frontend defaults. The response now carries clear names
+     * (receivables, liabilities, cash, bank) PLUS every legacy name
+     * (trade_receivables, receivables_value, current_liabilities,
+     * liabilities_value, cash_in_hand, suggested_cash, suggested_bank,
+     * nisab_threshold, nisab_silver_pkr, zakat_rate,
+     * zakat_rate_percent) with the same values, so old and new
+     * frontends both work.
+     *
+     * Definitions (all branches, ADMIN only):
+     * - inventory_value: batch remaining qty x batch unit cost, plus
+     *   legacy stock beyond batch cover at product purchase price.
+     * - cash: per branch, the latest shift decides — OPEN shift: live
+     *   expected drawer cash (same formula as the Z-report); CLOSED
+     *   shift: its actual closing cash (cash in safe until next
+     *   float); no shift ever: Stage F opening CASH balance.
+     * - bank: opening BANK balances + non-cash money in (customer
+     *   payments by Bank Transfer/Card/EasyPaisa/JazzCash/Cheque,
+     *   checkout rows included) - non-cash money out (supplier
+     *   payments and expenses by those methods). REVERSED payments
+     *   are excluded (money handed back). When an opening BANK
+     *   balance exists, flows before its balance_date are excluded
+     *   so the opening figure is not double-counted. Store Credit
+     *   and Credit are not bank money and never count.
+     * - receivables: customer khata outstanding (> 0) plus supplier
+     *   advances (paid to suppliers beyond allocations — prepaid
+     *   goods are an asset). Breakdown fields are returned too.
+     * - liabilities: supplier payables (> 0) plus customer advances
+     *   (khata money held beyond allocations — owed back to
+     *   customers as goods or refund).
+     * - nisab: 612.36g silver x settings silver_rate_per_gram when
+     *   set, else the previous Rs. 260/g benchmark. zakat_rate from
+     *   settings when set, else 2.5%.
+     * Figures are a starting point: the calculator UI keeps them
+     * editable before saving, since only the owner knows cash kept
+     * outside the shop.
      */
     public function calculate(Request $request, array $params = []): void
     {
@@ -20,9 +60,7 @@ class ZakatController
         Auth::requireAdmin($session);
         $pdo = Database::getConnection();
 
-        // 1. Inventory value at cost (Stage G batch-based):
-        // SUM(remaining_quantity x batch unit_cost) across all branches,
-        // plus legacy stock beyond batch cover at product purchase price.
+        // 1. Inventory value at cost (Stage G batch-based).
         $invCost = (float)$pdo->query("
             SELECT COALESCE(SUM(ib.remaining_quantity * ib.unit_cost), 0)
             FROM inventory_batches ib
@@ -42,45 +80,303 @@ class ZakatController
         ")->fetchColumn();
         $invCost = round($invCost, 2);
 
-        // 2. Active cash drawer cash
-        $drawerCash = (float)$pdo->query("
-            SELECT COALESCE(SUM(expected_closing_cash), 0)
-            FROM cash_drawer_shifts WHERE status = 'OPEN'
-        ")->fetchColumn();
+        // 2. Cash in hand (per-branch latest shift / opening balance).
+        $cash = round(self::cashInHand($pdo), 2);
 
-        // 3. Trade receivables (recoverable customer credit)
-        $receivables = (float)$pdo->query("
+        // 3. Bank balance (opening + net non-cash flows).
+        $bank = round(self::bankBalance($pdo), 2);
+
+        // 4. Receivables: customer khata due + supplier advances.
+        $customerDue = (float)$pdo->query("
             SELECT COALESCE(SUM(outstanding_balance), 0)
             FROM customers WHERE outstanding_balance > 0
         ")->fetchColumn();
+        $supplierAdvances = self::advanceTotal(
+            $pdo, 'supplier_payments', 'supplier_payment_allocations', 'supplier_id'
+        );
+        $receivables = round($customerDue + $supplierAdvances, 2);
 
-        // 4. Liabilities (supplier payables)
-        $payables = (float)$pdo->query("
+        // 5. Liabilities: supplier payables + customer advances held.
+        $supplierPayables = (float)$pdo->query("
             SELECT COALESCE(SUM(payable_balance), 0)
             FROM suppliers WHERE payable_balance > 0
         ")->fetchColumn();
+        $customerAdvances = self::advanceTotal(
+            $pdo, 'customer_payments', 'customer_payment_allocations', 'customer_id'
+        );
+        $liabilities = round($supplierPayables + $customerAdvances, 2);
 
-        // Default silver nisab benchmark (approx. 52.5 tolas / 612.36 grams)
-        $silverRateGram = 260.00; // Benchmark PKR
+        // 6. Nisab + rate from settings when configured.
+        $settings = [];
+        try {
+            foreach ($pdo->query(
+                "SELECT `key`, `value` FROM settings
+                 WHERE `key` IN ('zakat_rate', 'silver_rate_per_gram')"
+            )->fetchAll(PDO::FETCH_ASSOC) as $row) {
+                $settings[$row['key']] = $row['value'];
+            }
+        } catch (\Throwable $e) {
+            $settings = [];
+        }
+        $silverRateGram = isset($settings['silver_rate_per_gram'])
+            && (float)$settings['silver_rate_per_gram'] > 0
+            ? (float)$settings['silver_rate_per_gram'] : 260.00;
         $nisabThreshold = round(612.36 * $silverRateGram, 2);
+        $zakatRate = isset($settings['zakat_rate'])
+            && (float)$settings['zakat_rate'] > 0
+            ? (float)$settings['zakat_rate'] : 2.5;
 
-        $totalAssets = round($invCost + $drawerCash + $receivables, 2);
-        $netZakatable = round(max(0.00, $totalAssets - $payables), 2);
+        $totalAssets = round($invCost + $cash + $bank + $receivables, 2);
+        $netZakatable = round(max(0.00, $totalAssets - $liabilities), 2);
         $isNisabMet = ($netZakatable >= $nisabThreshold);
-        $zakatDue = $isNisabMet ? round($netZakatable * 0.025, 2) : 0.00;
+        $zakatDue = $isNisabMet ? round($netZakatable * $zakatRate / 100, 2) : 0.00;
 
         Response::success([
-            'inventory_value'     => $invCost,
-            'cash_in_hand'        => $drawerCash,
-            'trade_receivables'   => $receivables,
-            'total_assets'        => $totalAssets,
-            'current_liabilities' => $payables,
-            'net_zakatable_wealth'=> $netZakatable,
-            'nisab_threshold'     => $nisabThreshold,
-            'is_nisab_met'        => $isNisabMet,
-            'zakat_rate_percent'  => 2.5,
-            'zakat_due_amount'    => $zakatDue,
+            // Clear names (frontend consumes these).
+            'inventory_value'      => $invCost,
+            'cash'                 => $cash,
+            'bank'                 => $bank,
+            'receivables'          => $receivables,
+            'liabilities'          => $liabilities,
+            // Breakdown.
+            'customer_receivables' => round($customerDue, 2),
+            'supplier_advances'    => round($supplierAdvances, 2),
+            'supplier_payables'    => round($supplierPayables, 2),
+            'customer_advances'    => round($customerAdvances, 2),
+            // Totals.
+            'total_assets'         => $totalAssets,
+            'net_zakatable_wealth' => $netZakatable,
+            'nisab_threshold'      => $nisabThreshold,
+            'silver_rate_per_gram' => $silverRateGram,
+            'is_nisab_met'         => $isNisabMet,
+            'zakat_rate'           => $zakatRate,
+            'zakat_due_amount'     => $zakatDue,
+            // Legacy aliases (same values) for older frontends.
+            'cash_in_hand'         => $cash,
+            'suggested_cash'       => $cash,
+            'bank_balance'         => $bank,
+            'suggested_bank'       => $bank,
+            'trade_receivables'    => $receivables,
+            'receivables_value'    => $receivables,
+            'current_liabilities'  => $liabilities,
+            'liabilities_value'    => $liabilities,
+            'nisab_silver_pkr'     => $nisabThreshold,
+            'zakat_rate_percent'   => $zakatRate,
         ]);
+    }
+
+    /**
+     * Physical cash now: per branch the latest shift decides (OPEN =
+     * live expected drawer cash, CLOSED = actual closing cash); a
+     * branch that never had a shift falls back to its Stage F
+     * opening CASH balance.
+     */
+    private static function cashInHand(PDO $pdo): float
+    {
+        $openingCash = [];
+        try {
+            foreach ($pdo->query(
+                "SELECT branch_id, amount FROM opening_balances
+                 WHERE account_type = 'CASH'"
+            )->fetchAll(PDO::FETCH_ASSOC) as $row) {
+                $openingCash[(int)$row['branch_id']] = (float)$row['amount'];
+            }
+        } catch (\Throwable $e) {
+            $openingCash = []; // Pre-011 database.
+        }
+
+        $branches = $pdo->query("SELECT id FROM branches")
+            ->fetchAll(PDO::FETCH_COLUMN);
+        $latestShift = $pdo->prepare(
+            "SELECT id, status, opening_balance, expected_closing_cash,
+                    actual_closing_cash
+             FROM cash_drawer_shifts WHERE branch_id = ?
+             ORDER BY id DESC LIMIT 1"
+        );
+
+        $total = 0.00;
+        foreach ($branches as $branchId) {
+            $latestShift->execute([(int)$branchId]);
+            $shift = $latestShift->fetch(PDO::FETCH_ASSOC);
+            if (!$shift) {
+                $total += $openingCash[(int)$branchId] ?? 0.00;
+            } elseif ($shift['status'] === 'OPEN') {
+                $total += self::expectedDrawerCash($pdo, $shift);
+            } else {
+                $total += $shift['actual_closing_cash'] !== null
+                    ? (float)$shift['actual_closing_cash']
+                    : (float)$shift['expected_closing_cash'];
+            }
+        }
+        return $total;
+    }
+
+    /**
+     * Live expected cash of one OPEN shift. This mirrors
+     * CashDrawerController::drawerCashMetrics + expectedCash exactly
+     * (that method is private to the drawer controller); keep the
+     * two in step if the drawer formula ever changes.
+     */
+    private static function expectedDrawerCash(PDO $pdo, array $shift): float
+    {
+        $shiftId = (int)$shift['id'];
+        $sum = static function (string $sql, array $params) use ($pdo): float {
+            $stmt = $pdo->prepare($sql);
+            $stmt->execute($params);
+            return (float)$stmt->fetchColumn();
+        };
+
+        $cashSales = $sum(
+            "SELECT COALESCE(SUM(s.paid_amount), 0)
+                  + COALESCE((SELECT SUM(sr.excess_amount) FROM sales_returns sr
+                              INNER JOIN sales s2 ON sr.sale_id = s2.id
+                              WHERE s2.shift_id = ? AND s2.payment_method = 'Cash'), 0)
+             FROM sales s
+             WHERE s.shift_id = ? AND s.payment_method = 'Cash'",
+            [$shiftId, $shiftId]
+        );
+        $settlements = $sum(
+            "SELECT COALESCE(SUM(
+                        CASE WHEN a.entry_type = 'REVERSAL'
+                                  AND (a.reversal_reason LIKE 'SALE_VOID:%' OR a.reversal_reason LIKE 'SALES_RETURN:%') THEN 0
+                             WHEN a.entry_type = 'REVERSAL' THEN -a.amount
+                             ELSE a.amount END
+                    ), 0)
+             FROM customer_payment_allocations a
+             INNER JOIN sales s ON s.id = a.sale_id
+             WHERE s.shift_id = ? AND s.payment_method = 'Cash'",
+            [$shiftId]
+        );
+        $customerCash = $sum(
+            "SELECT COALESCE(SUM(amount), 0) FROM customer_payments
+             WHERE shift_id = ? AND payment_method = 'Cash'
+               AND (status = 'COMPLETED' OR reversal_shift_id IS NULL OR reversal_shift_id <> ?)",
+            [$shiftId, $shiftId]
+        );
+        $reversalOut = $sum(
+            "SELECT COALESCE(SUM(amount), 0) FROM customer_payments
+             WHERE reversal_shift_id = ? AND payment_method = 'Cash'
+               AND status = 'REVERSED'
+               AND (shift_id IS NULL OR shift_id <> ?)",
+            [$shiftId, $shiftId]
+        );
+        $supplierCash = $sum(
+            "SELECT COALESCE(SUM(amount), 0) FROM supplier_payments
+             WHERE shift_id = ? AND payment_method = 'Cash'
+               AND (status = 'COMPLETED' OR reversal_shift_id IS NULL OR reversal_shift_id <> ?)",
+            [$shiftId, $shiftId]
+        );
+        $supplierReversalIn = $sum(
+            "SELECT COALESCE(SUM(amount), 0) FROM supplier_payments
+             WHERE reversal_shift_id = ? AND payment_method = 'Cash'
+               AND status = 'REVERSED'
+               AND (shift_id IS NULL OR shift_id <> ?)",
+            [$shiftId, $shiftId]
+        );
+        $refunds = $sum(
+            "SELECT COALESCE((SELECT SUM(sr.cash_refund_amount)
+                              FROM sales_returns sr
+                              INNER JOIN sales s ON sr.sale_id = s.id
+                              WHERE COALESCE(sr.shift_id, s.shift_id) = ?), 0)
+                  + COALESCE((SELECT SUM(void_cash_refund) FROM sales
+                              WHERE void_shift_id = ? AND status = 'VOID'), 0)",
+            [$shiftId, $shiftId]
+        );
+        $drawerExpenses = $sum(
+            "SELECT COALESCE(SUM(amount), 0) FROM drawer_expenses WHERE shift_id = ?",
+            [$shiftId]
+        );
+
+        return round(
+            (float)$shift['opening_balance'] + $cashSales - $settlements
+            + $customerCash - $reversalOut - $supplierCash
+            + $supplierReversalIn - $refunds - $drawerExpenses,
+            2
+        );
+    }
+
+    /**
+     * Bank balance: opening BANK balances + net non-cash flows.
+     * Flows before the earliest opening balance_date are excluded
+     * when an opening balance exists (it already represents them).
+     */
+    private static function bankBalance(PDO $pdo): float
+    {
+        $opening = 0.00;
+        $fromDate = null;
+        try {
+            $row = $pdo->query(
+                "SELECT COALESCE(SUM(amount), 0) AS total,
+                        MIN(balance_date) AS from_date
+                 FROM opening_balances WHERE account_type = 'BANK'"
+            )->fetch(PDO::FETCH_ASSOC);
+            $opening = (float)($row['total'] ?? 0);
+            $fromDate = $row['from_date'] ?? null;
+        } catch (\Throwable $e) {
+            // Pre-011 database: flows only.
+        }
+
+        $methods = "('Bank Transfer', 'Card', 'EasyPaisa/JazzCash', 'Cheque')";
+        $dateClause = $fromDate !== null ? " AND DATE(payment_date) >= ?" : "";
+        $params = $fromDate !== null ? [$fromDate] : [];
+
+        $inStmt = $pdo->prepare(
+            "SELECT COALESCE(SUM(amount), 0) FROM customer_payments
+             WHERE status = 'COMPLETED' AND payment_method IN {$methods}{$dateClause}"
+        );
+        $inStmt->execute($params);
+        $moneyIn = (float)$inStmt->fetchColumn();
+
+        $outStmt = $pdo->prepare(
+            "SELECT COALESCE(SUM(amount), 0) FROM supplier_payments
+             WHERE status = 'COMPLETED' AND payment_method IN {$methods}{$dateClause}"
+        );
+        $outStmt->execute($params);
+        $moneyOut = (float)$outStmt->fetchColumn();
+
+        $expDateClause = $fromDate !== null ? " AND DATE(expense_date) >= ?" : "";
+        $expStmt = $pdo->prepare(
+            "SELECT COALESCE(SUM(amount), 0) FROM expenses
+             WHERE payment_method IN {$methods}{$expDateClause}"
+        );
+        $expStmt->execute($params);
+        $moneyOut += (float)$expStmt->fetchColumn();
+
+        return $opening + $moneyIn - $moneyOut;
+    }
+
+    /**
+     * Total advance held with / by one side: per (party, branch),
+     * COMPLETED branch-tracked payments minus net allocations,
+     * counting only positive remainders. Table/column names are
+     * fixed internal identifiers, never input.
+     */
+    private static function advanceTotal(
+        PDO $pdo, string $paymentsTable, string $allocationsTable, string $partyColumn
+    ): float {
+        $rows = $pdo->query("
+            SELECT p.{$partyColumn} AS party_id, p.branch_id,
+                   SUM(p.amount) AS paid,
+                   COALESCE((
+                       SELECT SUM(CASE WHEN a.entry_type = 'REVERSAL'
+                                       THEN -a.amount ELSE a.amount END)
+                       FROM {$allocationsTable} a
+                       WHERE a.{$partyColumn} = p.{$partyColumn}
+                         AND a.branch_id = p.branch_id
+                   ), 0) AS allocated
+            FROM {$paymentsTable} p
+            WHERE p.branch_id IS NOT NULL AND p.status = 'COMPLETED'
+            GROUP BY p.{$partyColumn}, p.branch_id
+        ")->fetchAll(PDO::FETCH_ASSOC);
+
+        $total = 0.00;
+        foreach ($rows as $row) {
+            $remainder = (float)$row['paid'] - (float)$row['allocated'];
+            if ($remainder > 0.005) {
+                $total += $remainder;
+            }
+        }
+        return round($total, 2);
     }
 
     /**

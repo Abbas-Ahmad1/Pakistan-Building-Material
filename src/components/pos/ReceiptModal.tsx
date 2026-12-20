@@ -1055,13 +1055,13 @@ _Store Contact: ${storePhone}_`;
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/70 backdrop-blur-xs p-4 overflow-y-auto">
-      <div className="bg-white rounded-xl shadow-2xl max-w-2xl w-full overflow-hidden flex flex-col max-h-[92vh]">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/70 backdrop-blur-xs p-2 sm:p-4 overflow-y-auto">
+      <div className="bg-white rounded-xl shadow-2xl max-w-2xl w-full max-w-full overflow-hidden flex flex-col max-h-[96dvh] sm:max-h-[92dvh]">
         {/* Modal Top Bar */}
-        <div className="bg-stone-900 text-white px-5 py-3 flex items-center justify-between shrink-0 no-print">
-          <div className="flex items-center space-x-2">
-            <CheckCircle2 className={`w-5 h-5 ${isVoidSale ? 'text-rose-400' : 'text-emerald-400'}`} />
-            <span className="font-bold text-sm tracking-wide">Sale Invoice: {sale.invoice_number}</span>
+        <div className="bg-stone-900 text-white px-3 sm:px-5 py-3 flex flex-wrap items-center justify-between gap-2 shrink-0 no-print">
+          <div className="flex items-center space-x-2 min-w-0">
+            <CheckCircle2 className={`w-5 h-5 shrink-0 ${isVoidSale ? 'text-rose-400' : 'text-emerald-400'}`} />
+            <span className="font-bold text-sm tracking-wide truncate">Sale Invoice: {sale.invoice_number}</span>
             {isVoidSale && (
               <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-rose-700 text-white tracking-wider">
                 VOID
@@ -1069,7 +1069,7 @@ _Store Contact: ${storePhone}_`;
             )}
           </div>
 
-          <div className="flex items-center space-x-2">
+          <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
             {/* Format Toggle */}
             <div className="flex bg-stone-800 rounded-lg p-0.5 text-xs">
               <button
@@ -1079,7 +1079,8 @@ _Store Contact: ${storePhone}_`;
                   printFormat === 'thermal' ? 'bg-amber-600 text-white' : 'text-stone-300 hover:text-white'
                 }`}
               >
-                80mm Thermal Slip
+                <span className="sm:hidden">Thermal</span>
+                <span className="hidden sm:inline">80mm Thermal Slip</span>
               </button>
               <button
                 type="button"
@@ -1088,7 +1089,8 @@ _Store Contact: ${storePhone}_`;
                   printFormat === 'a4' ? 'bg-amber-600 text-white' : 'text-stone-300 hover:text-white'
                 }`}
               >
-                A4 Standard Bill
+                <span className="sm:hidden">A4</span>
+                <span className="hidden sm:inline">A4 Standard Bill</span>
               </button>
             </div>
 
@@ -1136,13 +1138,13 @@ _Store Contact: ${storePhone}_`;
         </div>
 
         {/* Printable Area - Centered bill container with explicit ID #invoice-container */}
-        <div className="flex-1 overflow-y-auto p-6 bg-stone-100/50 flex justify-center">
-          <div id="invoice-container" className="bg-white rounded-md shadow-md border border-stone-200 inline-block overflow-visible">
+        <div className="flex-1 min-h-0 overflow-auto p-2 sm:p-6 bg-stone-100/50 flex justify-center">
+          <div id="invoice-container" className="bg-white rounded-md shadow-md border border-stone-200 inline-block overflow-visible max-w-full">
             {printFormat === 'thermal' ? (
               /* ================= 80mm Thermal Receipt View ================= */
               <div
                 id="printable-receipt"
-                className="w-[320px] bg-white p-4 text-stone-900 font-mono text-xs leading-relaxed"
+                className="w-[320px] max-w-full bg-white p-3 sm:p-4 text-stone-900 font-mono text-xs leading-relaxed"
               >
               {/* Header */}
               <div className="text-center pb-3 border-b border-dashed border-stone-400 space-y-1">
@@ -1501,10 +1503,10 @@ _Store Contact: ${storePhone}_`;
             /* ================= A4 Standard Commercial Bill ================= */
             <div
               id="printable-a4"
-              className="w-[600px] bg-white p-8 shadow-md rounded border border-stone-200 text-stone-900 font-sans text-xs leading-normal"
+              className="w-[600px] max-w-full bg-white p-4 sm:p-8 shadow-md rounded border border-stone-200 text-stone-900 font-sans text-xs leading-normal"
             >
               {/* Header */}
-              <div className="flex justify-between items-start border-b-2 border-stone-900 pb-4">
+              <div className="flex flex-col gap-3 sm:flex-row sm:justify-between sm:items-start border-b-2 border-stone-900 pb-4">
                 <div>
                   <h1 className="text-xl font-black uppercase text-stone-900 tracking-tight">
                     {settings.store_name}
@@ -1546,7 +1548,7 @@ _Store Contact: ${storePhone}_`;
               )}
 
               {/* Customer & Bill Details */}
-              <div className="grid grid-cols-2 gap-4 py-4 border-b border-stone-200">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 py-4 border-b border-stone-200">
                 <div>
                   <span className="text-[10px] uppercase font-bold text-stone-500 tracking-wider">Bill To:</span>
                   <div className="font-bold text-sm text-stone-900">{sale.customer_name}</div>
@@ -1611,8 +1613,8 @@ _Store Contact: ${storePhone}_`;
               </div>
 
               {/* Items Table */}
-              <div className="py-4">
-                <table className="w-full text-left border border-stone-200">
+              <div className="py-4 overflow-x-auto">
+                <table className="w-full min-w-[520px] sm:min-w-0 text-left border border-stone-200">
                   <thead className="bg-stone-100 text-stone-700 text-[11px] font-bold uppercase border-b border-stone-200">
                     <tr>
                       <th className="py-2 px-2.5 w-7">#</th>
@@ -1730,7 +1732,7 @@ _Store Contact: ${storePhone}_`;
               </div>
 
               {/* Summary Bottom Calculation */}
-              <div className="grid grid-cols-2 gap-6 pt-2 pb-6 border-b border-stone-200">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 sm:gap-6 pt-2 pb-6 border-b border-stone-200">
                 <div className="text-xs text-stone-600 space-y-2">
                   {/* Delivery & Pickup Balance Box */}
                   <div className="p-3 bg-amber-50/90 rounded-lg border border-amber-300">
@@ -1849,9 +1851,9 @@ _Store Contact: ${storePhone}_`;
               </div>
 
               {/* Signatures */}
-              <div className="pt-8 flex justify-between text-center text-xs text-stone-600">
-                <div className="w-40 border-t border-stone-400 pt-1">Customer Signature</div>
-                <div className="w-40 border-t border-stone-400 pt-1">Authorized Store Stamp</div>
+              <div className="pt-8 flex justify-between gap-4 text-center text-xs text-stone-600">
+                <div className="flex-1 max-w-40 border-t border-stone-400 pt-1">Customer Signature</div>
+                <div className="flex-1 max-w-40 border-t border-stone-400 pt-1">Authorized Store Stamp</div>
               </div>
               <p className="pt-4 text-center text-[9px] text-stone-400">{SOFTWARE_CREDIT} | WhatsApp: {SOFTWARE_CREDIT_WHATSAPP}</p>
             </div>
@@ -1860,7 +1862,7 @@ _Store Contact: ${storePhone}_`;
         </div>
 
         {/* Modal Bottom Actions Bar */}
-        <div className="bg-stone-50 border-t border-stone-200 px-4 py-3 flex flex-wrap items-center justify-between gap-3 shrink-0 no-print">
+        <div className="bg-stone-50 border-t border-stone-200 px-3 sm:px-4 py-3 flex flex-wrap items-center justify-between gap-2 sm:gap-3 shrink-0 no-print max-h-[40dvh] overflow-y-auto">
           {/* Left: Loading / Unloading Fee quick editor */}
           <div className="flex items-center space-x-2">
             <span className="text-xs font-bold text-stone-700">Loading / Unloading Fee:</span>
@@ -1896,7 +1898,7 @@ _Store Contact: ${storePhone}_`;
           </div>
 
           {/* Right: Two primary requested action buttons + Print & Close */}
-          <div className="flex items-center space-x-2 flex-wrap gap-y-1">
+          <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap w-full sm:w-auto">
             {pdfNotification && (
               <div className="flex items-center space-x-1.5 px-3 py-1.5 bg-emerald-100 text-emerald-900 border border-emerald-300 rounded-lg text-xs font-bold">
                 <CheckCircle2 className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
@@ -2000,7 +2002,7 @@ _Store Contact: ${storePhone}_`;
               </div>
             </div>
 
-            <div className="mt-6 flex items-center justify-end space-x-2.5 pt-3 border-t border-stone-100">
+            <div className="mt-6 flex flex-wrap items-center justify-end gap-2.5 pt-3 border-t border-stone-100">
               <button
                 type="button"
                 onClick={() => setDownloadNotification(null)}

@@ -16,10 +16,11 @@ use PDO;
  * Stage 2B: supplier opening payables (pre-system vendor debt).
  *
  * Rules implemented here:
- * - Create and void are ADMIN only. An ADMIN may act for any ACTIVE branch
- *   (multi-branch owner use case); the branch is explicit in the request and
- *   recorded in the audit log. Non-admin users may only list records for
- *   their session branch.
+ * - Create, list and void are ADMIN only (Batch 2 audit item 25: supplier
+ *   opening payables are owner-level debt figures a cashier must not see,
+ *   not even for the session branch). An ADMIN may act for any ACTIVE
+ *   branch (multi-branch owner use case); the branch is explicit in the
+ *   request and recorded in the audit log.
  * - Unknown original debt dates stay NULL. ordering_date is only the FIFO
  *   ordering/cutoff date: the real original_debt_date when the ADMIN
  *   supplies one, otherwise the entry date. It is exposed only as
@@ -185,14 +186,15 @@ class OpeningPayablesController
     }
 
     /**
-     * GET /api/suppliers/{id}/opening-payables
+     * GET /api/suppliers/{id}/opening-payables (ADMIN only)
      *
-     * ADMIN sees all branches (optional ?branch_id= filter). Non-admin
-     * users only see their session branch.
+     * ADMIN sees all branches (optional ?branch_id= filter). Cashiers get
+     * 403: supplier opening payables are not cashier-visible (item 25).
      */
     public function index(Request $request, array $params = []): void
     {
         $session = Auth::requireAuth($request);
+        Auth::requireAdmin($session);
 
         $supplierId = self::positiveId($params['id'] ?? null);
         if ($supplierId === null) {
@@ -200,7 +202,6 @@ class OpeningPayablesController
             return;
         }
 
-        $isAdmin = (($session['role'] ?? '') === 'ADMIN');
         $requestedBranch = $request->query('branch_id');
         $branchFilter = null;
 
@@ -210,15 +211,6 @@ class OpeningPayablesController
                 Response::error('Branch ID must be a positive integer.', 422);
                 return;
             }
-        }
-
-        if (!$isAdmin) {
-            $sessionBranchId = (int)($session['branchId'] ?? 0);
-            if ($branchFilter !== null && $branchFilter !== $sessionBranchId) {
-                Response::error('Forbidden: You can only view opening payables for your branch.', 403);
-                return;
-            }
-            $branchFilter = $sessionBranchId;
         }
 
         $pdo = Database::getConnection();

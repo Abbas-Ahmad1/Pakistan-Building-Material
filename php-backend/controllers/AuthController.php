@@ -115,7 +115,10 @@ class AuthController
      * POST /api/auth/login
      * Session branch is always the user's assigned branch; any branch_id in
      * the request is ignored. Failed attempts are rate limited per
-     * username + IP.
+     * account + IP: username and email are two identifiers for the SAME
+     * account, so attempts under either one share one lockout bucket
+     * (Batch 2 audit item 30). Alternating identifiers cannot double the
+     * allowance. Unknown identifiers keep their own submitted-name bucket.
      */
     public function login(Request $request, array $params = []): void
     {
@@ -130,11 +133,9 @@ class AuthController
 
         $pdo = Database::getConnection();
 
-        if ($this->isLockedOut($pdo, $username, $ip)) {
-            Response::error('Too many failed login attempts. Please try again later.', 429);
-            return;
-        }
-
+        // Resolve the account first so the lockout can count failures
+        // recorded under BOTH its username and its email. The response
+        // shapes below stay identical for unknown/inactive accounts.
         $stmt = $pdo->prepare("
             SELECT u.id, u.name, u.username, u.email, u.password_hash, u.status, u.branch_id,
                    r.name as role_name
@@ -146,6 +147,26 @@ class AuthController
         $stmt->execute([':username' => $username, ':email' => $username]);
         $user = $stmt->fetch(PDO::FETCH_ASSOC);
 
+        // Every identifier that maps to this account (submitted value plus
+        // the stored username/email), de-duplicated case-insensitively.
+        $identifiers = [$username];
+        if ($user) {
+            $identifiers[] = (string)$user['username'];
+            $identifiers[] = (string)$user['email'];
+        }
+        $identifiers = array_values(array_unique(
+            array_map(static fn(string $v): string => strtolower(trim($v)), $identifiers)
+        ));
+        // New attempts are always recorded under the canonical username
+        // (or the submitted value when no account matches), so the bucket
+        // can never split again.
+        $attemptKey = $user ? strtolower((string)$user['username']) : strtolower($username);
+
+        if ($this->isLockedOut($pdo, $identifiers, $ip)) {
+            Response::error('Too many failed login attempts. Please try again later.', 429);
+            return;
+        }
+
         // Always run bcrypt verify (dummy hash for unknown users) and check
         // account status only afterwards, so responses do not reveal
         // whether an account exists or is inactive.
@@ -153,7 +174,7 @@ class AuthController
         $passwordValid = password_verify($password, $hash);
 
         if (!$user || !$passwordValid || $user['status'] !== 'active') {
-            $this->recordAttempt($pdo, $username, $ip, false);
+            $this->recordAttempt($pdo, $attemptKey, $ip, false);
             Response::error('Username or password is incorrect. Please try again.', 401);
             return;
         }
@@ -168,8 +189,8 @@ class AuthController
             return;
         }
 
-        $this->recordAttempt($pdo, $username, $ip, true);
-        $this->clearFailedAttempts($pdo, $username, $ip);
+        $this->recordAttempt($pdo, $attemptKey, $ip, true);
+        $this->clearFailedAttempts($pdo, $identifiers, $ip);
 
         $token = Auth::createSession(
             (int)$user['id'],
@@ -195,15 +216,22 @@ class AuthController
         ], 'Login successful. Welcome back!');
     }
 
-    private function isLockedOut(PDO $pdo, string $username, string $ip): bool
+    /**
+     * @param string[] $identifiers Lower-cased username/email values that
+     *                              all belong to the same account (or just
+     *                              the submitted value when unknown).
+     */
+    private function isLockedOut(PDO $pdo, array $identifiers, string $ip): bool
     {
         try {
+            $placeholders = implode(',', array_fill(0, count($identifiers), '?'));
             $stmt = $pdo->prepare("
                 SELECT COUNT(*) FROM login_attempts
-                WHERE username = ? AND ip_address = ? AND success = 0
+                WHERE LOWER(username) IN ({$placeholders})
+                  AND ip_address = ? AND success = 0
                   AND attempted_at > (NOW() - INTERVAL ? MINUTE)
             ");
-            $stmt->execute([$username, $ip, self::LOCKOUT_MINUTES]);
+            $stmt->execute([...$identifiers, $ip, self::LOCKOUT_MINUTES]);
             return (int)$stmt->fetchColumn() >= self::MAX_FAILED_ATTEMPTS;
         } catch (\Throwable $e) {
             // If migration 007 has not run yet, do not lock everyone out;
@@ -227,13 +255,17 @@ class AuthController
         }
     }
 
-    private function clearFailedAttempts(PDO $pdo, string $username, string $ip): void
+    /** @param string[] $identifiers All identifiers of the account. */
+    private function clearFailedAttempts(PDO $pdo, array $identifiers, string $ip): void
     {
         try {
+            $placeholders = implode(',', array_fill(0, count($identifiers), '?'));
             $stmt = $pdo->prepare(
-                "DELETE FROM login_attempts WHERE username = ? AND ip_address = ? AND success = 0"
+                "DELETE FROM login_attempts
+                 WHERE LOWER(username) IN ({$placeholders})
+                   AND ip_address = ? AND success = 0"
             );
-            $stmt->execute([$username, $ip]);
+            $stmt->execute([...$identifiers, $ip]);
         } catch (\Throwable $e) {
             error_log('Login attempt cleanup unavailable: ' . $e->getMessage());
         }

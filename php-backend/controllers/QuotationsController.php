@@ -10,6 +10,7 @@ use App\Core\Request;
 use App\Core\Response;
 use App\Core\InvoiceHelper;
 use App\Core\InventoryBatchHelper;
+use App\Core\CustomerPaymentService;
 use PDO;
 
 class QuotationsController
@@ -599,7 +600,33 @@ class QuotationsController
         $session = Auth::requireAuth($request);
         self::assertWriteBranch($session, $request->body('branch_id'));
         $id = (int)($params['id'] ?? 0);
-        $paymentMethod = trim((string)$request->body('payment_method', 'Cash'));
+        // Payment method validation (Batch 2, audit item 27): known
+        // methods only, stored canonically, so "cashh" cannot bypass
+        // the cash-shift rule below.
+        $methodKey = strtolower(trim((string)$request->body('payment_method', 'Cash')));
+        $knownMethods = [
+            'cash' => 'Cash',
+            'card' => 'Card',
+            'bank' => 'Bank Transfer',
+            'bank transfer' => 'Bank Transfer',
+            'bank_transfer' => 'Bank Transfer',
+            'bank-transfer' => 'Bank Transfer',
+            'cheque' => 'Cheque',
+            'check' => 'Cheque',
+            'easypaisa' => 'EasyPaisa/JazzCash',
+            'jazzcash' => 'EasyPaisa/JazzCash',
+            'easypaisa/jazzcash' => 'EasyPaisa/JazzCash',
+            'easypaisa / jazzcash' => 'EasyPaisa/JazzCash',
+            'credit' => 'Credit',
+            'credit/khata' => 'Credit',
+            'khata' => 'Credit',
+        ];
+        if (!isset($knownMethods[$methodKey])) {
+            Response::error('Payment method must be Cash, Card, Bank Transfer, EasyPaisa/JazzCash, Cheque, or Credit.', 422);
+            return;
+        }
+        $paymentMethod = $knownMethods[$methodKey];
+        $creditOverrideReason = trim((string)$request->body('credit_limit_override_reason', ''));
 
         $pdo = Database::getConnection();
 
@@ -621,6 +648,20 @@ class QuotationsController
             if ($quote['status'] === 'CONVERTED') {
                 Database::rollBack();
                 Response::error('This quotation has already been converted into a sale.', 409);
+                return;
+            }
+
+            // Expired quotations cannot convert (Batch 2, audit item
+            // 33): explicit EXPIRED status, or valid_until in the
+            // past (status is not auto-expired anywhere). A quotation
+            // valid until today still converts. Prices may have
+            // moved — make a fresh quotation instead.
+            $validUntil = $quote['valid_until'] ?? null;
+            if ($quote['status'] === 'EXPIRED'
+                || ($validUntil !== null && $validUntil !== ''
+                    && substr((string)$validUntil, 0, 10) < date('Y-m-d'))) {
+                Database::rollBack();
+                Response::error('Ye quotation expire ho chuki hai' . ($validUntil ? " (valid until {$validUntil})" : '') . '. Nayi quotation bana kar convert karein. (This quotation has expired; create a fresh one.)', 422);
                 return;
             }
 
@@ -665,9 +706,6 @@ class QuotationsController
                 Response::error('Quotation has no items to convert.', 400);
                 return;
             }
-
-            // Unified Invoice Number generation via InvoiceHelper
-            $invoiceNumber = InvoiceHelper::generateInvoiceNumber($pdo);
 
             // Check configurable negative stock policy
             $negSettingStmt = $pdo->query("SELECT `value` FROM settings WHERE `key` = 'allow_negative_stock' LIMIT 1");
@@ -735,6 +773,98 @@ class QuotationsController
                 throw new \Exception('Paid amount cannot exceed the quotation total.');
             }
             $dueAmount = max(0, round($grandTotal - $actualPaid, 2));
+            if ($paymentMethod === 'Credit' && $actualPaid > 0.005) {
+                throw new \Exception('CREDIT_PAID: Credit (khata) conversion par paid amount 0 hona chahiye. Kuch paisay mile hain to un ka method (Cash/Bank waghera) chunein. (A Credit conversion cannot carry a paid amount.)');
+            }
+
+            // Conversion inherits the quotation's customer. A quotation
+            // without a customer_id resolves by normalized mobile
+            // (same khata identity) or auto-creates as before, so
+            // existing quotations keep converting fully paid.
+            $custId = $quote['customer_id'] ? (int)$quote['customer_id'] : null;
+            $canonicalPhone = PhoneNumber::normalizePkMobile((string)($quote['customer_phone'] ?? ''));
+            if (!$custId && $canonicalPhone !== null) {
+                $custId = PhoneNumber::findCustomerIdByMobile($pdo, $canonicalPhone);
+            }
+            if (!$custId) {
+                // Batch 2 (audit item 33): udhaar needs a mobile khata
+                // identity, exactly like POS. A fully-paid conversion
+                // without a mobile still works as before.
+                if ($dueAmount > 0.005 && $canonicalPhone === null) {
+                    throw new \Exception('MOBILE_REQUIRED: Udhaar (credit) conversion ke liye customer ka mobile number lazmi hai. Quotation par mobile likhein ya poori payment lein. (Customer mobile number is required for a credit conversion.)');
+                }
+                $insCust = $pdo->prepare("
+                    INSERT INTO customers (name, phone, address, credit_limit, is_walk_in)
+                    VALUES (?, ?, 'From Quotation', 50000, 0)
+                ");
+                $insCust->execute([$quote['customer_name'], $canonicalPhone ?? ($quote['customer_phone'] ?: '')]);
+                $custId = (int)$pdo->lastInsertId();
+            }
+
+            // Lock the customer row (POS lock order: customer before
+            // shift) so advance consumption and the credit-limit
+            // check cannot race a concurrent khata payment.
+            $custLockStmt = $pdo->prepare(
+                'SELECT id, name, phone, is_walk_in, outstanding_balance, credit_limit
+                 FROM customers WHERE id = ? FOR UPDATE'
+            );
+            $custLockStmt->execute([$custId]);
+            $lockedCustomer = $custLockStmt->fetch(PDO::FETCH_ASSOC);
+            if (!$lockedCustomer) {
+                throw new \Exception("Customer ID #{$custId} not found.");
+            }
+            $isWalkInCustomer = (int)$lockedCustomer['is_walk_in'] === 1;
+            $customerMobile = PhoneNumber::normalizePkMobile((string)($lockedCustomer['phone'] ?? ''))
+                ?? $canonicalPhone;
+
+            // Advance available in the conversion branch (same formula
+            // as POS): it is auto-used against the due below, so the
+            // mobile / credit-limit rules apply to the due that
+            // remains AFTER advance, not the gross due.
+            $availableAdvance = 0.00;
+            if ($dueAmount > 0.005 && !$isWalkInCustomer) {
+                $advanceStmt = $pdo->prepare(
+                    "SELECT
+                        COALESCE((SELECT SUM(amount) FROM customer_payments
+                                  WHERE customer_id = ? AND branch_id = ? AND status = 'COMPLETED'), 0)
+                        - COALESCE((SELECT SUM(CASE WHEN entry_type = 'REVERSAL' THEN -amount ELSE amount END)
+                                    FROM customer_payment_allocations
+                                    WHERE customer_id = ? AND branch_id = ?), 0) AS available_advance"
+                );
+                $advanceStmt->execute([$custId, $branchId, $custId, $branchId]);
+                $availableAdvance = max(0.00, round((float)$advanceStmt->fetchColumn(), 2));
+            }
+            $dueAfterAdvance = round(max(0.00, $dueAmount - min($dueAmount, $availableAdvance)), 2);
+
+            $creditLimitOverrideUsed = false;
+            if ($dueAfterAdvance > 0.005) {
+                if ($isWalkInCustomer) {
+                    throw new \Exception('MOBILE_REQUIRED: Walk-in customer udhaar nahi le sakta. Customer ka mobile number wala khata chunein ya poori payment lein. (Walk-in customers cannot take credit.)');
+                }
+                if ($customerMobile === null) {
+                    throw new \Exception('MOBILE_REQUIRED: Udhaar (credit) conversion ke liye customer ka mobile number lazmi hai. Pehle customer ke khate mein mobile number add karein ya poori payment lein. (Customer mobile number is required for a credit conversion.)');
+                }
+                // Credit limit, same rule and ADMIN override pattern
+                // as POS checkout (credit_limit_override_reason).
+                $creditLimit = round((float)($lockedCustomer['credit_limit'] ?? 0), 2);
+                if ($creditLimit > 0) {
+                    $currentBalance = round((float)($lockedCustomer['outstanding_balance'] ?? 0), 2);
+                    $projectedBalance = round($currentBalance + $dueAfterAdvance, 2);
+                    if ($projectedBalance > $creditLimit + 0.01) {
+                        if ($creditOverrideReason === '') {
+                            throw new \Exception(sprintf(
+                                'CREDIT_LIMIT_EXCEEDED: Credit limit Rs. %s exceeded. Current balance Rs. %s, this conversion adds Rs. %s udhaar (projected Rs. %s). Collect payment or ask an ADMIN to override with a reason.',
+                                number_format($creditLimit, 2), number_format($currentBalance, 2),
+                                number_format($dueAfterAdvance, 2), number_format($projectedBalance, 2)
+                            ));
+                        }
+                        if (!self::isAdmin($session)) {
+                            throw new \Exception('CREDIT_OVERRIDE_FORBIDDEN: Only an ADMIN can override the credit limit.');
+                        }
+                        $creditLimitOverrideUsed = true;
+                    }
+                }
+            }
             $paymentStatus = $dueAmount <= 0.01 ? 'PAID' : ($actualPaid > 0 ? 'PARTIAL' : 'DUE');
 
             // Checkout-payment parity with POS sales: money received at
@@ -743,7 +873,7 @@ class QuotationsController
             // received requires the converter's own OPEN shift in the
             // conversion branch, exactly like a cash POS sale; the shift
             // is resolved server-side, never from the client.
-            $isCashPayment = strcasecmp($paymentMethod, 'Cash') === 0;
+            $isCashPayment = $paymentMethod === 'Cash';
             $shiftId = null;
             if ($actualPaid > 0) {
                 $shiftStmt = $pdo->prepare(
@@ -762,26 +892,11 @@ class QuotationsController
             }
             $grossProfit = round($grandTotal - $totalCogs, 2);
 
-            // Conversion inherits the quotation's customer. The POS
-            // mandatory-mobile rule applies at POS checkout; a
-            // quotation without a customer_id resolves by normalized
-            // mobile (same khata identity) or auto-creates as before,
-            // so existing quotations keep converting.
-            $custId = $quote['customer_id'] ? (int)$quote['customer_id'] : null;
-            if (!$custId) {
-                $canonicalPhone = PhoneNumber::normalizePkMobile((string)($quote['customer_phone'] ?? ''));
-                $custId = $canonicalPhone !== null
-                    ? PhoneNumber::findCustomerIdByMobile($pdo, $canonicalPhone)
-                    : null;
-                if (!$custId) {
-                    $insCust = $pdo->prepare("
-                        INSERT INTO customers (name, phone, address, credit_limit, is_walk_in)
-                        VALUES (?, ?, 'From Quotation', 50000, 0)
-                    ");
-                    $insCust->execute([$quote['customer_name'], $canonicalPhone ?? ($quote['customer_phone'] ?: '')]);
-                    $custId = (int)$pdo->lastInsertId();
-                }
-            }
+            // Unified Invoice Number generation via InvoiceHelper.
+            // Deliberately after the customer/shift locks (same lock
+            // order as POS checkout) so the named allocation lock is
+            // held for the shortest possible time.
+            $invoiceNumber = InvoiceHelper::generateInvoiceNumber($pdo);
 
             $insSale = $pdo->prepare("
                 INSERT INTO sales (
@@ -880,21 +995,50 @@ class QuotationsController
             $pdo->prepare("UPDATE sales SET cogs_total = ?, gross_profit = ? WHERE id = ?")
                 ->execute([round($totalCogs, 2), $grossProfit, $saleId]);
 
-            if ($dueAmount > 0) {
-                $pdo->prepare("
-                    UPDATE customers
-                    SET total_purchases = total_purchases + ?,
-                        total_paid = total_paid + ?,
-                        outstanding_balance = outstanding_balance + ?
-                    WHERE id = ?
-                ")->execute([$grandTotal, $actualPaid, $dueAmount, $custId]);
-            } else {
-                $pdo->prepare("
-                    UPDATE customers 
-                    SET total_purchases = total_purchases + ?,
-                        total_paid = total_paid + ?
-                    WHERE id = ?
-                ")->execute([$grandTotal, $actualPaid, $custId]);
+            // Batch 2 (audit item 33): existing khata advance in the
+            // conversion branch is auto-used against the due, exactly
+            // like POS checkout. Advance raises paid_amount / lowers
+            // due_amount through allocations; it is not new money, so
+            // total_paid grows only by money received at conversion
+            // and outstanding only by the uncovered due.
+            $advanceApplied = 0.00;
+            $advanceRemaining = 0.00;
+            if ($dueAmount > 0.005 && !$isWalkInCustomer) {
+                $advance = CustomerPaymentService::consumeAdvance($pdo, $custId, $branchId, [
+                    'type' => 'sale',
+                    'id' => $saleId,
+                    'invoice_number' => $invoiceNumber,
+                    'paid_cents' => (int)round($actualPaid * 100),
+                    'remaining_cents' => (int)round($dueAmount * 100),
+                ], (int)$session['userId']);
+                $advanceApplied = (float)$advance['advance_applied'];
+                $advanceRemaining = (float)$advance['advance_remaining'];
+                if ($advanceApplied > 0) {
+                    $dueAmount = round($dueAmount - $advanceApplied, 2);
+                    $paymentStatus = $dueAmount > 0.005 ? 'PARTIAL' : 'PAID';
+                }
+            }
+            $paidAmountFinal = round($actualPaid + $advanceApplied, 2);
+
+            $pdo->prepare("
+                UPDATE customers
+                SET total_purchases = total_purchases + ?,
+                    total_paid = total_paid + ?,
+                    outstanding_balance = outstanding_balance + ?
+                WHERE id = ?
+            ")->execute([$grandTotal, $actualPaid, $dueAmount, $custId]);
+
+            if ($creditLimitOverrideUsed) {
+                // Direct insert so the override audit is part of this
+                // transaction and rolls back with the conversion.
+                $pdo->prepare(
+                    "INSERT INTO audit_logs (user_id, action, module, record_id, details, ip_address)
+                     VALUES (?, 'CREDIT_LIMIT_OVERRIDE', 'Quotations', ?, ?, ?)"
+                )->execute([
+                    (int)$session['userId'], $saleId,
+                    "ADMIN overrode credit limit for quotation {$quote['quotation_number']} conversion to invoice #{$invoiceNumber}. Reason: {$creditOverrideReason}",
+                    $request->getClientIp(),
+                ]);
             }
 
             // Record money received at conversion exactly like POS
@@ -958,10 +1102,30 @@ class QuotationsController
                 'discount_amount' => $discountAmount,
                 'loading_fee'    => $loadingFee,
                 'grand_total'    => $grandTotal,
+                'customer_id'    => $custId,
+                'paid_amount'    => $paidAmountFinal,
+                'due_amount'     => $dueAmount,
+                'payment_status' => $paymentStatus,
+                'advance_applied' => $advanceApplied,
+                'advance_remaining' => $advanceRemaining,
             ], "Quotation converted to Invoice {$invoiceNumber} successfully!", 201);
         } catch (\Throwable $e) {
             Database::rollBack();
             $msg = $e->getMessage();
+            foreach (['MOBILE_REQUIRED:', 'CREDIT_LIMIT_EXCEEDED:', 'CREDIT_PAID:'] as $prefix) {
+                if (str_contains($msg, $prefix)) {
+                    Response::error(trim(str_replace($prefix, '', $msg)), 422);
+                    return;
+                }
+            }
+            if (str_contains($msg, 'CREDIT_OVERRIDE_FORBIDDEN:')) {
+                Response::error(trim(str_replace('CREDIT_OVERRIDE_FORBIDDEN:', '', $msg)), 403);
+                return;
+            }
+            if (str_contains($msg, 'Paid amount cannot exceed')) {
+                Response::error($msg, 422);
+                return;
+            }
             $statusCode = str_contains($msg, 'Insufficient stock') ? 400
                 : (str_starts_with($msg, 'OPEN_SHIFT_REQUIRED') ? 409 : 500);
             Response::error(trim(str_replace('OPEN_SHIFT_REQUIRED:', '', $msg)), $statusCode);

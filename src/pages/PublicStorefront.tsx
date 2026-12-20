@@ -2,7 +2,7 @@ import React, { useState, useEffect, useMemo } from 'react';
 import { useSettings } from '../context/SettingsContext';
 import { useAuth } from '../context/AuthContext';
 import { Category } from '../types';
-import { apiRequest } from '../services/api';
+import { apiRequest, SESSION_EXPIRED_KEY } from '../services/api';
 import {
   Store,
   Phone,
@@ -230,16 +230,42 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
   const [isSubmittingInquiry, setIsSubmittingInquiry] = useState<boolean>(false);
   const [inquirySuccessInfo, setInquirySuccessInfo] = useState<{ quotationNumber: string } | null>(null);
   const [inquiryError, setInquiryError] = useState<string | null>(null);
+  // WhatsApp link of the last inquiry attempt, shown as a manual fallback
+  // only if the browser blocked the automatic WhatsApp window.
+  const [inquiryWhatsAppUrl, setInquiryWhatsAppUrl] = useState<string | null>(null);
+  // Safe public store identity (audit item 15): fetched without auth from
+  // GET /api/settings, which returns only store_name / owner_name /
+  // address / phone(s) / email to logged-out visitors.
+  const [publicSettings, setPublicSettings] = useState<Record<string, string> | null>(null);
+
+  // Audit item 20: landed here because the staff session expired —
+  // go straight to the login form instead of the public page.
+  useEffect(() => {
+    try {
+      if (sessionStorage.getItem(SESSION_EXPIRED_KEY)) {
+        sessionStorage.removeItem(SESSION_EXPIRED_KEY);
+        onOpenLogin();
+      }
+    } catch (_) {}
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // Fetch public products and categories
   useEffect(() => {
     const fetchData = async () => {
       setIsLoading(true);
       try {
-        const [prodRes, catRes] = await Promise.all([
-          apiRequest<PublicProduct[]>('/api/products?limit=100'),
-          apiRequest<Category[]>('/api/categories'),
+        // skipAuth: public payloads only, even if a staff token exists —
+        // a stale token must not turn the public page into a 401.
+        const [prodRes, catRes, settingsRes] = await Promise.all([
+          apiRequest<PublicProduct[]>('/api/products?limit=100', { skipAuth: true }),
+          apiRequest<Category[]>('/api/categories', { skipAuth: true }),
+          apiRequest<Record<string, string>>('/api/settings', { skipAuth: true }),
         ]);
+
+        if (settingsRes.success && settingsRes.data) {
+          setPublicSettings(settingsRes.data);
+        }
 
         if (prodRes.success && Array.isArray(prodRes.data)) {
           setProducts(prodRes.data);
@@ -332,9 +358,21 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
     return cart.reduce((sum, item) => sum + item.quantity, 0);
   }, [cart]);
 
+  // Effective store identity: public settings (real name/address/email/
+  // phones, logged-out safe) win over the context values, which are
+  // placeholders ('Store', empty) until a staff login loads them.
+  const store = {
+    ...settings,
+    ...Object.fromEntries(
+      Object.entries(publicSettings || {}).filter(
+        ([, v]) => typeof v === 'string' && v.trim() !== ''
+      )
+    ),
+  };
+
   // Phone numbers configuration
-  const primaryPhone = settings.phone_primary || '+92 300 5936652';
-  const secondaryPhone = settings.phone_secondary || '+92 300 1801818';
+  const primaryPhone = store.phone_primary || store.phone || '+92 300 5936652';
+  const secondaryPhone = store.phone_secondary || '+92 300 1801818';
 
   const cleanPhone = (num: string) => {
     const digits = (num || '').replace(/[^0-9]/g, '');
@@ -350,8 +388,15 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
     setIsSubmittingInquiry(true);
     setInquiryError(null);
     setInquirySuccessInfo(null);
+    setInquiryWhatsAppUrl(null);
+    // Open the WhatsApp tab NOW, inside the click gesture: opening it
+    // after the await below is popup-blocked by many browsers, which
+    // would make any "opened in WhatsApp" message untrue (item 16).
+    const waWindow = window.open('', '_blank');
 
     let createdQuotationNumber = '';
+    let savedInStoreSystem = false;
+    let saveFailureMessage = '';
     try {
       // 1. Save quotation automatically to backend database
       const quotePayload = {
@@ -367,30 +412,23 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
         })),
       };
 
+      // skipAuth: a public inquiry must not carry a (possibly stale)
+      // staff token; the server prices and stores it as a draft inquiry.
       const res = await apiRequest<{ id: number; quotation_number: string }>('/api/quotations', {
         method: 'POST',
+        skipAuth: true,
         body: JSON.stringify(quotePayload),
       });
 
       if (res.success) {
+        savedInStoreSystem = true;
         createdQuotationNumber =
           res.data?.quotation_number || (res as any).quotation_number || '';
-        if (createdQuotationNumber) {
-          setInquirySuccessInfo({ quotationNumber: createdQuotationNumber });
-        }
       } else {
-        // Not saved server-side: say so in the drawer, still open
-        // WhatsApp so the inquiry itself is not lost.
-        setInquiryError(
-          res.message ||
-            'Your inquiry could not be saved in the store system, but it will still open in WhatsApp.'
-        );
+        saveFailureMessage = res.message || '';
       }
     } catch (e) {
       console.warn('Could not save estimate to database directly, continuing to WhatsApp:', e);
-      setInquiryError(
-        'Your inquiry could not be saved in the store system, but it will still open in WhatsApp.'
-      );
     } finally {
       setIsSubmittingInquiry(false);
     }
@@ -400,9 +438,9 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
     if (createdQuotationNumber) {
       message += `*Estimate Ref:* #${createdQuotationNumber}\n`;
     }
-    message += `*Store:* ${settings.store_name}\n`;
-    message += `*Proprietor:* ${settings.owner_name || 'Imtayaz Ali'}\n`;
-    message += `*Location:* ${settings.address}\n`;
+    message += `*Store:* ${store.store_name}\n`;
+    message += `*Proprietor:* ${store.owner_name || 'Imtayaz Ali'}\n`;
+    message += `*Location:* ${store.address}\n`;
     message += `----------------------------------------\n`;
 
     if (customerName.trim()) {
@@ -430,8 +468,34 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
     message += `----------------------------------------\n`;
     message += `Please share the price and confirm availability and delivery schedule. Thank you!`;
 
-    const encoded = encodeURIComponent(message);
-    window.open(`https://wa.me/${waNumber1}?text=${encoded}`, '_blank');
+    const whatsAppUrl = `https://wa.me/${waNumber1}?text=${encodeURIComponent(message)}`;
+    let whatsAppOpened = false;
+    if (waWindow && !waWindow.closed) {
+      waWindow.location.href = whatsAppUrl;
+      whatsAppOpened = true;
+    } else {
+      whatsAppOpened = !!window.open(whatsAppUrl, '_blank');
+    }
+    if (!whatsAppOpened) {
+      // Browser blocked the window: give a tappable link instead of
+      // claiming WhatsApp opened.
+      setInquiryWhatsAppUrl(whatsAppUrl);
+    }
+
+    // Truthful result messaging (audit item 16): "saved" only when the
+    // server confirmed the save; otherwise an amber not-saved notice
+    // with the WhatsApp fallback stated plainly.
+    if (savedInStoreSystem) {
+      setInquirySuccessInfo({ quotationNumber: createdQuotationNumber });
+    } else {
+      setInquiryError(
+        (saveFailureMessage ? `${saveFailureMessage} ` : '') +
+          'Your inquiry could NOT be saved in the store system.' +
+          (whatsAppOpened
+            ? ' It has been opened in WhatsApp instead — please press Send there so the shop receives it.'
+            : ' Please use the WhatsApp link below to send it to the shop.')
+      );
+    }
   };
 
   const sendSingleItemInquiry = (product: PublicProduct) => {
@@ -448,7 +512,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
             <span className="font-semibold text-amber-400">🇵🇰 Pakistan Building Materials & Paint Store</span>
             <span className="text-stone-600 hidden md:inline">•</span>
             <span className="hidden md:inline text-stone-400">
-              Proprietor: <strong className="text-stone-200">{settings.owner_name || 'Imtayaz Ali'}</strong>
+              Proprietor: <strong className="text-stone-200">{store.owner_name || 'Imtayaz Ali'}</strong>
             </span>
             <span className="text-stone-600 hidden lg:inline">•</span>
             <span className="hidden lg:inline text-stone-400">Wholesale & Retail Authorized Dealer</span>
@@ -511,10 +575,10 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
               </div>
               <div>
                 <h1 className="text-lg sm:text-xl font-black text-stone-900 tracking-tight leading-tight uppercase">
-                  {settings.store_name}
+                  {store.store_name}
                 </h1>
                 <p className="text-xs text-stone-600 font-medium hidden sm:block">
-                  Proprietor: <span className="text-amber-900 font-bold">{settings.owner_name || 'Imtayaz Ali'}</span> • Hardware, Sanitary, Pipes & Paints
+                  Proprietor: <span className="text-amber-900 font-bold">{store.owner_name || 'Imtayaz Ali'}</span> • Hardware, Sanitary, Pipes & Paints
                 </p>
               </div>
             </div>
@@ -656,7 +720,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                   IA
                 </div>
                 <div>
-                  <h3 className="font-bold text-sm text-white">{settings.owner_name || 'Imtayaz Ali'}</h3>
+                  <h3 className="font-bold text-sm text-white">{store.owner_name || 'Imtayaz Ali'}</h3>
                   <p className="text-xs text-amber-300 font-medium">Proprietor / Managing Partner</p>
                 </div>
               </div>
@@ -665,7 +729,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                 <div className="flex items-start space-x-2.5">
                   <MapPin className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
                   <div>
-                    <span className="font-semibold text-white block">{settings.address}</span>
+                    <span className="font-semibold text-white block">{store.address}</span>
                     <span className="text-[11px] text-stone-400">Kumber, Lower Dir (Maidan), KPK</span>
                   </div>
                 </div>
@@ -970,7 +1034,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
             </div>
             <h4 className="font-bold text-stone-900 text-sm">Store Location</h4>
             <p className="text-xs font-semibold text-stone-800 leading-relaxed">
-              {settings.address}
+              {store.address}
             </p>
             <div className="pt-2 text-[11px] text-stone-500 font-medium">
               Landmark: Kumber Bazar, Main Road, Lower Dir, Maidan (KPK). Suzuki and Mazda loading facility available directly in front of the shop.
@@ -1049,7 +1113,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
               </div>
 
               <div className="text-stone-600 pt-1">
-                Owner: <strong>{settings.owner_name || 'Imtayaz Ali'}</strong> • Email: <span className="font-mono text-stone-800">{settings.email}</span>
+                Owner: <strong>{store.owner_name || 'Imtayaz Ali'}</strong> • Email: <span className="font-mono text-stone-800">{store.email}</span>
               </div>
             </div>
           </div>
@@ -1067,14 +1131,14 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                   <Store className="w-5 h-5 text-amber-500" />
                 </span>
                 <span className="font-black text-stone-100 text-base tracking-tight">
-                  {settings.store_name}
+                  {store.store_name}
                 </span>
               </div>
               <p className="text-white leading-relaxed">
                 Wholesale &amp; Retail Building Materials, Sanitary, Pipes &amp; Paint Dealer.
               </p>
               <p className="text-white">
-                Proprietor: <span className="font-bold text-white">{settings.owner_name || 'Imtayaz Ali'}</span>
+                Proprietor: <span className="font-bold text-white">{store.owner_name || 'Imtayaz Ali'}</span>
               </p>
             </div>
 
@@ -1106,7 +1170,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
           {/* Bottom bar: copyright + developer credit */}
           <div className="mt-8 pt-5 border-t border-stone-800 flex flex-col sm:flex-row items-center justify-between gap-3 text-center sm:text-left">
             <p className="text-white text-xs font-medium">
-              © {new Date().getFullYear()} {settings.store_name}. All rights reserved.
+              © {new Date().getFullYear()} {store.store_name}. All rights reserved.
             </p>
             <a
               href="https://wa.me/923070070074"
@@ -1125,7 +1189,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
       {/* Floating WhatsApp button (bottom-right). z-40 keeps it below the
           inquiry drawer (z-50) so it never covers drawer controls. */}
       <a
-        href="https://wa.me/923005936652"
+        href={`https://wa.me/${waNumber1}`}
         target="_blank"
         rel="noopener noreferrer"
         aria-label="Chat with us on WhatsApp"
@@ -1290,10 +1354,15 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                     <CheckCircle className="w-5 h-5 text-emerald-600 shrink-0 mt-0.5" />
                     <div className="text-xs">
                       <div className="font-bold">
-                        Estimate Saved #{inquirySuccessInfo.quotationNumber}!
+                        {inquirySuccessInfo.quotationNumber
+                          ? `Estimate Saved #${inquirySuccessInfo.quotationNumber}!`
+                          : 'Estimate Saved in Store System!'}
                       </div>
                       <div className="text-emerald-800 text-[11px] mt-0.5">
-                        Your inquiry has been recorded in the store database and opened in WhatsApp for instant response.
+                        Your inquiry has been recorded in the store database
+                        {inquiryWhatsAppUrl
+                          ? '. WhatsApp could not open automatically — use the link below to also send it on WhatsApp.'
+                          : ' and opened in WhatsApp — please press Send there for instant response.'}
                       </div>
                     </div>
                   </div>
@@ -1303,6 +1372,17 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                   <div className="p-3 bg-amber-50 border border-amber-300 rounded-xl text-amber-900 text-xs font-semibold">
                     {inquiryError}
                   </div>
+                )}
+
+                {inquiryWhatsAppUrl && (
+                  <a
+                    href={inquiryWhatsAppUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="block p-3 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold text-center"
+                  >
+                    Open WhatsApp to Send Your Inquiry
+                  </a>
                 )}
 
                 <p className="text-xs font-semibold text-stone-600">
@@ -1324,7 +1404,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                 </button>
 
                 <p className="text-[11px] text-center text-stone-500">
-                  Automatically logged in store database & opens WhatsApp with your item list!
+                  We will save your inquiry in the store system and open WhatsApp with your item list. If saving fails, we will tell you here and WhatsApp will still open.
                 </p>
               </div>
             )}

@@ -32,6 +32,9 @@ class Database
                     $config['password'],
                     $config['options']
                 );
+                // Batch 2 (item 40): pin MySQL session to Pakistan time so
+                // NOW()/CURRENT_TIMESTAMP match PHP's Asia/Karachi dates.
+                self::$instance->exec("SET time_zone = '+05:00'");
             } catch (PDOException $e) {
                 error_log('Database connection failed: ' . $e->getMessage());
                 Response::json([

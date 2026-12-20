@@ -16,6 +16,7 @@ export const AuditLogsView: React.FC = () => {
   const [logs, setLogs] = useState<any[]>([]);
   const [total, setTotal] = useState(0);
   const [isLoading, setIsLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [search, setSearch] = useState('');
   const [selectedModule, setSelectedModule] = useState('all');
 
@@ -28,9 +29,13 @@ export const AuditLogsView: React.FC = () => {
       if (res.success && res.data) {
         setLogs(res.data);
         if (res.total !== undefined) setTotal(res.total);
+        setLoadError(null);
+      } else {
+        setLoadError(res.message || 'Failed to load audit logs.');
       }
     } catch (err) {
       console.error('Error fetching audit logs:', err);
+      setLoadError('Failed to load audit logs. Please try again.');
     } finally {
       setIsLoading(false);
     }
@@ -100,6 +105,27 @@ export const AuditLogsView: React.FC = () => {
         </div>
       </div>
 
+      {loadError && (
+        <div
+          role="alert"
+          className="p-3 rounded-lg text-xs flex items-center justify-between gap-3 bg-red-50 text-red-800 border border-red-200"
+        >
+          <span>
+            <strong>Could not load audit logs:</strong> {loadError} The table below may be empty or
+            out of date — this does not mean there are no audit records.
+          </span>
+          <button
+            type="button"
+            onClick={fetchLogs}
+            disabled={isLoading}
+            className="inline-flex items-center space-x-1 px-3 py-1.5 bg-red-700 hover:bg-red-800 disabled:opacity-50 text-white rounded-lg font-bold shrink-0"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
+            <span>Retry</span>
+          </button>
+        </div>
+      )}
+
       {/* Table */}
       <div className="bg-white rounded-xl border border-stone-200 shadow-xs overflow-hidden">
         <div className="overflow-x-auto">
@@ -125,7 +151,9 @@ export const AuditLogsView: React.FC = () => {
                 <tr>
                   <td colSpan={5} className="py-12 text-center text-stone-400">
                     <Activity className="w-8 h-8 mx-auto mb-2 text-stone-300" />
-                    No audit records matching your criteria.
+                    {loadError
+                      ? 'Audit logs failed to load — use Retry above.'
+                      : 'No audit records matching your criteria.'}
                   </td>
                 </tr>
               ) : (

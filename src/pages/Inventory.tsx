@@ -58,11 +58,23 @@ export const Inventory: React.FC<InventoryProps> = ({ onNavigate }) => {
   const [isBulkPriceOpen, setIsBulkPriceOpen] = useState(false);
 
   const [notification, setNotification] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  // Per-source load errors so a failed request is never shown as "no data".
+  const [loadErrors, setLoadErrors] = useState<Record<string, string>>({});
+  const setSourceError = (source: string, message: string | null) =>
+    setLoadErrors((prev) => {
+      const next = { ...prev };
+      if (message) next[source] = message;
+      else delete next[source];
+      return next;
+    });
 
   const fetchSummary = async () => {
     const res = await apiRequest<InventorySummary>('/api/inventory/summary');
     if (res.success && res.data) {
       setSummary(res.data);
+      setSourceError('summary', null);
+    } else {
+      setSourceError('summary', res.message || 'Failed to load inventory summary.');
     }
   };
 
@@ -70,6 +82,9 @@ export const Inventory: React.FC<InventoryProps> = ({ onNavigate }) => {
     const res = await apiRequest<Product[]>('/api/products?limit=250');
     if (res.success && res.data) {
       setProducts(res.data);
+      setSourceError('products', null);
+    } else {
+      setSourceError('products', res.message || 'Failed to load products.');
     }
   };
 
@@ -81,13 +96,19 @@ export const Inventory: React.FC<InventoryProps> = ({ onNavigate }) => {
     const res = await apiRequest<InventoryTransaction[]>(url);
     if (res.success && res.data) {
       setTransactions(res.data);
+      setSourceError('transactions', null);
+    } else {
+      setSourceError('transactions', res.message || 'Failed to load stock movements.');
     }
   };
 
   const refreshAll = async () => {
     setIsLoading(true);
-    await Promise.all([fetchSummary(), fetchProducts(), fetchTransactions()]);
-    setIsLoading(false);
+    try {
+      await Promise.all([fetchSummary(), fetchProducts(), fetchTransactions()]);
+    } finally {
+      setIsLoading(false);
+    }
   };
 
   useEffect(() => {
@@ -197,6 +218,28 @@ export const Inventory: React.FC<InventoryProps> = ({ onNavigate }) => {
         </div>
       )}
 
+      {Object.keys(loadErrors).length > 0 && (
+        <div
+          role="alert"
+          className="p-3 rounded-lg text-xs flex items-center justify-between gap-3 bg-red-50 text-red-800 border border-red-200"
+        >
+          <span>
+            <strong>Could not load inventory data:</strong>{' '}
+            {Object.values(loadErrors).join(' ')} Figures below may be missing or out of date —
+            this does not mean stock is zero.
+          </span>
+          <button
+            type="button"
+            onClick={refreshAll}
+            disabled={isLoading}
+            className="inline-flex items-center space-x-1 px-3 py-1.5 bg-red-700 hover:bg-red-800 disabled:opacity-50 text-white rounded-lg font-bold shrink-0"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
+            <span>Retry</span>
+          </button>
+        </div>
+      )}
+
       {/* KPI Cards Strip */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         {isAdmin && (
@@ -205,7 +248,7 @@ export const Inventory: React.FC<InventoryProps> = ({ onNavigate }) => {
               Total Inventory (Cost)
             </span>
             <div className="text-xl font-bold font-mono text-stone-900 mt-1">
-              {formatCurrency(summary?.total_cost_value || 0)}
+              {loadErrors.summary ? '—' : formatCurrency(summary?.total_cost_value || 0)}
             </div>
             <p className="text-[11px] text-stone-500 mt-1">
               Capital tied up at purchase prices
@@ -218,7 +261,7 @@ export const Inventory: React.FC<InventoryProps> = ({ onNavigate }) => {
             Total Inventory (Retail)
           </span>
           <div className="text-xl font-bold font-mono text-stone-900 mt-1">
-            {formatCurrency(summary?.total_retail_value || 0)}
+            {loadErrors.summary ? '—' : formatCurrency(summary?.total_retail_value || 0)}
           </div>
           <p className="text-[11px] text-stone-500 mt-1">
             Realizable value at current selling prices
@@ -231,7 +274,7 @@ export const Inventory: React.FC<InventoryProps> = ({ onNavigate }) => {
               Potential Gross Profit
             </span>
             <div className="text-xl font-bold font-mono text-emerald-700 mt-1">
-              {formatCurrency(summary?.potential_profit || 0)}
+              {loadErrors.summary ? '—' : formatCurrency(summary?.potential_profit || 0)}
             </div>
             <p className="text-[11px] text-emerald-600 mt-1">
               Margin on current inventory liquidation
@@ -244,10 +287,10 @@ export const Inventory: React.FC<InventoryProps> = ({ onNavigate }) => {
             Physical Units & SKUs
           </span>
           <div className="text-xl font-bold font-mono text-stone-900 mt-1">
-            {summary?.total_units || 0} <span className="text-xs font-normal text-stone-500">units</span>
+            {loadErrors.summary ? '—' : summary?.total_units || 0} <span className="text-xs font-normal text-stone-500">units</span>
           </div>
           <p className="text-[11px] text-stone-500 mt-1">
-            Across {summary?.total_items || 0} catalog hardware products
+            Across {loadErrors.summary ? '—' : summary?.total_items || 0} catalog hardware products
           </p>
         </div>
       </div>
@@ -383,6 +426,24 @@ export const Inventory: React.FC<InventoryProps> = ({ onNavigate }) => {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-stone-100">
+                  {!isLoading && filteredProducts.length === 0 && (
+                    <tr>
+                      <td colSpan={isAdmin ? 8 : 7} className="py-12 text-center text-stone-400">
+                        {loadErrors.products
+                          ? 'Products failed to load — use Retry above. This does not mean there is no stock.'
+                          : products.length === 0
+                          ? 'No products yet. Add products to see stock valuation here.'
+                          : 'No products match your search/filter.'}
+                      </td>
+                    </tr>
+                  )}
+                  {isLoading && filteredProducts.length === 0 && (
+                    <tr>
+                      <td colSpan={isAdmin ? 8 : 7} className="py-12 text-center text-stone-400">
+                        Loading inventory…
+                      </td>
+                    </tr>
+                  )}
                   {filteredProducts.map((p) => {
                     const isOutOfStock = p.current_stock <= 0;
                     const isLowStock = p.current_stock > 0 && p.current_stock <= p.minimum_stock;
@@ -540,6 +601,15 @@ export const Inventory: React.FC<InventoryProps> = ({ onNavigate }) => {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-stone-100">
+                  {transactions.length === 0 && (
+                    <tr>
+                      <td colSpan={8} className="py-12 text-center text-stone-400">
+                        {loadErrors.transactions
+                          ? 'Stock movements failed to load — use Retry above.'
+                          : 'No stock movements recorded for this filter yet.'}
+                      </td>
+                    </tr>
+                  )}
                   {transactions.map((t) => {
                     const isPositive = t.quantity > 0;
                     return (

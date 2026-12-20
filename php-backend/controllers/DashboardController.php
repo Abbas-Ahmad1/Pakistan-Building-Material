@@ -40,10 +40,13 @@ class DashboardController
 
         $pdo = Database::getConnection();
 
-        // 1. Today's Core KPIs
+        // 1. Today's Core KPIs. Batch 2 (audit item 31): sales
+        // figures are net of returns via net_total (a return lowers
+        // net_total and gross_profit on the sale row), here, in the
+        // trend chart and in the per-branch breakdown below.
         $todaySalesQuery = "
             SELECT 
-                COALESCE(SUM(grand_total), 0) as todaySales,
+                COALESCE(SUM(COALESCE(net_total, grand_total)), 0) as todaySales,
                 COALESCE(SUM(gross_profit), 0) as todayProfit,
                 COUNT(*) as todayOrdersCount
             FROM sales
@@ -199,7 +202,7 @@ class DashboardController
         $rawSalesQuery = "
             SELECT 
                 DATE(sale_date) as day,
-                COALESCE(SUM(grand_total), 0) as sales,
+                COALESCE(SUM(COALESCE(net_total, grand_total)), 0) as sales,
                 COALESCE(SUM(gross_profit), 0) as profit
             FROM sales
             WHERE sale_date >= DATE_SUB(NOW(), INTERVAL :days DAY) AND status = 'COMPLETED'
@@ -321,11 +324,11 @@ class DashboardController
         // via daily report); cashier only own branch.
         $breakdownStmt = $pdo->prepare("
             SELECT b.id AS branch_id, b.name AS branch_name, b.code AS branch_code,
-                COALESCE((SELECT SUM(grand_total) FROM sales
+                COALESCE((SELECT SUM(COALESCE(net_total, grand_total)) FROM sales
                           WHERE branch_id = b.id AND DATE(sale_date) = CURDATE() AND status = 'COMPLETED'), 0) AS today_sales,
                 COALESCE((SELECT SUM(amount) FROM expenses
                           WHERE branch_id = b.id AND DATE(expense_date) = CURDATE()), 0) AS today_expenses,
-                COALESCE((SELECT SUM(grand_total) FROM sales
+                COALESCE((SELECT SUM(COALESCE(net_total, grand_total)) FROM sales
                           WHERE branch_id = b.id AND DATE(sale_date) >= DATE_FORMAT(CURDATE(), '%Y-%m-01') AND status = 'COMPLETED'), 0) AS month_sales,
                 COALESCE((SELECT SUM(amount) FROM expenses
                           WHERE branch_id = b.id AND DATE(expense_date) >= DATE_FORMAT(CURDATE(), '%Y-%m-01')), 0) AS month_expenses

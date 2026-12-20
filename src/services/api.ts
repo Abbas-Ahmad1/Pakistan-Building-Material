@@ -1,15 +1,32 @@
 export const TOKEN_KEY = 'hs_auth_token';
+// Set when an authenticated request comes back 401 (expired/revoked
+// session). AuthContext listens for SESSION_EXPIRED_EVENT and clears the
+// signed-in user; PublicStorefront checks this flag on mount and opens
+// the staff login instead of leaving the user on the public page with a
+// dead session (audit item 20). There is no router, so this flag + event
+// is the redirect-to-login mechanism.
+export const SESSION_EXPIRED_KEY = 'hs_session_expired';
+export const SESSION_EXPIRED_EVENT = 'hs:session-expired';
 
 const API_BASE_URL = ((import.meta as any).env?.VITE_API_BASE_URL || '').replace(/\/$/, '');
 
+export interface ApiRequestOptions extends RequestInit {
+  // Public endpoints (storefront catalog/settings/inquiry) must be called
+  // WITHOUT the staff token: the backend serves its safe public payload
+  // only when no token is sent, and a stale/expired token would turn a
+  // public call into a 401.
+  skipAuth?: boolean;
+}
+
 export async function apiRequest<T = any>(
   endpoint: string,
-  options: RequestInit = {}
+  options: ApiRequestOptions = {}
 ): Promise<{ success: boolean; data?: T; total?: number; summary?: any; message?: string; errors?: any; http_status?: number; [key: string]: any }> {
-  const token = localStorage.getItem(TOKEN_KEY);
-  const headers = new Headers(options.headers || {});
+  const { skipAuth, ...requestOptions } = options;
+  const token = skipAuth ? null : localStorage.getItem(TOKEN_KEY);
+  const headers = new Headers(requestOptions.headers || {});
 
-  if (!headers.has('Content-Type') && !(options.body instanceof FormData)) {
+  if (!headers.has('Content-Type') && !(requestOptions.body instanceof FormData)) {
     headers.set('Content-Type', 'application/json');
   }
 
@@ -21,9 +38,29 @@ export async function apiRequest<T = any>(
 
   try {
     const res = await fetch(resolvedUrl, {
-      ...options,
+      ...requestOptions,
       headers,
     });
+
+    // Session expired/revoked mid-use: clear the dead token and notify
+    // the app so it drops to the login screen instead of every screen
+    // silently failing. A 401 from the login/setup endpoints themselves
+    // (wrong password) is NOT a session expiry, and public skipAuth
+    // calls never trigger this.
+    if (
+      res.status === 401 &&
+      token &&
+      !endpoint.includes('/api/auth/login') &&
+      !endpoint.includes('/api/auth/setup')
+    ) {
+      localStorage.removeItem(TOKEN_KEY);
+      try {
+        sessionStorage.setItem(SESSION_EXPIRED_KEY, '1');
+      } catch (_) {
+        // sessionStorage unavailable: the event below still clears auth.
+      }
+      window.dispatchEvent(new Event(SESSION_EXPIRED_EVENT));
+    }
 
     const data = await res.json().catch(() => null);
     if (!data) {

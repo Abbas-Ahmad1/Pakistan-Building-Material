@@ -263,10 +263,32 @@ CREATE TABLE `customers` (
   `total_paid` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
   `outstanding_balance` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
   `is_walk_in` TINYINT(1) NOT NULL DEFAULT 0,
+  -- Migration 017: canonical 03xxxxxxxxx mobile (NULL for walk-in,
+  -- empty and non-mobile numbers), unique-enforced below.
+  -- Defined after is_walk_in, which its expression references.
+  `phone_canonical` VARCHAR(11) GENERATED ALWAYS AS (
+    CASE
+      WHEN `is_walk_in` = 1 THEN NULL
+      WHEN LENGTH(TRIM(LEADING '+' FROM REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(`phone`, ''), ' ', ''), '-', ''), '.', ''), '(', ''), ')', ''))) = 11
+       AND LEFT(TRIM(LEADING '+' FROM REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(`phone`, ''), ' ', ''), '-', ''), '.', ''), '(', ''), ')', '')), 2) = '03'
+        THEN TRIM(LEADING '+' FROM REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(`phone`, ''), ' ', ''), '-', ''), '.', ''), '(', ''), ')', ''))
+      WHEN LENGTH(TRIM(LEADING '+' FROM REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(`phone`, ''), ' ', ''), '-', ''), '.', ''), '(', ''), ')', ''))) = 12
+       AND LEFT(TRIM(LEADING '+' FROM REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(`phone`, ''), ' ', ''), '-', ''), '.', ''), '(', ''), ')', '')), 3) = '923'
+        THEN CONCAT('0', SUBSTRING(TRIM(LEADING '+' FROM REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(`phone`, ''), ' ', ''), '-', ''), '.', ''), '(', ''), ')', '')), 3))
+      WHEN LENGTH(TRIM(LEADING '+' FROM REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(`phone`, ''), ' ', ''), '-', ''), '.', ''), '(', ''), ')', ''))) = 14
+       AND LEFT(TRIM(LEADING '+' FROM REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(`phone`, ''), ' ', ''), '-', ''), '.', ''), '(', ''), ')', '')), 5) = '00923'
+        THEN CONCAT('0', SUBSTRING(TRIM(LEADING '+' FROM REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(`phone`, ''), ' ', ''), '-', ''), '.', ''), '(', ''), ')', '')), 5))
+      WHEN LENGTH(TRIM(LEADING '+' FROM REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(`phone`, ''), ' ', ''), '-', ''), '.', ''), '(', ''), ')', ''))) = 10
+       AND LEFT(TRIM(LEADING '+' FROM REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(`phone`, ''), ' ', ''), '-', ''), '.', ''), '(', ''), ')', '')), 1) = '3'
+        THEN CONCAT('0', TRIM(LEADING '+' FROM REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(`phone`, ''), ' ', ''), '-', ''), '.', ''), '(', ''), ')', '')))
+      ELSE NULL
+    END
+  ) STORED,
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   INDEX `idx_customers_name` (`name`),
   INDEX `idx_customers_phone` (`phone`),
+  UNIQUE KEY `uq_customers_phone_canonical` (`phone_canonical`),
   INDEX `idx_customers_balance` (`outstanding_balance`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
@@ -1017,7 +1039,7 @@ CREATE TABLE `opening_balances` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- 33. SCHEMA MIGRATIONS (Migration tracking)
--- NOTE: Migrations 001-016 are pre-applied in fresh installs: their schema changes
+-- NOTE: Migrations 001-017 are pre-applied in fresh installs: their schema changes
 -- are already reflected in the table definitions above and their data changes in
 -- seed.sql, so they are recorded here as applied to keep the migrator in sync.
 CREATE TABLE IF NOT EXISTS `schema_migrations` (
@@ -1042,7 +1064,8 @@ INSERT INTO `schema_migrations` (`migration`) VALUES
   ('013_quotations_branch.sql'),
   ('014_sale_void.sql'),
   ('015_purchase_return_batch.sql'),
-  ('016_batch1_critical_fixes.sql')
+  ('016_batch1_critical_fixes.sql'),
+  ('017_customer_mobile_unique.sql')
 ON DUPLICATE KEY UPDATE `migration` = `migration`;
 
 SET FOREIGN_KEY_CHECKS = 1;

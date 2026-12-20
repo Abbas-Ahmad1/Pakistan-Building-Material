@@ -105,6 +105,17 @@ export const PosTerminal: React.FC = () => {
   // Payment State
   const [paymentMethod, setPaymentMethod] = useState<'Cash' | 'Credit' | 'Bank Transfer' | 'Card'>('Cash');
   const [paidAmount, setPaidAmount] = useState<string>('');
+  // Audit item 18: once the cashier types the tendered amount by hand it
+  // is never auto-reset by cart/total changes. Auto-fill runs only until
+  // the first manual edit (reset on new bill / clear / branch switch /
+  // explicit payment-method change).
+  const [paidAmountTouched, setPaidAmountTouched] = useState(false);
+  // Audit item 19: batch quote-price refresh state. A failed refresh
+  // means on-screen prices may be stale: warn visibly and block
+  // checkout/estimate until a refresh succeeds.
+  const [quotePriceError, setQuotePriceError] = useState<string | null>(null);
+  const [isQuotePricePending, setIsQuotePricePending] = useState(false);
+  const [quoteRetryNonce, setQuoteRetryNonce] = useState(0);
   const [creditOverrideReason, setCreditOverrideReason] = useState<string>('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isCreatingEstimate, setIsCreatingEstimate] = useState(false);
@@ -156,8 +167,8 @@ export const PosTerminal: React.FC = () => {
   const [isLoadingShift, setIsLoadingShift] = useState(false);
 
   // Fetch active cash drawer shift
-  const fetchShiftData = async () => {
-    const branchId = user?.branch_id || currentBranch?.id || 1;
+  const fetchShiftData = async (branchIdOverride?: number) => {
+    const branchId = branchIdOverride || user?.branch_id || currentBranch?.id || 1;
     setIsLoadingShift(true);
     try {
       // Backend: GET /api/cash-drawer/status -> { is_open, shift | null }
@@ -234,7 +245,65 @@ export const PosTerminal: React.FC = () => {
   useEffect(() => {
     fetchData();
     fetchShiftData();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Audit item 17: a cart/shift belongs to one branch only. Clear every
+  // bill-scoped state so nothing from the old branch can be billed or
+  // taken as cash in the new branch.
+  const clearBillStateForBranchSwitch = () => {
+    setCart([]);
+    setActiveShift(null);
+    setOrderDiscount(0);
+    setLoadingFee(0);
+    setPaidAmount('');
+    setPaidAmountTouched(false);
+    setCustomerMobile('');
+    setCustomerNameInput('');
+    setCreditOverrideReason('');
+    setQuotePriceError(null);
+    setIsMobileCartOpen(false);
+    saleIdempotencyRef.current = null;
+    estimateIdempotencyRef.current = null;
+  };
+
+  const handleBranchSwitch = async (branchId: number) => {
+    const currentBranchId = user?.branch_id || currentBranch?.id || 1;
+    if (branchId === currentBranchId) return;
+    if (
+      cart.length > 0 &&
+      !window.confirm(
+        'Switching branch will clear the current cart and shift. Continue?'
+      )
+    ) {
+      return;
+    }
+    const switched = await switchBranch(branchId);
+    if (!switched) {
+      setErrorMsg('Branch could not be switched. Cart and shift are unchanged.');
+      return;
+    }
+    clearBillStateForBranchSwitch();
+    fetchData();
+    // Explicit branch id: `user` state has not re-rendered yet, so the
+    // closure would otherwise fetch the OLD branch's shift.
+    fetchShiftData(branchId);
+  };
+
+  // Safety net: if the branch changes anywhere else while POS is open,
+  // the old branch's cart/shift must not survive into the new branch.
+  const prevBranchIdRef = useRef<number | null>(null);
+  useEffect(() => {
+    const branchId = user?.branch_id || null;
+    if (branchId === null) return;
+    if (prevBranchIdRef.current !== null && prevBranchIdRef.current !== branchId) {
+      clearBillStateForBranchSwitch();
+      fetchData();
+      fetchShiftData(branchId);
+    }
+    prevBranchIdRef.current = branchId;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user?.branch_id]);
 
   // Quick Barcode Scanning Handler for receipts
   const handleScanInvoiceBarcode = async (inputCode?: string) => {
@@ -523,8 +592,13 @@ export const PosTerminal: React.FC = () => {
     .map((item) => `${item.product.id}:${item.quantity}:${item.priceTier}`)
     .join('|');
   useEffect(() => {
-    if (cart.length === 0) return;
+    if (cart.length === 0) {
+      setQuotePriceError(null);
+      setIsQuotePricePending(false);
+      return;
+    }
     let cancelled = false;
+    setIsQuotePricePending(true);
     const timer = setTimeout(async () => {
       try {
         const res = await apiRequest<{
@@ -539,8 +613,28 @@ export const PosTerminal: React.FC = () => {
             })),
           }),
         });
-        if (cancelled || !res.success || !res.data?.items) return;
+        if (cancelled) return;
+        if (!res.success || !res.data?.items) {
+          // Prices on screen may now be stale — say so, never silently
+          // bill at the old price (audit item 19).
+          setQuotePriceError(
+            res.message ||
+              'Latest batch prices could not be loaded. Shown prices may be old — checkout is paused until prices refresh.'
+          );
+          setIsQuotePricePending(false);
+          return;
+        }
         const quoted = new Map(res.data.items.map((q) => [q.product_id, q]));
+        const missingQuote = cart.some((item) => !quoted.has(item.product.id));
+        if (missingQuote) {
+          setQuotePriceError(
+            'Latest price for one or more cart items could not be loaded. Checkout is paused until prices refresh.'
+          );
+          setIsQuotePricePending(false);
+          return;
+        }
+        setQuotePriceError(null);
+        setIsQuotePricePending(false);
         setCart((prev) =>
           prev.map((item) => {
             const q = quoted.get(item.product.id);
@@ -556,8 +650,12 @@ export const PosTerminal: React.FC = () => {
           })
         );
       } catch {
-        // Keep catalog price display; server still prices exactly at
-        // checkout and any mismatch is shown as an error there.
+        if (!cancelled) {
+          setQuotePriceError(
+            'Latest batch prices could not be loaded. Shown prices may be old — checkout is paused until prices refresh.'
+          );
+          setIsQuotePricePending(false);
+        }
       }
     }, 300);
     return () => {
@@ -565,16 +663,58 @@ export const PosTerminal: React.FC = () => {
       clearTimeout(timer);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cartQuoteSignature]);
+  }, [cartQuoteSignature, quoteRetryNonce]);
 
-  // Sync paid amount when grand total changes or payment method toggled
+  // Auto-fill tendered amount from the grand total ONLY until the
+  // cashier edits it by hand (audit item 18); after that, adding or
+  // removing items must not overwrite the amount the customer handed over.
   useEffect(() => {
+    if (paidAmountTouched) return;
     if (paymentMethod === 'Cash' || paymentMethod === 'Card' || paymentMethod === 'Bank Transfer') {
       setPaidAmount(grandTotal > 0 ? grandTotal.toString() : '');
     } else if (paymentMethod === 'Credit') {
       setPaidAmount('0');
     }
-  }, [grandTotal, paymentMethod]);
+  }, [grandTotal, paymentMethod, paidAmountTouched]);
+
+  const handlePaidAmountChange = (value: string) => {
+    setPaidAmountTouched(true);
+    setPaidAmount(value);
+  };
+
+  // Explicit payment-method change re-arms auto-fill for the new method
+  // (e.g. Khata/Credit goes back to 0, Cash to the grand total).
+  const handlePaymentMethodChange = (method: 'Cash' | 'Credit' | 'Bank Transfer' | 'Card') => {
+    setPaidAmountTouched(false);
+    setPaymentMethod(method);
+  };
+
+  const clearCartAndPayment = () => {
+    setCart([]);
+    setPaidAmount('');
+    setPaidAmountTouched(false);
+    setQuotePriceError(null);
+  };
+
+  // Visible stale-price warning (desktop cart, mobile banner + drawer).
+  const renderQuotePriceWarning = () =>
+    quotePriceError ? (
+      <div className="p-3 bg-amber-50 border-b border-amber-300 text-amber-900 text-xs flex items-center space-x-2 shrink-0">
+        <AlertCircle className="w-4 h-4 shrink-0 text-amber-700" />
+        <span className="flex-1 font-semibold">{quotePriceError}</span>
+        <button
+          type="button"
+          onClick={() => setQuoteRetryNonce((n) => n + 1)}
+          className="shrink-0 px-2.5 py-1 bg-amber-700 hover:bg-amber-800 text-white rounded-lg text-[11px] font-bold"
+        >
+          Retry Prices
+        </button>
+      </div>
+    ) : isQuotePricePending && cart.length > 0 ? (
+      <div className="p-2 bg-stone-50 border-b border-stone-200 text-stone-500 text-[11px] font-semibold shrink-0">
+        Updating latest batch prices…
+      </div>
+    ) : null;
 
   // paidAmount input is the cash tendered by the customer. The bill is
   // paid only up to the grand total; the rest is change returned and
@@ -651,6 +791,14 @@ export const PosTerminal: React.FC = () => {
 
     if (cart.length === 0) {
       setErrorMsg('Cart is empty. Please select products.');
+      return;
+    }
+
+    if (quotePriceError || isQuotePricePending) {
+      setErrorMsg(
+        quotePriceError ||
+          'Latest batch prices are still loading. Please wait a moment, then confirm payment.'
+      );
       return;
     }
 
@@ -822,6 +970,8 @@ export const PosTerminal: React.FC = () => {
         saleIdempotencyRef.current = null; // next bill gets a fresh key
         // Reset cart and customer identity for the next bill
         setCart([]);
+        setPaidAmount('');
+        setPaidAmountTouched(false);
         setCustomerMobile('');
         setCustomerNameInput('');
         setCreditOverrideReason('');
@@ -855,6 +1005,14 @@ export const PosTerminal: React.FC = () => {
 
     if (cart.length === 0) {
       setErrorMsg('Cart is empty. Please select products.');
+      return;
+    }
+
+    if (quotePriceError || isQuotePricePending) {
+      setErrorMsg(
+        quotePriceError ||
+          'Latest batch prices are still loading. Please wait a moment, then create the estimate.'
+      );
       return;
     }
 
@@ -925,6 +1083,8 @@ export const PosTerminal: React.FC = () => {
         // Estimate saved: clear cart for the next customer. Stock and
         // khata are untouched; convert later from Quotations page.
         setCart([]);
+        setPaidAmount('');
+        setPaidAmountTouched(false);
         setCustomerMobile('');
         setCustomerNameInput('');
         setCreditOverrideReason('');
@@ -1073,6 +1233,7 @@ export const PosTerminal: React.FC = () => {
           <span className="flex-1">{errorMsg}</span>
         </div>
       )}
+      <div className="md:hidden">{renderQuotePriceWarning()}</div>
       {/* ================= TOP SCANNER & BILL VERIFICATION BAR ================= */}
       <div className="bg-stone-900 text-white px-3 sm:px-4 py-2 sm:py-2.5 flex flex-wrap items-center justify-between gap-2 sm:gap-3 border-b border-stone-800 shrink-0 shadow-md">
         {/* Left: Barcode Gun / Input Field */}
@@ -1146,12 +1307,7 @@ export const PosTerminal: React.FC = () => {
               {isAdmin ? (
                 <select
                   value={user?.branch_id || currentBranch?.id || 1}
-                  onChange={async (e) => {
-                    const bId = Number(e.target.value);
-                    await switchBranch(bId);
-                    fetchData();
-                    fetchShiftData();
-                  }}
+                  onChange={(e) => handleBranchSwitch(Number(e.target.value))}
                   className="bg-stone-800 text-amber-300 font-bold text-xs focus:outline-none cursor-pointer rounded border-none p-0 pr-1 max-w-[140px] truncate"
                 >
                   {branches && branches.length > 0 ? (
@@ -1430,6 +1586,7 @@ export const PosTerminal: React.FC = () => {
             <span className="flex-1">{errorMsg}</span>
           </div>
         )}
+        {renderQuotePriceWarning()}
 
         {/* Scrollable Cart Body: Contractor & Khata + Cart Items + Order Breakdown */}
         <div className="flex-1 overflow-y-auto min-h-0 flex flex-col divide-y divide-stone-200/80">
@@ -1978,7 +2135,7 @@ export const PosTerminal: React.FC = () => {
                     <button
                       key={m.id}
                       type="button"
-                      onClick={() => setPaymentMethod(m.id as any)}
+                      onClick={() => handlePaymentMethodChange(m.id as any)}
                       className={`py-2 px-1 rounded-xl text-[11px] font-bold flex flex-col items-center justify-center transition-all ${
                         isSelected
                           ? 'bg-stone-900 text-white border border-stone-900 shadow-sm'
@@ -2003,7 +2160,7 @@ export const PosTerminal: React.FC = () => {
                   type="number"
                   min="0"
                   value={paidAmount}
-                  onChange={(e) => setPaidAmount(e.target.value)}
+                  onChange={(e) => handlePaidAmountChange(e.target.value)}
                   placeholder="0"
                   className="w-full px-2.5 py-2.5 text-sm font-bold text-stone-900 border border-stone-300 rounded-lg focus:outline-none focus:border-amber-600 focus:ring-2 focus:ring-amber-600/20"
                 />
@@ -2032,7 +2189,7 @@ export const PosTerminal: React.FC = () => {
           <button
             type="button"
             disabled={cart.length === 0}
-            onClick={() => setCart([])}
+            onClick={clearCartAndPayment}
             className="px-3 py-3 bg-stone-100 hover:bg-rose-50 hover:text-rose-700 hover:border-rose-200 border border-stone-200 disabled:opacity-40 disabled:hover:bg-stone-100 disabled:hover:text-stone-400 text-stone-600 font-bold rounded-xl text-xs transition-colors shrink-0 flex flex-col items-center justify-center min-w-[56px] min-h-[56px]"
             title="Clear Cart"
           >
@@ -2382,6 +2539,7 @@ export const PosTerminal: React.FC = () => {
 
               {/* Checkout Breakdown (Mobile) */}
               <div className="p-4 bg-white space-y-3">
+                {renderQuotePriceWarning()}
                 {renderCustomerMobileFields('mobile')}
                 <div className="space-y-1.5 text-xs text-stone-600 bg-stone-50 p-3 rounded-xl border border-stone-200">
                   <div className="flex justify-between">
@@ -2463,7 +2621,7 @@ export const PosTerminal: React.FC = () => {
                       <button
                         key={pm}
                         type="button"
-                        onClick={() => setPaymentMethod(pm as any)}
+                        onClick={() => handlePaymentMethodChange(pm as any)}
                         className={`py-2 rounded-lg text-[10px] font-bold transition-colors ${
                           paymentMethod === pm
                             ? 'bg-stone-900 text-white border border-stone-900 shadow-sm'
@@ -2482,7 +2640,7 @@ export const PosTerminal: React.FC = () => {
                     <input
                       type="number"
                       value={paidAmount}
-                      onChange={(e) => setPaidAmount(e.target.value)}
+                      onChange={(e) => handlePaidAmountChange(e.target.value)}
                       className="w-full px-2 py-1.5 font-bold border rounded-lg"
                     />
                   </div>
@@ -2503,7 +2661,7 @@ export const PosTerminal: React.FC = () => {
               <button
                 type="button"
                 disabled={cart.length === 0}
-                onClick={() => setCart([])}
+                onClick={clearCartAndPayment}
                 className="px-2 py-3 bg-stone-100 hover:bg-rose-50 hover:text-rose-700 hover:border-rose-200 border border-stone-200 disabled:opacity-40 disabled:hover:bg-stone-100 disabled:hover:text-stone-400 text-stone-600 font-bold rounded-xl text-xs transition-colors shrink-0 flex flex-col items-center justify-center min-w-[48px] min-h-[56px]"
                 title="Clear Cart"
               >

@@ -1,6 +1,6 @@
 import React, { createContext, useContext, useState, useEffect } from 'react';
 import { User, Branch } from '../types';
-import { apiRequest, TOKEN_KEY } from '../services/api';
+import { apiRequest, TOKEN_KEY, SESSION_EXPIRED_EVENT, SESSION_EXPIRED_KEY } from '../services/api';
 
 interface AuthContextType {
   user: User | null;
@@ -70,6 +70,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     });
 
     if (res.success && res.data) {
+      try {
+        sessionStorage.removeItem(SESSION_EXPIRED_KEY);
+      } catch (_) {}
       localStorage.setItem(TOKEN_KEY, res.data.token);
       setToken(res.data.token);
       setUser(res.data.user);
@@ -80,11 +83,27 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return { success: false, message: res.message, http_status: res.http_status };
   };
 
-  const logout = async () => {
-    await apiRequest('/api/auth/logout', { method: 'POST' });
+  const clearSession = () => {
     localStorage.removeItem(TOKEN_KEY);
     setToken(null);
     setUser(null);
+    setBranches([]);
+  };
+
+  // Audit item 20: any authenticated API call returning 401 (expired or
+  // revoked session) clears the signed-in user immediately. App then
+  // falls back to the public storefront, which sees the session-expired
+  // flag set by api.ts and opens the staff login.
+  useEffect(() => {
+    const onSessionExpired = () => clearSession();
+    window.addEventListener(SESSION_EXPIRED_EVENT, onSessionExpired);
+    return () => window.removeEventListener(SESSION_EXPIRED_EVENT, onSessionExpired);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const logout = async () => {
+    await apiRequest('/api/auth/logout', { method: 'POST' });
+    clearSession();
   };
 
   const switchBranch = async (branchId: number) => {

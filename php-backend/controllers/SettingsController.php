@@ -13,9 +13,23 @@ class SettingsController
 {
     /**
      * GET /api/settings
+     *
+     * No token at all (public storefront, audit item 15): return ONLY the
+     * safe public identity fields below so the logged-out storefront can
+     * show the real store name/address/email/phone/owner instead of the
+     * frontend placeholder. Nothing else from the settings table (tax,
+     * discount, thresholds, footer, negative-stock flag, ...) is exposed.
+     * A token that is present but invalid/expired still gets 401 via
+     * requireAuth(), mirroring the public products catalog, so staff
+     * screens never silently fall back to the public payload.
      */
     public function index(Request $request, array $params = []): void
     {
+        if (!$request->getBearerToken()) {
+            $this->publicIndex();
+            return;
+        }
+
         $session = Auth::requireAuth($request);
         $pdo = Database::getConnection();
 
@@ -29,6 +43,36 @@ class SettingsController
         foreach ($rows as $row) {
             $settings[$row['key']] = $row['value'];
         }
+
+        Response::success($settings);
+    }
+
+    /**
+     * Public storefront identity: fixed allowlist, missing keys return
+     * empty strings so the frontend shape is stable. `whatsapp` mirrors
+     * the primary phone (the store's WhatsApp number) for convenience.
+     */
+    private function publicIndex(): void
+    {
+        $allowed = [
+            'store_name', 'owner_name', 'address',
+            'phone', 'phone_primary', 'phone_secondary', 'email',
+        ];
+
+        $pdo = Database::getConnection();
+        $placeholders = implode(',', array_fill(0, count($allowed), '?'));
+        $stmt = $pdo->prepare(
+            "SELECT `key`, `value` FROM settings WHERE `key` IN ({$placeholders})"
+        );
+        $stmt->execute($allowed);
+
+        $settings = array_fill_keys($allowed, '');
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $settings[$row['key']] = $row['value'];
+        }
+        $settings['whatsapp'] = $settings['phone_primary'] !== ''
+            ? $settings['phone_primary']
+            : $settings['phone'];
 
         Response::success($settings);
     }

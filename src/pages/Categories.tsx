@@ -14,6 +14,7 @@ import {
   ArrowLeft,
   X,
   Package,
+  RefreshCw,
 } from 'lucide-react';
 
 interface CategoriesProps {
@@ -26,6 +27,7 @@ export const Categories: React.FC<CategoriesProps> = ({ onBack }) => {
 
   const [categories, setCategories] = useState<Category[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [alert, setAlert] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   // Category Modal
@@ -40,11 +42,20 @@ export const Categories: React.FC<CategoriesProps> = ({ onBack }) => {
 
   const fetchCategories = async () => {
     setIsLoading(true);
-    const res = await apiRequest<Category[]>('/api/categories');
-    if (res.success && res.data) {
-      setCategories(res.data);
+    try {
+      const res = await apiRequest<Category[]>('/api/categories');
+      if (res.success && res.data) {
+        setCategories(res.data);
+        setLoadError(null);
+      } else {
+        setLoadError(res.message || 'Failed to load categories.');
+      }
+    } catch (err) {
+      console.error('Error fetching categories:', err);
+      setLoadError('Failed to load categories. Please try again.');
+    } finally {
+      setIsLoading(false);
     }
-    setIsLoading(false);
   };
 
   useEffect(() => {
@@ -171,6 +182,37 @@ export const Categories: React.FC<CategoriesProps> = ({ onBack }) => {
           <button type="button" onClick={() => setAlert(null)} className="text-stone-400 hover:text-stone-600">
             &times;
           </button>
+        </div>
+      )}
+
+      {loadError && (
+        <div
+          role="alert"
+          className="p-3 rounded-lg text-xs flex items-center justify-between gap-3 bg-red-50 text-red-800 border border-red-200"
+        >
+          <span>
+            <strong>Could not load categories:</strong> {loadError} The list below may be empty or
+            out of date — this does not mean there are no categories.
+          </span>
+          <button
+            type="button"
+            onClick={fetchCategories}
+            disabled={isLoading}
+            className="inline-flex items-center space-x-1 px-3 py-1.5 bg-red-700 hover:bg-red-800 disabled:opacity-50 text-white rounded-lg font-bold shrink-0"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
+            <span>Retry</span>
+          </button>
+        </div>
+      )}
+
+      {isLoading && categories.length === 0 && (
+        <div className="py-12 text-center text-xs text-stone-400">Loading categories…</div>
+      )}
+
+      {!isLoading && !loadError && categories.length === 0 && (
+        <div className="py-12 text-center text-xs text-stone-400 bg-white rounded-xl border border-stone-200">
+          No categories yet.{isAdmin ? ' Use “Add Category” above to create the first one.' : ''}
         </div>
       )}
 

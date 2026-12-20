@@ -37,9 +37,27 @@ interface UserEditState {
 }
 
 export const SettingsView: React.FC<SettingsViewProps> = ({ onBack }) => {
-  const { settings, refreshSettings } = useSettings();
+  const { refreshSettings } = useSettings();
   const { user: currentAuthUser } = useAuth();
-  const [formData, setFormData] = useState({ ...settings });
+  // Audit item 14: the form is NEVER seeded from context defaults. It
+  // starts empty and disabled, and is initialized only from the settings
+  // actually loaded from the database below — so Save can never overwrite
+  // real store settings with placeholder/default values.
+  const [formData, setFormData] = useState<any>({
+    store_name: '',
+    owner_name: '',
+    tagline: '',
+    currency: '',
+    address: '',
+    phone: '',
+    email: '',
+    invoice_prefix: '',
+    low_stock_threshold: '',
+    zakat_rate: '',
+    invoice_footer: '',
+  });
+  const [settingsLoaded, setSettingsLoaded] = useState(false);
+  const [settingsLoadError, setSettingsLoadError] = useState<string | null>(null);
   const [isSaving, setIsSaving] = useState(false);
   const [message, setMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
@@ -85,8 +103,30 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack }) => {
     setLoadingUsers(false);
   };
 
+  const loadSettings = async () => {
+    setSettingsLoaded(false);
+    setSettingsLoadError(null);
+    const res = await apiRequest('/api/settings');
+    if (res.success && res.data && typeof res.data === 'object') {
+      // Initialize ONLY from loaded database values; keys missing in the
+      // database stay empty for the admin to fill, never defaulted.
+      setFormData((prev: any) => {
+        const next: any = { ...prev };
+        for (const key of Object.keys(next)) next[key] = '';
+        return { ...next, ...res.data };
+      });
+      setSettingsLoaded(true);
+    } else {
+      setSettingsLoadError(
+        res.message || 'Store settings could not be loaded. Saving is disabled until they load.'
+      );
+    }
+  };
+
   useEffect(() => {
+    loadSettings();
     fetchUsers();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const handleUserInputChange = (userId: number, field: keyof UserEditState, value: any) => {
@@ -192,6 +232,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack }) => {
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    // Hard guard (in addition to the disabled button/fieldset): never
+    // POST settings that were not loaded from the database first.
+    if (!settingsLoaded) {
+      setMessage({
+        type: 'error',
+        text: 'Settings have not loaded yet — saving is disabled so real values are not overwritten.',
+      });
+      return;
+    }
     setIsSaving(true);
     setMessage(null);
 
@@ -254,6 +303,25 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack }) => {
             <p className="text-xs text-stone-500">Information printed on invoices and sales receipts</p>
           </div>
 
+          {!settingsLoaded && !settingsLoadError && (
+            <div className="p-3 rounded-lg bg-stone-50 border border-stone-200 text-xs font-semibold text-stone-600">
+              Loading saved store settings… fields unlock once your real settings are loaded.
+            </div>
+          )}
+          {settingsLoadError && (
+            <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs font-semibold text-red-800 flex items-center justify-between gap-3">
+              <span>{settingsLoadError}</span>
+              <button
+                type="button"
+                onClick={loadSettings}
+                className="shrink-0 px-3 py-1.5 bg-red-700 hover:bg-red-800 text-white rounded-lg text-xs font-bold"
+              >
+                Retry
+              </button>
+            </div>
+          )}
+
+          <fieldset disabled={!settingsLoaded || isSaving} className="min-w-0 border-0 p-0 m-0">
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div>
               <label className="block text-xs font-semibold text-stone-700 uppercase tracking-wider mb-1">
@@ -411,14 +479,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack }) => {
             </div>
           </div>
 
+          </fieldset>
+
           <div className="flex justify-end pt-4 border-t border-stone-200">
             <button
               type="submit"
-              disabled={isSaving}
+              disabled={!settingsLoaded || isSaving}
               className="flex items-center space-x-2 px-5 py-2.5 bg-amber-800 hover:bg-amber-900 text-white rounded-lg text-xs font-semibold shadow-xs transition-colors disabled:opacity-50"
             >
               <Save className="w-4 h-4" />
-              <span>{isSaving ? 'Saving Profile...' : 'Save Store Profile'}</span>
+              <span>{isSaving ? 'Saving Profile...' : settingsLoaded ? 'Save Store Profile' : 'Loading Settings…'}</span>
             </button>
           </div>
         </form>
