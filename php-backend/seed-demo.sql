@@ -262,7 +262,7 @@ INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('tax_rate', '0', '
 INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('default_discount', '0', '2026-09-05 06:14:28') ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);
 INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('low_stock_threshold', '10', '2026-09-05 06:14:28') ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);
 INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('zakat_rate', '2.5', '2026-09-05 06:14:28') ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);
-INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('invoice_footer', 'Thank you for your business! Goods once sold can be exchanged within 7 days with original invoice.', '2026-09-05 06:14:28') ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);
+INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('invoice_footer', 'Goods once sold can be exchanged within 7 days with original invoice.', '2026-09-05 06:14:28') ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);
 INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('email', 'imtayazautos@gmail.com', '2026-09-12 18:19:09') ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);
 INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('owner_name', 'Imtayaz Ali', '2026-09-12 18:19:09') ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);
 INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('address', 'Kumber Bazar Lower Dir Maidan', '2026-09-12 18:19:09') ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);

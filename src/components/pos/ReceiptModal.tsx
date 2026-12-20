@@ -15,6 +15,18 @@ const escapeHtml = (value: string): string =>
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
 
+// Abbas 2026-12-20: bill par "Thank you for your business!" nahi aana
+// chahiye, purani settings mein ho tab bhi. Custom footer ka baqi hissa
+// barqarar rehta hai.
+const cleanInvoiceFooter = (value?: string | null): string =>
+  (value || '')
+    .replace(/thank you for your business!?/gi, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+
+const SOFTWARE_CREDIT = 'Software design and develop by Abbas';
+const SOFTWARE_CREDIT_WHATSAPP = '0307 007 0074';
+
 interface ReceiptModalProps {
   sale: Sale;
   onClose: () => void;
@@ -40,6 +52,9 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
   useEffect(() => { refreshSettings(); }, []);
   const settings: Record<string, any> = { ...contextSettings, ...(sale.settings || {}) };
   const isVoidSale = sale.status === 'VOID';
+  const billDateText = new Date(sale.sale_date).toLocaleString('en-PK', { dateStyle: 'medium', timeStyle: 'short' });
+  const printDateText = new Date().toLocaleString('en-PK', { dateStyle: 'medium', timeStyle: 'short' });
+  const invoiceFooterText = cleanInvoiceFooter(settings.invoice_footer);
   const tenderedAmount = Number(sale.tendered_amount || 0);
   const changeAmount = Number(sale.change_amount || 0);
   const advanceApplied = Number(sale.advance_applied || 0);
@@ -91,7 +106,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
     const address = settings.address || '';
     const phone = settings.phone || '';
     const email = settings.email || '';
-    const footer = settings.invoice_footer || 'Thank you for your business! Goods once sold can be exchanged within 7 days with original invoice.';
+    const footer = cleanInvoiceFooter(settings.invoice_footer) || 'Goods once sold can be exchanged within 7 days with original invoice.';
     const saleDateObj = new Date(sale.sale_date);
     const invoiceDate = saleDateObj.toLocaleDateString('en-PK', {
       year: 'numeric',
@@ -104,6 +119,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
       hour12: true,
     });
     const fullDateTime = `${invoiceDate} ${invoiceTime}`;
+    const printedDateTime = new Date().toLocaleString('en-PK', { dateStyle: 'medium', timeStyle: 'short' });
     const voidedAtText = sale.voided_at
       ? new Date(sale.voided_at).toLocaleString('en-PK')
       : '';
@@ -149,7 +165,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
         color: #4b5563;
       }
       @bottom-left {
-        content: "Printed: " "${fullDateTime}";
+        content: "Printed: " "${printedDateTime}";
         font-size: 9px;
         color: #6b7280;
       }
@@ -292,8 +308,8 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
           SALES TAX INVOICE
         </div>
         <div style="font-size: 15px; font-weight: bold;">${sale.invoice_number}</div>
-        <div style="color: #4b5563; font-size: 11px;">Date: <strong>${invoiceDate}</strong></div>
-        <div style="color: #4b5563; font-size: 11px;">Time: <strong>${invoiceTime}</strong></div>
+        <div style="color: #4b5563; font-size: 11px;">Bill Date: <strong>${invoiceDate} ${invoiceTime}</strong></div>
+        <div style="color: #6b7280; font-size: 10px;">Printed: ${printedDateTime}</div>
       </td>
     </tr>
   </table>
@@ -424,8 +440,9 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
 
   <div class="footer">
     ${footer}<br>
-    Store Helpline: ${phone} • Generated on ${fullDateTime}
+    Store Helpline: ${phone} • Printed: ${printedDateTime}
     <div style="font-size: 9.5px; color: #6b7280; margin-top: 4px;">Page 1 of 1 • Official Business Copy</div>
+    <div style="font-size: 9.5px; color: #6b7280; margin-top: 2px;">${SOFTWARE_CREDIT} | WhatsApp: ${SOFTWARE_CREDIT_WHATSAPP}</div>
   </div>
 </body>
 </html>`;
@@ -513,8 +530,9 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
   <div class="divider"></div>
 
   <table>
-    <tr><td>Inv #: <span class="bold">${sale.invoice_number}</span></td><td class="right">${invoiceDate}</td></tr>
-    <tr><td>Time: <span class="bold">${invoiceTime}</span></td><td class="right">${sale.payment_method}</td></tr>
+    <tr><td>Inv #: <span class="bold">${sale.invoice_number}</span></td><td class="right">${sale.payment_method}</td></tr>
+    <tr><td>Bill Date:</td><td class="right bold">${invoiceDate} ${invoiceTime}</td></tr>
+    <tr><td>Printed:</td><td class="right">${printedDateTime}</td></tr>
     <tr><td>Cust: <span class="bold">${sale.customer_name || 'Walk-in'}</span></td><td class="right">${sale.customer_phone || ''}</td></tr>
     <tr><td>Cashier: ${sale.cashier_name || ''}</td><td class="right">${sale.branch_name || 'Main Store'}</td></tr>
   </table>
@@ -570,8 +588,9 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
 
   <div class="center" style="font-size: 9.5px;">
     ${footer}<br>
-    Printed: ${fullDateTime}<br>
-    *** THANK YOU ***
+    Printed: ${printedDateTime}<br>
+    ${SOFTWARE_CREDIT}<br>
+    WhatsApp: ${SOFTWARE_CREDIT_WHATSAPP}
   </div>
 </body>
 </html>`;
@@ -862,7 +881,8 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
     return `*🧾 ${storeName.toUpperCase()}*
 ━━━━━━━━━━━━━━━━━━━━
 *Sales Invoice:* #${invoiceNum}
-*Date:* ${dateFormatted}
+*Bill Date:* ${dateFormatted}
+*Printed:* ${new Date().toLocaleString('en-PK', { dateStyle: 'medium', timeStyle: 'short' })}
 *Customer:* ${customerName}${customerPhone ? ` (${customerPhone})` : ''}
 *Cashier:* ${sale.cashier_name || ''} | *Branch:* ${sale.branch_name || 'Main Store'}
 ━━━━━━━━━━━━━━━━━━━━
@@ -873,8 +893,7 @@ ${itemsLines}
 ${discountLine}${taxLine}${feeLine}*GRAND TOTAL:* Rs. ${effectiveGrandTotal.toLocaleString()}
 *Paid:* Rs. ${sale.paid_amount?.toLocaleString()} (${sale.payment_method})
 ${advanceLine}${tenderedLine}${dueLine}━━━━━━━━━━━━━━━━━━━━${remainingStockSection}━━━━━━━━━━━━━━━━━━━━
-_Thank you for your business!_
-_${settings.invoice_footer || 'Goods once sold can be exchanged within 7 days.'}_
+_${cleanInvoiceFooter(settings.invoice_footer) || 'Goods once sold can be exchanged within 7 days.'}_
 _Store Contact: ${storePhone}_`;
   };
 
@@ -1159,8 +1178,12 @@ _Store Contact: ${storePhone}_`;
                   <span className="font-bold text-right truncate max-w-[170px]">{sale.branch_name || 'Main Store'}</span>
                 </div>
                 <div className="flex justify-between">
-                  <span className="text-stone-600">Date/Time:</span>
-                  <span>{new Date(sale.sale_date).toLocaleString('en-PK', { dateStyle: 'short', timeStyle: 'short' })}</span>
+                  <span className="text-stone-600">Bill Date:</span>
+                  <span className="font-bold">{billDateText}</span>
+                </div>
+                <div className="flex justify-between text-[10px] text-stone-500">
+                  <span>Printed:</span>
+                  <span>{printDateText}</span>
                 </div>
                 <div className="flex justify-between">
                   <span className="text-stone-600">Cashier:</span>
@@ -1450,8 +1473,8 @@ _Store Contact: ${storePhone}_`;
 
               {/* Footer Notice */}
               <div className="pt-3 text-center text-[9px] text-stone-600 font-sans space-y-1">
-                <p className="italic">{settings.invoice_footer}</p>
-                <p className="text-[8px] text-stone-400">Software by Hardware Shop Management</p>
+                {invoiceFooterText && <p className="italic">{invoiceFooterText}</p>}
+                <p className="text-[8px] text-stone-400">{SOFTWARE_CREDIT} | WhatsApp: {SOFTWARE_CREDIT_WHATSAPP}</p>
               </div>
             </div>
           ) : (
@@ -1479,9 +1502,10 @@ _Store Contact: ${storePhone}_`;
                   </span>
                   <div className="mt-2 text-right text-xs">
                     <div className="font-bold text-stone-900 text-sm">{sale.invoice_number}</div>
-                    <div className="text-stone-500">
-                      Date: {new Date(sale.sale_date).toLocaleDateString('en-PK')}
+                    <div className="text-stone-600">
+                      Bill Date: <span className="font-bold text-stone-900">{billDateText}</span>
                     </div>
+                    <div className="text-stone-400 text-[10px]">Printed: {printDateText}</div>
                     <div className="mt-1 flex justify-end">
                       <BarcodeSvg value={sale.invoice_number} width={150} height={36} showText={false} />
                     </div>
@@ -1716,7 +1740,7 @@ _Store Contact: ${storePhone}_`;
 
                   <div className="p-2.5 bg-stone-50 rounded-lg border border-stone-200">
                     <span className="font-bold text-stone-800 block text-[10px] mb-0.5">TERMS & CONDITIONS:</span>
-                    <p className="text-[9px] text-stone-600">{settings.invoice_footer}</p>
+                    <p className="text-[9px] text-stone-600">{invoiceFooterText || 'Goods once sold can be exchanged within 7 days with original invoice.'}</p>
                   </div>
 
                   <div className="p-2 bg-stone-50/80 rounded-lg border border-stone-200 flex items-center space-x-3">
@@ -1809,6 +1833,7 @@ _Store Contact: ${storePhone}_`;
                 <div className="w-40 border-t border-stone-400 pt-1">Customer Signature</div>
                 <div className="w-40 border-t border-stone-400 pt-1">Authorized Store Stamp</div>
               </div>
+              <p className="pt-4 text-center text-[9px] text-stone-400">{SOFTWARE_CREDIT} | WhatsApp: {SOFTWARE_CREDIT_WHATSAPP}</p>
             </div>
           )}
           </div>

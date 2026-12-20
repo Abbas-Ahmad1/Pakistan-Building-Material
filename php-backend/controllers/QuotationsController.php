@@ -420,6 +420,30 @@ class QuotationsController
             }
             $dueAmount = max(0, round($grandTotal - $actualPaid, 2));
             $paymentStatus = $dueAmount <= 0.01 ? 'PAID' : ($actualPaid > 0 ? 'PARTIAL' : 'DUE');
+
+            // Checkout-payment parity with POS sales: money received at
+            // conversion is recorded as a checkout customer_payments row
+            // (below), so sale void can reconcile and refund it. Cash
+            // received requires the converter's own OPEN shift in the
+            // conversion branch, exactly like a cash POS sale; the shift
+            // is resolved server-side, never from the client.
+            $isCashPayment = strcasecmp($paymentMethod, 'Cash') === 0;
+            $shiftId = null;
+            if ($actualPaid > 0) {
+                $shiftStmt = $pdo->prepare(
+                    "SELECT id FROM cash_drawer_shifts
+                     WHERE cashier_id = ? AND branch_id = ? AND status = 'OPEN'
+                     ORDER BY id DESC LIMIT 1
+                     FOR UPDATE"
+                );
+                $shiftStmt->execute([(int)$session['userId'], $branchId]);
+                $openShiftId = $shiftStmt->fetchColumn();
+                if ($openShiftId) {
+                    $shiftId = (int)$openShiftId;
+                } elseif ($isCashPayment) {
+                    throw new \Exception('OPEN_SHIFT_REQUIRED: Open your cash drawer shift in this branch before converting a quotation with cash payment.');
+                }
+            }
             $grossProfit = round($grandTotal - $totalCogs, 2);
 
             $custId = $quote['customer_id'] ? (int)$quote['customer_id'] : null;
@@ -443,8 +467,8 @@ class QuotationsController
                 INSERT INTO sales (
                     invoice_number, customer_id, branch_id, sale_date, subtotal, tax_amount, discount_amount,
                     grand_total, original_grand_total, net_total, returned_amount, cogs_total, gross_profit,
-                    paid_amount, due_amount, payment_method, payment_status, cashier_id
-                ) VALUES (?, ?, ?, NOW(), ?, 0, ?, ?, ?, ?, 0.00, ?, ?, ?, ?, ?, ?, ?)
+                    paid_amount, tendered_amount, due_amount, payment_method, payment_status, cashier_id, cashier_name, shift_id
+                ) VALUES (?, ?, ?, NOW(), ?, 0, ?, ?, ?, ?, 0.00, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ");
             $insSale->execute([
                 $invoiceNumber,
@@ -458,10 +482,13 @@ class QuotationsController
                 $totalCogs,
                 $grossProfit,
                 $actualPaid,
+                $actualPaid,
                 $dueAmount,
                 $paymentMethod,
                 $paymentStatus,
-                $session['userId']
+                $session['userId'],
+                $session['name'] ?? null,
+                $shiftId
             ]);
             $saleId = (int)$pdo->lastInsertId();
 
@@ -549,6 +576,43 @@ class QuotationsController
                 ")->execute([$grandTotal, $actualPaid, $custId]);
             }
 
+            // Record money received at conversion exactly like POS
+            // checkout: a customer_payments row linked to the sale with
+            // branch_id NULL (the checkout marker sale void reads),
+            // COMPLETED by default, no allocation (allocations are khata
+            // settlements/advance, not checkout money). Without this row
+            // a paid converted sale could never be voided.
+            if ($actualPaid > 0) {
+                $pdo->prepare("
+                    INSERT INTO customer_payments (
+                        customer_id, sale_id, amount, payment_method, reference_no, notes, received_by
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ")->execute([
+                    $custId, $saleId, $actualPaid, $paymentMethod, $invoiceNumber,
+                    "Payment received at quotation conversion for invoice {$invoiceNumber}",
+                    (int)$session['userId']
+                ]);
+
+                // Drawer metrics by money received, like POS checkout.
+                if ($shiftId) {
+                    if ($isCashPayment) {
+                        $pdo->prepare("
+                            UPDATE cash_drawer_shifts SET
+                                cash_sales_amount = cash_sales_amount + ?,
+                                total_sales_amount = total_sales_amount + ?
+                            WHERE id = ?
+                        ")->execute([$actualPaid, $actualPaid, $shiftId]);
+                    } else {
+                        $pdo->prepare("
+                            UPDATE cash_drawer_shifts SET
+                                other_sales_amount = other_sales_amount + ?,
+                                total_sales_amount = total_sales_amount + ?
+                            WHERE id = ?
+                        ")->execute([$actualPaid, $actualPaid, $shiftId]);
+                    }
+                }
+            }
+
             $pdo->prepare("UPDATE quotations SET status = 'CONVERTED' WHERE id = ?")->execute([$id]);
 
             Auth::logAudit(
@@ -572,8 +636,9 @@ class QuotationsController
         } catch (\Throwable $e) {
             Database::rollBack();
             $msg = $e->getMessage();
-            $statusCode = str_contains($msg, 'Insufficient stock') ? 400 : 500;
-            Response::error($msg, $statusCode);
+            $statusCode = str_contains($msg, 'Insufficient stock') ? 400
+                : (str_starts_with($msg, 'OPEN_SHIFT_REQUIRED') ? 409 : 500);
+            Response::error(trim(str_replace('OPEN_SHIFT_REQUIRED:', '', $msg)), $statusCode);
         }
     }
 

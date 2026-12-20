@@ -65,7 +65,7 @@ INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('tax_rate', '0', N
 INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('default_discount', '0', NOW()) ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);
 INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('low_stock_threshold', '10', NOW()) ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);
 INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('zakat_rate', '2.5', NOW()) ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);
-INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('invoice_footer', 'Thank you for your business!', NOW()) ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);
+INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('invoice_footer', 'Goods once sold can be exchanged within 7 days with original invoice.', NOW()) ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);
 INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('email', '', NOW()) ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);
 INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('owner_name', '', NOW()) ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);
 INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('address', '', NOW()) ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);

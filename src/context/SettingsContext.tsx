@@ -20,7 +20,7 @@ const defaultSettings: StoreSettings = {
   default_discount: 0,
   low_stock_threshold: 10,
   zakat_rate: 2.5,
-  invoice_footer: 'Thank you for your business! Goods once sold can be exchanged within 7 days with original invoice.',
+  invoice_footer: 'Goods once sold can be exchanged within 7 days with original invoice.',
 };
 
 interface SettingsContextType {

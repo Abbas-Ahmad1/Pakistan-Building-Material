@@ -1050,9 +1050,12 @@ class SalesController
      * paid_amount must equal C + A. Any mismatch over 1 cent, any
      * sales_returns row, an unknown branch, a reversed/credit-method
      * checkout payment, or customer totals too small to unwind is a
-     * blocker (409) for manual review — e.g. quotation-converted sales
-     * record paid_amount with no checkout payment row, so a paid
-     * converted sale cannot void until that money is recorded properly.
+     * blocker (409) for manual review. Legacy exception: quotation
+     * conversions before the checkout-payment fix recorded paid_amount
+     * with no checkout payment row; when NO checkout row exists, the
+     * paid_amount not covered by allocations is treated as checkout
+     * money (refund by sales.payment_method), so those bills can void.
+     * Conversions now write a real checkout payment row.
      */
     private static function saleVoidBreakdown(PDO $pdo, array $sale, bool $lockRows): array
     {
@@ -1098,7 +1101,8 @@ class SalesController
         $checkoutStmt->execute([$saleId]);
         $checkoutCents = 0;
         $cashCents = 0;
-        foreach ($checkoutStmt->fetchAll(PDO::FETCH_ASSOC) as $payment) {
+        $checkoutRows = $checkoutStmt->fetchAll(PDO::FETCH_ASSOC);
+        foreach ($checkoutRows as $payment) {
             if (($payment['status'] ?? '') !== 'COMPLETED') {
                 $addBlocker('checkout_payment_reversed', 'A checkout payment for this sale is not COMPLETED, so the sale cannot be voided automatically.');
                 continue;
@@ -1160,6 +1164,25 @@ class SalesController
         $grandCents = self::voidCents($sale['grand_total']);
         $dueCents = self::voidCents($sale['due_amount']);
         $paidCents = self::voidCents($sale['paid_amount']);
+
+        // Legacy quotation-converted sales: paid_amount was recorded
+        // with no checkout customer_payments row. Only when no checkout
+        // row exists at all, treat the paid portion not covered by
+        // khata allocations as checkout money, refunded by the sale's
+        // payment_method exactly like a checkout payment. If a checkout
+        // row exists, it alone is C and any shortfall stays a 409.
+        if ($checkoutRows === [] && $paidCents > $advanceCents) {
+            $legacyCents = $paidCents - $advanceCents;
+            $method = trim((string)($sale['payment_method'] ?? ''));
+            if (strcasecmp($method, 'Cash') === 0) {
+                $cashCents += $legacyCents;
+                $checkoutCents += $legacyCents;
+            } elseif (in_array(strtolower($method), ['card', 'bank', 'bank transfer', 'easypaisa/jazzcash', 'easypaisa', 'jazzcash', 'cheque', 'check'], true)) {
+                $checkoutCents += $legacyCents;
+            } else {
+                $addBlocker('checkout_method_not_refundable', "Sale payment method '{$method}' is not refundable money, so this sale cannot be voided automatically.");
+            }
+        }
         if (abs($grandCents - ($checkoutCents + $advanceCents + $dueCents)) > 1
             || abs($paidCents - ($checkoutCents + $advanceCents)) > 1) {
             $addBlocker('money_identity_mismatch', sprintf(
