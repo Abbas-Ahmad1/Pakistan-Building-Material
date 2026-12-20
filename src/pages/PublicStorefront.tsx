@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { useSettings } from '../context/SettingsContext';
 import { useAuth } from '../context/AuthContext';
-import { Product, Category } from '../types';
+import { Category } from '../types';
 import { apiRequest } from '../services/api';
 import {
   Store,
@@ -51,8 +51,23 @@ interface PublicStorefrontProps {
   onGoToDashboard?: () => void;
 }
 
+// Public catalog payload: picture + name only. The server deliberately
+// does not send selling_price/current_stock to logged-out visitors, so
+// this page must not depend on them; availability is the in_stock flag.
+interface PublicProduct {
+  id: number;
+  name: string;
+  brand?: string | null;
+  sku?: string | null;
+  unit?: string | null;
+  category_id?: number | null;
+  category_name?: string | null;
+  image_url?: string | null;
+  in_stock?: boolean | number;
+}
+
 interface CartItem {
-  product: Product;
+  product: PublicProduct;
   quantity: number;
 }
 
@@ -60,7 +75,7 @@ interface CartItem {
 // Category visual used when a product has no photo yet. Elegant local
 // gradient + icon panel (no external hotlinks), replaced automatically
 // by product.image_url when the store adds a real photo.
-const categoryVisual = (product: Product) => {
+const categoryVisual = (product: PublicProduct) => {
   const text = `${product.name} ${product.category_name || ''}`.toLowerCase();
   if (/cement|bajri|rait|sand|crush|aggregate/.test(text))
     return { Icon: Layers, classes: 'from-stone-700 via-stone-800 to-amber-950' };
@@ -107,7 +122,7 @@ const PRODUCT_PICTURES: Record<string, string> = {
   'HW-WHEELBARROW': 'wheelbarrow',
 };
 
-const localProductPicture = (product: Product): string | null => {
+const localProductPicture = (product: PublicProduct): string | null => {
   const bySku = product.sku ? PRODUCT_PICTURES[product.sku.toUpperCase()] : undefined;
   if (bySku) return `/images/products/${bySku}.jpg`;
   const text = product.name.toLowerCase();
@@ -153,7 +168,7 @@ const localProductPicture = (product: Product): string | null => {
   return null;
 };
 
-const ProductPicture: React.FC<{ product: Product }> = ({ product }) => {
+const ProductPicture: React.FC<{ product: PublicProduct }> = ({ product }) => {
   const [imageFailed, setImageFailed] = useState(false);
   const { Icon, classes } = categoryVisual(product);
   const pictureSrc = product.image_url || localProductPicture(product);
@@ -198,7 +213,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
   const { settings } = useSettings();
   const { isAuthenticated, user } = useAuth();
 
-  const [products, setProducts] = useState<Product[]>([]);
+  const [products, setProducts] = useState<PublicProduct[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [searchQuery, setSearchQuery] = useState<string>('');
@@ -214,6 +229,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
   const [customerNotes, setCustomerNotes] = useState<string>('');
   const [isSubmittingInquiry, setIsSubmittingInquiry] = useState<boolean>(false);
   const [inquirySuccessInfo, setInquirySuccessInfo] = useState<{ quotationNumber: string } | null>(null);
+  const [inquiryError, setInquiryError] = useState<string | null>(null);
 
   // Fetch public products and categories
   useEffect(() => {
@@ -221,7 +237,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
       setIsLoading(true);
       try {
         const [prodRes, catRes] = await Promise.all([
-          apiRequest<Product[]>('/api/products?limit=100'),
+          apiRequest<PublicProduct[]>('/api/products?limit=100'),
           apiRequest<Category[]>('/api/categories'),
         ]);
 
@@ -272,14 +288,14 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
       }
 
       // Stock
-      const matchesStock = !onlyInStock || (p.current_stock && p.current_stock > 0);
+      const matchesStock = !onlyInStock || p.in_stock === true || p.in_stock === 1;
 
       return matchesSearch && matchesCat && matchesStock;
     });
   }, [products, categories, searchQuery, selectedCategory, onlyInStock]);
 
   // Cart operations
-  const addToCart = (product: Product) => {
+  const addToCart = (product: PublicProduct) => {
     setCart((prev) => {
       const existing = prev.find((item) => item.product.id === product.id);
       if (existing) {
@@ -332,6 +348,8 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
   const sendWhatsAppInquiry = async () => {
     if (cart.length === 0 || isSubmittingInquiry) return;
     setIsSubmittingInquiry(true);
+    setInquiryError(null);
+    setInquirySuccessInfo(null);
 
     let createdQuotationNumber = '';
     try {
@@ -341,10 +359,11 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
         customer_phone: customerPhone.trim() || 'Website Inquiry',
         project_title: customerAddress.trim() ? `Delivery Site: ${customerAddress.trim()}` : 'Website Material Estimate',
         notes: customerNotes.trim() || 'Submitted via online website catalog cart.',
+        // Product + quantity only: the server prices the inquiry from
+        // its own catalog; the public page never sends a price.
         items: cart.map((item) => ({
           product_id: item.product.id,
           quantity: item.quantity,
-          unit_price: item.product.selling_price || 0,
         })),
       };
 
@@ -353,12 +372,25 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
         body: JSON.stringify(quotePayload),
       });
 
-      if (res.success && res.data?.quotation_number) {
-        createdQuotationNumber = res.data.quotation_number;
-        setInquirySuccessInfo({ quotationNumber: createdQuotationNumber });
+      if (res.success) {
+        createdQuotationNumber =
+          res.data?.quotation_number || (res as any).quotation_number || '';
+        if (createdQuotationNumber) {
+          setInquirySuccessInfo({ quotationNumber: createdQuotationNumber });
+        }
+      } else {
+        // Not saved server-side: say so in the drawer, still open
+        // WhatsApp so the inquiry itself is not lost.
+        setInquiryError(
+          res.message ||
+            'Your inquiry could not be saved in the store system, but it will still open in WhatsApp.'
+        );
       }
     } catch (e) {
       console.warn('Could not save estimate to database directly, continuing to WhatsApp:', e);
+      setInquiryError(
+        'Your inquiry could not be saved in the store system, but it will still open in WhatsApp.'
+      );
     } finally {
       setIsSubmittingInquiry(false);
     }
@@ -402,7 +434,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
     window.open(`https://wa.me/${waNumber1}?text=${encoded}`, '_blank');
   };
 
-  const sendSingleItemInquiry = (product: Product) => {
+  const sendSingleItemInquiry = (product: PublicProduct) => {
     const text = `Assalam o Alaikum! I am interested in: *${product.name}*${product.brand ? ` (${product.brand})` : ''}. Please share price and availability.`;
     window.open(`https://wa.me/${waNumber1}?text=${encodeURIComponent(text)}`, '_blank');
   };
@@ -1264,6 +1296,12 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                         Your inquiry has been recorded in the store database and opened in WhatsApp for instant response.
                       </div>
                     </div>
+                  </div>
+                )}
+
+                {inquiryError && (
+                  <div className="p-3 bg-amber-50 border border-amber-300 rounded-xl text-amber-900 text-xs font-semibold">
+                    {inquiryError}
                   </div>
                 )}
 

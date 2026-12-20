@@ -144,10 +144,11 @@ class ProductsController
     }
 
     /**
-     * Public catalog for the storefront (no login). Minimal safe fields:
-     * never purchase/cost/wholesale price, supplier or branch stock detail.
-     * selling_price is kept because the inquiry quotation saved from the
-     * storefront uses it as unit_price internally (not displayed).
+     * Public catalog for the storefront (no login). Picture/name fields
+     * only: never selling/purchase/cost/wholesale price, exact stock,
+     * supplier or branch stock detail. Availability is the in_stock
+     * boolean; the inquiry quotation prices lines server-side from the
+     * products table, so the price never needs to leave the server.
      */
     private function publicIndex(Request $request): void
     {
@@ -165,8 +166,7 @@ class ProductsController
                 p.brand,
                 p.description,
                 p.unit,
-                p.selling_price,
-                p.current_stock,
+                (p.current_stock > 0) as in_stock,
                 p.image_url,
                 p.status
             FROM products p
@@ -195,9 +195,7 @@ class ProductsController
         foreach ($products as &$prod) {
             $prod['id'] = (int)$prod['id'];
             $prod['category_id'] = (int)$prod['category_id'];
-            $prod['selling_price'] = (float)$prod['selling_price'];
-            $prod['current_stock'] = (float)$prod['current_stock'];
-            $prod['in_stock'] = $prod['current_stock'] > 0;
+            $prod['in_stock'] = (bool)$prod['in_stock'];
         }
 
         Response::success($products);
@@ -792,6 +790,20 @@ class ProductsController
 
     /**
      * POST /api/products/bulk-price-update (ADMIN only)
+     *
+     * Contract sent by BulkPriceModal.tsx:
+     *   action_type: RECALCULATE_FROM_COST | PERCENTAGE_INCREASE |
+     *                PERCENTAGE_DECREASE | FIXED_AMOUNT_ADD
+     *   adjustment_value: percent or Rs. amount (signed by the modal,
+     *                     magnitude used; unused for
+     *                     RECALCULATE_FROM_COST)
+     *   round_to: 0 (exact) | 1 | 5 | 10 | 50 (nearest)
+     *   category_id / supplier_id: optional scope (absent = all)
+     *   reason: audit reason
+     * Legacy field names (adjustment_type PERCENT/FIXED_AMOUNT/
+     * RECALCULATE_FROM_COST, value, product_ids) keep working with
+     * their signed-value semantics. Response carries updated_count both
+     * in data and at top level (the modal reads the top level).
      */
     public function bulkPriceUpdate(Request $request, array $params = []): void
     {
@@ -800,9 +812,51 @@ class ProductsController
 
         $productIds = $request->body('product_ids', []);
         $categoryId = $request->body('category_id');
-        $adjustmentType = $request->body('adjustment_type', 'PERCENT');
-        $value = (float)$request->body('value', 0);
-        $reason = trim((string)$request->body('reason', 'Bulk price adjustment'));
+        $supplierId = $request->body('supplier_id');
+        $reason = trim((string)$request->body('reason', 'Bulk price adjustment'))
+            ?: 'Bulk price adjustment';
+
+        $actionType = strtoupper(trim((string)(
+            $request->body('action_type') ?? $request->body('adjustment_type', 'PERCENT')
+        )));
+        $valueRaw = $request->body('adjustment_value') ?? $request->body('value', 0);
+        if (!is_numeric($valueRaw)) {
+            Response::error('Adjustment value must be a number.', 422);
+            return;
+        }
+        $value = (float)$valueRaw;
+        $roundToRaw = $request->body('round_to', 0);
+        if (!is_numeric($roundToRaw) || !in_array((float)$roundToRaw, [0.0, 1.0, 5.0, 10.0, 50.0], true)) {
+            Response::error('round_to must be one of 0, 1, 5, 10 or 50.', 422);
+            return;
+        }
+        $roundTo = (float)$roundToRaw;
+
+        // Lowercase legacy aliases from the modal's adjustment_type.
+        $actionType = [
+            'FIXED' => 'FIXED_AMOUNT',
+        ][$actionType] ?? $actionType;
+        $validActions = ['RECALCULATE_FROM_COST', 'PERCENTAGE_INCREASE',
+            'PERCENTAGE_DECREASE', 'FIXED_AMOUNT_ADD', 'PERCENT', 'FIXED_AMOUNT'];
+        if (!in_array($actionType, $validActions, true)) {
+            Response::error('Invalid bulk price action_type.', 422);
+            return;
+        }
+        // Directional actions carry direction in the action itself; the
+        // modal sends a signed adjustment_value (decrease negative), so
+        // only the magnitude is used. Legacy PERCENT/FIXED_AMOUNT keep
+        // signed-value semantics.
+        if (in_array($actionType, ['PERCENTAGE_INCREASE', 'PERCENTAGE_DECREASE', 'FIXED_AMOUNT_ADD'], true)) {
+            if ($value == 0.0) {
+                Response::error('Adjustment value must be greater than zero.', 422);
+                return;
+            }
+            $value = abs($value);
+        }
+        if ($actionType === 'PERCENTAGE_DECREASE' && $value >= 100) {
+            Response::error('Percentage decrease must be less than 100%.', 422);
+            return;
+        }
 
         $pdo = Database::getConnection();
         Database::beginTransaction();
@@ -812,13 +866,24 @@ class ProductsController
             $bindings = [];
 
             if (!empty($productIds) && is_array($productIds)) {
+                $productIds = array_values(array_filter(array_map('intval', $productIds)));
+                if ($productIds === []) {
+                    throw new \InvalidArgumentException('No valid product_ids supplied.');
+                }
                 $placeholders = implode(',', array_fill(0, count($productIds), '?'));
                 $query .= " AND id IN ({$placeholders})";
-                $bindings = array_map('intval', $productIds);
-            } elseif ($categoryId && $categoryId !== 'all') {
-                $query .= " AND category_id = ?";
-                $bindings[] = (int)$categoryId;
+                $bindings = $productIds;
+            } else {
+                if ($categoryId && $categoryId !== 'all') {
+                    $query .= " AND category_id = ?";
+                    $bindings[] = (int)$categoryId;
+                }
+                if ($supplierId && $supplierId !== 'all') {
+                    $query .= " AND supplier_id = ?";
+                    $bindings[] = (int)$supplierId;
+                }
             }
+            $query .= " ORDER BY id ASC FOR UPDATE";
 
             $stmt = $pdo->prepare($query);
             $stmt->execute($bindings);
@@ -839,22 +904,38 @@ class ProductsController
                 $cost = (float)$p['purchase_price'];
                 $newPrice = $oldPrice;
 
-                if ($adjustmentType === 'PERCENT') {
-                    $newPrice = round($oldPrice * (1 + ($value / 100)), 2);
-                } elseif ($adjustmentType === 'FIXED_AMOUNT') {
-                    $newPrice = round(max(0.0, $oldPrice + $value), 2);
-                } elseif ($adjustmentType === 'RECALCULATE_FROM_COST') {
-                    $mode = $p['pricing_mode'] ?: 'MARKUP';
-                    $markup = (float)($p['markup_percentage'] ?? 0);
-                    $margin = (float)($p['margin_percentage'] ?? 0);
-                    if ($mode === 'MARKUP' && $markup > 0) {
-                        $newPrice = round($cost * (1 + ($markup / 100)), 2);
-                    } elseif ($mode === 'MARGIN' && $margin > 0 && $margin < 100) {
-                        $newPrice = round($cost / (1 - ($margin / 100)), 2);
-                    }
+                switch ($actionType) {
+                    case 'PERCENTAGE_INCREASE':
+                    case 'PERCENT':
+                        $newPrice = $oldPrice * (1 + ($value / 100));
+                        break;
+                    case 'PERCENTAGE_DECREASE':
+                        $newPrice = $oldPrice * (1 - ($value / 100));
+                        break;
+                    case 'FIXED_AMOUNT_ADD':
+                    case 'FIXED_AMOUNT':
+                        $newPrice = $oldPrice + $value;
+                        break;
+                    case 'RECALCULATE_FROM_COST':
+                        $mode = $p['pricing_mode'] ?: 'FIXED';
+                        $markup = (float)($p['markup_percentage'] ?? 0);
+                        $margin = (float)($p['margin_percentage'] ?? 0);
+                        if ($mode === 'MARKUP' && $markup > 0) {
+                            $newPrice = $cost * (1 + ($markup / 100));
+                        } elseif ($mode === 'MARGIN' && $margin > 0 && $margin < 100) {
+                            $newPrice = $cost / (1 - ($margin / 100));
+                        }
+                        break;
                 }
 
-                if ($newPrice !== $oldPrice && $newPrice > 0) {
+                $newPrice = round(max(0.0, $newPrice), 2);
+                if ($roundTo > 0 && $newPrice > 0) {
+                    $rounded = round($newPrice / $roundTo) * $roundTo;
+                    // Never round a real price down to zero.
+                    $newPrice = round($rounded > 0 ? $rounded : $newPrice, 2);
+                }
+
+                if (abs($newPrice - $oldPrice) > 0.001 && $newPrice > 0) {
                     $updStmt->execute([$newPrice, $p['id']]);
                     $priceChangePercent = $oldPrice > 0 ? round((($newPrice - $oldPrice) / $oldPrice) * 100, 2) : 0.0;
                     $histStmt->execute([
@@ -877,12 +958,20 @@ class ProductsController
                 'BULK_PRICE_UPDATE',
                 'Products',
                 null,
-                "Bulk updated prices for {$updatedCount} products. Reason: {$reason}",
+                "Bulk updated prices for {$updatedCount} products ({$actionType}). Reason: {$reason}",
                 $request->getClientIp()
             );
 
             Database::commit();
-            Response::success(['updated_count' => $updatedCount], "Successfully updated prices for {$updatedCount} products.");
+            Response::success(
+                ['updated_count' => $updatedCount],
+                "Successfully updated prices for {$updatedCount} products.",
+                200,
+                ['updated_count' => $updatedCount]
+            );
+        } catch (\InvalidArgumentException $e) {
+            Database::rollBack();
+            Response::error($e->getMessage(), 422);
         } catch (\Throwable $e) {
             Database::rollBack();
             error_log("Failed bulk price update: " . $e->getMessage());

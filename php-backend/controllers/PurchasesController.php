@@ -16,6 +16,119 @@ use PDO;
 class PurchasesController
 {
     /**
+     * Idempotency-Key header (migration 016: purchases.idempotency_key
+     * and purchase_returns.idempotency_key VARCHAR(128) NULL UNIQUE).
+     * A body idempotency_key is also accepted, as in recordPayment;
+     * header/body mismatch is 422. Invalid keys abort with 422.
+     */
+    private static function idempotencyKey(Request $request): ?string
+    {
+        $headerKey = $request->header('idempotency-key');
+        $bodyKey = $request->body('idempotency_key');
+        if ($headerKey !== null && $bodyKey !== null
+            && (!is_string($bodyKey) || trim($headerKey) !== trim($bodyKey))) {
+            Response::error('Idempotency-Key header and idempotency_key field do not match.', 422);
+        }
+        $key = $headerKey ?? $bodyKey;
+        if ($key === null) {
+            return null;
+        }
+        if (!is_string($key) || trim($key) === '' || strlen(trim($key)) > 128) {
+            Response::error('Idempotency-Key must be text of at most 128 characters.', 422);
+        }
+        return trim($key);
+    }
+
+    private static function isDuplicateKeyError(\PDOException $e): bool
+    {
+        return (string)$e->getCode() === '23000'
+            || str_contains($e->getMessage(), '1062');
+    }
+
+    /** Replay response for an already-created purchase key. */
+    private static function replayPurchase(PDO $pdo, string $key): bool
+    {
+        $stmt = $pdo->prepare(
+            'SELECT id, purchase_number, grand_total, paid_amount, due_amount,
+                    payment_status, branch_id
+             FROM purchases WHERE idempotency_key = ? LIMIT 1'
+        );
+        $stmt->execute([$key]);
+        $existing = $stmt->fetch(PDO::FETCH_ASSOC);
+        if (!$existing) {
+            return false;
+        }
+        Response::success([
+            'purchase_id' => (int)$existing['id'],
+            'purchase_number' => $existing['purchase_number'],
+            'grand_total' => (float)$existing['grand_total'],
+            'paid_amount' => (float)$existing['paid_amount'],
+            'due_amount' => (float)$existing['due_amount'],
+            'payment_status' => $existing['payment_status'],
+            'branch_id' => $existing['branch_id'] !== null ? (int)$existing['branch_id'] : null,
+            'advance_applied' => 0.0,
+            'advance_remaining' => 0.0,
+            'allocations' => [],
+            'idempotent_replay' => true,
+        ], 'Purchase already recorded. Returning the original purchase.', 200);
+        return true; // unreachable: Response::success exits
+    }
+
+    /** Replay response for an already-recorded purchase-return key. */
+    private static function replayPurchaseReturn(PDO $pdo, string $key, int $purchaseId): bool
+    {
+        $stmt = $pdo->prepare(
+            'SELECT pr.id, pr.return_number, pr.purchase_id, p.purchase_number,
+                    pr.supplier_id, pr.branch_id, pr.total_amount,
+                    pr.credit_applied_amount, pr.advance_amount,
+                    s.payable_balance
+             FROM purchase_returns pr
+             LEFT JOIN purchases p ON p.id = pr.purchase_id
+             LEFT JOIN suppliers s ON s.id = pr.supplier_id
+             WHERE pr.idempotency_key = ? LIMIT 1'
+        );
+        $stmt->execute([$key]);
+        $existing = $stmt->fetch(PDO::FETCH_ASSOC);
+        if (!$existing) {
+            return false;
+        }
+        if ((int)$existing['purchase_id'] !== $purchaseId) {
+            Response::error('Idempotency-Key was already used for a return on another purchase bill.', 409);
+        }
+        $itemStmt = $pdo->prepare(
+            'SELECT purchase_item_id, batch_id, product_id, quantity, unit_cost, line_total
+             FROM purchase_return_items WHERE return_id = ? ORDER BY id ASC'
+        );
+        $itemStmt->execute([(int)$existing['id']]);
+        $items = [];
+        foreach ($itemStmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $items[] = [
+                'purchase_item_id' => (int)$row['purchase_item_id'],
+                'batch_id' => $row['batch_id'] !== null ? (int)$row['batch_id'] : null,
+                'product_id' => (int)$row['product_id'],
+                'quantity' => (float)$row['quantity'],
+                'unit_cost' => (float)$row['unit_cost'],
+                'line_total' => (float)$row['line_total'],
+            ];
+        }
+        Response::success([
+            'return_id' => (int)$existing['id'],
+            'return_number' => $existing['return_number'],
+            'purchase_id' => (int)$existing['purchase_id'],
+            'purchase_number' => (string)($existing['purchase_number'] ?? ''),
+            'supplier_id' => (int)$existing['supplier_id'],
+            'branch_id' => (int)$existing['branch_id'],
+            'total_amount' => (float)$existing['total_amount'],
+            'credit_applied' => (float)$existing['credit_applied_amount'],
+            'advance_amount' => (float)$existing['advance_amount'],
+            'new_payable_balance' => (float)($existing['payable_balance'] ?? 0),
+            'items' => $items,
+            'idempotent_replay' => true,
+        ], 'Purchase return already recorded. Returning the original return.', 200);
+        return true; // unreachable: Response::success exits
+    }
+
+    /**
      * GET /api/purchases
      */
     public function index(Request $request, array $params = []): void
@@ -228,6 +341,10 @@ class PurchasesController
     {
         $session = Auth::requireAuth($request);
         Auth::requireAdmin($session);
+        $idempotencyKey = self::idempotencyKey($request);
+        if ($idempotencyKey !== null) {
+            self::replayPurchase(Database::getConnection(), $idempotencyKey);
+        }
 
         $supplierId = (int)$request->body('supplier_id', 0);
         $items = $request->body('items', []);
@@ -330,14 +447,14 @@ class PurchasesController
                 INSERT INTO purchases (
                     purchase_number, supplier_id, branch_id, purchase_date, subtotal, tax_amount,
                     discount_amount, grand_total, paid_amount, due_amount, payment_status,
-                    notes, created_by
-                ) VALUES (?, ?, ?, NOW(), ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    notes, created_by, idempotency_key
+                ) VALUES (?, ?, ?, NOW(), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ");
 
             $insPO->execute([
                 $poNumber, $supplierId, $branchId, $subtotal, $taxAmount, $discountAmount,
                 $grandTotal, $paidAmount, $dueAmount, $paymentStatus, $notes ?: null,
-                $session['userId']
+                $session['userId'], $idempotencyKey
             ]);
             $purchaseId = (int)$pdo->lastInsertId();
 
@@ -499,6 +616,15 @@ class PurchasesController
                 'advance_remaining' => $advance['advance_remaining'],
                 'allocations'     => $advance['allocations'],
             ], "Purchase order #{$poNumber} created and stock updated successfully!", 201);
+        } catch (\PDOException $e) {
+            Database::rollBack();
+            // Lost a concurrent double-submit race on the unique key:
+            // return the winner's purchase instead of duplicating stock.
+            if ($idempotencyKey !== null && self::isDuplicateKeyError($e)) {
+                self::replayPurchase($pdo, $idempotencyKey);
+            }
+            error_log("Failed to record purchase order: " . $e->getMessage());
+            Response::error('Unable to process purchase order. Please verify items and try again.', 400);
         } catch (SupplierPaymentException $e) {
             Database::rollBack();
             Response::error($e->getMessage(), $e->status());
@@ -706,6 +832,10 @@ class PurchasesController
             Response::error('Invalid purchase ID.', 422);
             return;
         }
+        $idempotencyKey = self::idempotencyKey($request);
+        if ($idempotencyKey !== null) {
+            self::replayPurchaseReturn(Database::getConnection(), $idempotencyKey, $purchaseId);
+        }
         $reason = SupplierPaymentService::optionalText($request->body('reason'), 1000);
         if ($reason === false || $reason === null) {
             Response::error('A reason is required for a purchase return.', 422);
@@ -735,7 +865,8 @@ class PurchasesController
             SupplierPaymentService::lockActiveBranch($pdo, $branchId);
 
             $stmt = $pdo->prepare(
-                'SELECT id, purchase_number, supplier_id, branch_id, grand_total, paid_amount,
+                'SELECT id, purchase_number, supplier_id, branch_id, subtotal, tax_amount,
+                        discount_amount, grand_total, paid_amount,
                         due_amount, returned_amount, payment_status
                  FROM purchases WHERE id = ? FOR UPDATE'
             );
@@ -854,6 +985,29 @@ class PurchasesController
                 }
             }
 
+            // Duplicate lines naming the same batch (even under
+            // different purchase items) are aggregated before the
+            // remaining-quantity check, so together they can never
+            // over-return the batch or deplete it partially in silence.
+            $qtyByBatch = [];
+            foreach ($requestedLines as $reqLine) {
+                if ($reqLine['batch_id'] !== null) {
+                    $qtyByBatch[$reqLine['batch_id']] =
+                        ($qtyByBatch[$reqLine['batch_id']] ?? 0.0) + $reqLine['quantity'];
+                }
+            }
+            foreach ($qtyByBatch as $aggBatchId => $aggQty) {
+                $aggRemaining = (float)$selectedBatches[$aggBatchId]['remaining_quantity'];
+                if ($aggQty > $aggRemaining + 0.001) {
+                    throw new SupplierPaymentException(sprintf(
+                        'Return quantity %s exceeds remaining quantity %s in selected batch #%d.',
+                        rtrim(rtrim(number_format($aggQty, 2), '0'), '.'),
+                        rtrim(rtrim(number_format($aggRemaining, 2), '0'), '.'),
+                        $aggBatchId
+                    ), 422);
+                }
+            }
+
             $lines = [];
             $totalCents = 0;
             foreach ($requestedLines as $reqLine) {
@@ -890,9 +1044,10 @@ class PurchasesController
                             rtrim(rtrim(number_format($qty, 2), '0'), '.'),
                             rtrim(rtrim(number_format((float)$batch['remaining_quantity'], 2), '0'), '.'),
                             $batchId
-                        ));
+                        ), 422);
                     }
-                    // Credit is qty x selected batch cost.
+                    // Gross credit is qty x selected batch cost; the
+                    // purchase discount proportion is netted below.
                     $unitCostCents = $batchCostCents;
                 }
                 $lineCents = (int)round($qty * $unitCostCents);
@@ -908,6 +1063,54 @@ class PurchasesController
             }
             if ($totalCents <= 0) {
                 throw new SupplierPaymentException('Return total must be greater than zero.');
+            }
+
+            // Credit is net of the purchase discount proportion: each
+            // gross rupee of goods carried grand_total / subtotal of
+            // payable (tax share included, discount share removed), so
+            // returned goods credit at that same proportion and a full
+            // return credits exactly grand_total.
+            // Net cents are allocated per line (largest remainder) so
+            // line totals sum exactly to the net return total. Stock
+            // value/WAC still leaves at gross batch cost below.
+            $grossTotalCents = $totalCents;
+            $billGrossCents = SupplierPaymentService::decimalToCents((string)$purchase['subtotal']);
+            $billNetCents = SupplierPaymentService::decimalToCents((string)$purchase['grand_total']);
+            if ($billGrossCents > 0 && $billNetCents !== $billGrossCents) {
+                $targetNetCents = (int)round($grossTotalCents * $billNetCents / $billGrossCents);
+                $remainders = [];
+                $allocatedCents = 0;
+                foreach ($lines as $idx => $line) {
+                    $exact = $line['line_cents'] * $billNetCents / $billGrossCents;
+                    $floor = (int)floor($exact);
+                    $lines[$idx]['gross_line_cents'] = $line['line_cents'];
+                    $lines[$idx]['gross_unit_cost_cents'] = $line['unit_cost_cents'];
+                    $lines[$idx]['line_cents'] = $floor;
+                    $remainders[$idx] = $exact - $floor;
+                    $allocatedCents += $floor;
+                }
+                arsort($remainders);
+                foreach (array_keys($remainders) as $idx) {
+                    if ($allocatedCents >= $targetNetCents) {
+                        break;
+                    }
+                    $lines[$idx]['line_cents']++;
+                    $allocatedCents++;
+                }
+                foreach ($lines as $idx => $line) {
+                    $lines[$idx]['unit_cost_cents'] = $line['quantity'] > 0
+                        ? (int)round($line['line_cents'] / $line['quantity'])
+                        : 0;
+                }
+                $totalCents = $targetNetCents;
+            } else {
+                foreach ($lines as $idx => $line) {
+                    $lines[$idx]['gross_line_cents'] = $line['line_cents'];
+                    $lines[$idx]['gross_unit_cost_cents'] = $line['unit_cost_cents'];
+                }
+            }
+            if ($totalCents <= 0) {
+                throw new SupplierPaymentException('Return credit after purchase discount must be greater than zero.', 422);
             }
 
             // Stock availability: branch and global must cover the return
@@ -948,14 +1151,15 @@ class PurchasesController
             $pdo->prepare(
                 'INSERT INTO purchase_returns (
                     return_number, purchase_id, supplier_id, branch_id, total_amount,
-                    credit_applied_amount, advance_amount, reason, status, created_by
-                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, \'COMPLETED\', ?)'
+                    credit_applied_amount, advance_amount, reason, status, created_by,
+                    idempotency_key
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, \'COMPLETED\', ?, ?)'
             )->execute([
                 $returnNumber, $purchaseId, $supplierId, $branchId,
                 SupplierPaymentService::centsToDecimal($totalCents),
                 SupplierPaymentService::centsToDecimal($creditAppliedCents),
                 SupplierPaymentService::centsToDecimal($advanceCents),
-                $reason, $userId,
+                $reason, $userId, $idempotencyKey,
             ]);
             $returnId = (int)$pdo->lastInsertId();
 
@@ -1011,12 +1215,23 @@ class PurchasesController
                     )->execute([$batch['id'], $returnId, -$take, $batch['unit_cost'], $newRem]);
                     $remainingToDeplete = round($remainingToDeplete - $take, 2);
                 }
+                if ($remainingToDeplete > 0.001) {
+                    // Batches cannot cover the return (selected batch
+                    // short, or FIFO batches total less than branch
+                    // stock): roll the whole return back, never record
+                    // a silent partial depletion.
+                    throw new SupplierPaymentException(
+                        'Insufficient batch quantity to return product #' . $line['product_id']
+                        . ' from this branch.', 422
+                    );
+                }
 
-                // WAC: remove returned value at original unit cost.
+                // WAC: remove returned value at original (gross) unit
+                // cost, not the discount-netted credit cost.
                 $wac = (float)$product['weighted_avg_cost'] > 0
                     ? (float)$product['weighted_avg_cost'] : (float)$product['purchase_price'];
                 $newWac = $stockAfter > 0
-                    ? max(0.0, round(($stockBefore * $wac - $line['quantity'] * ($line['unit_cost_cents'] / 100)) / $stockAfter, 2))
+                    ? max(0.0, round(($stockBefore * $wac - $line['quantity'] * ($line['gross_unit_cost_cents'] / 100)) / $stockAfter, 2))
                     : $wac;
                 $pdo->prepare(
                     'UPDATE products SET current_stock = ?, weighted_avg_cost = ?, updated_at = NOW() WHERE id = ?'
@@ -1031,7 +1246,7 @@ class PurchasesController
                      ) VALUES (?, 'PURCHASE_RETURN', 'PURCHASE_RETURN', ?, ?, ?, ?, ?, ?, ?, ?)"
                 )->execute([
                     $line['product_id'], $returnId, -$line['quantity'],
-                    SupplierPaymentService::centsToDecimal($line['unit_cost_cents']),
+                    SupplierPaymentService::centsToDecimal($line['gross_unit_cost_cents']),
                     $stockBefore, $stockAfter,
                     "Returned to supplier via {$returnNumber} (PO #{$purchase['purchase_number']})",
                     $userId, $branchId,
@@ -1042,7 +1257,10 @@ class PurchasesController
                     'product_id' => $line['product_id'],
                     'quantity' => $line['quantity'],
                     'unit_cost' => $line['unit_cost_cents'] / 100,
+                    'gross_unit_cost' => $line['gross_unit_cost_cents'] / 100,
                     'line_total' => $line['line_cents'] / 100,
+                    'gross_line_total' => $line['gross_line_cents'] / 100,
+                    'discount_amount' => ($line['gross_line_cents'] - $line['line_cents']) / 100,
                 ];
             }
 
@@ -1091,11 +1309,20 @@ class PurchasesController
                 'supplier_id' => $supplierId,
                 'branch_id' => $branchId,
                 'total_amount' => $totalCents / 100,
+                'gross_total_amount' => $grossTotalCents / 100,
+                'discount_amount' => ($grossTotalCents - $totalCents) / 100,
                 'credit_applied' => $creditAppliedCents / 100,
                 'advance_amount' => $advanceCents / 100,
                 'new_payable_balance' => $newPayableCents / 100,
                 'items' => $responseItems,
             ], 'Purchase return recorded successfully.', 201);
+        } catch (\PDOException $e) {
+            Database::rollBack();
+            if ($idempotencyKey !== null && self::isDuplicateKeyError($e)) {
+                self::replayPurchaseReturn($pdo, $idempotencyKey, $purchaseId);
+            }
+            error_log('Failed to record purchase return: ' . $e->getMessage());
+            Response::error('Unable to record purchase return. Please check details and try again.', 500);
         } catch (SupplierPaymentException $e) {
             Database::rollBack();
             Response::error($e->getMessage(), $e->status());

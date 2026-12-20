@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Printer, X, CheckCircle2, FileDown, Share2, Copy, Check, ExternalLink } from 'lucide-react';
 import { Sale } from '../../types';
 import { BarcodeSvg } from '../common/BarcodeSvg';
@@ -6,9 +6,10 @@ import { QrCodeSvg } from '../common/QrCodeSvg';
 import { generateBarcodeBase64Png, generateQrCodeBase64Png } from '../../utils/receiptBarcodeGenerator';
 import { apiRequest } from '../../services/api';
 import { useSettings } from '../../context/SettingsContext';
+import { useAuth } from '../../context/AuthContext';
 
-const escapeHtml = (value: string): string =>
-  value
+const escapeHtml = (value: unknown): string =>
+  String(value ?? '')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
@@ -36,6 +37,16 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
   const [printFormat, setPrintFormat] = useState<'thermal' | 'a4'>('thermal');
   const [loadingFee, setLoadingFee] = useState<number>(Number(sale.loading_fee || 0));
   const [isSavingFee, setIsSavingFee] = useState(false);
+  const [feeError, setFeeError] = useState<string | null>(null);
+  // Server allows loading-fee changes for ADMIN only; cashiers see the
+  // saved fee read-only so the screen never diverges from the database.
+  const { user } = useAuth();
+  const isAdmin = user?.role === 'ADMIN';
+  // Fee as loaded from the database, and last fee the server confirmed.
+  // Totals are computed against the loaded fee (sale.grand_total already
+  // includes it), so neither ref may be mutated by a successful save.
+  const initialLoadingFeeRef = useRef(Number(sale.loading_fee || 0));
+  const confirmedLoadingFeeRef = useRef(Number(sale.loading_fee || 0));
   const [showCopiedToast, setShowCopiedToast] = useState(false);
   const [isSharingWhatsApp, setIsSharingWhatsApp] = useState(false);
   const [pdfNotification, setPdfNotification] = useState<string | null>(null);
@@ -64,7 +75,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
   const hasReturns = returnedAmount > 0;
 
   // Track initial fee from invoice so fee adjustments calculate difference accurately
-  const initialLoadingFee = Number(sale.loading_fee || 0);
+  const initialLoadingFee = initialLoadingFeeRef.current;
   const feeDelta = (Number(loadingFee) || 0) - initialLoadingFee;
 
   const originalGrandTotal = Number(sale.original_grand_total || (sale.grand_total + returnedAmount));
@@ -118,7 +129,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
       minute: '2-digit',
       hour12: true,
     });
-    const fullDateTime = `${invoiceDate} ${invoiceTime}`;
+    const fullDateTime = `${escapeHtml(invoiceDate)} ${escapeHtml(invoiceTime)}`;
     const printedDateTime = new Date().toLocaleString('en-PK', { dateStyle: 'medium', timeStyle: 'short' });
     const voidedAtText = sale.voided_at
       ? new Date(sale.voided_at).toLocaleString('en-PK')
@@ -137,15 +148,15 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
         const returned = Number(it.returned_quantity || 0);
         const remaining = Math.max(0, it.quantity - returned - delivered);
         const delNote = remaining > 0 
-          ? `<br><span style="font-size: 10px; color: #b45309; font-weight: bold;">(Delivered: ${delivered} | ⚠️ Pending Pickup: ${remaining} ${it.unit || 'pcs'})</span>` 
-          : `<br><span style="font-size: 10px; color: #047857;">(Delivered: ${delivered})</span>`;
+          ? `<br><span style="font-size: 10px; color: #b45309; font-weight: bold;">(Delivered: ${Number(delivered) || 0} | ⚠️ Pending Pickup: ${Number(remaining) || 0} ${escapeHtml(it.unit || 'pcs')})</span>`
+          : `<br><span style="font-size: 10px; color: #047857;">(Delivered: ${Number(delivered) || 0})</span>`;
         return `
           <tr>
             <td style="border: 1px solid #9ca3af; padding: 6px 8px; text-align: center;">${idx + 1}</td>
-            <td style="border: 1px solid #9ca3af; padding: 6px 8px;"><strong>${it.product_name}</strong>${delNote}</td>
-            <td style="border: 1px solid #9ca3af; padding: 6px 8px; text-align: center;">${it.quantity} ${it.unit || 'pcs'}</td>
-            <td style="border: 1px solid #9ca3af; padding: 6px 8px; text-align: right;">Rs. ${(it.unit_price || 0).toLocaleString()}</td>
-            <td style="border: 1px solid #9ca3af; padding: 6px 8px; text-align: right; font-weight: bold;">Rs. ${(it.line_total || 0).toLocaleString()}</td>
+            <td style="border: 1px solid #9ca3af; padding: 6px 8px;"><strong>${escapeHtml(it.product_name)}</strong>${delNote}</td>
+            <td style="border: 1px solid #9ca3af; padding: 6px 8px; text-align: center;">${Number(it.quantity) || 0} ${escapeHtml(it.unit || 'pcs')}</td>
+            <td style="border: 1px solid #9ca3af; padding: 6px 8px; text-align: right;">Rs. ${Number(it.unit_price || 0).toLocaleString()}</td>
+            <td style="border: 1px solid #9ca3af; padding: 6px 8px; text-align: right; font-weight: bold;">Rs. ${Number(it.line_total || 0).toLocaleString()}</td>
           </tr>
         `;
       }).join('');
@@ -154,7 +165,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
 <html>
 <head>
   <meta charset="utf-8">
-  <title>Invoice #${sale.invoice_number} - ${storeName}</title>
+  <title>Invoice #${escapeHtml(sale.invoice_number)} - ${escapeHtml(storeName)}</title>
   <style>
     @page {
       size: A4 portrait;
@@ -165,7 +176,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
         color: #4b5563;
       }
       @bottom-left {
-        content: "Printed: " "${printedDateTime}";
+        content: "Printed: " "${escapeHtml(printedDateTime)}";
         font-size: 9px;
         color: #6b7280;
       }
@@ -297,19 +308,19 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
   <table class="header-tbl">
     <tr>
       <td>
-        <div class="store-title">${storeName}</div>
-        <div><strong>Proprietor:</strong> ${ownerName}</div>
+        <div class="store-title">${escapeHtml(storeName)}</div>
+        <div><strong>Proprietor:</strong> ${escapeHtml(ownerName)}</div>
         <div>Hardware, Sanitary, Pipes, Paints & Building Materials</div>
-        <div>${address}</div>
-        <div>Phone: ${phone} ${email ? `| Email: ${email}` : ''}</div>
+        <div>${escapeHtml(address)}</div>
+        <div>Phone: ${escapeHtml(phone)} ${email ? `| Email: ${escapeHtml(email)}` : ''}</div>
       </td>
       <td style="text-align: right;">
         <div style="display: inline-block; background: #000; color: #fff; padding: 4px 10px; font-weight: bold; font-size: 11px; text-transform: uppercase; margin-bottom: 4px;">
           SALES TAX INVOICE
         </div>
-        <div style="font-size: 15px; font-weight: bold;">${sale.invoice_number}</div>
-        <div style="color: #4b5563; font-size: 11px;">Bill Date: <strong>${invoiceDate} ${invoiceTime}</strong></div>
-        <div style="color: #6b7280; font-size: 10px;">Printed: ${printedDateTime}</div>
+        <div style="font-size: 15px; font-weight: bold;">${escapeHtml(sale.invoice_number)}</div>
+        <div style="color: #4b5563; font-size: 11px;">Bill Date: <strong>${escapeHtml(invoiceDate)} ${escapeHtml(invoiceTime)}</strong></div>
+        <div style="color: #6b7280; font-size: 10px;">Printed: ${escapeHtml(printedDateTime)}</div>
       </td>
     </tr>
   </table>
@@ -317,24 +328,24 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
   ${isVoidSale ? `
   <div style="background: #b91c1c; color: #ffffff; text-align: center; padding: 8px 10px; margin-bottom: 12px; border-radius: 4px;">
     <div style="font-size: 16px; font-weight: 900; letter-spacing: 2px;">VOID</div>
-    <div style="font-size: 10px;">This sale has been voided${voidedAtText ? ` on ${voidedAtText}` : ''}.${voidReasonHtml ? ` Reason: ${voidReasonHtml}` : ''}</div>
+    <div style="font-size: 10px;">This sale has been voided${voidedAtText ? ` on ${escapeHtml(voidedAtText)}` : ''}.${voidReasonHtml ? ` Reason: ${voidReasonHtml}` : ''}</div>
   </div>` : ''}
 
   <div class="meta-box">
     <table>
       <tr>
-        <td style="width: 50%;"><strong>Customer:</strong> ${sale.customer_name || 'Walk-in Customer'}</td>
-        <td style="width: 50%;"><strong>Payment Method:</strong> ${sale.payment_method}</td>
+        <td style="width: 50%;"><strong>Customer:</strong> ${escapeHtml(sale.customer_name || 'Walk-in Customer')}</td>
+        <td style="width: 50%;"><strong>Payment Method:</strong> ${escapeHtml(sale.payment_method)}</td>
       </tr>
       <tr>
-        <td><strong>Phone:</strong> ${sale.customer_phone || 'N/A'}</td>
-        <td><strong>Cashier:</strong> ${sale.cashier_name || ''}</td>
+        <td><strong>Phone:</strong> ${escapeHtml(sale.customer_phone || 'N/A')}</td>
+        <td><strong>Cashier:</strong> ${escapeHtml(sale.cashier_name || '')}</td>
       </tr>
       <tr>
-        <td><strong>Delivery Status:</strong> ${deliveryStatus}</td>
-        <td><strong>Branch:</strong> ${sale.branch_name || 'Main Store'}</td>
+        <td><strong>Delivery Status:</strong> ${escapeHtml(deliveryStatus)}</td>
+        <td><strong>Branch:</strong> ${escapeHtml(sale.branch_name || 'Main Store')}</td>
       </tr>
-      ${isVoidSale ? `<tr><td colspan="2" style="color: #b91c1c;"><strong>Sale Status: VOID</strong>${voidedAtText ? ` (voided ${voidedAtText})` : ''}</td></tr>` : ''}
+      ${isVoidSale ? `<tr><td colspan="2" style="color: #b91c1c;"><strong>Sale Status: VOID</strong>${voidedAtText ? ` (voided ${escapeHtml(voidedAtText)})` : ''}</td></tr>` : ''}
     </table>
   </div>
 
@@ -356,17 +367,17 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
   <table class="totals-tbl">
     <tr>
       <td>Subtotal:</td>
-      <td style="text-align: right;">Rs. ${(sale.subtotal || 0).toLocaleString()}</td>
+      <td style="text-align: right;">Rs. ${Number(sale.subtotal || 0).toLocaleString()}</td>
     </tr>
     ${sale.discount_amount > 0 ? `
     <tr style="color: #047857;">
       <td>Discount:</td>
-      <td style="text-align: right;">-Rs. ${sale.discount_amount.toLocaleString()}</td>
+      <td style="text-align: right;">-Rs. ${Number(sale.discount_amount).toLocaleString()}</td>
     </tr>` : ''}
     ${sale.tax_amount > 0 ? `
     <tr>
       <td>Included Tax:</td>
-      <td style="text-align: right;">Rs. ${sale.tax_amount.toLocaleString()}</td>
+      <td style="text-align: right;">Rs. ${Number(sale.tax_amount).toLocaleString()}</td>
     </tr>` : ''}
     ${loadingFee > 0 ? `
     <tr style="font-weight: bold;">
@@ -379,7 +390,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
     </tr>
     <tr>
       <td>Paid Amount:</td>
-      <td style="text-align: right;">Rs. ${(sale.paid_amount || 0).toLocaleString()}</td>
+      <td style="text-align: right;">Rs. ${Number(sale.paid_amount || 0).toLocaleString()}</td>
     </tr>
     ${advanceApplied > 0 ? `<tr><td>Advance Applied:</td><td style="text-align: right;">Rs. ${advanceApplied.toLocaleString()}</td></tr>` : ''}
     ${tenderedAmount > 0 ? `<tr><td>Cash Tendered:</td><td style="text-align: right;">Rs. ${tenderedAmount.toLocaleString()}</td></tr>` : ''}
@@ -401,7 +412,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
 
   ${totalRemainingDelivery > 0 ? `
   <div class="delivery-alert">
-    <strong>📦 Pending Pickup:</strong> ${totalRemainingDelivery} units pending collection by customer.
+    <strong>📦 Pending Pickup:</strong> ${Number(totalRemainingDelivery) || 0} units pending collection by customer.
   </div>` : ''}
 
   <!-- Barcode & QR Code Electronic Verification Section -->
@@ -411,21 +422,21 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
         <table style="border: none; border-collapse: collapse;">
           <tr>
             <td style="border: none; vertical-align: middle; padding-right: 12px; width: 74px;">
-              ${qrBase64A4 ? `<img src="${qrBase64A4}" width="68" height="68" alt="Invoice QR" style="display: block; border: 1px solid #9ca3af; padding: 2px; background: #ffffff;" />` : ''}
+              ${qrBase64A4 ? `<img src="${escapeHtml(qrBase64A4)}" width="68" height="68" alt="Invoice QR" style="display: block; border: 1px solid #9ca3af; padding: 2px; background: #ffffff;" />` : ''}
             </td>
             <td style="border: none; vertical-align: middle;">
               <div style="font-weight: bold; text-transform: uppercase; font-size: 11px; color: #111827;">Electronic Verification</div>
               <div style="color: #6b7280; font-size: 9.5px; margin-top: 1px;">Scan QR or barcode at POS terminal for instant bill lookup & balance settlement.</div>
               <div style="margin-top: 5px;">
-                ${barcodeBase64A4 ? `<img src="${barcodeBase64A4}" width="160" height="38" alt="Barcode ${sale.invoice_number}" style="display: block;" />` : ''}
+                ${barcodeBase64A4 ? `<img src="${escapeHtml(barcodeBase64A4)}" width="160" height="38" alt="Barcode ${escapeHtml(sale.invoice_number)}" style="display: block;" />` : ''}
               </div>
             </td>
           </tr>
         </table>
       </td>
       <td style="vertical-align: middle; width: 38%; text-align: right; border: none; padding: 0;">
-        <div style="font-size: 12px; font-weight: bold; color: #111827;">INVOICE: ${sale.invoice_number}</div>
-        <div style="font-size: 10px; color: #6b7280; margin-top: 2px;">${storeName}</div>
+        <div style="font-size: 12px; font-weight: bold; color: #111827;">INVOICE: ${escapeHtml(sale.invoice_number)}</div>
+        <div style="font-size: 10px; color: #6b7280; margin-top: 2px;">${escapeHtml(storeName)}</div>
         <div style="font-size: 9.5px; color: #047857; font-weight: bold; margin-top: 2px;">✓ Verified Genuine Digital Receipt</div>
       </td>
     </tr>
@@ -439,10 +450,10 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
   </table>
 
   <div class="footer">
-    ${footer}<br>
-    Store Helpline: ${phone} • Printed: ${printedDateTime}
+    ${escapeHtml(footer)}<br>
+    Store Helpline: ${escapeHtml(phone)} • Printed: ${escapeHtml(printedDateTime)}
     <div style="font-size: 9.5px; color: #6b7280; margin-top: 4px;">Page 1 of 1 • Official Business Copy</div>
-    <div style="font-size: 9.5px; color: #6b7280; margin-top: 2px;">${SOFTWARE_CREDIT} | WhatsApp: ${SOFTWARE_CREDIT_WHATSAPP}</div>
+    <div style="font-size: 9.5px; color: #6b7280; margin-top: 2px;">${escapeHtml(SOFTWARE_CREDIT)} | WhatsApp: ${escapeHtml(SOFTWARE_CREDIT_WHATSAPP)}</div>
   </div>
 </body>
 </html>`;
@@ -452,14 +463,14 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
         const delivered = it.delivered_quantity !== undefined ? it.delivered_quantity : it.quantity;
         const returned = Number(it.returned_quantity || 0);
         const rem = it.quantity - returned - delivered;
-        const remText = rem > 0 ? ` [Rem: ${rem}]` : '';
+        const remText = rem > 0 ? ` [Rem: ${Number(rem) || 0}]` : '';
         return `
           <tr>
-            <td colspan="2" style="padding-top: 3px; font-weight: bold;">${it.product_name}${remText}</td>
+            <td colspan="2" style="padding-top: 3px; font-weight: bold;">${escapeHtml(it.product_name)}${remText}</td>
           </tr>
           <tr>
-            <td style="color: #555; font-size: 10px;">${it.quantity} ${it.unit || 'pcs'} @ ${it.unit_price}</td>
-            <td style="text-align: right; font-weight: bold; font-size: 11px;">Rs. ${(it.line_total || 0).toLocaleString()}</td>
+            <td style="color: #555; font-size: 10px;">${Number(it.quantity) || 0} ${escapeHtml(it.unit || 'pcs')} @ ${Number(it.unit_price) || 0}</td>
+            <td style="text-align: right; font-weight: bold; font-size: 11px;">Rs. ${Number(it.line_total || 0).toLocaleString()}</td>
           </tr>
         `;
       }).join('');
@@ -468,7 +479,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
 <html>
 <head>
   <meta charset="utf-8">
-  <title>Receipt #${sale.invoice_number}</title>
+  <title>Receipt #${escapeHtml(sale.invoice_number)}</title>
   <style>
     @page {
       size: 80mm auto;
@@ -514,27 +525,27 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
 </head>
 <body>
   <div class="center">
-    <div class="store-name">${storeName}</div>
-    <div style="font-size: 10px;">${address}</div>
-    <div style="font-size: 10px;">Tel: ${phone}</div>
+    <div class="store-name">${escapeHtml(storeName)}</div>
+    <div style="font-size: 10px;">${escapeHtml(address)}</div>
+    <div style="font-size: 10px;">Tel: ${escapeHtml(phone)}</div>
     <div style="display: inline-block; background: #000; color: #fff; padding: 1px 5px; font-weight: bold; font-size: 9px; margin-top: 3px;">
       CASH / SALES MEMO
     </div>
     ${isVoidSale ? `
     <div style="background: #b91c1c; color: #ffffff; padding: 5px; margin-top: 6px;">
       <div style="font-size: 15px; font-weight: 900; letter-spacing: 3px;">VOID</div>
-      <div style="font-size: 9px;">This sale has been voided${voidedAtText ? ` on ${voidedAtText}` : ''}.${voidReasonHtml ? ` Reason: ${voidReasonHtml}` : ''}</div>
+      <div style="font-size: 9px;">This sale has been voided${voidedAtText ? ` on ${escapeHtml(voidedAtText)}` : ''}.${voidReasonHtml ? ` Reason: ${voidReasonHtml}` : ''}</div>
     </div>` : ''}
   </div>
 
   <div class="divider"></div>
 
   <table>
-    <tr><td>Inv #: <span class="bold">${sale.invoice_number}</span></td><td class="right">${sale.payment_method}</td></tr>
-    <tr><td>Bill Date:</td><td class="right bold">${invoiceDate} ${invoiceTime}</td></tr>
-    <tr><td>Printed:</td><td class="right">${printedDateTime}</td></tr>
-    <tr><td>Cust: <span class="bold">${sale.customer_name || 'Walk-in'}</span></td><td class="right">${sale.customer_phone || ''}</td></tr>
-    <tr><td>Cashier: ${sale.cashier_name || ''}</td><td class="right">${sale.branch_name || 'Main Store'}</td></tr>
+    <tr><td>Inv #: <span class="bold">${escapeHtml(sale.invoice_number)}</span></td><td class="right">${escapeHtml(sale.payment_method)}</td></tr>
+    <tr><td>Bill Date:</td><td class="right bold">${escapeHtml(invoiceDate)} ${escapeHtml(invoiceTime)}</td></tr>
+    <tr><td>Printed:</td><td class="right">${escapeHtml(printedDateTime)}</td></tr>
+    <tr><td>Cust: <span class="bold">${escapeHtml(sale.customer_name || 'Walk-in')}</span></td><td class="right">${escapeHtml(sale.customer_phone || '')}</td></tr>
+    <tr><td>Cashier: ${escapeHtml(sale.cashier_name || '')}</td><td class="right">${escapeHtml(sale.branch_name || 'Main Store')}</td></tr>
   </table>
 
   <div class="divider"></div>
@@ -546,12 +557,12 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
   <div class="divider"></div>
 
   <table>
-    <tr><td>Subtotal:</td><td class="right">Rs. ${(sale.subtotal || 0).toLocaleString()}</td></tr>
-    ${sale.discount_amount > 0 ? `<tr><td>Discount:</td><td class="right">-Rs. ${sale.discount_amount.toLocaleString()}</td></tr>` : ''}
-    ${sale.tax_amount > 0 ? `<tr><td>Included Tax:</td><td class="right">Rs. ${sale.tax_amount.toLocaleString()}</td></tr>` : ''}
+    <tr><td>Subtotal:</td><td class="right">Rs. ${Number(sale.subtotal || 0).toLocaleString()}</td></tr>
+    ${sale.discount_amount > 0 ? `<tr><td>Discount:</td><td class="right">-Rs. ${Number(sale.discount_amount).toLocaleString()}</td></tr>` : ''}
+    ${sale.tax_amount > 0 ? `<tr><td>Included Tax:</td><td class="right">Rs. ${Number(sale.tax_amount).toLocaleString()}</td></tr>` : ''}
     ${loadingFee > 0 ? `<tr><td class="bold">Loading Fee:</td><td class="right bold">Rs. ${loadingFee.toLocaleString()}</td></tr>` : ''}
     <tr style="font-size: 12.5px; font-weight: 900;"><td>GRAND TOTAL:</td><td class="right">Rs. ${effectiveGrandTotal.toLocaleString()}</td></tr>
-    <tr><td>Paid:</td><td class="right">Rs. ${(sale.paid_amount || 0).toLocaleString()}</td></tr>
+    <tr><td>Paid:</td><td class="right">Rs. ${Number(sale.paid_amount || 0).toLocaleString()}</td></tr>
     ${advanceApplied > 0 ? `<tr><td>Advance Applied:</td><td class="right">Rs. ${advanceApplied.toLocaleString()}</td></tr>` : ''}
     ${tenderedAmount > 0 ? `<tr><td>Cash Tendered:</td><td class="right">Rs. ${tenderedAmount.toLocaleString()}</td></tr>` : ''}
     ${changeAmount > 0 ? `<tr><td>Change Returned:</td><td class="right">Rs. ${changeAmount.toLocaleString()}</td></tr>` : ''}
@@ -561,7 +572,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
   ${totalRemainingDelivery > 0 ? `
   <div class="divider"></div>
   <div style="font-size: 10px; text-align: center; font-weight: bold;">
-    ⚠️ PENDING PICKUP: ${totalRemainingDelivery} units
+    ⚠️ PENDING PICKUP: ${Number(totalRemainingDelivery) || 0} units
   </div>` : ''}
 
   <!-- Barcode & QR Code Verification on Thermal Receipt -->
@@ -571,7 +582,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
     <table style="width: 100%; border: none; border-collapse: collapse; margin-bottom: 6px;">
       <tr>
         <td style="width: 66px; vertical-align: middle; text-align: center; border: none; padding: 0 4px 0 0;">
-          ${qrBase64Thermal ? `<img src="${qrBase64Thermal}" width="60" height="60" alt="QR" style="display: inline-block; border: 1px solid #000000; padding: 2px; background: #ffffff;" />` : ''}
+          ${qrBase64Thermal ? `<img src="${escapeHtml(qrBase64Thermal)}" width="60" height="60" alt="QR" style="display: inline-block; border: 1px solid #000000; padding: 2px; background: #ffffff;" />` : ''}
         </td>
         <td style="vertical-align: middle; text-align: left; font-size: 8.5px; line-height: 1.25; border: none; padding: 0;">
           <strong>DIGITAL RECEIPT VERIFIED</strong><br>
@@ -580,17 +591,17 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
       </tr>
     </table>
     <div style="margin-top: 4px; text-align: center;">
-      ${barcodeBase64Thermal ? `<img src="${barcodeBase64Thermal}" width="180" height="40" alt="Barcode ${sale.invoice_number}" style="display: block; margin: 0 auto;" />` : ''}
+      ${barcodeBase64Thermal ? `<img src="${escapeHtml(barcodeBase64Thermal)}" width="180" height="40" alt="Barcode ${escapeHtml(sale.invoice_number)}" style="display: block; margin: 0 auto;" />` : ''}
     </div>
   </div>
 
   <div class="divider"></div>
 
   <div class="center" style="font-size: 9.5px;">
-    ${footer}<br>
-    Printed: ${printedDateTime}<br>
-    ${SOFTWARE_CREDIT}<br>
-    WhatsApp: ${SOFTWARE_CREDIT_WHATSAPP}
+    ${escapeHtml(footer)}<br>
+    Printed: ${escapeHtml(printedDateTime)}<br>
+    ${escapeHtml(SOFTWARE_CREDIT)}<br>
+    WhatsApp: ${escapeHtml(SOFTWARE_CREDIT_WHATSAPP)}
   </div>
 </body>
 </html>`;
@@ -798,19 +809,28 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
 
   // Persist loading fee change to server in real time
   const handleLoadingFeeChange = async (val: number) => {
-    if (isVoidSale) return;
+    if (isVoidSale || !isAdmin) return;
     const cleanVal = Math.max(0, isNaN(val) ? 0 : val);
     setLoadingFee(cleanVal);
+    setFeeError(null);
 
     try {
       setIsSavingFee(true);
-      await apiRequest(`/api/sales/${sale.id}/loading-fee`, {
+      const res = await apiRequest(`/api/sales/${sale.id}/loading-fee`, {
         method: 'PATCH',
         body: JSON.stringify({ loading_fee: cleanVal }),
       });
-      sale.loading_fee = cleanVal;
+      if (res.success) {
+        confirmedLoadingFeeRef.current = cleanVal;
+      } else {
+        // Revert to the last server-confirmed fee: screen = database.
+        setLoadingFee(confirmedLoadingFeeRef.current);
+        setFeeError(res.message || 'Loading fee could not be saved.');
+      }
     } catch (err) {
       console.error('Failed to sync loading fee:', err);
+      setLoadingFee(confirmedLoadingFeeRef.current);
+      setFeeError('Loading fee could not be saved.');
     } finally {
       setIsSavingFee(false);
     }
@@ -1851,8 +1871,14 @@ _Store Contact: ${storePhone}_`;
                 min="0"
                 placeholder="0 (Optional)"
                 value={loadingFee || ''}
-                disabled={isVoidSale}
-                title={isVoidSale ? 'Disabled: this sale is VOID' : undefined}
+                disabled={isVoidSale || !isAdmin}
+                title={
+                  isVoidSale
+                    ? 'Disabled: this sale is VOID'
+                    : !isAdmin
+                    ? 'Only ADMIN can change the loading fee'
+                    : undefined
+                }
                 onChange={(e) => handleLoadingFeeChange(Number(e.target.value))}
                 className="w-32 pl-8 pr-2.5 py-1.5 text-xs font-bold border border-stone-300 rounded-lg focus:ring-1 focus:ring-amber-500 bg-white disabled:opacity-40 disabled:cursor-not-allowed"
               />
@@ -1863,6 +1889,10 @@ _Store Contact: ${storePhone}_`;
               </span>
             )}
             {isSavingFee && <span className="text-[10px] text-stone-400 italic">Saving...</span>}
+            {feeError && <span className="text-[10px] font-bold text-red-600">{feeError}</span>}
+            {!isAdmin && !isVoidSale && (
+              <span className="text-[10px] text-stone-400 italic">ADMIN only</span>
+            )}
           </div>
 
           {/* Right: Two primary requested action buttons + Print & Close */}

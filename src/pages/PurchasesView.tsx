@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   ShoppingBag,
   Search,
@@ -19,6 +19,14 @@ import {
 import { apiRequest } from '../services/api';
 import { Purchase, PurchaseItem, PurchaseReturnResult, ReturnableBatches, Supplier, Product } from '../types';
 import { useAuth } from '../context/AuthContext';
+// Stable Idempotency-Key for one form attempt: generated when the form
+// opens, reused if the same attempt is retried (timeout/double tap),
+// regenerated only after a success. The server dedupes on this key.
+const newIdempotencyKey = (prefix: string): string =>
+  typeof crypto !== 'undefined' && 'randomUUID' in crypto
+    ? crypto.randomUUID()
+    : `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+
 
 export const PurchasesView: React.FC = () => {
   const { user } = useAuth();
@@ -72,6 +80,8 @@ export const PurchasesView: React.FC = () => {
   const [returnError, setReturnError] = useState<string | null>(null);
   const [returnResult, setReturnResult] = useState<string | null>(null);
   const [isSubmittingReturn, setIsSubmittingReturn] = useState(false);
+  const purchaseIdempotencyKeyRef = useRef<string | null>(null);
+  const returnIdempotencyKeyRef = useRef<string | null>(null);
 
   const fmt = (v: number | string | null | undefined) => Number(v || 0).toLocaleString();
 
@@ -199,6 +209,7 @@ export const PurchasesView: React.FC = () => {
   // Submit Inward Bill
   const handleSubmitInward = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmitting) return;
     setErrorMessage(null);
 
     if (!selectedSupplierId) {
@@ -211,10 +222,14 @@ export const PurchasesView: React.FC = () => {
       return;
     }
 
+    if (!purchaseIdempotencyKeyRef.current) {
+      purchaseIdempotencyKeyRef.current = newIdempotencyKey('purchase');
+    }
     setIsSubmitting(true);
     try {
       const res = await apiRequest<{ success: boolean; message: string }>('/api/purchases', {
         method: 'POST',
+        headers: { 'Idempotency-Key': purchaseIdempotencyKeyRef.current },
         body: JSON.stringify({
           supplier_id: Number(selectedSupplierId),
           items: inwardItems,
@@ -225,6 +240,7 @@ export const PurchasesView: React.FC = () => {
       });
 
       if (res.success) {
+        purchaseIdempotencyKeyRef.current = null;
         setShowInwardModal(false);
         setInwardItems([]);
         setSelectedSupplierId('');
@@ -260,6 +276,7 @@ export const PurchasesView: React.FC = () => {
   };
 
   const openReturnModal = async (id: number) => {
+    returnIdempotencyKeyRef.current = newIdempotencyKey('purchase-return');
     setIsLoadingDetails(true);
     setReturnError(null);
     setReturnResult(null);
@@ -297,7 +314,7 @@ export const PurchasesView: React.FC = () => {
 
   const handleReturnSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!returnPurchase) return;
+    if (!returnPurchase || isSubmittingReturn) return;
     setReturnError(null);
     setReturnResult(null);
 
@@ -359,12 +376,16 @@ export const PurchasesView: React.FC = () => {
       return;
     }
 
+    if (!returnIdempotencyKeyRef.current) {
+      returnIdempotencyKeyRef.current = newIdempotencyKey('purchase-return');
+    }
     setIsSubmittingReturn(true);
     try {
       const res = await apiRequest<PurchaseReturnResult>(
         `/api/purchases/${returnPurchase.id}/returns`,
         {
           method: 'POST',
+          headers: { 'Idempotency-Key': returnIdempotencyKeyRef.current },
           body: JSON.stringify({ reason: returnReason.trim(), items }),
         }
       );
@@ -376,6 +397,8 @@ export const PurchasesView: React.FC = () => {
             ? `, advance: Rs. ${fmt(res.data.advance_amount)}`
             : '') +
           `. New payable balance: Rs. ${fmt(res.data.new_payable_balance)}.`;
+        // Success: a further return in this modal is a new attempt.
+        returnIdempotencyKeyRef.current = newIdempotencyKey('purchase-return');
         setReturnResult(msg);
         setSuccessMessage(msg);
         setReturnQty({});
@@ -427,6 +450,7 @@ export const PurchasesView: React.FC = () => {
         <button
           type="button"
           onClick={() => {
+            purchaseIdempotencyKeyRef.current = newIdempotencyKey('purchase');
             setShowInwardModal(true);
             if (inwardItems.length === 0 && products.length > 0) {
               setInwardItems([

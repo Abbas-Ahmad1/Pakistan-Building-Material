@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   X,
   Search,
@@ -92,6 +92,8 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
   const [deliveryMap, setDeliveryMap] = useState<Record<number, number>>({});
   const [deliveryNotes, setDeliveryNotes] = useState('');
   const [isProcessingDelivery, setIsProcessingDelivery] = useState(false);
+  // Stable Idempotency-Key for one sales-return attempt (retry-safe).
+  const returnIdempotencyRef = useRef<{ signature: string; key: string } | null>(null);
 
   // Delivery metrics
   const totalPurchasedQty = (currentSale?.items || []).reduce((acc, it) => acc + Number(it.quantity || 0), 0);
@@ -384,6 +386,10 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
           ? Math.max(0, Math.round((returnSummary.totalRefund - currentSale.due_amount) * 100) / 100)
           : 0;
 
+      const returnSignature = JSON.stringify({ sale: currentSale.id, items: returnSummary.itemsToReturn, refundType, cashRefundAmount, reason: returnNotes });
+      if (!returnIdempotencyRef.current || returnIdempotencyRef.current.signature !== returnSignature) {
+        returnIdempotencyRef.current = { signature: returnSignature, key: `sales-return-${Date.now()}-${Math.random().toString(36).slice(2, 10)}` };
+      }
       const res = await apiRequest<{
         return_id: number;
         return_number: string;
@@ -392,6 +398,7 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
         ledger_credit: number;
       }>(`/api/sales/${currentSale.id}/returns`, {
         method: 'POST',
+        headers: { 'Idempotency-Key': returnIdempotencyRef.current.key },
         body: JSON.stringify({
           items: returnSummary.itemsToReturn.map((it) => ({
             sale_item_id: it.sale_item_id,
@@ -405,6 +412,7 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
       });
 
       if (res.success && res.data) {
+        returnIdempotencyRef.current = null;
         setLatestReturnSlip({
           returnNumber: res.data.return_number,
           totalRefund: Number(res.data.total_refund_amount || 0),

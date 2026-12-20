@@ -381,19 +381,26 @@ class ReportsController
      *   (it was counted as khata cash on the day it was received), and
      *   tendered/change never counts, only the bill amount received.
      * - khata_received / khata_cash_received: branch-tracked customer
-     *   payments (branch_id NOT NULL) COMPLETED that date, minus payments
+     *   payments (branch_id NOT NULL) received that date, minus payments
      *   REVERSED that date (cash handed back). Cash subset is method Cash.
-     * - supplier_payments_paid / supplier_cash_paid: branch-tracked
-     *   supplier payments COMPLETED that date, minus payments REVERSED
-     *   that date (cash returned). Cash subset is method Cash.
+     *   A payment received and reversed the same day nets to zero: the
+     *   receipt counts on payment_date whatever its current status, the
+     *   reversal counts on reversed_at.
+     * - supplier_payments_paid / supplier_cash_paid: same receipt /
+     *   reversal dating for supplier payments.
+     * - sales_return_cash_refund: cash refunded that date for sales
+     *   returns (sales_returns.cash_refund_amount by created_at, refund
+     *   branch with sale-branch fallback); ledger credit is not cash.
      * - expenses_total / cash_expenses: expenses by expense_date and
      *   branch_id (drawer petty-cash mirrors into expenses, counted once).
      * - void_cash_refund: cash refunded that date voiding sales
      *   (sales.void_cash_refund by voided_at, sale branch).
      * - net_cash_movement = checkout_cash_received - void_cash_refund
-     *   + khata_cash_received - supplier_cash_paid - cash_expenses.
-     * - opening_cash / opening_bank: Stage F opening balances, shown as an
-     *   informational opening figure only; excluded from net movement.
+     *   - sales_return_cash_refund + khata_cash_received
+     *   - supplier_cash_paid - cash_expenses.
+     * - opening_cash / opening_bank: Stage F opening balances, shown only
+     *   on their own balance_date as an informational opening figure;
+     *   excluded from net movement.
      * Legacy NULL-branch activity appears as a separate "Branch unknown"
      * row (ADMIN only) and is included in the grand total; no branch is
      * ever fabricated. Cashier sees only their own branch row, total null.
@@ -424,7 +431,7 @@ class ReportsController
 
         $pdo = Database::getConnection();
         $fields = ['sales_count', 'sales_total', 'checkout_cash_received',
-            'void_cash_refund',
+            'void_cash_refund', 'sales_return_cash_refund',
             'khata_received', 'khata_cash_received', 'supplier_payments_paid',
             'supplier_cash_paid', 'expenses_total', 'cash_expenses',
             'opening_cash', 'opening_bank', 'net_cash_movement'];
@@ -473,12 +480,34 @@ class ReportsController
         // (below), subtracted in net_cash_movement. Do not "fix" this by
         // excluding VOID sales here, or the original day understates cash
         // received and the refund would be subtracted twice.
+        // Receipts count on payment_date regardless of current status
+        // and reversals subtract on reversed_at, so a same-day payment
+        // + reversal nets to zero instead of going negative.
         foreach ($run("SELECT s.branch_id AS branch_id, COALESCE(SUM(cp.amount),0) AS t
                         FROM customer_payments cp JOIN sales s ON cp.sale_id = s.id
                         WHERE cp.branch_id IS NULL AND cp.payment_method = 'Cash'
-                          AND cp.status = 'COMPLETED' AND DATE(cp.payment_date) = ?
+                          AND DATE(cp.payment_date) = ?
                         GROUP BY s.branch_id") as $r) {
             $add($r['branch_id'], 'checkout_cash_received', $cents($r['t']));
+        }
+        foreach ($run("SELECT s.branch_id AS branch_id, COALESCE(SUM(cp.amount),0) AS t
+                        FROM customer_payments cp JOIN sales s ON cp.sale_id = s.id
+                        WHERE cp.branch_id IS NULL AND cp.payment_method = 'Cash'
+                          AND cp.status = 'REVERSED' AND cp.reversed_at IS NOT NULL
+                          AND DATE(cp.reversed_at) = ?
+                        GROUP BY s.branch_id") as $r) {
+            $add($r['branch_id'], 'checkout_cash_received', -$cents($r['t']));
+        }
+        // Sales-return cash refunds are cash out on the return date, in
+        // the branch the refund left (sales_returns.branch_id, migration
+        // 016), falling back to the original sale's branch for legacy
+        // rows where it is NULL.
+        foreach ($run("SELECT COALESCE(sr.branch_id, s.branch_id) AS branch_id,
+                              COALESCE(SUM(sr.cash_refund_amount),0) AS t
+                        FROM sales_returns sr JOIN sales s ON sr.sale_id = s.id
+                        WHERE DATE(sr.created_at) = ?
+                        GROUP BY COALESCE(sr.branch_id, s.branch_id)") as $r) {
+            $add($r['branch_id'], 'sales_return_cash_refund', $cents($r['t']));
         }
         foreach ($run("SELECT branch_id, COALESCE(SUM(void_cash_refund),0) AS t
                         FROM sales
@@ -489,7 +518,7 @@ class ReportsController
         foreach ($run("SELECT branch_id, COALESCE(SUM(amount),0) AS t,
                               COALESCE(SUM(CASE WHEN payment_method = 'Cash' THEN amount ELSE 0 END),0) AS cash_t
                         FROM customer_payments
-                        WHERE branch_id IS NOT NULL AND status = 'COMPLETED'
+                        WHERE branch_id IS NOT NULL AND payment_method <> 'Store Credit'
                           AND DATE(payment_date) = ? GROUP BY branch_id") as $r) {
             $add($r['branch_id'], 'khata_received', $cents($r['t']));
             $add($r['branch_id'], 'khata_cash_received', $cents($r['cash_t']));
@@ -497,7 +526,7 @@ class ReportsController
         foreach ($run("SELECT branch_id, COALESCE(SUM(amount),0) AS t,
                               COALESCE(SUM(CASE WHEN payment_method = 'Cash' THEN amount ELSE 0 END),0) AS cash_t
                         FROM customer_payments
-                        WHERE branch_id IS NOT NULL AND status = 'REVERSED'
+                        WHERE branch_id IS NOT NULL AND payment_method <> 'Store Credit' AND status = 'REVERSED'
                           AND reversed_at IS NOT NULL AND DATE(reversed_at) = ?
                         GROUP BY branch_id") as $r) {
             $add($r['branch_id'], 'khata_received', -$cents($r['t']));
@@ -506,7 +535,7 @@ class ReportsController
         foreach ($run("SELECT branch_id, COALESCE(SUM(amount),0) AS t,
                               COALESCE(SUM(CASE WHEN payment_method = 'Cash' THEN amount ELSE 0 END),0) AS cash_t
                         FROM supplier_payments
-                        WHERE status = 'COMPLETED' AND DATE(payment_date) = ?
+                        WHERE DATE(payment_date) = ?
                         GROUP BY branch_id") as $r) {
             $add($r['branch_id'], 'supplier_payments_paid', $cents($r['t']));
             $add($r['branch_id'], 'supplier_cash_paid', $cents($r['cash_t']));
@@ -527,11 +556,13 @@ class ReportsController
         }
 
         // Opening cash/bank (Stage F): informational opening figure per
-        // branch, shown on every daily report; never part of net movement.
+        // branch, shown only on its own balance_date; never part of net
+        // movement and never repeated on later days.
         try {
-            foreach ($pdo->query(
-                "SELECT branch_id, account_type, amount FROM opening_balances"
-            )->fetchAll(PDO::FETCH_ASSOC) as $r) {
+            foreach ($run(
+                "SELECT branch_id, account_type, amount FROM opening_balances
+                 WHERE balance_date = ?"
+            ) as $r) {
                 $add($r['branch_id'],
                     $r['account_type'] === 'BANK' ? 'opening_bank' : 'opening_cash',
                     $cents($r['amount']));
@@ -547,7 +578,7 @@ class ReportsController
                 continue;
             }
             $row['net_cash_movement'] = $row['checkout_cash_received']
-                - $row['void_cash_refund']
+                - $row['void_cash_refund'] - $row['sales_return_cash_refund']
                 + $row['khata_cash_received'] - $row['supplier_cash_paid']
                 - $row['cash_expenses'];
             $isUnknown = $row['branch_id'] === null;

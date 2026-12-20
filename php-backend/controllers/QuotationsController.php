@@ -74,6 +74,106 @@ class QuotationsController
                 || (int)$quote['branch_id'] !== (int)$session['branchId']);
     }
 
+    // quotations.loading_fee (migration 016) stores the estimate
+    // loading fee as its own amount, never as a negative discount:
+    //   subtotal (lines) + loading_fee - discount_amount = grand_total
+    // Legacy POS estimates (pre-016) wrote the fee as
+    // discount_amount = order_discount - loading_fee plus a human note
+    // "Loading fee Rs. X included in total."; that note is still parsed
+    // when the column is zero so old rows convert with the correct
+    // fee/discount split.
+    private const LOADING_FEE_MARKER = '/\s*\[loading_fee:([0-9]+(?:\.[0-9]{1,2})?)\]\s*$/';
+
+    private static function loadingFeeFromNotes(?string $notes): float
+    {
+        if ($notes === null || $notes === '') {
+            return 0.0;
+        }
+        if (preg_match(self::LOADING_FEE_MARKER, $notes, $m)) {
+            return round((float)$m[1], 2);
+        }
+        if (preg_match('/Loading fee Rs\.\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)\s+included in total\./i', $notes, $m)) {
+            return round((float)str_replace(',', '', $m[1]), 2);
+        }
+        return 0.0;
+    }
+
+    private static function notesWithoutLoadingMarker(?string $notes): ?string
+    {
+        if ($notes === null) {
+            return null;
+        }
+        $clean = trim((string)preg_replace(self::LOADING_FEE_MARKER, '', $notes));
+        return $clean === '' ? null : $clean;
+    }
+
+    /** Expose loading_fee (column, legacy-note fallback) on a quote row. */
+    private static function presentQuote(array $quote): array
+    {
+        $columnFee = round((float)($quote['loading_fee'] ?? 0), 2);
+        $quote['loading_fee'] = $columnFee > 0
+            ? $columnFee
+            : self::loadingFeeFromNotes($quote['notes'] ?? null);
+        $quote['notes'] = self::notesWithoutLoadingMarker($quote['notes'] ?? null);
+        $quote['subtotal'] = (float)($quote['subtotal'] ?? 0);
+        $quote['discount_amount'] = (float)($quote['discount_amount'] ?? 0);
+        return $quote;
+    }
+
+    /**
+     * Idempotency-Key header (migration 016:
+     * quotations.idempotency_key VARCHAR(128) NULL UNIQUE), staff
+     * requests only. A body idempotency_key is also accepted;
+     * header/body mismatch is 422.
+     */
+    private static function idempotencyKey(Request $request): ?string
+    {
+        $headerKey = $request->header('idempotency-key');
+        $bodyKey = $request->body('idempotency_key');
+        if ($headerKey !== null && $bodyKey !== null
+            && (!is_string($bodyKey) || trim($headerKey) !== trim($bodyKey))) {
+            Response::error('Idempotency-Key header and idempotency_key field do not match.', 422);
+        }
+        $key = $headerKey ?? $bodyKey;
+        if ($key === null) {
+            return null;
+        }
+        if (!is_string($key) || trim($key) === '' || strlen(trim($key)) > 128) {
+            Response::error('Idempotency-Key must be text of at most 128 characters.', 422);
+        }
+        return trim($key);
+    }
+
+    /** Replay response for an already-created quotation key. */
+    private static function replayQuotation(PDO $pdo, string $key, array $session): bool
+    {
+        $stmt = $pdo->prepare(
+            'SELECT id, quotation_number, subtotal, discount_amount, loading_fee,
+                    grand_total, status, branch_id
+             FROM quotations WHERE idempotency_key = ? LIMIT 1'
+        );
+        $stmt->execute([$key]);
+        $existing = $stmt->fetch(PDO::FETCH_ASSOC);
+        if (!$existing) {
+            return false;
+        }
+        if (self::hiddenFromCashier($session, $existing)) {
+            Response::error('Idempotency-Key was already used for another quotation.', 409);
+        }
+        Response::success([
+            'id' => (int)$existing['id'],
+            'quotation_number' => $existing['quotation_number'],
+            'subtotal' => (float)$existing['subtotal'],
+            'discount_amount' => (float)$existing['discount_amount'],
+            'loading_fee' => (float)$existing['loading_fee'],
+            'grand_total' => (float)$existing['grand_total'],
+            'status' => $existing['status'],
+            'branch_id' => $existing['branch_id'] !== null ? (int)$existing['branch_id'] : null,
+            'idempotent_replay' => true,
+        ], 'Quotation already recorded. Returning the original quotation.', 200);
+        return true; // unreachable: Response::success exits
+    }
+
     /**
      * GET /api/quotations
      */
@@ -131,6 +231,7 @@ class QuotationsController
         $quotes = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
         foreach ($quotes as &$q) {
+            $q = self::presentQuote($q);
             $q['id'] = (int)$q['id'];
             $q['grand_total'] = (float)$q['grand_total'];
             $q['items_count'] = (int)$q['items_count'];
@@ -166,6 +267,8 @@ class QuotationsController
             return;
         }
         $quote['branch_id'] = $quote['branch_id'] !== null ? (int)$quote['branch_id'] : null;
+        $quote = self::presentQuote($quote);
+        $quote['grand_total'] = (float)$quote['grand_total'];
 
         $itemsStmt = $pdo->prepare("
             SELECT qi.*, p.name as product_name, p.sku, p.unit, p.current_stock
@@ -182,65 +285,206 @@ class QuotationsController
 
     /**
      * POST /api/quotations
+     *
+     * Authenticated (staff estimate/quotation): custom unit prices are
+     * kept, a missing/zero unit_price falls back to the product selling
+     * price, totals are recomputed server-side as
+     *   lines total + loading_fee - discount_amount = grand_total
+     * (loading_fee is its own amount in quotations.loading_fee;
+     * a negative discount is never stored).
+     *
+     * Unauthenticated (public storefront inquiry): allowed only as a
+     * DRAFT inquiry with server-side selling prices (client unit_price,
+     * subtotal, discount, loading fee, customer_id, branch and status
+     * are all ignored), no customer khata is created or linked, and
+     * size/rate sanity limits apply. A present-but-invalid token still
+     * gets 401, mirroring the public products catalog.
      */
     public function store(Request $request, array $params = []): void
     {
-        $session = Auth::requireAuth($request);
-        self::assertWriteBranch($session, $request->body('branch_id'));
-        // New quotations belong to the session branch; an ADMIN may name
-        // another branch explicitly (validated below).
-        $requestedBranch = self::requestedBranchId($request->body('branch_id'));
-        $branchId = (self::isAdmin($session) && $requestedBranch !== null && $requestedBranch > 0)
-            ? $requestedBranch
-            : (int)$session['branchId'];
+        $isPublic = !$request->getBearerToken();
+        $session = $isPublic ? null : Auth::requireAuth($request);
+        // Public inquiries never carry a key (nothing to replay safely).
+        $idempotencyKey = $isPublic ? null : self::idempotencyKey($request);
+        if ($idempotencyKey !== null) {
+            self::replayQuotation(Database::getConnection(), $idempotencyKey, $session);
+        }
 
-        $customerId = $request->body('customer_id') ? (int)$request->body('customer_id') : null;
-        $customerName = trim((string)$request->body('customer_name', ''));
-        $customerPhone = trim((string)$request->body('customer_phone', '')) ?: null;
-        $projectTitle = trim((string)$request->body('project_title', 'General Construction Estimate')) ?: 'General Construction Estimate';
         $items = $request->body('items', []);
-        $subtotal = (float)$request->body('subtotal', 0);
-        $discountAmount = (float)$request->body('discount_amount', 0);
-        $validUntil = $request->body('valid_until') ?: date('Y-m-d', strtotime('+15 days'));
-        $notes = trim((string)$request->body('notes', ''));
-
         if (empty($items) || !is_array($items)) {
             Response::error('Quotation must contain at least one item.', 400);
+            return;
+        }
+        if (count($items) > 100) {
+            Response::error('Quotation cannot contain more than 100 items.', 422);
             return;
         }
 
         $pdo = Database::getConnection();
 
-        if ($branchId !== (int)$session['branchId']) {
-            $branchStmt = $pdo->prepare('SELECT id FROM branches WHERE id = ?');
-            $branchStmt->execute([$branchId]);
-            if (!$branchStmt->fetch()) {
-                Response::error('Selected branch does not exist.', 422);
+        if ($isPublic) {
+            $customerId = null;
+            $customerName = substr(trim((string)$request->body('customer_name', '')), 0, 150)
+                ?: 'Online Customer / Contractor';
+            $customerPhone = substr(trim((string)$request->body('customer_phone', '')), 0, 50) ?: null;
+            $projectTitle = substr(trim((string)$request->body('project_title', 'Website Material Estimate')), 0, 200)
+                ?: 'Website Material Estimate';
+            $notes = substr(trim((string)$request->body('notes', '')), 0, 2000);
+            $discountAmount = 0.0;
+            $loadingFee = 0.0;
+            $clientSubtotal = 0.0;
+            $validUntil = date('Y-m-d', strtotime('+15 days'));
+            $status = 'DRAFT';
+            $createdBy = null;
+            // Storefront inquiries land in the first active branch so
+            // that branch's staff can see and follow them up.
+            $branchId = (int)($pdo->query(
+                "SELECT id FROM branches WHERE status = 'ACTIVE' ORDER BY id ASC LIMIT 1"
+            )->fetchColumn() ?: 0);
+            if ($branchId <= 0) {
+                Response::error('Online inquiry is temporarily unavailable.', 503);
                 return;
             }
-        }
+            // Rate sanity: cap repeated public inquiries from the same
+            // phone number; the WhatsApp path stays available regardless.
+            if ($customerPhone !== null && $customerPhone !== 'Website Inquiry') {
+                $rateStmt = $pdo->prepare(
+                    "SELECT COUNT(*) FROM quotations
+                     WHERE customer_phone = ? AND created_by IS NULL
+                       AND created_at >= NOW() - INTERVAL 1 HOUR"
+                );
+                $rateStmt->execute([$customerPhone]);
+                if ((int)$rateStmt->fetchColumn() >= 20) {
+                    Response::error('Too many inquiries from this number. Please contact us on WhatsApp.', 429);
+                    return;
+                }
+            }
+        } else {
+            self::assertWriteBranch($session, $request->body('branch_id'));
+            // New quotations belong to the session branch; an ADMIN may
+            // name another branch explicitly (validated below).
+            $requestedBranch = self::requestedBranchId($request->body('branch_id'));
+            $branchId = (self::isAdmin($session) && $requestedBranch !== null && $requestedBranch > 0)
+                ? $requestedBranch
+                : (int)$session['branchId'];
+            $customerId = $request->body('customer_id') ? (int)$request->body('customer_id') : null;
+            $customerName = trim((string)$request->body('customer_name', ''));
+            $customerPhone = trim((string)$request->body('customer_phone', '')) ?: null;
+            $projectTitle = trim((string)$request->body('project_title', 'General Construction Estimate')) ?: 'General Construction Estimate';
+            $discountAmount = round((float)$request->body('discount_amount', 0), 2);
+            $loadingFee = round((float)$request->body('loading_fee', 0), 2);
+            $clientSubtotal = round((float)$request->body('subtotal', 0), 2);
+            $validUntil = $request->body('valid_until') ?: date('Y-m-d', strtotime('+15 days'));
+            $notes = trim((string)$request->body('notes', ''));
+            $status = 'SENT';
+            $createdBy = (int)$session['userId'];
 
-        if ($customerName === '' && $customerId) {
-            $custStmt = $pdo->prepare("SELECT name, phone FROM customers WHERE id = ?");
-            $custStmt->execute([$customerId]);
-            $cRow = $custStmt->fetch(PDO::FETCH_ASSOC);
-            if ($cRow) {
-                $customerName = $cRow['name'];
-                if (!$customerPhone) $customerPhone = $cRow['phone'];
+            if ($loadingFee < 0) {
+                Response::error('Loading fee cannot be negative.', 422);
+                return;
+            }
+            if ($discountAmount < 0) {
+                // Legacy POS estimate payload: discount_amount carried
+                // order_discount - loading_fee with the fee named in
+                // notes. Reconstruct the honest split; a negative
+                // discount with no identifiable loading fee is rejected
+                // instead of being stored.
+                $legacyFee = self::loadingFeeFromNotes($notes);
+                if ($loadingFee <= 0 && $legacyFee > 0) {
+                    $loadingFee = $legacyFee;
+                    $discountAmount = round($discountAmount + $legacyFee, 2);
+                }
+                if ($discountAmount < 0) {
+                    Response::error('Discount cannot be negative. Send loading_fee as its own amount.', 422);
+                    return;
+                }
+            }
+            if ($branchId !== (int)$session['branchId']) {
+                $branchStmt = $pdo->prepare('SELECT id FROM branches WHERE id = ?');
+                $branchStmt->execute([$branchId]);
+                if (!$branchStmt->fetch()) {
+                    Response::error('Selected branch does not exist.', 422);
+                    return;
+                }
+            }
+            if ($customerName === '' && $customerId) {
+                $custStmt = $pdo->prepare("SELECT name, phone FROM customers WHERE id = ?");
+                $custStmt->execute([$customerId]);
+                $cRow = $custStmt->fetch(PDO::FETCH_ASSOC);
+                if ($cRow) {
+                    $customerName = $cRow['name'];
+                    if (!$customerPhone) $customerPhone = $cRow['phone'];
+                }
+            }
+            if ($customerName === '') {
+                $customerName = 'Walk-in / Project Estimate';
             }
         }
 
-        if ($customerName === '') {
-            $customerName = 'Walk-in / Project Estimate';
+        // Resolve and validate lines. Public inquiries always price
+        // from the products table; staff lines keep their custom price
+        // and only fall back to selling_price when unit_price is missing/zero.
+        $productStmt = $pdo->prepare(
+            "SELECT id, selling_price, status FROM products WHERE id = ?"
+        );
+        $lines = [];
+        $linesTotal = 0.0;
+        $itemDiscountTotal = 0.0;
+        foreach ($items as $it) {
+            if (!is_array($it)) {
+                Response::error('Each quotation item must be an object.', 422);
+                return;
+            }
+            $pId = (int)($it['product_id'] ?? 0);
+            $qty = (float)($it['quantity'] ?? 0);
+            if ($pId <= 0 || $qty <= 0 || $qty > 1000000) {
+                Response::error('Each quotation item needs a product and a valid quantity greater than zero.', 422);
+                return;
+            }
+            $productStmt->execute([$pId]);
+            $product = $productStmt->fetch(PDO::FETCH_ASSOC);
+            if (!$product || ($isPublic && $product['status'] !== 'active')) {
+                Response::error('One or more quotation items are not available.', 422);
+                return;
+            }
+            if ($isPublic || !isset($it['unit_price']) || $it['unit_price'] === ''
+                || (float)$it['unit_price'] <= 0) {
+                $price = round((float)$product['selling_price'], 2);
+            } else {
+                $price = round((float)$it['unit_price'], 2);
+            }
+            if ($price < 0) {
+                Response::error('Quotation item prices cannot be negative.', 422);
+                return;
+            }
+            $lineTotal = round($qty * $price, 2);
+            $linesTotal = round($linesTotal + $lineTotal, 2);
+            $itemDiscountTotal = round($itemDiscountTotal
+                + max(0.0, round((float)($it['discount'] ?? 0), 2)), 2);
+            $lines[] = ['product_id' => $pId, 'quantity' => $qty,
+                        'unit_price' => $price, 'line_total' => $lineTotal];
         }
 
-        if ($subtotal <= 0) {
-            foreach ($items as $it) {
-                $subtotal += (float)($it['quantity'] ?? 0) * (float)($it['unit_price'] ?? 0);
+        // A client subtotal below the lines total means line-level
+        // discounts were already applied in the cart (POS estimate);
+        // fold that difference into discount_amount so the identity
+        // lines + loading - discount = grand total holds exactly and
+        // the estimate total still matches the cart.
+        if (!$isPublic) {
+            // Per-line cart discounts fold into discount_amount; any
+            // remaining gap to the client subtotal is folded too.
+            $discountAmount = round($discountAmount + $itemDiscountTotal, 2);
+            $netLines = round($linesTotal - $itemDiscountTotal, 2);
+            if ($clientSubtotal > 0 && $clientSubtotal < $netLines - 0.01) {
+                $discountAmount = round($discountAmount + ($netLines - $clientSubtotal), 2);
             }
         }
-
-        $grandTotal = max(0, round($subtotal - $discountAmount, 2));
+        $subtotal = $linesTotal;
+        if ($discountAmount > $subtotal + $loadingFee + 0.01) {
+            Response::error('Discount cannot exceed the quotation total.', 422);
+            return;
+        }
+        $grandTotal = max(0.0, round($subtotal + $loadingFee - $discountAmount, 2));
 
         Database::beginTransaction();
 
@@ -250,14 +494,15 @@ class QuotationsController
             $stmt = $pdo->prepare("
                 INSERT INTO quotations (
                     quotation_number, customer_id, customer_name, customer_phone,
-                    project_title, valid_until, subtotal, discount_amount, grand_total,
-                    status, notes, created_by, branch_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'SENT', ?, ?, ?)
+                    project_title, valid_until, subtotal, discount_amount, loading_fee,
+                    grand_total, status, notes, created_by, branch_id, idempotency_key
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ");
             $stmt->execute([
                 $quoteNumber, $customerId, $customerName, $customerPhone,
-                $projectTitle, $validUntil, $subtotal, $discountAmount, $grandTotal,
-                $notes ?: null, $session['userId'], $branchId
+                $projectTitle, $validUntil, $subtotal, $discountAmount, $loadingFee,
+                $grandTotal, $status, $notes ?: null, $createdBy, $branchId,
+                $idempotencyKey
             ]);
             $quoteId = (int)$pdo->lastInsertId();
 
@@ -265,23 +510,35 @@ class QuotationsController
                 INSERT INTO quotation_items (quotation_id, product_id, quantity, unit_price, line_total)
                 VALUES (?, ?, ?, ?, ?)
             ");
-
-            foreach ($items as $it) {
-                $pId = (int)$it['product_id'];
-                $qty = (float)$it['quantity'];
-                $price = (float)$it['unit_price'];
-                $total = round($qty * $price, 2);
-
-                if ($qty <= 0) continue;
-
-                $itemStmt->execute([$quoteId, $pId, $qty, $price, $total]);
+            foreach ($lines as $line) {
+                $itemStmt->execute([$quoteId, $line['product_id'], $line['quantity'],
+                                    $line['unit_price'], $line['line_total']]);
             }
 
-            Auth::logAudit($session['userId'], 'CREATE_QUOTATION', 'Quotations', $quoteId, "Created quotation #{$quoteNumber}", $request->getClientIp());
+            if (!$isPublic) {
+                Auth::logAudit($session['userId'], 'CREATE_QUOTATION', 'Quotations', $quoteId, "Created quotation #{$quoteNumber}", $request->getClientIp());
+            }
 
             Database::commit();
 
-            Response::success(['id' => $quoteId, 'quotation_number' => $quoteNumber, 'grand_total' => $grandTotal, 'branch_id' => $branchId], 'Quotation created successfully', 201);
+            Response::success([
+                'id' => $quoteId,
+                'quotation_number' => $quoteNumber,
+                'subtotal' => $subtotal,
+                'discount_amount' => $discountAmount,
+                'loading_fee' => $loadingFee,
+                'grand_total' => $grandTotal,
+                'status' => $status,
+                'branch_id' => $branchId,
+            ], $isPublic ? 'Inquiry recorded successfully' : 'Quotation created successfully', 201);
+        } catch (\PDOException $e) {
+            Database::rollBack();
+            if ($idempotencyKey !== null
+                && ((string)$e->getCode() === '23000' || str_contains($e->getMessage(), '1062'))) {
+                self::replayQuotation($pdo, $idempotencyKey, $session);
+            }
+            error_log('Failed to create quotation: ' . $e->getMessage());
+            Response::error('Failed to create quotation. Please try again.', 500);
         } catch (\Throwable $e) {
             Database::rollBack();
             error_log('Failed to create quotation: ' . $e->getMessage());
@@ -299,21 +556,37 @@ class QuotationsController
         $id = (int)($params['id'] ?? 0);
         $status = strtoupper(trim((string)$request->body('status', '')));
 
-        $validStatuses = ['PENDING', 'ACCEPTED', 'REJECTED', 'EXPIRED'];
+        // Status values must match the DB ENUM
+        // (DRAFT/SENT/ACCEPTED/CONVERTED/EXPIRED). CONVERTED is set only
+        // by convert-to-sale, never directly, and a CONVERTED quotation
+        // can never move back to another status.
+        $validStatuses = ['DRAFT', 'SENT', 'ACCEPTED', 'EXPIRED'];
         if (!in_array($status, $validStatuses, true)) {
-            Response::error('Invalid quotation status.', 400);
+            Response::error('Invalid quotation status. Allowed: DRAFT, SENT, ACCEPTED, EXPIRED.', 422);
             return;
         }
 
         $pdo = Database::getConnection();
-        $stmt = $pdo->prepare('SELECT id, branch_id FROM quotations WHERE id = ?');
+        $stmt = $pdo->prepare('SELECT id, branch_id, status FROM quotations WHERE id = ?');
         $stmt->execute([$id]);
         $quote = $stmt->fetch(PDO::FETCH_ASSOC);
         if (!$quote || self::hiddenFromCashier($session, $quote)) {
             Response::error('Quotation not found.', 404);
             return;
         }
-        $pdo->prepare("UPDATE quotations SET status = ? WHERE id = ?")->execute([$status, $id]);
+        if ($quote['status'] === 'CONVERTED') {
+            Response::error('A converted quotation cannot change status.', 409);
+            return;
+        }
+        // Conditional update closes the race with a concurrent conversion.
+        $upd = $pdo->prepare(
+            "UPDATE quotations SET status = ? WHERE id = ? AND status <> 'CONVERTED'"
+        );
+        $upd->execute([$status, $id]);
+        if ($upd->rowCount() !== 1 && $quote['status'] !== $status) {
+            Response::error('A converted quotation cannot change status.', 409);
+            return;
+        }
 
         Response::success(null, "Quotation status updated to {$status}");
     }
@@ -347,7 +620,22 @@ class QuotationsController
 
             if ($quote['status'] === 'CONVERTED') {
                 Database::rollBack();
-                Response::error('This quotation has already been converted into a sale.', 400);
+                Response::error('This quotation has already been converted into a sale.', 409);
+                return;
+            }
+
+            // Atomic conversion claim: exactly one transaction can move
+            // the quotation to CONVERTED. Any later failure rolls this
+            // back with the rest of the conversion, so the quotation is
+            // never left CONVERTED without its sale.
+            $claim = $pdo->prepare(
+                "UPDATE quotations SET status = 'CONVERTED'
+                 WHERE id = ? AND status <> 'CONVERTED'"
+            );
+            $claim->execute([$id]);
+            if ($claim->rowCount() !== 1) {
+                Database::rollBack();
+                Response::error('This quotation has already been converted into a sale.', 409);
                 return;
             }
 
@@ -415,7 +703,32 @@ class QuotationsController
             // sale row starts at 0 and is updated in this transaction.
             $totalCogs = 0.0;
 
+            // Bill totals identity: lines total + loading fee - discount
+            // = grand total. The loading fee is its own amount (notes
+            // (column / legacy note, never a negative discount) and is
+            // carried into sales.loading_fee. Discount is derived from
+            // the stored grand total so legacy rows (negative discount
+            // encoding, cart line discounts folded into subtotal) still
+            // convert at exactly the quoted total with an honest split.
+            $linesTotal = 0.0;
+            foreach ($items as $it) {
+                $linesTotal = round($linesTotal + round((float)$it['line_total'], 2), 2);
+            }
+            $loadingFee = round((float)($quote['loading_fee'] ?? 0), 2);
+            if ($loadingFee <= 0) {
+                $loadingFee = self::loadingFeeFromNotes($quote['notes'] ?? null);
+            }
             $grandTotal = round((float)$quote['grand_total'], 2);
+            $discountAmount = round($linesTotal + $loadingFee - $grandTotal, 2);
+            if ($discountAmount < -0.01) {
+                // Stored total exceeds lines + loading (inconsistent
+                // legacy row): recompute from the stored discount
+                // instead of inventing a negative discount.
+                $discountAmount = max(0.0, round((float)$quote['discount_amount'], 2));
+                $grandTotal = max(0.0, round($linesTotal + $loadingFee - $discountAmount, 2));
+            } else {
+                $discountAmount = max(0.0, $discountAmount);
+            }
             $reqPaid = $request->body('paid_amount');
             $actualPaid = $reqPaid !== null ? round((float)$reqPaid, 2) : $grandTotal;
             if ($actualPaid < 0 || $actualPaid > $grandTotal + 0.01) {
@@ -474,15 +787,15 @@ class QuotationsController
                 INSERT INTO sales (
                     invoice_number, customer_id, branch_id, sale_date, subtotal, tax_amount, discount_amount,
                     grand_total, original_grand_total, net_total, returned_amount, cogs_total, gross_profit,
-                    paid_amount, tendered_amount, due_amount, payment_method, payment_status, cashier_id, cashier_name, shift_id
-                ) VALUES (?, ?, ?, NOW(), ?, 0, ?, ?, ?, ?, 0.00, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    paid_amount, tendered_amount, due_amount, payment_method, payment_status, cashier_id, cashier_name, shift_id, loading_fee
+                ) VALUES (?, ?, ?, NOW(), ?, 0, ?, ?, ?, ?, 0.00, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ");
             $insSale->execute([
                 $invoiceNumber,
                 $custId,
                 $branchId,
-                $quote['subtotal'],
-                $quote['discount_amount'],
+                $linesTotal,
+                $discountAmount,
                 $grandTotal,
                 $grandTotal,
                 $grandTotal,
@@ -495,15 +808,16 @@ class QuotationsController
                 $paymentStatus,
                 $session['userId'],
                 $session['name'] ?? null,
-                $shiftId
+                $shiftId,
+                $loadingFee
             ]);
             $saleId = (int)$pdo->lastInsertId();
 
             $insSaleItem = $pdo->prepare("
                 INSERT INTO sale_items (
                     sale_id, product_id, quantity, unit_cost, unit_price, discount, line_total, line_profit,
-                    returned_quantity, remaining_quantity
-                ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, 0.00, ?)
+                    returned_quantity, remaining_quantity, delivered_quantity
+                ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, 0.00, 0.00, ?)
             ");
 
             $updateGlobalStock = $pdo->prepare("
@@ -620,7 +934,8 @@ class QuotationsController
                 }
             }
 
-            $pdo->prepare("UPDATE quotations SET status = 'CONVERTED' WHERE id = ?")->execute([$id]);
+            // Status was already claimed CONVERTED at the start of this
+            // transaction (conditional update above).
 
             Auth::logAudit(
                 $session['userId'],
@@ -639,6 +954,10 @@ class QuotationsController
                 'invoice_number' => $invoiceNumber,
                 'cogs_total'     => round($totalCogs, 2),
                 'gross_profit'   => $grossProfit,
+                'subtotal'       => $linesTotal,
+                'discount_amount' => $discountAmount,
+                'loading_fee'    => $loadingFee,
+                'grand_total'    => $grandTotal,
             ], "Quotation converted to Invoice {$invoiceNumber} successfully!", 201);
         } catch (\Throwable $e) {
             Database::rollBack();

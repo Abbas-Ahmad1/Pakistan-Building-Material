@@ -51,6 +51,24 @@ export function normalizePkMobile(raw: string): string | null {
   return /^03\d{9}$/.test(digits) ? digits : null;
 }
 
+// Escape every value interpolated into the estimate print HTML so a
+// product/customer/store name containing markup cannot inject HTML/JS
+// into the print window (audit item 9).
+export function escapeHtml(value: unknown): string {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function newIdempotencyKey(): string {
+  const c: any = typeof crypto !== 'undefined' ? crypto : null;
+  if (c && typeof c.randomUUID === 'function') return c.randomUUID();
+  return `pos-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}-${Math.random().toString(36).slice(2, 12)}`;
+}
+
 export const PosTerminal: React.FC = () => {
   const { user, branches, currentBranch, switchBranch } = useAuth();
   const { settings } = useSettings();
@@ -94,11 +112,32 @@ export const PosTerminal: React.FC = () => {
     id: number;
     quotation_number: string;
     grand_total: number;
+    subtotal: number;
+    discount_amount: number;
+    loading_fee: number;
     customer_name: string;
     customer_phone: string;
     items: { name: string; unit: string; quantity: number; unit_price: number; line_total: number }[];
   } | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  // Idempotency (audit item 4): one stable key per checkout/estimate
+  // attempt. The key is bound to the exact payload signature, so a
+  // retry/double-click with the same cart reuses it, any cart/payment
+  // change mints a new one, and success clears it for the next bill.
+  const saleIdempotencyRef = useRef<{ key: string; signature: string } | null>(null);
+  const estimateIdempotencyRef = useRef<{ key: string; signature: string } | null>(null);
+  const checkoutInFlightRef = useRef(false);
+  const estimateInFlightRef = useRef(false);
+  const idempotencyKeyFor = (
+    ref: { current: { key: string; signature: string } | null },
+    payload: unknown
+  ): string => {
+    const signature = JSON.stringify(payload);
+    if (!ref.current || ref.current.signature !== signature) {
+      ref.current = { key: newIdempotencyKey(), signature };
+    }
+    return ref.current.key;
+  };
 
   // Completed Invoice Modal
   const [completedSale, setCompletedSale] = useState<Sale | null>(null);
@@ -300,6 +339,8 @@ export const PosTerminal: React.FC = () => {
     }
 
     setCart((prev) => {
+      // Duplicate lines are merged into the existing line for this
+      // product (audit item 3), never added as a second line.
       const existing = prev.find((item) => item.product.id === product.id);
       if (existing) {
         return prev.map((item) => {
@@ -405,9 +446,61 @@ export const PosTerminal: React.FC = () => {
     return Math.round(cart.reduce((sum, item) => sum + item.lineTotal, 0) * 100) / 100;
   }, [cart]);
 
+  // Loading fee is ADMIN-only (audit item 8): a cashier cannot set it,
+  // and the effective fee is forced to 0 for cashiers everywhere
+  // (screen total, payload, receipt fallback, estimate) so the total
+  // on screen always matches what the server stores/prints.
+  const effectiveLoadingFee = isAdmin ? Math.max(0, Number(loadingFee) || 0) : 0;
+
   const grandTotal = useMemo(() => {
-    return Math.max(0, Math.round((cartSubtotal - (Number(orderDiscount) || 0) + (Number(loadingFee) || 0)) * 100) / 100);
-  }, [cartSubtotal, orderDiscount, loadingFee]);
+    return Math.max(0, Math.round((cartSubtotal - (Number(orderDiscount) || 0) + effectiveLoadingFee) * 100) / 100);
+  }, [cartSubtotal, orderDiscount, effectiveLoadingFee]);
+
+  // Merge duplicate product+tier lines (audit item 3) before sending:
+  // addToCart already merges on add, this is the safety net so the
+  // payload can never carry two lines for the same product+tier
+  // (which could oversell stock line-by-line on the server).
+  const mergedCartLines = () => {
+    const byKey = new Map<string, CartItem>();
+    for (const item of cart) {
+      const key = `${item.product.id}:${item.priceTier}`;
+      const delivered = Math.max(0, Math.min(item.quantity, item.delivered_quantity ?? item.quantity));
+      const existing = byKey.get(key);
+      if (!existing) {
+        byKey.set(key, { ...item, delivered_quantity: delivered });
+      } else {
+        const quantity = existing.quantity + item.quantity;
+        byKey.set(key, {
+          ...existing,
+          quantity,
+          delivered_quantity: Math.min(quantity, (existing.delivered_quantity ?? 0) + delivered),
+          discount: Math.round(((existing.discount || 0) + (item.discount || 0)) * 100) / 100,
+          lineTotal: Math.round((existing.lineTotal + item.lineTotal) * 100) / 100,
+        });
+      }
+    }
+    return Array.from(byKey.values());
+  };
+
+  // Aggregate stock check across all lines of a product (audit item 3).
+  const aggregateStockError = (): string | null => {
+    const allowNegative = (settings as any)?.allow_negative_stock;
+    if (allowNegative === true || allowNegative === 'true' || allowNegative === 1 || allowNegative === '1') return null;
+    const qtyByProduct = new Map<number, { name: string; qty: number; stock: number; unit: string }>();
+    for (const item of cart) {
+      const cur = qtyByProduct.get(item.product.id) || {
+        name: item.product.name, qty: 0, stock: Number(item.product.current_stock || 0), unit: item.product.unit,
+      };
+      cur.qty += item.quantity;
+      qtyByProduct.set(item.product.id, cur);
+    }
+    for (const entry of qtyByProduct.values()) {
+      if (entry.qty > entry.stock) {
+        return `Insufficient stock for '${entry.name}': cart has ${entry.qty}, available ${Math.max(0, entry.stock)} ${entry.unit}.`;
+      }
+    }
+    return null;
+  };
 
   // Delivery Units Summary for Cart
   const cartDeliveryTotals = useMemo(() => {
@@ -553,6 +646,7 @@ export const PosTerminal: React.FC = () => {
 
   // Complete Sale Checkout
   const handleCheckout = async () => {
+    if (checkoutInFlightRef.current) return; // double-click guard
     setErrorMsg(null);
 
     if (cart.length === 0) {
@@ -576,35 +670,59 @@ export const PosTerminal: React.FC = () => {
       return;
     }
 
+    const stockError = aggregateStockError();
+    if (stockError) {
+      setErrorMsg(stockError);
+      return;
+    }
+
     // Credit limit is enforced by the backend after advance consumption
     // (the frontend projection cannot see advance), so checkout is not
     // hard-blocked here; the warning + ADMIN override reason above are
     // sent and the backend 422/403 message is shown if it still exceeds.
 
+    checkoutInFlightRef.current = true;
     setIsSubmitting(true);
     try {
       const activeBranchId = user?.branch_id || currentBranch?.id || 1;
+      const lines = mergedCartLines();
+      // Partial delivery (audit item 11): send each line's actual
+      // picked quantity and its remaining balance; never force
+      // picked = purchased. delivery_status summarises the bill:
+      // DELIVERED (nothing pending), PENDING_DELIVERY (nothing picked
+      // yet) or PARTIAL_DELIVERY (some picked, some remaining).
+      const totalPicked = lines.reduce((sum, item) => sum + (item.delivered_quantity ?? item.quantity), 0);
+      const totalRemaining = lines.reduce(
+        (sum, item) => sum + Math.max(0, item.quantity - (item.delivered_quantity ?? item.quantity)), 0);
+      const deliveryStatus =
+        totalRemaining <= 0 ? 'DELIVERED' : totalPicked <= 0 ? 'PENDING_DELIVERY' : 'PARTIAL_DELIVERY';
       const payload = {
         branch_id: activeBranchId,
         customer_id: matchedCustomer?.id,
         customer_phone: canonicalMobile,
         customer_name: matchedCustomer ? matchedCustomer.name : customerNameInput.trim(),
         shift_id: activeShift?.id,
-        items: cart.map((item) => ({
-          product_id: item.product.id,
-          quantity: item.quantity,
-          delivered_quantity: item.delivered_quantity !== undefined ? item.delivered_quantity : item.quantity,
-          unit_price: item.unitPrice,
-          price_tier: item.priceTier,
-          discount: item.discount,
-        })),
+        delivery_status: deliveryStatus,
+        items: lines.map((item) => {
+          const deliveredQty = Math.max(0, Math.min(item.quantity, item.delivered_quantity ?? item.quantity));
+          return {
+            product_id: item.product.id,
+            quantity: item.quantity,
+            delivered_quantity: deliveredQty,
+            remaining_quantity: Math.max(0, item.quantity - deliveredQty),
+            unit_price: item.unitPrice,
+            price_tier: item.priceTier,
+            discount: item.discount,
+          };
+        }),
         discount_amount: Number(orderDiscount) || 0,
-        loading_fee: Number(loadingFee) || 0,
+        loading_fee: effectiveLoadingFee,
         paid_amount: paidForBill,
         tendered_amount: paymentMethod === 'Cash' ? numPaid : paidForBill,
         credit_limit_override_reason: creditOverrideReason.trim() || undefined,
         payment_method: paymentMethod,
       };
+      const saleIdempotencyKey = idempotencyKeyFor(saleIdempotencyRef, payload);
 
       // Backend store() returns a flat summary { sale_id, invoice_number,
       // grand_total, paid_amount, due_amount, payment_status, ... }, not a
@@ -626,7 +744,8 @@ export const PosTerminal: React.FC = () => {
         payment_status: Sale['payment_status'];
       }>('/api/sales', {
         method: 'POST',
-        body: JSON.stringify(payload),
+        headers: { 'Idempotency-Key': saleIdempotencyKey },
+        body: JSON.stringify({ ...payload, idempotency_key: saleIdempotencyKey }),
       });
 
       if (res.success && res.data) {
@@ -666,11 +785,11 @@ export const PosTerminal: React.FC = () => {
               0,
               Number(res.data.grand_total || 0) +
                 (Number(orderDiscount) || 0) -
-                (Number(loadingFee) || 0)
+                effectiveLoadingFee
             ),
             tax_amount: Number(res.data.tax_amount || 0),
             discount_amount: Number(orderDiscount) || 0,
-            loading_fee: Number(loadingFee) || 0,
+            loading_fee: effectiveLoadingFee,
             grand_total: Number(res.data.grand_total || 0),
             paid_amount: Number(res.data.paid_amount || 0),
             tendered_amount: Number(res.data.tendered_amount || 0),
@@ -683,7 +802,7 @@ export const PosTerminal: React.FC = () => {
             cashier_name: user?.name || '',
             branch_id: activeBranchId,
             branch_name: currentBranch?.name,
-            items: cart.map((item) => ({
+            items: lines.map((item) => ({
               product_id: item.product.id,
               product_name: item.product.name,
               sku: item.product.sku,
@@ -700,6 +819,7 @@ export const PosTerminal: React.FC = () => {
         // Open print modal
         setCompletedSale(fullSale);
 
+        saleIdempotencyRef.current = null; // next bill gets a fresh key
         // Reset cart and customer identity for the next bill
         setCart([]);
         setCustomerMobile('');
@@ -718,6 +838,7 @@ export const PosTerminal: React.FC = () => {
     } catch (err: any) {
       setErrorMsg(err.message || 'Failed to complete transaction.');
     } finally {
+      checkoutInFlightRef.current = false;
       setIsSubmitting(false);
     }
   };
@@ -729,6 +850,7 @@ export const PosTerminal: React.FC = () => {
   // linked by id, a new name/number is stored on the quotation only
   // (no khata is created until an actual bill is made).
   const handleCreateEstimate = async () => {
+    if (estimateInFlightRef.current) return; // double-click guard
     setErrorMsg(null);
 
     if (cart.length === 0) {
@@ -741,30 +863,35 @@ export const PosTerminal: React.FC = () => {
       return;
     }
 
+    estimateInFlightRef.current = true;
     setIsCreatingEstimate(true);
     try {
       const activeBranchId = user?.branch_id || currentBranch?.id || 1;
       const customerName = matchedCustomer
         ? matchedCustomer.name
         : customerNameInput.trim() || 'Walk-in / Project Estimate';
+      const lines = mergedCartLines();
       const payload = {
         branch_id: activeBranchId,
         customer_id: matchedCustomer?.id ?? null,
         customer_name: customerName,
         customer_phone: canonicalMobile || '',
         project_title: 'POS Estimate',
-        // Cart line totals already include item discounts; order
-        // discount lowers the estimate, loading fee raises it, so the
-        // estimate total matches the cart grand total exactly.
+        // Audit item 12: loading fee is its own field, never folded
+        // into discount as a negative discount. Lines subtotal -
+        // discount + loading_fee = grand total shown on screen.
         subtotal: cartSubtotal,
-        discount_amount: (Number(orderDiscount) || 0) - (Number(loadingFee) || 0),
-        notes: Number(loadingFee) > 0 ? `Loading fee Rs. ${Number(loadingFee).toLocaleString()} included in total.` : '',
-        items: cart.map((item) => ({
+        discount_amount: Number(orderDiscount) || 0,
+        loading_fee: effectiveLoadingFee,
+        notes: effectiveLoadingFee > 0 ? `Loading fee Rs. ${effectiveLoadingFee.toLocaleString()} included in total.` : '',
+        items: lines.map((item) => ({
           product_id: item.product.id,
           quantity: item.quantity,
           unit_price: item.unitPrice,
+          discount: item.discount,
         })),
       };
+      const estimateIdempotencyKey = idempotencyKeyFor(estimateIdempotencyRef, payload);
 
       const res = await apiRequest<{
         id: number;
@@ -772,17 +899,22 @@ export const PosTerminal: React.FC = () => {
         grand_total: number;
       }>('/api/quotations', {
         method: 'POST',
-        body: JSON.stringify(payload),
+        headers: { 'Idempotency-Key': estimateIdempotencyKey },
+        body: JSON.stringify({ ...payload, idempotency_key: estimateIdempotencyKey }),
       });
 
       if (res.success && res.data) {
+        estimateIdempotencyRef.current = null; // next estimate gets a fresh key
         setEstimateSuccess({
           id: res.data.id,
           quotation_number: res.data.quotation_number,
           grand_total: Number(res.data.grand_total || grandTotal),
+          subtotal: cartSubtotal,
+          discount_amount: Number(orderDiscount) || 0,
+          loading_fee: effectiveLoadingFee,
           customer_name: customerName,
           customer_phone: canonicalMobile || '',
-          items: cart.map((item) => ({
+          items: lines.map((item) => ({
             name: item.product.name,
             unit: item.product.unit,
             quantity: item.quantity,
@@ -805,6 +937,7 @@ export const PosTerminal: React.FC = () => {
     } catch (err: any) {
       setErrorMsg(err.message || 'Estimate could not be created. Please try again.');
     } finally {
+      estimateInFlightRef.current = false;
       setIsCreatingEstimate(false);
     }
   };
@@ -814,20 +947,29 @@ export const PosTerminal: React.FC = () => {
     const rows = estimateSuccess.items
       .map(
         (it, i) =>
-          `<tr><td>${i + 1}</td><td>${it.name}</td><td>${it.quantity} ${it.unit}</td><td style="text-align:right">Rs. ${it.unit_price.toLocaleString()}</td><td style="text-align:right">Rs. ${it.line_total.toLocaleString()}</td></tr>`
+          `<tr><td>${i + 1}</td><td>${escapeHtml(it.name)}</td><td>${escapeHtml(it.quantity)} ${escapeHtml(it.unit)}</td><td style="text-align:right">Rs. ${escapeHtml(it.unit_price.toLocaleString())}</td><td style="text-align:right">Rs. ${escapeHtml(it.line_total.toLocaleString())}</td></tr>`
       )
       .join('');
+    const totalsRows = [
+      `<tr><td colspan="4" style="text-align:right">Subtotal</td><td style="text-align:right">Rs. ${escapeHtml(estimateSuccess.subtotal.toLocaleString())}</td></tr>`,
+      estimateSuccess.discount_amount > 0
+        ? `<tr><td colspan="4" style="text-align:right">Discount</td><td style="text-align:right">- Rs. ${escapeHtml(estimateSuccess.discount_amount.toLocaleString())}</td></tr>`
+        : '',
+      estimateSuccess.loading_fee > 0
+        ? `<tr><td colspan="4" style="text-align:right">Loading / Unloading Fee</td><td style="text-align:right">Rs. ${escapeHtml(estimateSuccess.loading_fee.toLocaleString())}</td></tr>`
+        : '',
+    ].join('');
     const win = window.open('', '_blank');
     if (!win) return;
-    win.document.write(`<!DOCTYPE html><html><head><title>Estimate ${estimateSuccess.quotation_number}</title>
+    win.document.write(`<!DOCTYPE html><html><head><title>Estimate ${escapeHtml(estimateSuccess.quotation_number)}</title>
       <style>body{font-family:Arial,sans-serif;padding:24px;color:#1c1917}table{width:100%;border-collapse:collapse;margin-top:16px}th,td{border:1px solid #d6d3d1;padding:8px;font-size:13px;text-align:left}th{background:#f5f5f4}</style></head><body>
-      <h2>${settings.store_name || 'Building Materials Store'}</h2>
-      <p><strong>Estimate / Quotation:</strong> ${estimateSuccess.quotation_number}<br/>
-      <strong>Customer:</strong> ${estimateSuccess.customer_name}${estimateSuccess.customer_phone ? ` (${estimateSuccess.customer_phone})` : ''}<br/>
-      <strong>Date:</strong> ${new Date().toLocaleDateString('en-PK')}</p>
+      <h2>${escapeHtml(settings.store_name || 'Building Materials Store')}</h2>
+      <p><strong>Estimate / Quotation:</strong> ${escapeHtml(estimateSuccess.quotation_number)}<br/>
+      <strong>Customer:</strong> ${escapeHtml(estimateSuccess.customer_name)}${estimateSuccess.customer_phone ? ` (${escapeHtml(estimateSuccess.customer_phone)})` : ''}<br/>
+      <strong>Date:</strong> ${escapeHtml(new Date().toLocaleDateString('en-PK'))}</p>
       <table><thead><tr><th>#</th><th>Item</th><th>Qty</th><th style="text-align:right">Rate</th><th style="text-align:right">Amount</th></tr></thead>
-      <tbody>${rows}</tbody></table>
-      <h3 style="text-align:right">Grand Total: Rs. ${estimateSuccess.grand_total.toLocaleString()}</h3>
+      <tbody>${rows}${totalsRows}</tbody></table>
+      <h3 style="text-align:right">Grand Total: Rs. ${escapeHtml(estimateSuccess.grand_total.toLocaleString())}</h3>
       <p style="font-size:12px;color:#57534e">This is an estimate only, not a bill. Prices and stock will be confirmed at the time of order.</p>
       </body></html>`);
     win.document.close();
@@ -848,6 +990,13 @@ export const PosTerminal: React.FC = () => {
       '',
       itemLines,
       '',
+      `Subtotal: Rs. ${estimateSuccess.subtotal.toLocaleString()}`,
+      ...(estimateSuccess.discount_amount > 0
+        ? [`Discount: - Rs. ${estimateSuccess.discount_amount.toLocaleString()}`]
+        : []),
+      ...(estimateSuccess.loading_fee > 0
+        ? [`Loading / Unloading Fee: Rs. ${estimateSuccess.loading_fee.toLocaleString()}`]
+        : []),
       `Grand Total: Rs. ${estimateSuccess.grand_total.toLocaleString()}`,
       'This is an estimate only, not a bill. Prices and stock will be confirmed at the time of order.',
     ].join('\n');
@@ -1755,7 +1904,9 @@ export const PosTerminal: React.FC = () => {
               <div className="flex items-center justify-between">
                 <span className="flex items-center space-x-1">
                   <span>Loading / Unloading Fee:</span>
-                  <span className="text-[10px] text-stone-400 font-normal">(Optional)</span>
+                  <span className="text-[10px] text-stone-400 font-normal">
+                    {isAdmin ? '(Optional)' : '(ADMIN only)'}
+                  </span>
                 </span>
                 <div className="relative">
                   <span className="absolute left-2 top-1/2 -translate-y-1/2 text-stone-400 text-[11px] font-bold">Rs.</span>
@@ -1763,12 +1914,19 @@ export const PosTerminal: React.FC = () => {
                     type="number"
                     min="0"
                     placeholder="0"
-                    value={loadingFee || ''}
-                    onChange={(e) => setLoadingFee(Math.max(0, Number(e.target.value)))}
-                    className="w-28 text-right pl-7 pr-2.5 py-1 text-xs font-bold border border-stone-300 rounded-lg focus:ring-1 focus:ring-amber-500 bg-white"
+                    disabled={!isAdmin}
+                    title={isAdmin ? undefined : 'Only an ADMIN can add a loading fee'}
+                    value={effectiveLoadingFee || ''}
+                    onChange={(e) => { if (isAdmin) setLoadingFee(Math.max(0, Number(e.target.value))); }}
+                    className="w-28 text-right pl-7 pr-2.5 py-1 text-xs font-bold border border-stone-300 rounded-lg focus:ring-1 focus:ring-amber-500 bg-white disabled:bg-stone-100 disabled:text-stone-400 disabled:cursor-not-allowed"
                   />
                 </div>
               </div>
+              {!isAdmin && (
+                <p className="text-[10px] text-stone-400 text-right">
+                  Loading fee can only be added by an ADMIN.
+                </p>
+              )}
 
               <div className="flex justify-between text-sm font-black text-stone-900 pt-2 border-t border-stone-200">
                 <span>Grand Total:</span>
@@ -2201,6 +2359,11 @@ export const PosTerminal: React.FC = () => {
                           </div>
                         </div>
 
+                        {remaining > 0 && (
+                          <div className="text-[10px] font-black text-amber-800 bg-amber-50 border border-amber-200 rounded px-2 py-1">
+                            Picked: {delivered} | Remaining: {remaining} {item.product.unit}
+                          </div>
+                        )}
                         <div className="flex items-center justify-between text-xs pt-1 border-t border-stone-100">
                           <button
                             type="button"
@@ -2238,7 +2401,9 @@ export const PosTerminal: React.FC = () => {
                   <div className="flex items-center justify-between">
                     <span className="flex items-center space-x-1">
                       <span>Loading / Unloading Fee:</span>
-                      <span className="text-[10px] text-stone-400 font-normal">(Opt)</span>
+                      <span className="text-[10px] text-stone-400 font-normal">
+                        {isAdmin ? '(Opt)' : '(ADMIN only)'}
+                      </span>
                     </span>
                     <div className="relative">
                       <span className="absolute left-2 top-1/2 -translate-y-1/2 text-stone-400 text-[10px] font-bold">Rs.</span>
@@ -2246,12 +2411,19 @@ export const PosTerminal: React.FC = () => {
                         type="number"
                         min="0"
                         placeholder="0"
-                        value={loadingFee || ''}
-                        onChange={(e) => setLoadingFee(Math.max(0, Number(e.target.value)))}
-                        className="w-24 text-right pl-6 pr-2 py-0.5 border rounded bg-white text-xs font-bold"
+                        disabled={!isAdmin}
+                        title={isAdmin ? undefined : 'Only an ADMIN can add a loading fee'}
+                        value={effectiveLoadingFee || ''}
+                        onChange={(e) => { if (isAdmin) setLoadingFee(Math.max(0, Number(e.target.value))); }}
+                        className="w-24 text-right pl-6 pr-2 py-0.5 border rounded bg-white text-xs font-bold disabled:bg-stone-100 disabled:text-stone-400 disabled:cursor-not-allowed"
                       />
                     </div>
                   </div>
+                  {!isAdmin && (
+                    <p className="text-[10px] text-stone-400 text-right">
+                      Loading fee can only be added by an ADMIN.
+                    </p>
+                  )}
                   <div className="flex justify-between text-sm font-black text-stone-900 pt-1 border-t border-stone-200">
                     <span>Grand Total:</span>
                     <span className="text-stone-900 text-base tracking-tight">Rs. {grandTotal.toLocaleString()}</span>

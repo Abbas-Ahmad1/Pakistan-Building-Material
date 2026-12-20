@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Users,
   Search,
@@ -29,6 +29,14 @@ import {
   Sale,
 } from '../types';
 import { ReceiptModal } from '../components/pos/ReceiptModal';
+// Stable Idempotency-Key for one form attempt: generated when the form
+// opens, reused if the same attempt is retried (timeout/double tap),
+// regenerated only after a success. The server dedupes on this key.
+const newIdempotencyKey = (prefix: string): string =>
+  typeof crypto !== 'undefined' && 'randomUUID' in crypto
+    ? crypto.randomUUID()
+    : `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+
 import { useAuth } from '../context/AuthContext';
 
 export const CustomersView: React.FC = () => {
@@ -58,6 +66,7 @@ export const CustomersView: React.FC = () => {
   const [paymentRef, setPaymentRef] = useState('');
   const [isProcessingPayment, setIsProcessingPayment] = useState(false);
   const [paymentError, setPaymentError] = useState('');
+  const paymentIdempotencyKeyRef = useRef<string | null>(null);
   const [paymentResult, setPaymentResult] = useState('');
   const [createError, setCreateError] = useState('');
   const [listError, setListError] = useState('');
@@ -172,16 +181,16 @@ export const CustomersView: React.FC = () => {
   // Submit Payment / Vasooli
   const handlePaymentSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!paymentCustomer || !paymentAmount) return;
+    if (!paymentCustomer || !paymentAmount || isProcessingPayment) return;
+    if (!paymentIdempotencyKeyRef.current) {
+      paymentIdempotencyKeyRef.current = newIdempotencyKey('khata');
+    }
 
     setIsProcessingPayment(true);
     setPaymentError('');
     setPaymentResult('');
     try {
-      const idempotencyKey =
-        typeof crypto !== 'undefined' && 'randomUUID' in crypto
-          ? crypto.randomUUID()
-          : `khata-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      const idempotencyKey = paymentIdempotencyKeyRef.current;
       const res = await apiRequest<any>(
         `/api/customers/${paymentCustomer.id}/payments`,
         {
@@ -205,6 +214,8 @@ export const CustomersView: React.FC = () => {
             (advance > 0 ? `, advance: Rs. ${advance.toLocaleString()}` : '') +
             `. New balance: Rs. ${newBalance.toLocaleString()}.`
         );
+        // Success: next payment in this modal is a new attempt.
+        paymentIdempotencyKeyRef.current = newIdempotencyKey('khata');
         setPaymentAmount('');
         setPaymentNotes('');
         setPaymentRef('');
@@ -625,6 +636,7 @@ export const CustomersView: React.FC = () => {
                           <button
                             type="button"
                             onClick={() => {
+                              paymentIdempotencyKeyRef.current = newIdempotencyKey('khata');
                               setPaymentError('');
                               setPaymentResult('');
                               setPaymentCustomer(c);

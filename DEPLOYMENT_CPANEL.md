@@ -46,7 +46,7 @@ This guide provides step-by-step instructions for deploying the Hardware Store P
    - Choose `php-backend/database.sql` from your local machine and click **Go** (creates all 42 relational tables with indexes and foreign keys).
    - Next, import `php-backend/seed.sql` — the CLEAN fresh-start seed: roles, one main branch, building-material categories/subcategories, walk-in customer and neutral settings only. No demo products, customers, suppliers, stock or balances, and no users.
    - NEVER import `php-backend/seed-demo.sql` into a client database. It contains demo data for disposable test databases only.
-   - Note: migrations 001–015 are pre-applied in a fresh install (`database.sql` records them in `schema_migrations`). Verify with `cd php-backend && php migrate_schema.php --status` — it should show 0 pending migrations.
+   - Note: migrations 001–016 are pre-applied in a fresh install (`database.sql` records them in `schema_migrations`). Verify with `cd php-backend && php migrate_schema.php --status` — it should show 0 pending migrations.
 
 ---
 

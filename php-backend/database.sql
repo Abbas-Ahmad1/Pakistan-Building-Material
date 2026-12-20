@@ -329,7 +329,9 @@ CREATE TABLE `purchases` (
   `payment_status` ENUM('PAID', 'PARTIAL', 'DUE') NOT NULL,
   `notes` TEXT DEFAULT NULL,
   `created_by` INT DEFAULT NULL,
+  `idempotency_key` VARCHAR(128) NULL,
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE INDEX `uq_purchases_idempotency` (`idempotency_key`),
   INDEX `idx_purchases_supplier` (`supplier_id`),
   INDEX `idx_purchases_date` (`purchase_date`),
   INDEX `idx_purchases_branch_date` (`branch_id`, `purchase_date`, `id`),
@@ -429,6 +431,8 @@ CREATE TABLE `sales` (
   -- the void, and void_* snapshots record the unwind (checkout refund,
   -- cash part of it, advance restored, due cancelled).
   `status` ENUM('COMPLETED', 'VOID') NOT NULL DEFAULT 'COMPLETED',
+  `idempotency_key` VARCHAR(128) NULL,
+  UNIQUE INDEX `uq_sales_idempotency` (`idempotency_key`),
   `voided_at` DATETIME NULL,
   `voided_by` INT NULL,
   `void_reason` VARCHAR(500) NULL,
@@ -512,17 +516,26 @@ CREATE TABLE `sales_returns` (
   `return_number` VARCHAR(100) NOT NULL UNIQUE,
   `sale_id` INT NOT NULL,
   `customer_id` INT NOT NULL,
+  `branch_id` INT NULL,
+  `shift_id` INT NULL,
   `total_refund_amount` DECIMAL(14,2) NOT NULL,
   `refund_type` ENUM('CASH_REFUND', 'LEDGER_ADJUSTMENT', 'MIXED') NOT NULL,
   `cash_refund_amount` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
   `ledger_credit_amount` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+  `excess_amount` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
   `reason` TEXT DEFAULT NULL,
   `processed_by` INT DEFAULT NULL,
+  `idempotency_key` VARCHAR(128) NULL,
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE INDEX `uq_sales_returns_idempotency` (`idempotency_key`),
   INDEX `idx_returns_sale` (`sale_id`),
   INDEX `idx_returns_customer` (`customer_id`),
+  INDEX `idx_returns_branch` (`branch_id`),
+  INDEX `idx_returns_shift` (`shift_id`),
   CONSTRAINT `fk_returns_sale` FOREIGN KEY (`sale_id`) REFERENCES `sales` (`id`),
   CONSTRAINT `fk_returns_customer` FOREIGN KEY (`customer_id`) REFERENCES `customers` (`id`),
+  CONSTRAINT `fk_returns_branch` FOREIGN KEY (`branch_id`) REFERENCES `branches` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `fk_returns_shift` FOREIGN KEY (`shift_id`) REFERENCES `cash_drawer_shifts` (`id`) ON DELETE SET NULL,
   CONSTRAINT `fk_returns_user` FOREIGN KEY (`processed_by`) REFERENCES `users` (`id`) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
@@ -652,7 +665,9 @@ CREATE TABLE `expenses` (
   `description` TEXT DEFAULT NULL,
   `recorded_by` INT DEFAULT NULL,
   `branch_id` INT NULL,
+  `idempotency_key` VARCHAR(128) NULL,
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE INDEX `uq_expenses_idempotency` (`idempotency_key`),
   INDEX `idx_expenses_category` (`category`),
   INDEX `idx_expenses_date` (`expense_date`),
   INDEX `idx_expenses_branch_date` (`branch_id`, `expense_date`),
@@ -672,12 +687,15 @@ CREATE TABLE `quotations` (
   `valid_until` DATE DEFAULT NULL,
   `subtotal` DECIMAL(14,2) NOT NULL,
   `discount_amount` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  `loading_fee` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
   `grand_total` DECIMAL(14,2) NOT NULL,
   `status` ENUM('DRAFT', 'SENT', 'ACCEPTED', 'CONVERTED', 'EXPIRED') NOT NULL DEFAULT 'SENT',
   `notes` TEXT DEFAULT NULL,
   `created_by` INT DEFAULT NULL,
   `branch_id` INT DEFAULT NULL,
+  `idempotency_key` VARCHAR(128) NULL,
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE INDEX `uq_quotations_idempotency` (`idempotency_key`),
   INDEX `idx_quotations_status` (`status`),
   INDEX `idx_quotations_customer` (`customer_id`),
   INDEX `idx_quotations_branch` (`branch_id`),
@@ -880,7 +898,9 @@ CREATE TABLE `purchase_returns` (
   `reason` VARCHAR(1000) NOT NULL,
   `status` ENUM('COMPLETED') NOT NULL DEFAULT 'COMPLETED',
   `created_by` INT NULL,
+  `idempotency_key` VARCHAR(128) NULL,
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE INDEX `uq_purchase_returns_idempotency` (`idempotency_key`),
   INDEX `idx_purchase_returns_purchase` (`purchase_id`),
   INDEX `idx_purchase_returns_supplier_branch` (`supplier_id`, `branch_id`, `created_at`, `id`),
   CONSTRAINT `fk_purchase_returns_purchase` FOREIGN KEY (`purchase_id`) REFERENCES `purchases` (`id`),
@@ -997,7 +1017,7 @@ CREATE TABLE `opening_balances` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- 33. SCHEMA MIGRATIONS (Migration tracking)
--- NOTE: Migrations 001-014 are pre-applied in fresh installs: their schema changes
+-- NOTE: Migrations 001-016 are pre-applied in fresh installs: their schema changes
 -- are already reflected in the table definitions above and their data changes in
 -- seed.sql, so they are recorded here as applied to keep the migrator in sync.
 CREATE TABLE IF NOT EXISTS `schema_migrations` (
@@ -1021,7 +1041,8 @@ INSERT INTO `schema_migrations` (`migration`) VALUES
   ('012_batch_sale_allocations.sql'),
   ('013_quotations_branch.sql'),
   ('014_sale_void.sql'),
-  ('015_purchase_return_batch.sql')
+  ('015_purchase_return_batch.sql'),
+  ('016_batch1_critical_fixes.sql')
 ON DUPLICATE KEY UPDATE `migration` = `migration`;
 
 SET FOREIGN_KEY_CHECKS = 1;

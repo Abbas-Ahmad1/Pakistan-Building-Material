@@ -505,11 +505,18 @@ class CashDrawerController
      */
     private static function drawerCashMetrics(PDO $pdo, int $shiftId): array
     {
+        // paid_amount drops by a return's excess_amount; add it back so
+        // the original (possibly closed) shift never changes. The cash
+        // part leaves in the refund shift via cash_refunds_amount below.
         $cashSalesStmt = $pdo->prepare(
-            "SELECT COALESCE(SUM(paid_amount), 0) FROM sales
-             WHERE shift_id = ? AND payment_method = 'Cash'"
+            "SELECT COALESCE(SUM(s.paid_amount), 0)
+                  + COALESCE((SELECT SUM(sr.excess_amount) FROM sales_returns sr
+                              INNER JOIN sales s2 ON sr.sale_id = s2.id
+                              WHERE s2.shift_id = ? AND s2.payment_method = 'Cash'), 0)
+             FROM sales s
+             WHERE s.shift_id = ? AND s.payment_method = 'Cash'"
         );
-        $cashSalesStmt->execute([$shiftId]);
+        $cashSalesStmt->execute([$shiftId, $shiftId]);
 
         $otherSalesStmt = $pdo->prepare(
             "SELECT COALESCE(SUM(paid_amount), 0) FROM sales
@@ -564,7 +571,7 @@ class CashDrawerController
         $settlementStmt = $pdo->prepare(
             "SELECT COALESCE(SUM(
                         CASE WHEN a.entry_type = 'REVERSAL'
-                                  AND a.reversal_reason LIKE 'SALE_VOID:%' THEN 0
+                                  AND (a.reversal_reason LIKE 'SALE_VOID:%' OR a.reversal_reason LIKE 'SALES_RETURN:%') THEN 0
                              WHEN a.entry_type = 'REVERSAL' THEN -a.amount
                              ELSE a.amount END
                     ), 0)
@@ -580,13 +587,14 @@ class CashDrawerController
         $expStmt->execute([$shiftId]);
 
         // Cash refunds out of THIS shift: sales-return refunds keyed to
-        // the original sale's shift (existing rule) plus sale-void cash
-        // refunds keyed to the void shift that paid them out.
+        // the refund shift that paid them (sales_returns.shift_id,
+        // migration 016; legacy NULL rows keep the original sale shift)
+        // plus sale-void cash refunds keyed to the void shift.
         $refStmt = $pdo->prepare(
             "SELECT COALESCE((SELECT SUM(sr.cash_refund_amount)
                               FROM sales_returns sr
                               INNER JOIN sales s ON sr.sale_id = s.id
-                              WHERE s.shift_id = ?), 0)
+                              WHERE COALESCE(sr.shift_id, s.shift_id) = ?), 0)
                   + COALESCE((SELECT SUM(void_cash_refund) FROM sales
                               WHERE void_shift_id = ? AND status = 'VOID'), 0)"
         );

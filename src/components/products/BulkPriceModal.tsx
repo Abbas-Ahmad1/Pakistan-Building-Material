@@ -51,41 +51,75 @@ export const BulkPriceModal: React.FC<BulkPriceModalProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmitting) return;
     setError(null);
+
+    if (targetScope === 'category' && !selectedCategoryId) {
+      setError('Please select a category.');
+      return;
+    }
+    if (targetScope === 'supplier' && !selectedSupplierId) {
+      setError('Please select a supplier.');
+      return;
+    }
+    const rawValue = Math.abs(Number(adjustmentValue) || 0);
+    if (actionType !== 'RECALCULATE_FROM_COST' && rawValue <= 0) {
+      setError('Please enter an adjustment value greater than 0.');
+      return;
+    }
+
+    // Clear contract with the backend: scope by product_ids (empty = not
+    // product-scoped) and/or category_id/supplier_id, adjustment_type
+    // percent/fixed/recalculate_from_cost with a signed value (decrease is
+    // negative), apply_to for the price field(s) this UI offers (selling).
+    // action_type/adjustment_value are sent as legacy aliases of the same
+    // instruction so older/newer backend builds read the same intent.
+    const adjustmentType =
+      actionType === 'RECALCULATE_FROM_COST'
+        ? 'recalculate_from_cost'
+        : actionType === 'FIXED_AMOUNT_ADD'
+        ? 'fixed'
+        : 'percent';
+    const signedValue =
+      actionType === 'RECALCULATE_FROM_COST'
+        ? 0
+        : actionType === 'PERCENTAGE_DECREASE'
+        ? -rawValue
+        : rawValue;
+
+    const payload: any = {
+      product_ids: [],
+      category_id: targetScope === 'category' ? Number(selectedCategoryId) : null,
+      supplier_id: targetScope === 'supplier' ? Number(selectedSupplierId) : null,
+      adjustment_type: adjustmentType,
+      value: signedValue,
+      apply_to: 'selling',
+      round_to: Number(roundTo) || 0,
+      reason: reason.trim() || 'Bulk catalog price revision',
+      action_type: actionType,
+      adjustment_value: signedValue,
+    };
+
     setIsSubmitting(true);
-
     try {
-      const payload: any = {
-        action_type: actionType,
-        adjustment_value: Number(adjustmentValue) || 0,
-        round_to: Number(roundTo) || 0,
-        reason: reason.trim() || 'Bulk catalog price revision',
-      };
-
-      if (targetScope === 'category') {
-        if (!selectedCategoryId) {
-          setError('Please select a category.');
-          setIsSubmitting(false);
-          return;
-        }
-        payload.category_id = Number(selectedCategoryId);
-      } else if (targetScope === 'supplier') {
-        if (!selectedSupplierId) {
-          setError('Please select a supplier.');
-          setIsSubmitting(false);
-          return;
-        }
-        payload.supplier_id = Number(selectedSupplierId);
-      }
-
       const res = await apiRequest('/api/products/bulk-price-update', {
         method: 'POST',
         body: JSON.stringify(payload),
       });
 
       if (res.success) {
-        onSuccess((res as any).updated_count || 0);
-        onClose();
+        const updatedCount = Number(
+          res.data?.updated_count ?? (res as any).updated_count ?? 0
+        );
+        if (updatedCount > 0) {
+          onSuccess(updatedCount);
+          onClose();
+        } else {
+          // A 200 that changed nothing is not a success to report.
+          setError(
+            'No product prices were updated. Check the selected scope and adjustment, then try again.'
+          );
+        }
       } else {
         setError(res.message || 'Failed to update prices.');
       }

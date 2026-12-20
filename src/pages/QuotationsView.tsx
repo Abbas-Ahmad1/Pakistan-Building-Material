@@ -20,6 +20,16 @@ import { apiRequest } from '../services/api';
 import { useSettings } from '../context/SettingsContext';
 import { Product, Customer } from '../types';
 
+// Print HTML is built as a string and written into an iframe document,
+// so every interpolated field must be escaped (React does not help here).
+const escapeHtml = (value: unknown): string =>
+  String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+
 export const QuotationsView: React.FC = () => {
   const { settings } = useSettings();
 
@@ -252,7 +262,7 @@ export const QuotationsView: React.FC = () => {
       minute: '2-digit',
       hour12: true,
     });
-    const fullDateTime = `${formattedQuoteDate} • ${formattedQuoteTime}`;
+    const fullDateTime = `${escapeHtml(formattedQuoteDate)} • ${escapeHtml(formattedQuoteTime)}`;
     const validUntilDate = new Date(q.valid_until).toLocaleDateString('en-PK', {
       year: 'numeric',
       month: 'short',
@@ -262,8 +272,8 @@ export const QuotationsView: React.FC = () => {
     const itemsHtml = (q.items || []).map((it: any, idx: number) => `
       <tr>
         <td style="border: 1px solid #9ca3af; padding: 6px 8px; text-align: center;">${idx + 1}</td>
-        <td style="border: 1px solid #9ca3af; padding: 6px 8px;"><strong>${it.product_name}</strong> ${it.sku ? `<br><span style="font-size: 10px; color: #6b7280;">SKU: ${it.sku}</span>` : ''}</td>
-        <td style="border: 1px solid #9ca3af; padding: 6px 8px; text-align: center;">${it.quantity} ${it.unit || 'pcs'}</td>
+        <td style="border: 1px solid #9ca3af; padding: 6px 8px;"><strong>${escapeHtml(it.product_name)}</strong> ${it.sku ? `<br><span style="font-size: 10px; color: #6b7280;">SKU: ${escapeHtml(it.sku)}</span>` : ''}</td>
+        <td style="border: 1px solid #9ca3af; padding: 6px 8px; text-align: center;">${Number(it.quantity) || 0} ${escapeHtml(it.unit || 'pcs')}</td>
         <td style="border: 1px solid #9ca3af; padding: 6px 8px; text-align: right;">Rs. ${Number(it.unit_price || 0).toLocaleString()}</td>
         <td style="border: 1px solid #9ca3af; padding: 6px 8px; text-align: right; font-weight: bold;">Rs. ${Number(it.line_total || 0).toLocaleString()}</td>
       </tr>
@@ -273,7 +283,7 @@ export const QuotationsView: React.FC = () => {
 <html>
 <head>
   <meta charset="utf-8">
-  <title>Quotation #${q.quotation_number} - ${settings.store_name}</title>
+  <title>Quotation #${escapeHtml(q.quotation_number)} - ${escapeHtml(settings.store_name)}</title>
   <style>
     @page {
       size: A4 portrait;
@@ -284,7 +294,7 @@ export const QuotationsView: React.FC = () => {
         color: #4b5563;
       }
       @bottom-left {
-        content: "Printed: ${fullDateTime}";
+        content: "Printed: ${escapeHtml(fullDateTime)}";
         font-size: 9px;
         color: #6b7280;
       }
@@ -357,20 +367,20 @@ export const QuotationsView: React.FC = () => {
   <table class="header-tbl">
     <tr>
       <td>
-        <div class="store-title">${settings.store_name}</div>
-        <div><strong>Proprietor:</strong> ${settings.owner_name}</div>
+        <div class="store-title">${escapeHtml(settings.store_name)}</div>
+        <div><strong>Proprietor:</strong> ${escapeHtml(settings.owner_name)}</div>
         <div>Hardware, Sanitary, Pipes, Paints & Building Materials</div>
-        <div>${settings.address}</div>
-        <div>Phone: ${settings.phone} ${settings.email ? `| Email: ${settings.email}` : ''}</div>
+        <div>${escapeHtml(settings.address)}</div>
+        <div>Phone: ${escapeHtml(settings.phone)} ${settings.email ? `| Email: ${escapeHtml(settings.email)}` : ''}</div>
       </td>
       <td style="text-align: right;">
         <div style="display: inline-block; background: #b45309; color: #fff; padding: 4px 10px; font-weight: bold; font-size: 11px; text-transform: uppercase; margin-bottom: 4px;">
           PROJECT ESTIMATE / KACCHA BILL
         </div>
-        <div style="font-size: 15px; font-weight: bold; font-family: monospace;">${q.quotation_number}</div>
-        <div style="color: #4b5563; font-size: 11px;">Date: <strong>${formattedQuoteDate}</strong></div>
-        <div style="color: #4b5563; font-size: 11px;">Time: <strong>${formattedQuoteTime}</strong></div>
-        <div style="color: #b45309; font-size: 11px; font-weight: bold;">Valid Until: ${validUntilDate}</div>
+        <div style="font-size: 15px; font-weight: bold; font-family: monospace;">${escapeHtml(q.quotation_number)}</div>
+        <div style="color: #4b5563; font-size: 11px;">Date: <strong>${escapeHtml(formattedQuoteDate)}</strong></div>
+        <div style="color: #4b5563; font-size: 11px;">Time: <strong>${escapeHtml(formattedQuoteTime)}</strong></div>
+        <div style="color: #b45309; font-size: 11px; font-weight: bold;">Valid Until: ${escapeHtml(validUntilDate)}</div>
       </td>
     </tr>
   </table>
@@ -378,12 +388,12 @@ export const QuotationsView: React.FC = () => {
   <div class="meta-box">
     <table>
       <tr>
-        <td style="width: 50%;"><strong>Client / Contractor:</strong> ${q.customer_name || 'Valued Client'}</td>
-        <td style="width: 50%;"><strong>Project:</strong> ${q.project_title || 'General Construction'}</td>
+        <td style="width: 50%;"><strong>Client / Contractor:</strong> ${escapeHtml(q.customer_name || 'Valued Client')}</td>
+        <td style="width: 50%;"><strong>Project:</strong> ${escapeHtml(q.project_title || 'General Construction')}</td>
       </tr>
       <tr>
-        <td><strong>Contact Phone:</strong> ${q.customer_phone || 'N/A'}</td>
-        <td><strong>Prepared By:</strong> ${q.creator_name || settings.owner_name || 'Admin'}</td>
+        <td><strong>Contact Phone:</strong> ${escapeHtml(q.customer_phone || 'N/A')}</td>
+        <td><strong>Prepared By:</strong> ${escapeHtml(q.creator_name || settings.owner_name || 'Admin')}</td>
       </tr>
     </table>
   </div>
@@ -411,20 +421,20 @@ export const QuotationsView: React.FC = () => {
 
   ${q.notes ? `
     <div style="margin-top: 15px; padding: 8px 12px; background: #fffbeb; border: 1px solid #fde68a; border-radius: 4px; font-size: 11px;">
-      <strong>Terms & Conditions:</strong> ${q.notes}
+      <strong>Terms & Conditions:</strong> ${escapeHtml(q.notes)}
     </div>
   ` : ''}
 
   <table class="signatures">
     <tr>
       <td><div class="sign-line">Client / Contractor Acceptance</div></td>
-      <td><div class="sign-line">Authorized Signatory (${settings.store_name})</div></td>
+      <td><div class="sign-line">Authorized Signatory (${escapeHtml(settings.store_name)})</div></td>
     </tr>
   </table>
 
   <div class="footer">
-    ${settings.invoice_footer || 'Rates are subject to market fluctuations. Thank you for your business!'}<br>
-    Store Helpline: ${settings.phone} • Printed on: ${fullDateTime}
+    ${escapeHtml(settings.invoice_footer || 'Rates are subject to market fluctuations. Thank you for your business!')}<br>
+    Store Helpline: ${escapeHtml(settings.phone)} • Printed on: ${escapeHtml(fullDateTime)}
     <div style="font-size: 9.5px; color: #6b7280; margin-top: 4px;">Page 1 of 1 • Official Quotation Estimate</div>
   </div>
 </body>

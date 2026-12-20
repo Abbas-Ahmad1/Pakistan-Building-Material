@@ -12,6 +12,55 @@ use PDO;
 class ExpensesController
 {
     /**
+     * Idempotency-Key header (migration 016: expenses.idempotency_key
+     * VARCHAR(128) NULL UNIQUE). A body idempotency_key is also accepted
+     * for parity with purchase payments; header/body mismatch is 422.
+     * Returns the key or null; invalid keys abort with 422.
+     */
+    private static function idempotencyKey(Request $request): ?string
+    {
+        $headerKey = $request->header('idempotency-key');
+        $bodyKey = $request->body('idempotency_key');
+        if ($headerKey !== null && $bodyKey !== null
+            && (!is_string($bodyKey) || trim($headerKey) !== trim($bodyKey))) {
+            Response::error('Idempotency-Key header and idempotency_key field do not match.', 422);
+        }
+        $key = $headerKey ?? $bodyKey;
+        if ($key === null) {
+            return null;
+        }
+        if (!is_string($key) || trim($key) === '' || strlen(trim($key)) > 128) {
+            Response::error('Idempotency-Key must be text of at most 128 characters.', 422);
+        }
+        return trim($key);
+    }
+
+    /** Replay response for an already-recorded expense key. */
+    private static function replayExpense(PDO $pdo, string $key, array $session): bool
+    {
+        $stmt = $pdo->prepare(
+            'SELECT id, title, amount, branch_id, recorded_by
+             FROM expenses WHERE idempotency_key = ? LIMIT 1'
+        );
+        $stmt->execute([$key]);
+        $existing = $stmt->fetch(PDO::FETCH_ASSOC);
+        if (!$existing) {
+            return false;
+        }
+        if ((int)($existing['recorded_by'] ?? 0) !== (int)$session['userId']) {
+            Response::error('Idempotency-Key was already used for another expense.', 409);
+        }
+        Response::success([
+            'id' => (int)$existing['id'],
+            'title' => $existing['title'],
+            'amount' => (float)$existing['amount'],
+            'branch_id' => $existing['branch_id'] !== null ? (int)$existing['branch_id'] : null,
+            'idempotent_replay' => true,
+        ], 'Expense already recorded. Returning the original expense.', 200);
+        return true; // unreachable: Response::success exits
+    }
+
+    /**
      * GET /api/expenses
      */
     public function index(Request $request, array $params = []): void
@@ -135,6 +184,11 @@ class ExpensesController
     public function store(Request $request, array $params = []): void
     {
         $session = Auth::requireAuth($request);
+        $idempotencyKey = self::idempotencyKey($request);
+        $pdo = Database::getConnection();
+        if ($idempotencyKey !== null) {
+            self::replayExpense($pdo, $idempotencyKey, $session);
+        }
 
         $title = trim((string)$request->body('title', ''));
         $category = trim((string)$request->body('category', 'Miscellaneous'));
@@ -157,12 +211,21 @@ class ExpensesController
             return;
         }
 
-        $pdo = Database::getConnection();
-        $stmt = $pdo->prepare("
-            INSERT INTO expenses (title, category, amount, expense_date, payment_method, description, recorded_by, branch_id)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        ");
-        $stmt->execute([$title, $category, $amount, $expenseDate, $paymentMethod, $description, $session['userId'], $branchId]);
+        try {
+            $stmt = $pdo->prepare("
+                INSERT INTO expenses (title, category, amount, expense_date, payment_method, description, recorded_by, branch_id, idempotency_key)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ");
+            $stmt->execute([$title, $category, $amount, $expenseDate, $paymentMethod, $description, $session['userId'], $branchId, $idempotencyKey]);
+        } catch (\PDOException $e) {
+            // Lost a concurrent double-submit race on the unique key:
+            // return the winner's expense instead of an error/duplicate.
+            if ($idempotencyKey !== null
+                && ((string)$e->getCode() === '23000' || str_contains($e->getMessage(), '1062'))) {
+                self::replayExpense($pdo, $idempotencyKey, $session);
+            }
+            throw $e;
+        }
         $id = (int)$pdo->lastInsertId();
 
         Auth::logAudit($session['userId'], 'CREATE_EXPENSE', 'Expenses', $id, "Recorded expense: {$title} (Rs. " . number_format($amount, 2) . ")", $request->getClientIp());

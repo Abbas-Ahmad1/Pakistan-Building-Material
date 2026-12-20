@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Wallet,
   Plus,
@@ -17,6 +17,14 @@ import {
 import { apiRequest } from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import { Branch, Expense } from '../types';
+// Stable Idempotency-Key for one form attempt: generated when the form
+// opens, reused if the same attempt is retried (timeout/double tap),
+// regenerated only after a success. The server dedupes on this key.
+const newIdempotencyKey = (prefix: string): string =>
+  typeof crypto !== 'undefined' && 'randomUUID' in crypto
+    ? crypto.randomUUID()
+    : `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+
 
 export const ExpensesView: React.FC = () => {
   const { user } = useAuth();
@@ -55,6 +63,7 @@ export const ExpensesView: React.FC = () => {
   });
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const expenseIdempotencyKeyRef = useRef<string | null>(null);
 
   const fetchExpenses = async () => {
     setIsLoading(true);
@@ -131,6 +140,7 @@ export const ExpensesView: React.FC = () => {
 
   const handleAddSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmitting) return;
     setErrorMessage(null);
 
     const chosenCat =
@@ -153,10 +163,14 @@ export const ExpensesView: React.FC = () => {
       return;
     }
 
+    if (!expenseIdempotencyKeyRef.current) {
+      expenseIdempotencyKeyRef.current = newIdempotencyKey('expense');
+    }
     setIsSubmitting(true);
     try {
       const res = await apiRequest('/api/expenses', {
         method: 'POST',
+        headers: { 'Idempotency-Key': expenseIdempotencyKeyRef.current },
         body: JSON.stringify({
           title: formData.title.trim(),
           category: chosenCat,
@@ -168,6 +182,7 @@ export const ExpensesView: React.FC = () => {
       });
 
       if (res.success) {
+        expenseIdempotencyKeyRef.current = null;
         setShowAddModal(false);
         setFormData({
           title: '',
@@ -236,7 +251,10 @@ export const ExpensesView: React.FC = () => {
 
         <button
           type="button"
-          onClick={() => setShowAddModal(true)}
+          onClick={() => {
+            expenseIdempotencyKeyRef.current = newIdempotencyKey('expense');
+            setShowAddModal(true);
+          }}
           className="inline-flex items-center space-x-1.5 px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-xs font-bold shadow-xs transition-colors"
         >
           <Plus className="w-4 h-4" />
