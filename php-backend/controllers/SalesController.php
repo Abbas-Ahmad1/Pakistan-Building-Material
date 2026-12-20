@@ -1186,8 +1186,8 @@ class SalesController
             // COGS/profit (Stage G) so reports stay exact after returns.
             $pdo->prepare("
                 UPDATE sales SET
-                    returned_amount = returned_amount + ?,
                     net_total = grand_total - (returned_amount + ?),
+                    returned_amount = returned_amount + ?,
                     cogs_total = cogs_total - ?,
                     gross_profit = gross_profit - ?
                 WHERE id = ?

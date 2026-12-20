@@ -525,15 +525,15 @@ class InventoryBatchHelper
                        SUM(-bt.quantity) AS sold_qty,
                        COALESCE((SELECT SUM(r.quantity)
                                  FROM inventory_batch_transactions r
-                                 WHERE r.sale_item_id = bt.sale_item_id
+                                 WHERE r.sale_item_id = ?
                                    AND r.batch_id = bt.batch_id
                                    AND r.transaction_type = 'SALE_RETURN'), 0) AS returned_qty
                 FROM inventory_batch_transactions bt
                 WHERE bt.sale_item_id = ? AND bt.transaction_type = 'SALE'
-                GROUP BY bt.batch_id, bt.unit_cost, bt.unit_price
+                GROUP BY bt.sale_item_id, bt.batch_id, bt.unit_cost, bt.unit_price
                 ORDER BY MIN(bt.id) ASC
             ");
-            $stmt->execute([$saleItemId]);
+            $stmt->execute([$saleItemId, $saleItemId]);
             foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
                 $returnable = round((float)$row['sold_qty'] - (float)$row['returned_qty'], 2);
                 if ($returnable > 0.0001) {
