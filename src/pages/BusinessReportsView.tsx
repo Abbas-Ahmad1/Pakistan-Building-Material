@@ -16,9 +16,20 @@ import {
   MessageCircle,
   SlidersHorizontal,
   History,
+  Calendar,
+  Building2,
 } from 'lucide-react';
 import { apiRequest } from '../services/api';
-import { Customer, Supplier, Product } from '../types';
+import { Customer, Supplier, Product, DailyBranchReport, DailyBranchReportTotal } from '../types';
+
+// Local (not UTC) today as YYYY-MM-DD for the daily report date picker.
+const todayLocal = () => {
+  const d = new Date();
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+};
+
+const fmtRs = (v: any) => `Rs. ${(Number(v) || 0).toLocaleString()}`;
 
 export const BusinessReportsView: React.FC = () => {
   const [activeTab, setActiveTab] = useState<'summary' | 'inventory' | 'receivables' | 'payables' | 'price_alerts'>('summary');
@@ -30,6 +41,51 @@ export const BusinessReportsView: React.FC = () => {
   const [alertThreshold, setAlertThreshold] = useState<number>(5.0);
   const [isLoadingAlerts, setIsLoadingAlerts] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  // Daily Branch Report (GET /api/reports/daily?date=YYYY-MM-DD).
+  // ADMIN receives every branch plus a total row; a cashier receives only
+  // their own branch row and total=null.
+  const [dailyDate, setDailyDate] = useState<string>(todayLocal());
+  const [dailyReport, setDailyReport] = useState<DailyBranchReport | null>(null);
+  const [dailyError, setDailyError] = useState<string | null>(null);
+  const [isLoadingDaily, setIsLoadingDaily] = useState(false);
+
+  const dailyColumns: { label: string; key: keyof DailyBranchReportTotal; money: boolean }[] = [
+    { label: 'Sales (Count)', key: 'sales_count', money: false },
+    { label: 'Sales Total', key: 'sales_total', money: true },
+    { label: 'Checkout Cash Received', key: 'checkout_cash_received', money: true },
+    { label: 'Khata Received', key: 'khata_received', money: true },
+    { label: 'Khata Cash Received', key: 'khata_cash_received', money: true },
+    { label: 'Supplier Payments Paid', key: 'supplier_payments_paid', money: true },
+    { label: 'Supplier Cash Paid', key: 'supplier_cash_paid', money: true },
+    { label: 'Expenses Total', key: 'expenses_total', money: true },
+    { label: 'Cash Expenses', key: 'cash_expenses', money: true },
+    { label: 'Net Cash Movement', key: 'net_cash_movement', money: true },
+  ];
+
+  const fetchDailyReport = async (date: string) => {
+    setIsLoadingDaily(true);
+    try {
+      const res = await apiRequest<DailyBranchReport>(`/api/reports/daily?date=${date}`);
+      if (res.success && res.data) {
+        setDailyReport(res.data);
+        setDailyError(null);
+      } else {
+        setDailyReport(null);
+        setDailyError(res.message || 'Failed to load the daily branch report.');
+      }
+    } catch (err) {
+      console.error('Error fetching daily branch report:', err);
+      setDailyReport(null);
+      setDailyError('Failed to load the daily branch report.');
+    } finally {
+      setIsLoadingDaily(false);
+    }
+  };
+
+  useEffect(() => {
+    fetchDailyReport(dailyDate);
+  }, [dailyDate]);
 
   const fetchReports = async () => {
     setIsLoading(true);
@@ -364,6 +420,127 @@ export const BusinessReportsView: React.FC = () => {
                     </div>
                   </div>
                 ))}
+              </div>
+
+              {/* Daily Branch Report */}
+              <div className="bg-white rounded-xl border border-stone-200 shadow-xs overflow-hidden">
+                <div className="p-4 bg-stone-50 border-b border-stone-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div>
+                    <h3 className="font-bold text-xs text-stone-800 flex items-center space-x-1.5">
+                      <Building2 className="w-4 h-4 text-stone-500" />
+                      <span>Daily Branch Report</span>
+                    </h3>
+                    <span className="text-[11px] text-stone-500">
+                      Sales, khata recovery, supplier payments, expenses and net cash movement per
+                      branch for the selected date. Cashier accounts see only their own branch.
+                    </span>
+                  </div>
+                  <div className="flex items-center space-x-2 text-xs">
+                    <Calendar className="w-4 h-4 text-stone-400" />
+                    <input
+                      type="date"
+                      value={dailyDate}
+                      onChange={(e) => setDailyDate(e.target.value)}
+                      className="px-2 py-1.5 bg-white border border-stone-300 rounded text-xs font-semibold focus:outline-none focus:ring-1 focus:ring-amber-500"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => fetchDailyReport(dailyDate)}
+                      className="p-1.5 bg-stone-200 hover:bg-stone-300 text-stone-700 rounded transition-colors"
+                      title="Refresh daily branch report"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${isLoadingDaily ? 'animate-spin' : ''}`} />
+                    </button>
+                  </div>
+                </div>
+
+                {dailyError && (
+                  <div className="m-4 p-3.5 rounded-lg bg-red-50 border border-red-200 text-red-800 text-xs font-semibold flex items-center space-x-2">
+                    <AlertCircle className="w-4 h-4 shrink-0" />
+                    <span>{dailyError}</span>
+                  </div>
+                )}
+
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className="bg-stone-100 text-stone-600 font-bold uppercase border-b border-stone-200 text-[10px] tracking-wider">
+                        <th className="py-2.5 px-4 whitespace-nowrap">Branch</th>
+                        {dailyColumns.map((col) => (
+                          <th key={col.key} className="py-2.5 px-4 text-right whitespace-nowrap">
+                            {col.label}
+                          </th>
+                        ))}
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-stone-200">
+                      {isLoadingDaily ? (
+                        <tr>
+                          <td colSpan={dailyColumns.length + 1} className="py-10 text-center text-stone-400">
+                            <RefreshCw className="w-5 h-5 animate-spin mx-auto mb-1 text-amber-600" />
+                            Loading daily branch report...
+                          </td>
+                        </tr>
+                      ) : !dailyReport || dailyReport.branches.length === 0 ? (
+                        <tr>
+                          <td colSpan={dailyColumns.length + 1} className="py-10 text-center text-stone-400">
+                            {dailyError
+                              ? 'Daily branch report could not be loaded for this date.'
+                              : 'No daily branch data returned for this date.'}
+                          </td>
+                        </tr>
+                      ) : (
+                        dailyReport.branches.map((row, idx) => (
+                          <tr key={row.branch_id ?? `unknown-${idx}`} className="hover:bg-stone-50">
+                            <td className="py-2.5 px-4 font-bold text-stone-900 whitespace-nowrap">
+                              {row.branch_name || 'Branch unknown'}
+                              {row.branch_code && (
+                                <span className="text-stone-400 font-normal"> ({row.branch_code})</span>
+                              )}
+                            </td>
+                            {dailyColumns.map((col) => (
+                              <td
+                                key={col.key}
+                                className={`py-2.5 px-4 text-right whitespace-nowrap font-mono ${
+                                  col.key === 'net_cash_movement'
+                                    ? (Number(row[col.key]) || 0) < 0
+                                      ? 'font-black text-rose-700'
+                                      : 'font-black text-emerald-700'
+                                    : 'text-stone-700'
+                                }`}
+                              >
+                                {col.money ? fmtRs(row[col.key]) : Number(row[col.key]) || 0}
+                              </td>
+                            ))}
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                    {dailyReport?.total && (
+                      <tfoot>
+                        <tr className="bg-amber-50 border-t-2 border-amber-200 font-black text-stone-900">
+                          <td className="py-2.5 px-4 whitespace-nowrap">All Branches Total</td>
+                          {dailyColumns.map((col) => (
+                            <td
+                              key={col.key}
+                              className={`py-2.5 px-4 text-right whitespace-nowrap font-mono ${
+                                col.key === 'net_cash_movement'
+                                  ? (Number(dailyReport.total?.[col.key]) || 0) < 0
+                                    ? 'text-rose-700'
+                                    : 'text-emerald-700'
+                                  : ''
+                              }`}
+                            >
+                              {col.money
+                                ? fmtRs(dailyReport.total?.[col.key])
+                                : Number(dailyReport.total?.[col.key]) || 0}
+                            </td>
+                          ))}
+                        </tr>
+                      </tfoot>
+                    )}
+                  </table>
+                </div>
               </div>
             </div>
           )}

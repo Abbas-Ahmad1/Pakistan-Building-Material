@@ -19,6 +19,14 @@ class DashboardController
         $session = Auth::requireAuth($request);
         $isCashier = ($session['role'] === 'CASHIER');
         $range = (string)$request->query('range', '7days');
+        // Branch scope (Stage E): cashier always own branch; ADMIN all
+        // branches or ?branch_id= filter.
+        $scopeBranchId = null;
+        if ($isCashier) {
+            $scopeBranchId = (int)$session['branchId'];
+        } elseif ($request->query('branch_id') && $request->query('branch_id') !== 'all') {
+            $scopeBranchId = (int)$request->query('branch_id');
+        }
 
         $pdo = Database::getConnection();
 
@@ -32,19 +40,26 @@ class DashboardController
             WHERE DATE(sale_date) = CURDATE()
         ";
         $salesBindings = [];
-        if ($isCashier) {
-            $todaySalesQuery .= " AND cashier_id = :cashier_id";
-            $salesBindings[':cashier_id'] = $session['userId'];
+        if ($scopeBranchId !== null) {
+            $todaySalesQuery .= " AND branch_id = :branch_id";
+            $salesBindings[':branch_id'] = $scopeBranchId;
         }
         $todayStmt = $pdo->prepare($todaySalesQuery);
         $todayStmt->execute($salesBindings);
         $todaySalesRow = $todayStmt->fetch(PDO::FETCH_ASSOC);
 
-        $todayExpStmt = $pdo->query("
+        $todayExpQuery = "
             SELECT COALESCE(SUM(amount), 0) as todayExpenses
             FROM expenses
             WHERE DATE(expense_date) = CURDATE()
-        ");
+        ";
+        $expBindings = [];
+        if ($scopeBranchId !== null) {
+            $todayExpQuery .= " AND branch_id = :branch_id";
+            $expBindings[':branch_id'] = $scopeBranchId;
+        }
+        $todayExpStmt = $pdo->prepare($todayExpQuery);
+        $todayExpStmt->execute($expBindings);
         $todayExpenseRow = $todayExpStmt->fetch(PDO::FETCH_ASSOC);
 
         // 2. Inventory Metrics
@@ -92,9 +107,9 @@ class DashboardController
             WHERE sale_date >= DATE_SUB(NOW(), INTERVAL :days DAY)
         ";
         $trendBindings = [':days' => $daysCount];
-        if ($isCashier) {
-            $rawSalesQuery .= " AND cashier_id = :cashier_id";
-            $trendBindings[':cashier_id'] = $session['userId'];
+        if ($scopeBranchId !== null) {
+            $rawSalesQuery .= " AND branch_id = :branch_id";
+            $trendBindings[':branch_id'] = $scopeBranchId;
         }
         $rawSalesQuery .= " GROUP BY DATE(sale_date) ORDER BY DATE(sale_date) ASC";
 
@@ -102,15 +117,21 @@ class DashboardController
         $salesTrendStmt->execute($trendBindings);
         $rawSales = $salesTrendStmt->fetchAll(PDO::FETCH_ASSOC);
 
-        $rawExpensesStmt = $pdo->prepare("
+        $rawExpQuery = "
             SELECT 
                 DATE(expense_date) as day,
                 COALESCE(SUM(amount), 0) as expenses
             FROM expenses
             WHERE expense_date >= DATE_SUB(NOW(), INTERVAL :days DAY)
-            GROUP BY DATE(expense_date)
-        ");
-        $rawExpensesStmt->execute([':days' => $daysCount]);
+        ";
+        $rawExpBindings = [':days' => $daysCount];
+        if ($scopeBranchId !== null) {
+            $rawExpQuery .= " AND branch_id = :branch_id";
+            $rawExpBindings[':branch_id'] = $scopeBranchId;
+        }
+        $rawExpQuery .= " GROUP BY DATE(expense_date)";
+        $rawExpensesStmt = $pdo->prepare($rawExpQuery);
+        $rawExpensesStmt->execute($rawExpBindings);
         $rawExpenses = $rawExpensesStmt->fetchAll(PDO::FETCH_ASSOC);
 
         $expenseMap = [];
@@ -125,7 +146,7 @@ class DashboardController
                 'label'    => $day,
                 'sales'    => round((float)$s['sales']),
                 'profit'   => $isCashier ? 0 : round((float)$s['profit']),
-                'expenses' => $isCashier ? 0 : round($expenseMap[$day] ?? 0.0),
+                'expenses' => round($expenseMap[$day] ?? 0.0),
             ];
         }
 
@@ -134,7 +155,7 @@ class DashboardController
                 'label'    => date('Y-m-d'),
                 'sales'    => round((float)($todaySalesRow['todaySales'] ?? 0)),
                 'profit'   => $isCashier ? 0 : round((float)($todaySalesRow['todayProfit'] ?? 0)),
-                'expenses' => $isCashier ? 0 : round((float)($todayExpenseRow['todayExpenses'] ?? 0)),
+                'expenses' => round((float)($todayExpenseRow['todayExpenses'] ?? 0)),
             ];
         }
 
@@ -156,9 +177,9 @@ class DashboardController
             JOIN users u ON s.cashier_id = u.id
         ";
         $recBindings = [];
-        if ($isCashier) {
-            $recentSalesQuery .= " WHERE s.cashier_id = :cashier_id";
-            $recBindings[':cashier_id'] = $session['userId'];
+        if ($scopeBranchId !== null) {
+            $recentSalesQuery .= " WHERE s.branch_id = :branch_id";
+            $recBindings[':branch_id'] = $scopeBranchId;
         }
         $recentSalesQuery .= " ORDER BY s.sale_date DESC LIMIT 6";
         $recentStmt = $pdo->prepare($recentSalesQuery);
@@ -185,10 +206,41 @@ class DashboardController
         ");
         $lowStockProducts = $lowStockStmt->fetchAll(PDO::FETCH_ASSOC);
 
+        // 7. Per-branch today/month sale + expense (Stage E). ADMIN sees
+        // every branch (plus unknown-expense row when present in totals
+        // via daily report); cashier only own branch.
+        $breakdownStmt = $pdo->prepare("
+            SELECT b.id AS branch_id, b.name AS branch_name, b.code AS branch_code,
+                COALESCE((SELECT SUM(grand_total) FROM sales
+                          WHERE branch_id = b.id AND DATE(sale_date) = CURDATE()), 0) AS today_sales,
+                COALESCE((SELECT SUM(amount) FROM expenses
+                          WHERE branch_id = b.id AND DATE(expense_date) = CURDATE()), 0) AS today_expenses,
+                COALESCE((SELECT SUM(grand_total) FROM sales
+                          WHERE branch_id = b.id AND DATE(sale_date) >= DATE_FORMAT(CURDATE(), '%Y-%m-01')), 0) AS month_sales,
+                COALESCE((SELECT SUM(amount) FROM expenses
+                          WHERE branch_id = b.id AND DATE(expense_date) >= DATE_FORMAT(CURDATE(), '%Y-%m-01')), 0) AS month_expenses
+            FROM branches b
+            " . ($isCashier ? "WHERE b.id = :own_branch" : "") . "
+            ORDER BY b.id ASC
+        ");
+        $breakdownStmt->execute($isCashier ? [':own_branch' => $scopeBranchId] : []);
+        $branchBreakdown = [];
+        foreach ($breakdownStmt->fetchAll(PDO::FETCH_ASSOC) as $b) {
+            $branchBreakdown[] = [
+                'branch_id' => (int)$b['branch_id'],
+                'branch_name' => $b['branch_name'],
+                'branch_code' => $b['branch_code'],
+                'today_sales' => (float)$b['today_sales'],
+                'today_expenses' => (float)$b['today_expenses'],
+                'month_sales' => (float)$b['month_sales'],
+                'month_expenses' => (float)$b['month_expenses'],
+            ];
+        }
+
         $metrics = [
             'todaySales'                 => (float)($todaySalesRow['todaySales'] ?? 0),
             'todayProfit'                => $isCashier ? 0 : (float)($todaySalesRow['todayProfit'] ?? 0),
-            'todayExpenses'              => $isCashier ? 0 : (float)($todayExpenseRow['todayExpenses'] ?? 0),
+            'todayExpenses'              => (float)($todayExpenseRow['todayExpenses'] ?? 0),
             'todayOrdersCount'           => (int)($todaySalesRow['todayOrdersCount'] ?? 0),
             'totalProducts'              => (int)($inventoryRow['totalProducts'] ?? 0),
             'totalInventoryCostValue'    => $isCashier ? 0 : (float)($inventoryRow['totalInventoryCostValue'] ?? 0),
@@ -202,6 +254,8 @@ class DashboardController
             'chartData'                  => $chartData,
             'recentSales'                => $recentSales,
             'lowStockProducts'           => $lowStockProducts,
+            'branch_breakdown'           => $branchBreakdown,
+            'scope_branch_id'            => $scopeBranchId,
         ];
 
         Response::success($metrics);

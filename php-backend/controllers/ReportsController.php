@@ -49,17 +49,23 @@ class ReportsController
         $sStmt->execute($bindings);
         $salesData = $sStmt->fetch(PDO::FETCH_ASSOC);
 
-        // 2. Expenses
-        $expStmt = $pdo->prepare("
+        // 2. Expenses (same branch filter as sales; legacy NULL-branch
+        // expenses count only in the all-branches view)
+        $expQuery = "
             SELECT 
                 category,
                 COALESCE(SUM(amount), 0) as category_total
             FROM expenses
             WHERE DATE(expense_date) >= :d_from AND DATE(expense_date) <= :d_to
-            GROUP BY category
-            ORDER BY category_total DESC
-        ");
-        $expStmt->execute([':d_from' => $dateFrom, ':d_to' => $dateTo]);
+        ";
+        $expBindings = [':d_from' => $dateFrom, ':d_to' => $dateTo];
+        if ($branchId && $branchId !== 'all') {
+            $expQuery .= " AND branch_id = :b_id";
+            $expBindings[':b_id'] = (int)$branchId;
+        }
+        $expQuery .= " GROUP BY category ORDER BY category_total DESC";
+        $expStmt = $pdo->prepare($expQuery);
+        $expStmt->execute($expBindings);
         $expenseCategories = $expStmt->fetchAll(PDO::FETCH_ASSOC);
 
         $totalExpenses = 0.00;
@@ -145,6 +151,15 @@ class ReportsController
 
         $today = date('Y-m-d');
         $thisMonth = date('Y-m-01');
+        // Branch scope: cashier own branch only; ADMIN all or ?branch_id=
+        $summaryBranchId = null;
+        if (!$isAdmin) {
+            $summaryBranchId = (int)$session['branchId'];
+        } elseif ($request->query('branch_id') && $request->query('branch_id') !== 'all') {
+            $summaryBranchId = (int)$request->query('branch_id');
+        }
+        $branchClause = $summaryBranchId !== null ? " AND branch_id = ?" : "";
+        $branchParams = $summaryBranchId !== null ? [$summaryBranchId] : [];
 
         // Today sales
         $todayStmt = $pdo->prepare("
@@ -153,9 +168,9 @@ class ReportsController
                 COALESCE(SUM(grand_total), 0) as revenue,
                 COALESCE(SUM(paid_amount), 0) as paid,
                 " . ($isAdmin ? "COALESCE(SUM(gross_profit), 0) as profit" : "0 as profit") . "
-            FROM sales WHERE DATE(sale_date) = ?
+            FROM sales WHERE DATE(sale_date) = ?{$branchClause}
         ");
-        $todayStmt->execute([$today]);
+        $todayStmt->execute(array_merge([$today], $branchParams));
         $todayData = $todayStmt->fetch(PDO::FETCH_ASSOC);
 
         // Monthly sales
@@ -165,9 +180,9 @@ class ReportsController
                 COALESCE(SUM(grand_total), 0) as revenue,
                 COALESCE(SUM(paid_amount), 0) as paid,
                 " . ($isAdmin ? "COALESCE(SUM(gross_profit), 0) as profit" : "0 as profit") . "
-            FROM sales WHERE DATE(sale_date) >= ?
+            FROM sales WHERE DATE(sale_date) >= ?{$branchClause}
         ");
-        $monthStmt->execute([$thisMonth]);
+        $monthStmt->execute(array_merge([$thisMonth], $branchParams));
         $monthData = $monthStmt->fetch(PDO::FETCH_ASSOC);
 
         // Outstanding Receivables & Payables
@@ -315,5 +330,201 @@ class ReportsController
         }
 
         Response::success($alerts);
+    }
+
+    /**
+     * GET /api/reports/daily?date=YYYY-MM-DD (Stage E daily branch report)
+     *
+     * Figure definitions (all for the given Asia/Karachi calendar date;
+     * stored timestamps are local time as everywhere else in the system):
+     * - sales_total / sales_count: SUM(grand_total) / COUNT of sales whose
+     *   sale_date is that date, grouped by sales.branch_id.
+     * - checkout_cash_received: customer_payments rows created at checkout
+     *   (branch_id NULL, linked sale, method Cash) that date, grouped by
+     *   the sale's branch. Advance applied at checkout is NOT included
+     *   (it was counted as khata cash on the day it was received), and
+     *   tendered/change never counts, only the bill amount received.
+     * - khata_received / khata_cash_received: branch-tracked customer
+     *   payments (branch_id NOT NULL) COMPLETED that date, minus payments
+     *   REVERSED that date (cash handed back). Cash subset is method Cash.
+     * - supplier_payments_paid / supplier_cash_paid: branch-tracked
+     *   supplier payments COMPLETED that date, minus payments REVERSED
+     *   that date (cash returned). Cash subset is method Cash.
+     * - expenses_total / cash_expenses: expenses by expense_date and
+     *   branch_id (drawer petty-cash mirrors into expenses, counted once).
+     * - net_cash_movement = checkout_cash_received + khata_cash_received
+     *   - supplier_cash_paid - cash_expenses.
+     * Legacy NULL-branch activity appears as a separate "Branch unknown"
+     * row (ADMIN only) and is included in the grand total; no branch is
+     * ever fabricated. Cashier sees only their own branch row, total null.
+     */
+    public function daily(Request $request, array $params = []): void
+    {
+        $session = Auth::requireAuth($request);
+        $isAdmin = ($session['role'] ?? '') === 'ADMIN';
+        $ownBranchId = (int)$session['branchId'];
+
+        $config = require __DIR__ . '/../config/config.php';
+        $timezone = is_array($config) && !empty($config['timezone'])
+            ? (string)$config['timezone'] : 'Asia/Karachi';
+        try {
+            $zone = new \DateTimeZone($timezone);
+        } catch (\Throwable $e) {
+            $zone = new \DateTimeZone('Asia/Karachi');
+        }
+        $date = trim((string)$request->query('date', ''));
+        if ($date === '') {
+            $date = (new \DateTimeImmutable('now', $zone))->format('Y-m-d');
+        }
+        $parsed = \DateTimeImmutable::createFromFormat('!Y-m-d', $date, $zone);
+        if ($parsed === false || $parsed->format('Y-m-d') !== $date) {
+            Response::error('date must be a valid YYYY-MM-DD date.', 422);
+            return;
+        }
+
+        $pdo = Database::getConnection();
+        $fields = ['sales_count', 'sales_total', 'checkout_cash_received',
+            'khata_received', 'khata_cash_received', 'supplier_payments_paid',
+            'supplier_cash_paid', 'expenses_total', 'cash_expenses',
+            'net_cash_movement'];
+        $rows = [];
+        $ensure = function ($branchId) use (&$rows, $fields) {
+            $key = $branchId === null ? 'unknown' : (string)(int)$branchId;
+            if (!isset($rows[$key])) {
+                $rows[$key] = ['branch_id' => $branchId === null ? null : (int)$branchId];
+                foreach ($fields as $f) {
+                    $rows[$key][$f] = 0;
+                }
+            }
+            return $key;
+        };
+        $add = function ($branchId, string $field, $cents) use (&$rows, $ensure) {
+            $key = $ensure($branchId);
+            $rows[$key][$field] += (int)$cents;
+        };
+        $cents = fn($v) => (int)round((float)$v * 100);
+
+        // Branch directory (all branches, so zero-activity branches show).
+        $branches = $pdo->query("SELECT id, name, code FROM branches ORDER BY id ASC")
+            ->fetchAll(PDO::FETCH_ASSOC);
+        $branchMeta = [];
+        foreach ($branches as $b) {
+            if ($isAdmin || (int)$b['id'] === $ownBranchId) {
+                $ensure((int)$b['id']);
+                $branchMeta[(int)$b['id']] = $b;
+            }
+        }
+
+        $run = function (string $sql) use ($pdo, $date) {
+            $stmt = $pdo->prepare($sql);
+            $stmt->execute([$date]);
+            return $stmt->fetchAll(PDO::FETCH_ASSOC);
+        };
+
+        foreach ($run("SELECT branch_id, COUNT(*) AS c, COALESCE(SUM(grand_total),0) AS t
+                        FROM sales WHERE DATE(sale_date) = ? GROUP BY branch_id") as $r) {
+            $add($r['branch_id'], 'sales_count', (int)$r['c']);
+            $add($r['branch_id'], 'sales_total', $cents($r['t']));
+        }
+        foreach ($run("SELECT s.branch_id AS branch_id, COALESCE(SUM(cp.amount),0) AS t
+                        FROM customer_payments cp JOIN sales s ON cp.sale_id = s.id
+                        WHERE cp.branch_id IS NULL AND cp.payment_method = 'Cash'
+                          AND cp.status = 'COMPLETED' AND DATE(cp.payment_date) = ?
+                        GROUP BY s.branch_id") as $r) {
+            $add($r['branch_id'], 'checkout_cash_received', $cents($r['t']));
+        }
+        foreach ($run("SELECT branch_id, COALESCE(SUM(amount),0) AS t,
+                              COALESCE(SUM(CASE WHEN payment_method = 'Cash' THEN amount ELSE 0 END),0) AS cash_t
+                        FROM customer_payments
+                        WHERE branch_id IS NOT NULL AND status = 'COMPLETED'
+                          AND DATE(payment_date) = ? GROUP BY branch_id") as $r) {
+            $add($r['branch_id'], 'khata_received', $cents($r['t']));
+            $add($r['branch_id'], 'khata_cash_received', $cents($r['cash_t']));
+        }
+        foreach ($run("SELECT branch_id, COALESCE(SUM(amount),0) AS t,
+                              COALESCE(SUM(CASE WHEN payment_method = 'Cash' THEN amount ELSE 0 END),0) AS cash_t
+                        FROM customer_payments
+                        WHERE branch_id IS NOT NULL AND status = 'REVERSED'
+                          AND reversed_at IS NOT NULL AND DATE(reversed_at) = ?
+                        GROUP BY branch_id") as $r) {
+            $add($r['branch_id'], 'khata_received', -$cents($r['t']));
+            $add($r['branch_id'], 'khata_cash_received', -$cents($r['cash_t']));
+        }
+        foreach ($run("SELECT branch_id, COALESCE(SUM(amount),0) AS t,
+                              COALESCE(SUM(CASE WHEN payment_method = 'Cash' THEN amount ELSE 0 END),0) AS cash_t
+                        FROM supplier_payments
+                        WHERE status = 'COMPLETED' AND DATE(payment_date) = ?
+                        GROUP BY branch_id") as $r) {
+            $add($r['branch_id'], 'supplier_payments_paid', $cents($r['t']));
+            $add($r['branch_id'], 'supplier_cash_paid', $cents($r['cash_t']));
+        }
+        foreach ($run("SELECT branch_id, COALESCE(SUM(amount),0) AS t,
+                              COALESCE(SUM(CASE WHEN payment_method = 'Cash' THEN amount ELSE 0 END),0) AS cash_t
+                        FROM supplier_payments
+                        WHERE status = 'REVERSED' AND reversed_at IS NOT NULL
+                          AND DATE(reversed_at) = ? GROUP BY branch_id") as $r) {
+            $add($r['branch_id'], 'supplier_payments_paid', -$cents($r['t']));
+            $add($r['branch_id'], 'supplier_cash_paid', -$cents($r['cash_t']));
+        }
+        foreach ($run("SELECT branch_id, COALESCE(SUM(amount),0) AS t,
+                              COALESCE(SUM(CASE WHEN payment_method = 'Cash' THEN amount ELSE 0 END),0) AS cash_t
+                        FROM expenses WHERE DATE(expense_date) = ? GROUP BY branch_id") as $r) {
+            $add($r['branch_id'], 'expenses_total', $cents($r['t']));
+            $add($r['branch_id'], 'cash_expenses', $cents($r['cash_t']));
+        }
+
+        $out = [];
+        $total = array_fill_keys($fields, 0);
+        foreach ($rows as $key => $row) {
+            if (!$isAdmin && $row['branch_id'] !== $ownBranchId) {
+                continue;
+            }
+            $row['net_cash_movement'] = $row['checkout_cash_received']
+                + $row['khata_cash_received'] - $row['supplier_cash_paid']
+                - $row['cash_expenses'];
+            $isUnknown = $row['branch_id'] === null;
+            $hasActivity = false;
+            foreach ($fields as $f) {
+                if ($row[$f] !== 0) {
+                    $hasActivity = true;
+                }
+                $total[$f] += $row[$f];
+            }
+            if ($isUnknown && !$hasActivity) {
+                continue;
+            }
+            $meta = $isUnknown ? null : ($branchMeta[$row['branch_id']] ?? null);
+            $formatted = [
+                'branch_id' => $row['branch_id'],
+                'branch_name' => $isUnknown ? 'Branch unknown' : ($meta['name'] ?? ('Branch #' . $row['branch_id'])),
+                'branch_code' => $isUnknown ? null : ($meta['code'] ?? null),
+                'sales_count' => (int)$row['sales_count'],
+            ];
+            foreach ($fields as $f) {
+                if ($f !== 'sales_count') {
+                    $formatted[$f] = $row[$f] / 100;
+                }
+            }
+            $out[] = $formatted;
+        }
+        // Unknown row last.
+        usort($out, fn($a, $b) => ($a['branch_id'] === null) <=> ($b['branch_id'] === null)
+            ?: (($a['branch_id'] ?? PHP_INT_MAX) <=> ($b['branch_id'] ?? PHP_INT_MAX)));
+
+        $totalOut = null;
+        if ($isAdmin) {
+            $totalOut = ['sales_count' => (int)$total['sales_count']];
+            foreach ($fields as $f) {
+                if ($f !== 'sales_count') {
+                    $totalOut[$f] = $total[$f] / 100;
+                }
+            }
+        }
+
+        Response::success([
+            'date' => $date,
+            'branches' => $out,
+            'total' => $totalOut,
+        ]);
     }
 }

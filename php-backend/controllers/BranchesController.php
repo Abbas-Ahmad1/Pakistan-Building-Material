@@ -271,6 +271,12 @@ class BranchesController
 
     /**
      * POST /api/branches/transfers (ATOMIC Inter-Branch Stock Transfer)
+     * ADMIN only. Source stock is locked and checked per product
+     * (duplicate lines aggregated); insufficient stock rejects the whole
+     * transfer with 422 and no partial movement. Batches move FIFO at
+     * their original cost (target batches created with same batch number,
+     * cost and prices); any legacy quantity without batch cover moves at
+     * the product purchase price. Global product stock is unchanged.
      */
     public function transfer(Request $request, array $params = []): void
     {
@@ -279,26 +285,65 @@ class BranchesController
 
         $fromBranchId = (int)$request->body('from_branch_id', 0);
         $toBranchId = (int)$request->body('to_branch_id', 0);
-        $items = $request->body('items', []); // [{ product_id, quantity }]
+        $items = $request->body('items', []);
         $notes = trim((string)$request->body('notes', ''));
 
         if ($fromBranchId <= 0 || $toBranchId <= 0 || $fromBranchId === $toBranchId) {
-            Response::error('Valid source and target branches must be specified (cannot be identical).', 400);
+            Response::error('Valid source and target branches must be specified (cannot be identical).', 422);
             return;
         }
-
         if (empty($items) || !is_array($items)) {
-            Response::error('At least one item must be transferred.', 400);
+            Response::error('At least one item must be transferred.', 422);
             return;
+        }
+        $qtyByProduct = [];
+        foreach ($items as $it) {
+            $pId = (int)($it['product_id'] ?? 0);
+            $qty = (float)($it['quantity'] ?? 0);
+            if ($pId <= 0 || $qty <= 0) {
+                Response::error('Each transfer item needs a product and quantity greater than zero.', 422);
+                return;
+            }
+            $qtyByProduct[$pId] = ($qtyByProduct[$pId] ?? 0) + $qty;
         }
 
         $pdo = Database::getConnection();
-
         Database::beginTransaction();
-
         try {
-            $transferNumber = 'TRF-' . date('Ymd') . '-' . sprintf('%04d', rand(100, 9999));
+            foreach ([$fromBranchId, $toBranchId] as $bid) {
+                $bStmt = $pdo->prepare("SELECT status FROM branches WHERE id = ? FOR SHARE");
+                $bStmt->execute([$bid]);
+                if ($bStmt->fetchColumn() !== 'ACTIVE') {
+                    throw new \Exception('TRANSFER_422: Both branches must exist and be ACTIVE.');
+                }
+            }
 
+            // Lock and check source branch stock first: no partial transfer.
+            $stockStmt = $pdo->prepare(
+                "SELECT current_stock FROM branch_stocks
+                 WHERE branch_id = ? AND product_id = ? FOR UPDATE"
+            );
+            $prodStmt = $pdo->prepare("SELECT name, purchase_price FROM products WHERE id = ?");
+            $sourceStock = [];
+            foreach ($qtyByProduct as $pId => $qty) {
+                $prodStmt->execute([$pId]);
+                $prod = $prodStmt->fetch(PDO::FETCH_ASSOC);
+                if (!$prod) {
+                    throw new \Exception('TRANSFER_422: Product not found.');
+                }
+                $stockStmt->execute([$fromBranchId, $pId]);
+                $available = $stockStmt->fetchColumn();
+                $available = $available === false ? 0.0 : (float)$available;
+                if ($available + 0.0001 < $qty) {
+                    throw new \Exception(
+                        "TRANSFER_422: Insufficient stock in source branch for {$prod['name']}: "
+                        . "available {$available}, requested {$qty}."
+                    );
+                }
+                $sourceStock[$pId] = ['available' => $available, 'product' => $prod];
+            }
+
+            $transferNumber = 'TRF-' . date('Ymd') . '-' . sprintf('%04d', rand(100, 9999));
             $insTrf = $pdo->prepare("
                 INSERT INTO stock_transfers (
                     transfer_number, from_branch_id, to_branch_id, transfer_date,
@@ -312,55 +357,94 @@ class BranchesController
                 INSERT INTO stock_transfer_items (transfer_id, product_id, quantity)
                 VALUES (?, ?, ?)
             ");
-
             $deductFrom = $pdo->prepare("
                 UPDATE branch_stocks SET current_stock = current_stock - ?
                 WHERE branch_id = ? AND product_id = ?
             ");
-
+            $targetStockStmt = $pdo->prepare(
+                "SELECT current_stock FROM branch_stocks
+                 WHERE branch_id = ? AND product_id = ? FOR UPDATE"
+            );
             $addTo = $pdo->prepare("
                 INSERT INTO branch_stocks (branch_id, product_id, current_stock, minimum_stock)
                 VALUES (?, ?, ?, 5.00)
                 ON DUPLICATE KEY UPDATE current_stock = current_stock + VALUES(current_stock)
             ");
-
             $invTx = $pdo->prepare("
                 INSERT INTO inventory_transactions (
                     product_id, transaction_type, reference_type, reference_id,
                     quantity, unit_cost, stock_before, stock_after, notes, created_by, branch_id
-                ) VALUES (?, ?, 'TRANSFER', ?, ?, ?, 0.00, 0.00, ?, ?, ?)
+                ) VALUES (?, ?, 'TRANSFER', ?, ?, ?, ?, ?, ?, ?, ?)
+            ");
+            $batchStmt = $pdo->prepare("
+                SELECT * FROM inventory_batches
+                WHERE product_id = ? AND branch_id = ? AND remaining_quantity > 0
+                ORDER BY received_date ASC, id ASC
+                FOR UPDATE
+            ");
+            $batchDec = $pdo->prepare(
+                "UPDATE inventory_batches SET remaining_quantity = remaining_quantity - ? WHERE id = ?"
+            );
+            $batchIns = $pdo->prepare("
+                INSERT INTO inventory_batches (
+                    product_id, branch_id, supplier_id, purchase_id, batch_number,
+                    unit_cost, retail_selling_price, wholesale_selling_price,
+                    initial_quantity, remaining_quantity, received_date, notes
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ");
 
-            $prodQuery = $pdo->prepare("SELECT name, purchase_price FROM products WHERE id = ?");
-
-            foreach ($items as $it) {
-                $pId = (int)$it['product_id'];
-                $qty = (float)$it['quantity'];
-
-                if ($qty <= 0) continue;
-
-                $prodQuery->execute([$pId]);
-                $prod = $prodQuery->fetch(PDO::FETCH_ASSOC);
-                $unitCost = (float)($prod['purchase_price'] ?? 0);
-
-                // Insert transfer line
+            foreach ($qtyByProduct as $pId => $qty) {
+                $prod = $sourceStock[$pId]['product'];
+                $available = $sourceStock[$pId]['available'];
                 $insTrfItem->execute([$transferId, $pId, $qty]);
-
-                // Deduct from source branch
                 $deductFrom->execute([$qty, $fromBranchId, $pId]);
-
-                // Add to target branch
+                $targetStockStmt->execute([$toBranchId, $pId]);
+                $targetBefore = $targetStockStmt->fetchColumn();
+                $targetBefore = $targetBefore === false ? 0.0 : (float)$targetBefore;
                 $addTo->execute([$toBranchId, $pId, $qty]);
 
-                // Log inventory audits for both branches
+                // Move batches FIFO preserving cost; legacy uncovered
+                // quantity moves at product purchase price.
+                $remaining = $qty;
+                $weightedCost = 0.0;
+                $batchStmt->execute([$pId, $fromBranchId]);
+                foreach ($batchStmt->fetchAll(PDO::FETCH_ASSOC) as $batch) {
+                    if ($remaining <= 0.0001) {
+                        break;
+                    }
+                    $move = min($remaining, (float)$batch['remaining_quantity']);
+                    $batchDec->execute([$move, $batch['id']]);
+                    $batchIns->execute([
+                        $pId, $toBranchId, $batch['supplier_id'], $batch['purchase_id'],
+                        $batch['batch_number'], $batch['unit_cost'],
+                        $batch['retail_selling_price'], $batch['wholesale_selling_price'],
+                        $move, $move, $batch['received_date'],
+                        "Transferred from Branch #{$fromBranchId} (Transfer #{$transferNumber})",
+                    ]);
+                    $weightedCost += $move * (float)$batch['unit_cost'];
+                    $remaining -= $move;
+                }
+                if ($remaining > 0.0001) {
+                    $legacyCost = (float)$prod['purchase_price'];
+                    $batchIns->execute([
+                        $pId, $toBranchId, null, null,
+                        'TRF-' . $transferNumber, $legacyCost, 0, 0,
+                        $remaining, $remaining, date('Y-m-d H:i:s'),
+                        "Transferred from Branch #{$fromBranchId} without batch cover (Transfer #{$transferNumber})",
+                    ]);
+                    $weightedCost += $remaining * $legacyCost;
+                }
+                $unitCost = $qty > 0 ? round($weightedCost / $qty, 2) : 0.0;
+
                 $invTx->execute([
                     $pId, 'ADJUSTMENT_OUT', $transferId, -$qty, $unitCost,
+                    $available, $available - $qty,
                     "Transferred to Branch #{$toBranchId} (Transfer #{$transferNumber})",
                     $session['userId'], $fromBranchId
                 ]);
-
                 $invTx->execute([
                     $pId, 'ADJUSTMENT_IN', $transferId, $qty, $unitCost,
+                    $targetBefore, $targetBefore + $qty,
                     "Received from Branch #{$fromBranchId} (Transfer #{$transferNumber})",
                     $session['userId'], $toBranchId
                 ]);
@@ -374,16 +458,19 @@ class BranchesController
                 "Transferred stock from Branch #{$fromBranchId} to Branch #{$toBranchId} (Transfer #{$transferNumber})",
                 $request->getClientIp()
             );
-
             Database::commit();
-
             Response::success([
                 'transfer_id'     => $transferId,
                 'transfer_number' => $transferNumber,
             ], "Stock transfer #{$transferNumber} completed successfully!");
         } catch (\Throwable $e) {
             Database::rollBack();
-            error_log("Failed to complete stock transfer: " . $e->getMessage());
+            $msg = $e->getMessage();
+            if (str_starts_with($msg, 'TRANSFER_422: ')) {
+                Response::error(substr($msg, strlen('TRANSFER_422: ')), 422);
+                return;
+            }
+            error_log("Failed to complete stock transfer: " . $msg);
             Response::error('Unable to complete stock transfer. Please verify stock quantities and try again.', 400);
         }
     }

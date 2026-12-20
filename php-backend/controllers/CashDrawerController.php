@@ -209,10 +209,10 @@ class CashDrawerController
 
             // Also mirror into main expenses table so financial reports capture it
             $pdo->prepare("
-                INSERT INTO expenses (title, category, amount, expense_date, payment_method, description, recorded_by)
-                VALUES (?, ?, ?, NOW(), 'Cash', ?, ?)
+                INSERT INTO expenses (title, category, amount, expense_date, payment_method, description, recorded_by, branch_id)
+                VALUES (?, ?, ?, NOW(), 'Cash', ?, ?, ?)
             ")->execute([
-                "Petty Cash: {$note}", $category, $amount, "From Drawer Shift #{$shiftId} (Paid to: " . ($paidTo ?: 'N/A') . ")", $session['userId']
+                "Petty Cash: {$note}", $category, $amount, "From Drawer Shift #{$shiftId} (Paid to: " . ($paidTo ?: 'N/A') . ")", $session['userId'], $session['branchId']
             ]);
 
             Auth::logAudit(

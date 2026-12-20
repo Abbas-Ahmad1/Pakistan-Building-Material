@@ -264,6 +264,7 @@ $router->delete('/api/expenses/{id}', [ExpensesController::class, 'destroy']);
 $router->get('/api/reports/profit-loss', [ReportsController::class, 'profitLoss']);
 $router->get('/api/reports/bestsellers', [ReportsController::class, 'bestsellers']);
 $router->get('/api/reports/summary', [ReportsController::class, 'summary']);
+$router->get('/api/reports/daily', [ReportsController::class, 'daily']);
 $router->get('/api/reports/dead-stock', [ReportsController::class, 'deadStock']);
 $router->get('/api/reports/price-change-alerts', [ReportsController::class, 'priceChangeAlerts']);
 

@@ -617,10 +617,13 @@ CREATE TABLE `expenses` (
   `payment_method` VARCHAR(50) NOT NULL DEFAULT 'Cash',
   `description` TEXT DEFAULT NULL,
   `recorded_by` INT DEFAULT NULL,
+  `branch_id` INT NULL,
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   INDEX `idx_expenses_category` (`category`),
   INDEX `idx_expenses_date` (`expense_date`),
-  CONSTRAINT `fk_expenses_user` FOREIGN KEY (`recorded_by`) REFERENCES `users` (`id`) ON DELETE SET NULL
+  INDEX `idx_expenses_branch_date` (`branch_id`, `expense_date`),
+  CONSTRAINT `fk_expenses_user` FOREIGN KEY (`recorded_by`) REFERENCES `users` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `fk_expenses_branch` FOREIGN KEY (`branch_id`) REFERENCES `branches` (`id`) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- 26. QUOTATIONS (Estimates / Bids)
@@ -935,7 +938,7 @@ CREATE TABLE `login_attempts` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- 33. SCHEMA MIGRATIONS (Migration tracking)
--- NOTE: Migrations 001-009 are pre-applied in fresh installs: their schema changes
+-- NOTE: Migrations 001-010 are pre-applied in fresh installs: their schema changes
 -- are already reflected in the table definitions above and their data changes in
 -- seed.sql, so they are recorded here as applied to keep the migrator in sync.
 CREATE TABLE IF NOT EXISTS `schema_migrations` (
@@ -953,7 +956,8 @@ INSERT INTO `schema_migrations` (`migration`) VALUES
   ('006_payment_reversal.sql'),
   ('007_security_hardening.sql'),
   ('008_checkout_tendered_change.sql'),
-  ('009_supplier_ledger_purchase_returns.sql')
+  ('009_supplier_ledger_purchase_returns.sql'),
+  ('010_expenses_branch.sql')
 ON DUPLICATE KEY UPDATE `migration` = `migration`;
 
 SET FOREIGN_KEY_CHECKS = 1;

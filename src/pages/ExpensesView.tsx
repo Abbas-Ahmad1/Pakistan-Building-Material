@@ -16,16 +16,18 @@ import {
 } from 'lucide-react';
 import { apiRequest } from '../services/api';
 import { useAuth } from '../context/AuthContext';
+import { Branch, Expense } from '../types';
 
 export const ExpensesView: React.FC = () => {
   const { user } = useAuth();
   const isAdmin = user?.role === 'ADMIN';
 
-  const [expenses, setExpenses] = useState<any[]>([]);
-  // GET /api/expenses summary is only { total_expenses, count } (all-time,
-  // unfiltered). Today/month/category figures are not provided by the
-  // backend, so the other KPIs are derived from the listed rows and labelled
-  // as such.
+  const [expenses, setExpenses] = useState<Expense[]>([]);
+  // GET /api/expenses summary is { total_expenses, count }, scoped to the
+  // selected branch for ADMIN or the cashier's own branch. Each row carries
+  // branch_id (nullable for legacy rows) + branch_name. Today/month/category
+  // figures are not provided by the backend, so the other KPIs are derived
+  // from the listed rows and labelled as such.
   const [summary, setSummary] = useState<any>({ total_expenses: 0, count: 0 });
   const [pageError, setPageError] = useState<string | null>(null);
   const [categories, setCategories] = useState<string[]>([]);
@@ -33,6 +35,8 @@ export const ExpensesView: React.FC = () => {
 
   // Filters
   const [search, setSearch] = useState('');
+  const [branches, setBranches] = useState<Branch[]>([]);
+  const [selectedBranch, setSelectedBranch] = useState('all');
   const [selectedCategory, setSelectedCategory] = useState('all');
   const [selectedMethod, setSelectedMethod] = useState('all');
   const [dateFrom, setDateFrom] = useState('');
@@ -55,14 +59,16 @@ export const ExpensesView: React.FC = () => {
   const fetchExpenses = async () => {
     setIsLoading(true);
     try {
-      // Backend supports search/category/date_from/date_to only; the payment
-      // method filter is applied to the listed rows below.
+      // Backend supports search/category/date_from/date_to plus branch_id
+      // (ADMIN filter; cashiers are forced to their own branch server-side).
+      // The payment method filter is applied to the listed rows below.
       let url = `/api/expenses?search=${encodeURIComponent(search)}`;
+      if (isAdmin && selectedBranch !== 'all') url += `&branch_id=${encodeURIComponent(selectedBranch)}`;
       if (selectedCategory !== 'all') url += `&category=${encodeURIComponent(selectedCategory)}`;
       if (dateFrom) url += `&date_from=${dateFrom}`;
       if (dateTo) url += `&date_to=${dateTo}`;
 
-      const res = await apiRequest<any[]>(url);
+      const res = await apiRequest<Expense[]>(url);
       if (res.success && Array.isArray(res.data)) {
         setExpenses(res.data);
         if (res.summary) {
@@ -94,10 +100,29 @@ export const ExpensesView: React.FC = () => {
     }
   };
 
+  const fetchBranches = async () => {
+    if (!isAdmin) return;
+    try {
+      const res = await apiRequest<Branch[]>('/api/branches');
+      if (res.success && Array.isArray(res.data)) {
+        setBranches(res.data);
+      } else {
+        setPageError(res.message || 'Failed to load branches for the branch filter.');
+      }
+    } catch (err) {
+      console.error('Error fetching branches:', err);
+      setPageError('Failed to load branches for the branch filter.');
+    }
+  };
+
+  useEffect(() => {
+    fetchBranches();
+  }, [isAdmin]);
+
   useEffect(() => {
     fetchExpenses();
     fetchCategories();
-  }, [selectedCategory, selectedMethod, dateFrom, dateTo]);
+  }, [selectedBranch, selectedCategory, selectedMethod, dateFrom, dateTo]);
 
   const handleSearchSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -230,13 +255,19 @@ export const ExpensesView: React.FC = () => {
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
         <div className="p-4 bg-white rounded-xl border border-stone-200 shadow-xs">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-bold text-stone-500 uppercase tracking-wider">All-Time Recorded</span>
+            <span className="text-xs font-bold text-stone-500 uppercase tracking-wider">Recorded (Branch Scope)</span>
             <Wallet className="w-4 h-4 text-amber-600" />
           </div>
           <div className="mt-2 text-2xl font-black text-stone-900">
             Rs. {(Number(summary.total_expenses) || 0).toLocaleString()}
           </div>
-          <span className="text-[11px] text-stone-500">Overall cumulative expense log</span>
+          <span className="text-[11px] text-stone-500">
+            {isAdmin
+              ? selectedBranch === 'all'
+                ? 'All branches, cumulative expense log'
+                : `Cumulative for ${branches.find((b) => String(b.id) === selectedBranch)?.name || 'the selected branch'}`
+              : 'Cumulative for your branch'}
+          </span>
         </div>
 
         <div className="p-4 bg-white rounded-xl border border-stone-200 shadow-xs">
@@ -247,7 +278,7 @@ export const ExpensesView: React.FC = () => {
           <div className="mt-2 text-2xl font-black text-rose-700">
             {Number(summary.count) || 0}
           </div>
-          <span className="text-[11px] text-stone-500">Expense records in the system</span>
+          <span className="text-[11px] text-stone-500">Expense records in the same branch scope</span>
         </div>
 
         <div className="p-4 bg-white rounded-xl border border-stone-200 shadow-xs">
@@ -303,6 +334,22 @@ export const ExpensesView: React.FC = () => {
           </form>
 
           <div className="flex flex-wrap items-center gap-2">
+            {isAdmin && (
+              <select
+                value={selectedBranch}
+                onChange={(e) => setSelectedBranch(e.target.value)}
+                className="px-3 py-2 bg-stone-50 border border-stone-200 rounded-lg text-xs font-semibold focus:outline-none focus:ring-1 focus:ring-amber-500"
+                title="Filter by branch"
+              >
+                <option value="all">All Branches</option>
+                {branches.map((b) => (
+                  <option key={b.id} value={String(b.id)}>
+                    {b.name}{b.code ? ` (${b.code})` : ''}
+                  </option>
+                ))}
+              </select>
+            )}
+
             <select
               value={selectedCategory}
               onChange={(e) => setSelectedCategory(e.target.value)}
@@ -344,11 +391,12 @@ export const ExpensesView: React.FC = () => {
               />
             </div>
 
-            {(search || selectedCategory !== 'all' || selectedMethod !== 'all' || dateFrom || dateTo) && (
+            {(search || selectedBranch !== 'all' || selectedCategory !== 'all' || selectedMethod !== 'all' || dateFrom || dateTo) && (
               <button
                 type="button"
                 onClick={() => {
                   setSearch('');
+                  setSelectedBranch('all');
                   setSelectedCategory('all');
                   setSelectedMethod('all');
                   setDateFrom('');
@@ -373,6 +421,7 @@ export const ExpensesView: React.FC = () => {
                 <th className="py-3 px-4">Date</th>
                 <th className="py-3 px-4">Expense Title & Details</th>
                 <th className="py-3 px-4">Category</th>
+                <th className="py-3 px-4">Branch</th>
                 <th className="py-3 px-4">Payment Method</th>
                 <th className="py-3 px-4">Recorded By</th>
                 <th className="py-3 px-4 text-right">Amount (Rs.)</th>
@@ -382,14 +431,14 @@ export const ExpensesView: React.FC = () => {
             <tbody className="divide-y divide-stone-200">
               {isLoading ? (
                 <tr>
-                  <td colSpan={isAdmin ? 7 : 6} className="py-12 text-center text-stone-400">
+                  <td colSpan={isAdmin ? 8 : 7} className="py-12 text-center text-stone-400">
                     <RefreshCw className="w-6 h-6 animate-spin mx-auto mb-2 text-amber-600" />
                     Loading expenses...
                   </td>
                 </tr>
               ) : displayedExpenses.length === 0 ? (
                 <tr>
-                  <td colSpan={isAdmin ? 7 : 6} className="py-12 text-center text-stone-400">
+                  <td colSpan={isAdmin ? 8 : 7} className="py-12 text-center text-stone-400">
                     <Wallet className="w-8 h-8 mx-auto mb-2 text-stone-300" />
                     No expenses found matching the criteria.
                   </td>
@@ -416,6 +465,10 @@ export const ExpensesView: React.FC = () => {
                       <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-50 text-amber-800 border border-amber-200">
                         {exp.category}
                       </span>
+                    </td>
+
+                    <td className="py-3 px-4 text-stone-700 font-medium whitespace-nowrap">
+                      {exp.branch_name || 'Branch unknown'}
                     </td>
 
                     <td className="py-3 px-4">

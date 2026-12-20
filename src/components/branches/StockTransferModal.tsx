@@ -109,10 +109,19 @@ export const StockTransferModal: React.FC<StockTransferModalProps> = ({
       });
 
       if (res.success) {
+        // Parent refreshes branch stock matrix + transfer history.
         onTransferSuccess();
         onClose();
       } else {
-        setErrorMessage(res.message || 'Failed to complete stock transfer.');
+        // Surface the API error verbatim (e.g. 422 insufficient stock in
+        // the source branch); fall back to any field errors, then generic.
+        const apiErrors = (res as any).errors;
+        const detail = Array.isArray(apiErrors)
+          ? apiErrors.join(' ')
+          : apiErrors && typeof apiErrors === 'object'
+            ? Object.values(apiErrors).flat().join(' ')
+            : '';
+        setErrorMessage(res.message || detail || 'Failed to complete stock transfer.');
       }
     } catch (err: any) {
       setErrorMessage(err.message || 'Server error while processing transfer.');

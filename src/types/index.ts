@@ -201,6 +201,61 @@ export interface Supplier {
   created_at: string;
 }
 
+// ---- Stage E: branch dimension + reports ----
+export interface Expense {
+  id: number;
+  title: string;
+  category: string;
+  amount: number;
+  payment_method: string;
+  expense_date: string;
+  description?: string | null;
+  recorded_by_name?: string | null;
+  // Null for legacy rows recorded before branch scoping.
+  branch_id?: number | null;
+  branch_name?: string | null;
+}
+
+export interface DailyBranchReportRow {
+  // Null = activity that could not be attributed to a branch.
+  branch_id: number | null;
+  branch_name?: string | null;
+  branch_code?: string | null;
+  sales_count: number;
+  sales_total: number;
+  checkout_cash_received: number;
+  khata_received: number;
+  khata_cash_received: number;
+  supplier_payments_paid: number;
+  supplier_cash_paid: number;
+  expenses_total: number;
+  cash_expenses: number;
+  net_cash_movement: number;
+}
+
+// Same numeric fields as a branch row, without the branch identity.
+export type DailyBranchReportTotal = Omit<
+  DailyBranchReportRow,
+  'branch_id' | 'branch_name' | 'branch_code'
+>;
+
+export interface DailyBranchReport {
+  date: string;
+  branches: DailyBranchReportRow[];
+  // Null for cashiers, who only receive their own branch row.
+  total: DailyBranchReportTotal | null;
+}
+
+export interface DashboardBranchBreakdown {
+  branch_id: number | null;
+  branch_name?: string | null;
+  branch_code?: string | null;
+  today_sales: number;
+  today_expenses: number;
+  month_sales: number;
+  month_expenses: number;
+}
+
 export interface DashboardMetrics {
   todaySales: number;
   todayProfit: number;
@@ -233,6 +288,7 @@ export interface DashboardMetrics {
     created_at: string;
     cashier_name: string;
   }[];
+  branch_breakdown?: DashboardBranchBreakdown[];
   lowStockProducts: {
     id: number;
     sku: string;

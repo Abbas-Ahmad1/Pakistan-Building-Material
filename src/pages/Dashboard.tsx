@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { useAuth } from '../context/AuthContext';
 import { useSettings } from '../context/SettingsContext';
 import { apiRequest } from '../services/api';
-import { DashboardMetrics } from '../types';
+import { Branch, DashboardMetrics } from '../types';
 import { StatCard } from '../components/dashboard/StatCard';
 import { SalesChart } from '../components/dashboard/SalesChart';
 import { LowStockAlert } from '../components/dashboard/LowStockAlert';
@@ -40,11 +40,18 @@ export const Dashboard: React.FC<DashboardProps> = ({ onNavigate }) => {
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [range, setRange] = useState<string>('7days');
   const [error, setError] = useState<string | null>(null);
+  const [branches, setBranches] = useState<Branch[]>([]);
+  const [selectedBranch, setSelectedBranch] = useState<string>('all');
+  const [branchError, setBranchError] = useState<string | null>(null);
 
-  const fetchMetrics = async (selectedRange = range) => {
+  const fetchMetrics = async (selectedRange = range, branchId = selectedBranch) => {
     setIsLoading(true);
     setError(null);
-    const res = await apiRequest<DashboardMetrics>(`/api/dashboard/metrics?range=${selectedRange}`);
+    // ADMIN may filter by branch_id; cashiers are scoped to their own
+    // branch server-side, so no branch_id is sent for them.
+    let url = `/api/dashboard/metrics?range=${selectedRange}`;
+    if (isAdmin && branchId !== 'all') url += `&branch_id=${encodeURIComponent(branchId)}`;
+    const res = await apiRequest<DashboardMetrics>(url);
     if (res.success && res.data) {
       setMetrics(res.data);
     } else {
@@ -54,8 +61,21 @@ export const Dashboard: React.FC<DashboardProps> = ({ onNavigate }) => {
   };
 
   useEffect(() => {
-    fetchMetrics(range);
-  }, [range, user?.role]);
+    if (!isAdmin) return;
+    (async () => {
+      const res = await apiRequest<Branch[]>('/api/branches');
+      if (res.success && Array.isArray(res.data)) {
+        setBranches(res.data);
+        setBranchError(null);
+      } else {
+        setBranchError(res.message || 'Failed to load branches for the branch filter.');
+      }
+    })();
+  }, [isAdmin]);
+
+  useEffect(() => {
+    fetchMetrics(range, selectedBranch);
+  }, [range, selectedBranch, user?.role]);
 
   const handleRangeChange = (newRange: string) => {
     setRange(newRange);
@@ -87,9 +107,25 @@ export const Dashboard: React.FC<DashboardProps> = ({ onNavigate }) => {
         </div>
 
         <div className="flex items-center space-x-3">
+          {isAdmin && (
+            <select
+              value={selectedBranch}
+              onChange={(e) => setSelectedBranch(e.target.value)}
+              className="px-3 py-2 bg-white border border-stone-200 rounded-lg text-xs font-semibold text-stone-700 shadow-xs focus:outline-none focus:ring-1 focus:ring-amber-500"
+              title="Filter dashboard by branch"
+            >
+              <option value="all">All Branches</option>
+              {branches.map((b) => (
+                <option key={b.id} value={String(b.id)}>
+                  {b.name}{b.code ? ` (${b.code})` : ''}
+                </option>
+              ))}
+            </select>
+          )}
+
           <button
             type="button"
-            onClick={() => fetchMetrics(range)}
+            onClick={() => fetchMetrics(range, selectedBranch)}
             title="Refresh database records"
             className="p-2 bg-white border border-stone-200 text-stone-600 hover:text-stone-900 rounded-lg hover:bg-stone-100 transition-colors shadow-xs"
           >
@@ -121,6 +157,12 @@ export const Dashboard: React.FC<DashboardProps> = ({ onNavigate }) => {
       {error && (
         <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700">
           {error}
+        </div>
+      )}
+
+      {branchError && (
+        <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700">
+          {branchError}
         </div>
       )}
 
@@ -216,6 +258,68 @@ export const Dashboard: React.FC<DashboardProps> = ({ onNavigate }) => {
           />
         </div>
       )}
+
+      {/* Branch Breakdown: today/month sales & expenses per branch
+          (cashiers receive only their own branch row) */}
+      <div className="bg-white rounded-xl border border-stone-200 p-5 shadow-xs">
+        <div className="mb-4">
+          <h3 className="font-bold text-stone-900 text-sm flex items-center space-x-2">
+            <Building2 className="w-4 h-4 text-amber-700" />
+            <span>Branch Breakdown</span>
+          </h3>
+          <p className="text-xs text-stone-500">
+            {isAdmin
+              ? selectedBranch === 'all'
+                ? 'Sales and expenses for every branch, today and this month.'
+                : 'Sales and expenses for the selected branch, today and this month.'
+              : 'Sales and expenses for your branch, today and this month.'}
+          </p>
+        </div>
+
+        {(!metrics?.branch_breakdown || metrics.branch_breakdown.length === 0) ? (
+          <p className="text-xs text-stone-500 text-center py-6">
+            No branch breakdown returned yet.
+          </p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs border-collapse">
+              <thead>
+                <tr className="border-b border-stone-200 text-stone-500 uppercase tracking-wider text-[10px]">
+                  <th className="py-2.5 px-2 font-semibold">Branch</th>
+                  <th className="py-2.5 px-2 font-semibold text-right">Today Sales</th>
+                  <th className="py-2.5 px-2 font-semibold text-right">Today Expenses</th>
+                  <th className="py-2.5 px-2 font-semibold text-right">This Month Sales</th>
+                  <th className="py-2.5 px-2 font-semibold text-right">This Month Expenses</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-stone-100">
+                {metrics.branch_breakdown.map((row, idx) => (
+                  <tr key={row.branch_id ?? `unknown-${idx}`} className="hover:bg-stone-50/70 transition-colors">
+                    <td className="py-3 px-2 font-medium text-stone-900 whitespace-nowrap">
+                      {row.branch_name || 'Branch unknown'}
+                      {row.branch_code && (
+                        <span className="text-stone-400 font-normal"> ({row.branch_code})</span>
+                      )}
+                    </td>
+                    <td className="py-3 px-2 text-right font-mono font-bold text-stone-900">
+                      {formatCurrency(Number(row.today_sales) || 0)}
+                    </td>
+                    <td className="py-3 px-2 text-right font-mono font-bold text-rose-700">
+                      {formatCurrency(Number(row.today_expenses) || 0)}
+                    </td>
+                    <td className="py-3 px-2 text-right font-mono font-bold text-stone-900">
+                      {formatCurrency(Number(row.month_sales) || 0)}
+                    </td>
+                    <td className="py-3 px-2 text-right font-mono font-bold text-rose-700">
+                      {formatCurrency(Number(row.month_expenses) || 0)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
 
       {/* Row 3: Interactive Recharts Sales Trend & Low Stock Alerts */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">

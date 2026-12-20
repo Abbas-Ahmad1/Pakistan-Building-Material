@@ -16,7 +16,8 @@ class ExpensesController
      */
     public function index(Request $request, array $params = []): void
     {
-        Auth::requireAuth($request);
+        $session = Auth::requireAuth($request);
+        $isAdmin = ($session['role'] ?? '') === 'ADMIN';
 
         $search = trim((string)$request->query('search', ''));
         $category = $request->query('category');
@@ -28,13 +29,29 @@ class ExpensesController
         $query = "
             SELECT 
                 e.*,
-                u.name as recorded_by_name
+                u.name as recorded_by_name,
+                b.name as branch_name,
+                b.code as branch_code
             FROM expenses e
             LEFT JOIN users u ON e.recorded_by = u.id
+            LEFT JOIN branches b ON e.branch_id = b.id
             WHERE 1=1
         ";
 
         $bindings = [];
+
+        // Branch scope: cashier only own branch; ADMIN all or ?branch_id=
+        // filter (branch_id=unknown shows legacy NULL-branch rows).
+        $branchFilter = $request->query('branch_id');
+        if (!$isAdmin) {
+            $query .= " AND e.branch_id = :branch_scope";
+            $bindings[':branch_scope'] = (int)$session['branchId'];
+        } elseif ($branchFilter === 'unknown') {
+            $query .= " AND e.branch_id IS NULL";
+        } elseif ($branchFilter !== null && $branchFilter !== '' && $branchFilter !== 'all') {
+            $query .= " AND e.branch_id = :branch_scope";
+            $bindings[':branch_scope'] = (int)$branchFilter;
+        }
 
         if ($search !== '') {
             $query .= " AND (e.title LIKE :search_1 OR e.description LIKE :search_2)";
@@ -66,11 +83,26 @@ class ExpensesController
         foreach ($expenses as &$e) {
             $e['id'] = (int)$e['id'];
             $e['amount'] = (float)$e['amount'];
+            $e['branch_id'] = $e['branch_id'] !== null ? (int)$e['branch_id'] : null;
         }
 
-        // Summary calculation
-        $sumStmt = $pdo->query("SELECT COALESCE(SUM(amount), 0) as total_expenses, COUNT(*) as count FROM expenses");
+        // Summary calculation, same branch scope as the list.
+        $sumQuery = "SELECT COALESCE(SUM(amount), 0) as total_expenses, COUNT(*) as count FROM expenses e WHERE 1=1";
+        $sumBindings = [];
+        if (!$isAdmin) {
+            $sumQuery .= " AND e.branch_id = :branch_scope";
+            $sumBindings[':branch_scope'] = (int)$session['branchId'];
+        } elseif ($branchFilter === 'unknown') {
+            $sumQuery .= " AND e.branch_id IS NULL";
+        } elseif ($branchFilter !== null && $branchFilter !== '' && $branchFilter !== 'all') {
+            $sumQuery .= " AND e.branch_id = :branch_scope";
+            $sumBindings[':branch_scope'] = (int)$branchFilter;
+        }
+        $sumStmt = $pdo->prepare($sumQuery);
+        $sumStmt->execute($sumBindings);
         $summary = $sumStmt->fetch(PDO::FETCH_ASSOC);
+        $summary['total_expenses'] = (float)$summary['total_expenses'];
+        $summary['count'] = (int)$summary['count'];
 
         Response::success($expenses, '', 200, ['summary' => $summary]);
     }
@@ -116,17 +148,26 @@ class ExpensesController
             return;
         }
 
+        // Branch is always the session branch; a conflicting body
+        // branch_id is rejected, never silently honoured.
+        $branchId = (int)$session['branchId'];
+        $requestedBranch = $request->body('branch_id');
+        if ($requestedBranch !== null && $requestedBranch !== '' && (int)$requestedBranch !== $branchId) {
+            Response::error('Expense branch must be your session branch. Switch branch first.', 422);
+            return;
+        }
+
         $pdo = Database::getConnection();
         $stmt = $pdo->prepare("
-            INSERT INTO expenses (title, category, amount, expense_date, payment_method, description, recorded_by)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO expenses (title, category, amount, expense_date, payment_method, description, recorded_by, branch_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         ");
-        $stmt->execute([$title, $category, $amount, $expenseDate, $paymentMethod, $description, $session['userId']]);
+        $stmt->execute([$title, $category, $amount, $expenseDate, $paymentMethod, $description, $session['userId'], $branchId]);
         $id = (int)$pdo->lastInsertId();
 
         Auth::logAudit($session['userId'], 'CREATE_EXPENSE', 'Expenses', $id, "Recorded expense: {$title} (Rs. " . number_format($amount, 2) . ")", $request->getClientIp());
 
-        Response::success(['id' => $id, 'title' => $title, 'amount' => $amount], 'Expense recorded successfully', 201);
+        Response::success(['id' => $id, 'title' => $title, 'amount' => $amount, 'branch_id' => $branchId], 'Expense recorded successfully', 201);
     }
 
     /**
