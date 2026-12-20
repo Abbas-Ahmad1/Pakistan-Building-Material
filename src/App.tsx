@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { SettingsProvider } from './context/SettingsContext';
 import { Login } from './pages/Login';
@@ -35,6 +35,21 @@ const MainLayout: React.FC = () => {
   const [isViewingPublicWebsite, setIsViewingPublicWebsite] = useState<boolean>(false);
   const [isSidebarOpen, setIsSidebarOpen] = useState<boolean>(false);
   const [isSidebarPinned, setIsSidebarPinned] = useState<boolean>(false);
+
+  // Logout / different user: reset navigation so the next user starts
+  // fresh on the dashboard (not the previous user's last screen), and
+  // leave any public-website preview / staff-login state behind.
+  const lastUserIdRef = useRef<number | null>(null);
+  useEffect(() => {
+    const uid = user?.id ?? null;
+    if (lastUserIdRef.current !== uid) {
+      lastUserIdRef.current = uid;
+      setCurrentView('dashboard');
+      setIsViewingPublicWebsite(false);
+      setIsSidebarOpen(false);
+      if (!uid) setShowStaffLogin(false);
+    }
+  }, [user?.id]);
 
   if (isLoading) {
     return (
@@ -180,7 +195,10 @@ const MainLayout: React.FC = () => {
           onToggleSidebar={() => setIsSidebarOpen(!isSidebarOpen)}
           isSidebarOpen={isSidebarOpen}
         />
-        <main className="flex-1 flex flex-col min-h-0 md:overflow-hidden overflow-y-auto touch-scroll">
+        <main
+          key={user?.id ?? 'guest'}
+          className="flex-1 flex flex-col min-h-0 md:overflow-hidden overflow-y-auto touch-scroll"
+        >
           {renderCurrentView()}
         </main>
       </div>

@@ -54,6 +54,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack }) => {
     invoice_prefix: '',
     low_stock_threshold: '',
     zakat_rate: '',
+    silver_rate_per_gram: '',
     invoice_footer: '',
   });
   const [settingsLoaded, setSettingsLoaded] = useState(false);
@@ -259,7 +260,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack }) => {
   };
 
   return (
-    <div className="flex-1 p-6 lg:p-8 bg-stone-50 overflow-y-auto">
+    <div className="flex-1 p-3 sm:p-6 lg:p-8 bg-stone-50 overflow-y-auto">
       <div className="max-w-4xl mx-auto space-y-6">
         <button
           type="button"
@@ -461,6 +462,22 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack }) => {
                 value={formData.zakat_rate}
                 onChange={handleChange}
                 required
+                className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs focus:ring-2 focus:ring-amber-600 focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-stone-700 uppercase tracking-wider mb-1">
+                Silver Rate for Zakat Nisab (Rs. / gram)
+              </label>
+              <input
+                type="number"
+                step="0.01"
+                min="0"
+                name="silver_rate_per_gram"
+                value={formData.silver_rate_per_gram}
+                onChange={handleChange}
+                placeholder="e.g. 260"
                 className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs focus:ring-2 focus:ring-amber-600 focus:outline-none"
               />
             </div>

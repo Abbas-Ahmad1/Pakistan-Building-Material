@@ -14,6 +14,7 @@ import {
   BookOpen,
 } from 'lucide-react';
 import { apiRequest } from '../services/api';
+import { formatMoney } from '../utils/format';
 
 export const ZakatCalculatorView: React.FC = () => {
   const [isLoading, setIsLoading] = useState(true);
@@ -34,8 +35,12 @@ export const ZakatCalculatorView: React.FC = () => {
   const [liabilitiesValue, setLiabilitiesValue] = useState(0);
   const [notes, setNotes] = useState('');
 
-  // Shariah Reference Constants
-  const [nisabSilver, setNisabSilver] = useState(165000);
+  // Silver rate (Rs./gram) is editable — market rate changes, so the
+  // Nisab must not be hard-coded. Loaded from the backend
+  // (settings silver_rate_per_gram, fallback Rs. 260/g) and saved back
+  // to settings on Save. Nisab = 612.36g (52.5 tolas) x rate.
+  const [silverRatePerGram, setSilverRatePerGram] = useState(260);
+  const nisabSilver = Math.round(612.36 * (Number(silverRatePerGram) || 0) * 100) / 100;
   const [zakatRate, setZakatRate] = useState(2.5);
 
   // Saved records
@@ -65,7 +70,9 @@ export const ZakatCalculatorView: React.FC = () => {
         setLiabilitiesValue(num(d.liabilities ?? d.liabilities_value));
         setCashBalance(num(d.cash ?? d.cash_balance ?? d.suggested_cash));
         setBankBalance(num(d.bank ?? d.bank_balance ?? d.suggested_bank));
-        if (d.nisab_silver_pkr ?? d.nisab) setNisabSilver(num(d.nisab_silver_pkr ?? d.nisab));
+        if (num(d.silver_rate_per_gram) > 0) setSilverRatePerGram(num(d.silver_rate_per_gram));
+        else if (num(d.nisab_silver_pkr ?? d.nisab) > 0)
+          setSilverRatePerGram(Math.round((num(d.nisab_silver_pkr ?? d.nisab) / 612.36) * 100) / 100);
         if (d.zakat_rate) setZakatRate(num(d.zakat_rate));
       } else {
         setLoadError(
@@ -109,6 +116,19 @@ export const ZakatCalculatorView: React.FC = () => {
     setSaveError(null);
 
     try {
+      // Persist the (possibly edited) silver rate so the next visit and
+      // the backend Nisab use the same market rate.
+      if (Number(silverRatePerGram) > 0) {
+        const rateRes = await apiRequest('/api/settings', {
+          method: 'POST',
+          body: JSON.stringify({ silver_rate_per_gram: Number(silverRatePerGram) }),
+        });
+        if (!rateRes.success) {
+          setSaveError(rateRes.message || 'Silver rate could not be saved to settings.');
+          setIsSaving(false);
+          return;
+        }
+      }
       const res = await apiRequest('/api/zakat/save', {
         method: 'POST',
         body: JSON.stringify({
@@ -120,6 +140,8 @@ export const ZakatCalculatorView: React.FC = () => {
           liabilities_value: liabilitiesValue,
           net_zakatable_amount: netZakatable,
           zakat_rate: zakatRate,
+          silver_rate_per_gram: Number(silverRatePerGram) || 0,
+          nisab_silver_pkr: nisabSilver,
           calculated_zakat: calculatedZakat,
           notes: notes,
         }),
@@ -156,7 +178,7 @@ export const ZakatCalculatorView: React.FC = () => {
   };
 
   return (
-    <div className="flex-1 p-6 lg:p-8 bg-stone-50 overflow-y-auto space-y-6">
+    <div className="flex-1 p-3 sm:p-6 lg:p-8 bg-stone-50 overflow-y-auto space-y-6">
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
@@ -195,7 +217,7 @@ export const ZakatCalculatorView: React.FC = () => {
             <br />
             3. <strong>Immediate Payables</strong>: Factory debts due for raw stock purchases are deducted from the gross assets.
             <br />
-            4. <strong>Nisab Threshold</strong>: 52.5 Tolas (612.36g) of Silver (~Rs. {nisabSilver.toLocaleString()}). If net zakatable wealth exceeds Nisab, 2.5% is obligatory.
+            4. <strong>Nisab Threshold</strong>: 52.5 Tolas (612.36g) of Silver (~Rs. {formatMoney(nisabSilver)}). If net zakatable wealth exceeds Nisab, 2.5% is obligatory.
           </p>
         </div>
       </div>
@@ -326,7 +348,7 @@ export const ZakatCalculatorView: React.FC = () => {
                 <div className="p-3 bg-stone-100 rounded-lg flex justify-between items-center text-xs font-bold text-stone-800">
                   <span>Gross Zakatable Pool (Assets):</span>
                   <span className="text-emerald-800 font-black text-sm">
-                    Rs. {Number(totalAssets).toLocaleString()}
+                    Rs. {formatMoney(totalAssets)}
                   </span>
                 </div>
               </div>
@@ -351,6 +373,38 @@ export const ZakatCalculatorView: React.FC = () => {
                   />
                   <span className="text-[10px] text-stone-400">
                     Loaded from supplier payables — edit if needed (cement mills, pipe factories & distributors)
+                  </span>
+                </div>
+              </div>
+
+              {/* Silver rate / Nisab (editable market rate) */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-bold text-stone-700 mb-1">
+                    Silver Rate (Rs. per gram) *
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    required
+                    value={silverRatePerGram}
+                    onChange={(e) => setSilverRatePerGram(Number(e.target.value))}
+                    className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs font-bold text-stone-900 focus:ring-1 focus:ring-emerald-500"
+                  />
+                  <span className="text-[10px] text-stone-400">
+                    Current market silver rate — saved to settings for next time
+                  </span>
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-stone-700 mb-1">
+                    Silver Nisab (612.36g × rate)
+                  </label>
+                  <div className="w-full px-3 py-2 bg-stone-100 border border-stone-200 rounded-lg text-xs font-black text-stone-800">
+                    Rs. {formatMoney(nisabSilver)}
+                  </div>
+                  <span className="text-[10px] text-stone-400">
+                    52.5 tolas of silver at the rate above
                   </span>
                 </div>
               </div>
@@ -432,13 +486,13 @@ export const ZakatCalculatorView: React.FC = () => {
                         <tr key={rec.id} className="hover:bg-stone-50">
                           <td className="py-2.5 px-4 font-bold text-stone-900">{rec.fiscal_year}</td>
                           <td className="py-2.5 px-4 text-right font-medium text-stone-800">
-                            Rs. {Number(rec.net_zakatable_amount).toLocaleString()}
+                            Rs. {formatMoney(rec.net_zakatable_amount)}
                           </td>
                           <td className="py-2.5 px-4 text-center font-mono text-stone-500">
                             {rec.zakat_rate}%
                           </td>
                           <td className="py-2.5 px-4 text-right font-black text-emerald-700">
-                            Rs. {Number(rec.calculated_zakat).toLocaleString()}
+                            Rs. {formatMoney(rec.calculated_zakat)}
                           </td>
                           <td className="py-2.5 px-4 text-stone-500 text-[11px] truncate max-w-xs">
                             {rec.notes || '-'}
@@ -475,19 +529,19 @@ export const ZakatCalculatorView: React.FC = () => {
               <div className="space-y-3 text-xs">
                 <div className="flex justify-between text-emerald-200">
                   <span>Gross Business Assets:</span>
-                  <span className="font-bold text-white">Rs. {Number(totalAssets).toLocaleString()}</span>
+                  <span className="font-bold text-white">Rs. {formatMoney(totalAssets)}</span>
                 </div>
 
                 <div className="flex justify-between text-emerald-200">
                   <span>Less: Factory Liabilities:</span>
                   <span className="font-bold text-rose-300">
-                    - Rs. {Number(liabilitiesValue).toLocaleString()}
+                    - Rs. {formatMoney(liabilitiesValue)}
                   </span>
                 </div>
 
                 <div className="pt-2 border-t border-emerald-800 flex justify-between font-bold text-sm">
                   <span className="text-emerald-100">Net Zakatable Pool:</span>
-                  <span className="text-white">Rs. {Number(netZakatable).toLocaleString()}</span>
+                  <span className="text-white">Rs. {formatMoney(netZakatable)}</span>
                 </div>
               </div>
 
@@ -496,7 +550,7 @@ export const ZakatCalculatorView: React.FC = () => {
                 <div className="flex justify-between items-center">
                   <span className="text-stone-300 font-medium">Silver Nisab Standard:</span>
                   <span className="font-bold text-stone-200">
-                    Rs. {Number(nisabSilver).toLocaleString()}
+                    Rs. {formatMoney(nisabSilver)}
                   </span>
                 </div>
                 <div className="text-[11px] flex items-center space-x-1.5 pt-1">
@@ -524,7 +578,7 @@ export const ZakatCalculatorView: React.FC = () => {
                   Total Zakat Payable (2.5% Rate)
                 </span>
                 <div className="text-3xl font-black text-amber-300">
-                  Rs. {Number(Math.round(calculatedZakat)).toLocaleString()}
+                  Rs. {formatMoney(Math.round(calculatedZakat))}
                 </div>
                 <span className="text-[11px] text-emerald-300 mt-1 block">
                   Disburse to eligible Asnaf-e-Zakat (the poor, destitute & needy).

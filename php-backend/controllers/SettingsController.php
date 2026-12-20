@@ -79,6 +79,15 @@ class SettingsController
 
     /**
      * POST /api/settings (ADMIN only)
+     *
+     * Whitelist only (Batch 3): the seeded keys (seed.sql) plus
+     * silver_rate_per_gram (Settings/Zakat screens save it, the zakat
+     * backend reads it), tagline (Settings form) and store_logo
+     * (declared in the frontend StoreSettings shape). The Settings
+     * screen echoes back every loaded key, so every seeded key must
+     * stay listed here. Unknown keys and non-scalar values are
+     * rejected 422 and nothing is saved; numeric/boolean/enum/email
+     * values are validated before any write.
      */
     public function update(Request $request, array $params = []): void
     {
@@ -91,19 +100,120 @@ class SettingsController
             return;
         }
 
-        $pdo = Database::getConnection();
-        $stmt = $pdo->prepare("
-            INSERT INTO settings (`key`, `value`)
-            VALUES (?, ?)
-            ON DUPLICATE KEY UPDATE `value` = VALUES(`value`), updated_at = NOW()
-        ");
+        // key => [type, max length or [min, max] for numeric]
+        $allowed = [
+            'store_name'               => ['string', 200],
+            'owner_name'               => ['string', 200],
+            'tagline'                  => ['string', 300],
+            'store_logo'               => ['string', 1000],
+            'address'                  => ['string', 1000],
+            'phone'                    => ['string', 50],
+            'phone_primary'            => ['string', 50],
+            'phone_secondary'          => ['string', 50],
+            'email'                    => ['email', 200],
+            'currency'                 => ['string', 20],
+            'invoice_prefix'           => ['string', 20],
+            'invoice_footer'           => ['string', 1000],
+            'tax_rate'                 => ['numeric', [0, 100]],
+            'default_discount'         => ['numeric', [0, 100]],
+            'low_stock_threshold'      => ['numeric', [0, null]],
+            'zakat_rate'               => ['numeric', [0, 100]],
+            'silver_rate_per_gram'     => ['numeric', [0, null]],
+            'allow_negative_stock'     => ['bool', null],
+            'inventory_costing_method' => ['enum', ['FIFO', 'WEIGHTED_AVERAGE', 'AVCO']],
+        ];
 
+        $clean = [];
         foreach ($data as $key => $val) {
-            $strVal = is_bool($val) ? ($val ? 'true' : 'false') : (string)$val;
-            $stmt->execute([$key, $strVal]);
+            if (!is_string($key) || !isset($allowed[$key])) {
+                Response::error("Unknown setting: {$key}. Settings were not saved.", 422);
+                return;
+            }
+            if (!is_scalar($val)) {
+                Response::error("Setting {$key} must be a single value. Settings were not saved.", 422);
+                return;
+            }
+            [$type, $rule] = $allowed[$key];
+            if ($type === 'bool') {
+                if (is_bool($val)) {
+                    $clean[$key] = $val ? 'true' : 'false';
+                } elseif (in_array($val, [1, '1', 'true'], true)) {
+                    $clean[$key] = 'true';
+                } elseif (in_array($val, [0, '0', 'false'], true)) {
+                    $clean[$key] = 'false';
+                } else {
+                    Response::error("Setting {$key} must be true or false. Settings were not saved.", 422);
+                    return;
+                }
+            } elseif ($type === 'numeric') {
+                // The Settings form sends '' for a rate never set;
+                // keep that as unset (readers fall back) instead of
+                // rejecting the whole save.
+                if (is_string($val) && trim($val) === '') {
+                    $clean[$key] = '';
+                    continue;
+                }
+                if (is_bool($val) || !is_numeric($val)) {
+                    Response::error("Setting {$key} must be a number. Settings were not saved.", 422);
+                    return;
+                }
+                $num = (float)$val;
+                [$min, $max] = $rule;
+                if ($num < $min || ($max !== null && $num > $max)) {
+                    Response::error(
+                        "Setting {$key} must be between {$min} and " . ($max ?? 'no maximum') . '. Settings were not saved.',
+                        422
+                    );
+                    return;
+                }
+                $clean[$key] = trim((string)$val);
+            } elseif ($type === 'enum') {
+                $enumVal = strtoupper(trim((string)$val));
+                if (!in_array($enumVal, $rule, true)) {
+                    Response::error(
+                        "Setting {$key} must be one of: " . implode(', ', $rule) . '. Settings were not saved.',
+                        422
+                    );
+                    return;
+                }
+                $clean[$key] = $enumVal;
+            } else {
+                if (is_bool($val)) {
+                    Response::error("Setting {$key} must be text. Settings were not saved.", 422);
+                    return;
+                }
+                $strVal = trim((string)$val);
+                if (strlen($strVal) > $rule) {
+                    Response::error("Setting {$key} is too long (max {$rule} characters). Settings were not saved.", 422);
+                    return;
+                }
+                if ($type === 'email' && $strVal !== '' && !filter_var($strVal, FILTER_VALIDATE_EMAIL)) {
+                    Response::error('Setting email must be a valid email address. Settings were not saved.', 422);
+                    return;
+                }
+                $clean[$key] = $strVal;
+            }
         }
 
-        Auth::logAudit($session['userId'], 'UPDATE_SETTINGS', 'Settings', null, "Updated store settings", $request->getClientIp());
+        $pdo = Database::getConnection();
+        Database::beginTransaction();
+        try {
+            $stmt = $pdo->prepare("
+                INSERT INTO settings (`key`, `value`)
+                VALUES (?, ?)
+                ON DUPLICATE KEY UPDATE `value` = VALUES(`value`), updated_at = NOW()
+            ");
+            foreach ($clean as $key => $strVal) {
+                $stmt->execute([$key, $strVal]);
+            }
+            Auth::logAudit($session['userId'], 'UPDATE_SETTINGS', 'Settings', null, "Updated store settings", $request->getClientIp());
+            Database::commit();
+        } catch (\Throwable $e) {
+            Database::rollBack();
+            error_log('Failed to update settings: ' . $e->getMessage());
+            Response::error('Unable to update settings. Please try again.', 500);
+            return;
+        }
 
         Response::success(null, 'Settings updated successfully');
     }

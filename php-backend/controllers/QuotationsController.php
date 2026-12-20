@@ -191,8 +191,8 @@ class QuotationsController
         $query = "
             SELECT 
                 q.*,
-                c.name as customer_name,
-                c.phone as customer_phone,
+                COALESCE(c.name, q.customer_name) as customer_name,
+                COALESCE(c.phone, q.customer_phone) as customer_phone,
                 u.name as creator_name,
                 b.name as branch_name,
                 (SELECT COUNT(*) FROM quotation_items WHERE quotation_id = q.id) as items_count
@@ -253,7 +253,7 @@ class QuotationsController
 
         $pdo = Database::getConnection();
         $stmt = $pdo->prepare("
-            SELECT q.*, c.name as customer_name, c.phone as customer_phone, c.address as customer_address, u.name as creator_name, b.name as branch_name
+            SELECT q.*, COALESCE(c.name, q.customer_name) as customer_name, COALESCE(c.phone, q.customer_phone) as customer_phone, c.address as customer_address, u.name as creator_name, b.name as branch_name
             FROM quotations q
             LEFT JOIN customers c ON q.customer_id = c.id
             LEFT JOIN users u ON q.created_by = u.id
@@ -328,6 +328,13 @@ class QuotationsController
             $customerName = substr(trim((string)$request->body('customer_name', '')), 0, 150)
                 ?: 'Online Customer / Contractor';
             $customerPhone = substr(trim((string)$request->body('customer_phone', '')), 0, 50) ?: null;
+            // Canonical 03xxxxxxxxx storage (0092/+92/92 formats are
+            // the same khata identity), so the rate-limit key below
+            // and a later conversion see one form. Non-mobile values
+            // (e.g. 'Website Inquiry') stay as sent.
+            if ($customerPhone !== null) {
+                $customerPhone = PhoneNumber::normalizePkMobile($customerPhone) ?? $customerPhone;
+            }
             $projectTitle = substr(trim((string)$request->body('project_title', 'Website Material Estimate')), 0, 200)
                 ?: 'Website Material Estimate';
             $notes = substr(trim((string)$request->body('notes', '')), 0, 2000);
@@ -419,6 +426,36 @@ class QuotationsController
             }
             if ($customerName === '') {
                 $customerName = 'Walk-in / Project Estimate';
+            }
+            // Canonical mobile storage on the quotation too (0092/
+            // +92/92 -> 03xxxxxxxxx), matching every customer write
+            // path; a non-mobile phone stays as sent.
+            if ($customerPhone !== null) {
+                $customerPhone = PhoneNumber::normalizePkMobile($customerPhone) ?? $customerPhone;
+            }
+            // valid_until is a DATE compared against shop-local
+            // today (Asia/Karachi via config) at conversion; reject
+            // garbage/impossible dates here instead of a database
+            // error or a silently rolled-over date.
+            if (!is_scalar($validUntil)) {
+                Response::error('valid_until must be a valid date (YYYY-MM-DD).', 422);
+                return;
+            }
+            $validUntilRaw = trim((string)$validUntil);
+            if ($validUntilRaw === '') {
+                $validUntil = date('Y-m-d', strtotime('+15 days'));
+            } else {
+                if (!preg_match('/^\d{4}-\d{2}-\d{2}([ T]\d{2}:\d{2}(:\d{2})?)?$/', $validUntilRaw)) {
+                    Response::error('valid_until must be a valid date (YYYY-MM-DD).', 422);
+                    return;
+                }
+                $validUntilDay = substr($validUntilRaw, 0, 10);
+                $validDate = \DateTimeImmutable::createFromFormat('!Y-m-d', $validUntilDay);
+                if ($validDate === false || $validDate->format('Y-m-d') !== $validUntilDay) {
+                    Response::error('valid_until must be a valid date (YYYY-MM-DD).', 422);
+                    return;
+                }
+                $validUntil = $validUntilDay;
             }
         }
 

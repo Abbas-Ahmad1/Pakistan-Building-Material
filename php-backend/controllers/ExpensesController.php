@@ -254,15 +254,40 @@ class ExpensesController
 
         // Expense date: today by default; must be a real date, never
         // in the future, and a cashier may only record today's.
-        $rawDate = trim((string)($request->body('expense_date') ?: ''));
-        $expenseDate = $rawDate === '' ? date('Y-m-d H:i:s') : $rawDate;
-        $parsed = strtotime($expenseDate);
-        if ($parsed === false) {
+        // "Today" is shop-local: config/config.php sets the PHP
+        // timezone (Asia/Karachi) and Database pins the MySQL session
+        // to the same offset, so date() here, NOW() defaults and
+        // DATE(expense_date) report filters all agree. Parsing is
+        // strict (Batch 3): strtotime() silently rolled impossible
+        // dates over (2026-02-31 -> March) and accepted relative
+        // strings ('tomorrow', 'last monday').
+        $rawDateValue = $request->body('expense_date');
+        $rawDate = is_scalar($rawDateValue) ? trim((string)$rawDateValue) : '';
+        if ($rawDateValue !== null && $rawDateValue !== '' && !is_scalar($rawDateValue)) {
             Response::error('expense_date must be a valid date.', 422);
             return;
         }
-        $expenseDay = date('Y-m-d', $parsed);
         $today = date('Y-m-d');
+        if ($rawDate === '') {
+            $expenseDate = date('Y-m-d H:i:s');
+            $expenseDay = $today;
+        } else {
+            $parsedDate = null;
+            foreach (['!Y-m-d', '!Y-m-d H:i:s', '!Y-m-d\TH:i:s', '!Y-m-d H:i', '!Y-m-d\TH:i'] as $format) {
+                $candidate = \DateTimeImmutable::createFromFormat($format, $rawDate);
+                if ($candidate !== false && $candidate->format(str_replace('!', '', $format)) === $rawDate) {
+                    $parsedDate = $candidate;
+                    break;
+                }
+            }
+            if ($parsedDate === null) {
+                Response::error('expense_date must be a valid date.', 422);
+                return;
+            }
+            $expenseDay = $parsedDate->format('Y-m-d');
+            // Normalize a bare date to that day's start; keep datetimes.
+            $expenseDate = $parsedDate->format('Y-m-d H:i:s');
+        }
         if ($expenseDay > $today) {
             Response::error('Expense date cannot be in the future.', 422);
             return;
@@ -271,10 +296,6 @@ class ExpensesController
             Response::error('Cashier expense sirf aaj ki date par record ho sakta hai. Backdated expense ke liye ADMIN se kahein. (Cashiers can only record expenses dated today.)', 422);
             return;
         }
-        // Normalize a bare date to that day's start; keep datetimes.
-        $expenseDate = preg_match('/^\d{4}-\d{2}-\d{2}$/', $expenseDate)
-            ? $expenseDate . ' 00:00:00'
-            : date('Y-m-d H:i:s', $parsed);
 
         // Branch is always the session branch; a conflicting body
         // branch_id is rejected, never silently honoured.

@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { X, Building2, CheckCircle2, AlertCircle, RefreshCw } from 'lucide-react';
 import { Branch } from '../../types';
 import { apiRequest } from '../../services/api';
+import { isTruthyFlag } from '../../utils/format';
 
 interface BranchFormModalProps {
   branch?: Branch | null;
@@ -16,7 +17,7 @@ export const BranchFormModal: React.FC<BranchFormModalProps> = ({ branch, onClos
   const [address, setAddress] = useState(branch?.address || '');
   const [phone, setPhone] = useState(branch?.phone || '');
   const [managerName, setManagerName] = useState(branch?.manager_name || '');
-  const [isMain, setIsMain] = useState<boolean>(Boolean(branch?.is_main));
+  const [isMain, setIsMain] = useState<boolean>(isTruthyFlag(branch?.is_main));
   const [status, setStatus] = useState<'ACTIVE' | 'INACTIVE'>(branch?.status || 'ACTIVE');
 
   const [isSubmitting, setIsSubmitting] = useState(false);

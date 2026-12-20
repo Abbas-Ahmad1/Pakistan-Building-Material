@@ -226,6 +226,28 @@ export const PurchasesView: React.FC = () => {
       return;
     }
 
+    // Duplicate lines for the same product at the same cost are one
+    // delivery: aggregate them into a single line (one batch, summed
+    // quantity) instead of sending the product twice. Same product
+    // at a different cost stays separate, as it is a different batch.
+    // If the duplicate rows carry different batch selling prices, the
+    // last row's prices win, since the merged batch has one price.
+    const mergedItems = (() => {
+      const byKey = new Map<string, (typeof inwardItems)[number]>();
+      for (const item of inwardItems) {
+        const key = `${item.product_id}:${Math.round((Number(item.unit_cost) || 0) * 100) / 100}`;
+        const existing = byKey.get(key);
+        if (!existing) {
+          byKey.set(key, { ...item, quantity: Math.round((Number(item.quantity) || 0) * 1000) / 1000 });
+        } else {
+          existing.quantity = Math.round((existing.quantity + (Number(item.quantity) || 0)) * 1000) / 1000;
+          if (item.new_selling_price !== undefined) existing.new_selling_price = item.new_selling_price;
+          if (item.wholesale_selling_price !== undefined) existing.wholesale_selling_price = item.wholesale_selling_price;
+        }
+      }
+      return Array.from(byKey.values());
+    })();
+
     if (!purchaseIdempotencyKeyRef.current) {
       purchaseIdempotencyKeyRef.current = newIdempotencyKey('purchase');
     }
@@ -236,7 +258,7 @@ export const PurchasesView: React.FC = () => {
         headers: { 'Idempotency-Key': purchaseIdempotencyKeyRef.current },
         body: JSON.stringify({
           supplier_id: Number(selectedSupplierId),
-          items: inwardItems,
+          items: mergedItems,
           discount_amount: Number(discountAmount) || 0,
           paid_amount: Number(paidAmount) || 0,
           notes,
@@ -442,7 +464,7 @@ export const PurchasesView: React.FC = () => {
   };
 
   return (
-    <div className="flex-1 p-6 lg:p-8 bg-stone-50 overflow-y-auto space-y-6">
+    <div className="flex-1 p-3 sm:p-6 lg:p-8 bg-stone-50 overflow-y-auto space-y-6">
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
@@ -460,6 +482,13 @@ export const PurchasesView: React.FC = () => {
             purchaseIdempotencyKeyRef.current = newIdempotencyKey('purchase');
             // New bill: paid amount auto-fills again until typed by hand.
             setPaidAmountTouched(false);
+            if (inwardItems.length === 0) {
+              // Fresh bill (previous one completed/cleared): the last
+              // bill's discount and paid amount must not carry over.
+              setDiscountAmount(0);
+              setPaidAmount('');
+              setErrorMessage(null);
+            }
             setShowInwardModal(true);
             if (inwardItems.length === 0 && products.length > 0) {
               setInwardItems([
@@ -766,7 +795,9 @@ export const PurchasesView: React.FC = () => {
                             </label>
                             <input
                               type="number"
-                              min="1"
+                              inputMode="decimal"
+                              step="any"
+                              min="0"
                               value={item.quantity}
                               onChange={(e) => updateLineItem(idx, 'quantity', Number(e.target.value))}
                               className="w-full p-1.5 border border-stone-300 rounded font-bold bg-white"
@@ -777,6 +808,8 @@ export const PurchasesView: React.FC = () => {
                             <label className="block text-[10px] text-stone-500 mb-0.5">Cost Rate (Rs.)</label>
                             <input
                               type="number"
+                              inputMode="decimal"
+                              step="any"
                               min="0"
                               value={item.unit_cost}
                               onChange={(e) => updateLineItem(idx, 'unit_cost', Number(e.target.value))}

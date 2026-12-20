@@ -12,6 +12,24 @@ use PDO;
 class BranchesController
 {
     /**
+     * Parse an is_main flag sent as bool, 1/0 or 'true'/'false'.
+     * Returns null when the value is none of those (caller rejects 422).
+     */
+    private static function parseIsMain(mixed $value): ?bool
+    {
+        if (is_bool($value)) {
+            return $value;
+        }
+        if ($value === 1 || $value === '1' || $value === 'true') {
+            return true;
+        }
+        if ($value === 0 || $value === '0' || $value === 'false' || $value === '') {
+            return false;
+        }
+        return null;
+    }
+
+    /**
      * GET /api/branches
      */
     public function index(Request $request, array $params = []): void
@@ -76,10 +94,24 @@ class BranchesController
         $code = strtoupper(trim((string)$request->body('code', '')));
         $phone = trim((string)$request->body('phone', '')) ?: null;
         $address = trim((string)$request->body('address', '')) ?: null;
+        $managerName = trim((string)$request->body('manager_name', '')) ?: null;
+        $isMain = self::parseIsMain($request->body('is_main', 0));
         $status = $request->body('status', 'ACTIVE');
 
         if ($name === '' || $code === '') {
             Response::error('Branch name and code are required.', 400);
+            return;
+        }
+        if ($isMain === null) {
+            Response::error('is_main must be true or false.', 422);
+            return;
+        }
+        if ($managerName !== null && strlen($managerName) > 100) {
+            Response::error('Manager name must be 100 characters or less.', 422);
+            return;
+        }
+        if (!in_array($status, ['ACTIVE', 'INACTIVE'], true)) {
+            Response::error('Status must be ACTIVE or INACTIVE.', 422);
             return;
         }
 
@@ -96,11 +128,16 @@ class BranchesController
         Database::beginTransaction();
 
         try {
+            // Exactly one main branch: clear any previous main in the
+            // same transaction as the insert.
+            if ($isMain) {
+                $pdo->exec("UPDATE branches SET is_main = 0 WHERE is_main = 1");
+            }
             $stmt = $pdo->prepare("
-                INSERT INTO branches (name, code, phone, address, status)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO branches (name, code, phone, address, manager_name, is_main, status)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
             ");
-            $stmt->execute([$name, $code, $phone, $address, $status]);
+            $stmt->execute([$name, $code, $phone, $address, $managerName, $isMain ? 1 : 0, $status]);
             $branchId = (int)$pdo->lastInsertId();
 
             // Populate branch_stocks for all existing products with 0 stock
@@ -117,7 +154,7 @@ class BranchesController
 
             Database::commit();
 
-            Response::success(['id' => $branchId, 'name' => $name, 'code' => $code], 'Branch created successfully', 201);
+            Response::success(['id' => $branchId, 'name' => $name, 'code' => $code, 'manager_name' => $managerName, 'is_main' => $isMain ? 1 : 0], 'Branch created successfully', 201);
         } catch (\Throwable $e) {
             Database::rollBack();
             error_log("Failed to create branch: " . $e->getMessage());
@@ -148,7 +185,26 @@ class BranchesController
         $code = strtoupper(trim((string)$request->body('code', $branch['code'])));
         $phone = trim((string)$request->body('phone', (string)$branch['phone'])) ?: null;
         $address = trim((string)$request->body('address', (string)$branch['address'])) ?: null;
+        $managerName = trim((string)$request->body('manager_name', (string)($branch['manager_name'] ?? ''))) ?: null;
+        $isMain = self::parseIsMain($request->body('is_main', (int)($branch['is_main'] ?? 0)));
         $status = $request->body('status', $branch['status']);
+
+        if ($name === '' || $code === '') {
+            Response::error('Branch name and code are required.', 400);
+            return;
+        }
+        if ($isMain === null) {
+            Response::error('is_main must be true or false.', 422);
+            return;
+        }
+        if ($managerName !== null && strlen($managerName) > 100) {
+            Response::error('Manager name must be 100 characters or less.', 422);
+            return;
+        }
+        if (!in_array($status, ['ACTIVE', 'INACTIVE'], true)) {
+            Response::error('Status must be ACTIVE or INACTIVE.', 422);
+            return;
+        }
 
         // Check code uniqueness
         $check = $pdo->prepare("SELECT id FROM branches WHERE code = ? AND id != ?");
@@ -158,12 +214,28 @@ class BranchesController
             return;
         }
 
-        $upd = $pdo->prepare("
-            UPDATE branches SET name = ?, code = ?, phone = ?, address = ?, status = ? WHERE id = ?
-        ");
-        $upd->execute([$name, $code, $phone, $address, $status, $id]);
+        Database::beginTransaction();
+        try {
+            // Exactly one main branch: clear any previous main in the
+            // same transaction as this update.
+            if ($isMain) {
+                $clear = $pdo->prepare("UPDATE branches SET is_main = 0 WHERE is_main = 1 AND id != ?");
+                $clear->execute([$id]);
+            }
+            $upd = $pdo->prepare("
+                UPDATE branches SET name = ?, code = ?, phone = ?, address = ?, manager_name = ?, is_main = ?, status = ? WHERE id = ?
+            ");
+            $upd->execute([$name, $code, $phone, $address, $managerName, $isMain ? 1 : 0, $status, $id]);
 
-        Auth::logAudit($session['userId'], 'UPDATE_BRANCH', 'Branches', $id, "Updated branch: {$name} ({$code})", $request->getClientIp());
+            Auth::logAudit($session['userId'], 'UPDATE_BRANCH', 'Branches', $id, "Updated branch: {$name} ({$code})", $request->getClientIp());
+
+            Database::commit();
+        } catch (\Throwable $e) {
+            Database::rollBack();
+            error_log("Failed to update branch: " . $e->getMessage());
+            Response::error('Unable to update branch. Please check input and try again.', 400);
+            return;
+        }
 
         Response::success(null, 'Branch updated successfully');
     }

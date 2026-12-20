@@ -131,6 +131,7 @@ class CashDrawerController
                 'cashier_name'           => $shift['cashier_name'],
                 'opened_at'              => $shift['opened_at'],
                 'opening_balance'        => $openingFloat,
+                'opening_notes'          => $shift['opening_notes'] ?? null,
                 'cash_sales_amount'      => $liveCashSales,
                 'other_sales_amount'     => $liveOtherSales,
                 'total_sales_amount'     => $liveCashSales + $liveOtherSales,
@@ -156,6 +157,12 @@ class CashDrawerController
         $cashierId = $session['userId'];
         $branchId = self::writeBranch($session, $request->body('branch_id'));
         $openingFloat = (float)$request->body('opening_balance', 0);
+        $openingNotesRaw = $request->body('opening_notes', '');
+        if (!is_scalar($openingNotesRaw)) {
+            Response::error('opening_notes must be text.', 422);
+            return;
+        }
+        $openingNotes = trim((string)$openingNotesRaw) ?: null;
 
         if ($openingFloat < 0) {
             Response::error('Opening balance cannot be negative.', 400);
@@ -218,10 +225,10 @@ class CashDrawerController
 
             $stmt = $pdo->prepare("
                 INSERT INTO cash_drawer_shifts (
-                    shift_code, branch_id, cashier_id, cashier_name, opened_at, status, opening_balance
-                ) VALUES (?, ?, ?, ?, NOW(), 'OPEN', ?)
+                    shift_code, branch_id, cashier_id, cashier_name, opened_at, status, opening_balance, opening_notes
+                ) VALUES (?, ?, ?, ?, NOW(), 'OPEN', ?, ?)
             ");
-            $stmt->execute([$shiftCode, $branchId, $cashierId, $session['name'], $openingFloat]);
+            $stmt->execute([$shiftCode, $branchId, $cashierId, $session['name'], $openingFloat, $openingNotes]);
             $shiftId = (int)$pdo->lastInsertId();
 
             Auth::logAudit(
@@ -245,6 +252,7 @@ class CashDrawerController
             'shift_id'        => $shiftId,
             'shift_code'      => $shiftCode,
             'opening_balance' => $openingFloat,
+            'opening_notes'   => $openingNotes,
         ], "Shift {$shiftCode} opened successfully!");
     }
 

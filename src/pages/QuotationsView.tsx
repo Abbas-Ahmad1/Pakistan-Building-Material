@@ -53,7 +53,7 @@ export const QuotationsView: React.FC = () => {
   const [customerPhone, setCustomerPhone] = useState('');
   const [projectTitle, setProjectTitle] = useState('Construction & Sanitary Package');
   const [validUntil, setValidUntil] = useState(
-    new Date(Date.now() + 15 * 24 * 60 * 60 * 1000).toISOString().split('T')[0]
+    new Date(Date.now() + 15 * 24 * 60 * 60 * 1000).toLocaleDateString('en-CA')
   );
   const [discountAmount, setDiscountAmount] = useState(0);
   const [notes, setNotes] = useState(
@@ -528,7 +528,7 @@ export const QuotationsView: React.FC = () => {
     : [];
 
   return (
-    <div className="flex-1 p-6 lg:p-8 bg-stone-50 overflow-y-auto space-y-6">
+    <div className="flex-1 p-3 sm:p-6 lg:p-8 bg-stone-50 overflow-y-auto space-y-6">
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>

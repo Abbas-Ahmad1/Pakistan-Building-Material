@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { X, ArrowRight, Plus, Trash2, AlertCircle, CheckCircle2, RefreshCw, Boxes, ArrowLeftRight } from 'lucide-react';
 import { Branch, ProductBranchStockMatrix } from '../../types';
 import { apiRequest } from '../../services/api';
+import { isTruthyFlag } from '../../utils/format';
 
 interface StockTransferModalProps {
   branches: Branch[];
@@ -187,7 +188,7 @@ export const StockTransferModal: React.FC<StockTransferModalProps> = ({
               >
                 {branches.map((b) => (
                   <option key={b.id} value={b.id}>
-                    {b.name} ({b.code}){b.is_main ? ' — Main' : ''}
+                    {b.name} ({b.code}){isTruthyFlag(b.is_main) ? ' — Main' : ''}
                   </option>
                 ))}
               </select>
@@ -209,7 +210,7 @@ export const StockTransferModal: React.FC<StockTransferModalProps> = ({
                   .filter((b) => b.id !== fromBranchId)
                   .map((b) => (
                     <option key={b.id} value={b.id}>
-                      {b.name} ({b.code}){b.is_main ? ' — Main' : ''}
+                      {b.name} ({b.code}){isTruthyFlag(b.is_main) ? ' — Main' : ''}
                     </option>
                   ))}
               </select>

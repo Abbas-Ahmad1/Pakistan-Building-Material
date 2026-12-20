@@ -5,6 +5,7 @@ import { BarcodeSvg } from '../common/BarcodeSvg';
 import { QrCodeSvg } from '../common/QrCodeSvg';
 import { generateBarcodeBase64Png, generateQrCodeBase64Png } from '../../utils/receiptBarcodeGenerator';
 import { apiRequest } from '../../services/api';
+import { formatMoney, normalizeWhatsAppNumber } from '../../utils/format';
 import { useSettings } from '../../context/SettingsContext';
 import { useAuth } from '../../context/AuthContext';
 
@@ -54,8 +55,9 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
     isOpen: boolean;
     message: string;
     fileName: string;
-    htmlContent: string;
+    pdfUrl: string;
   } | null>(null);
+  const [isSavingPdf, setIsSavingPdf] = useState(false);
 
   // Receipt identity comes from settings (sale payload first, then the
   // settings context refreshed after login) — never hard-coded here.
@@ -147,7 +149,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
         const delivered = it.delivered_quantity !== undefined ? it.delivered_quantity : it.quantity;
         const returned = Number(it.returned_quantity || 0);
         const remaining = Math.max(0, it.quantity - returned - delivered);
-        const delNote = remaining > 0 
+        const delNote = remaining > 0
           ? `<br><span style="font-size: 10px; color: #b45309; font-weight: bold;">(Delivered: ${Number(delivered) || 0} | ⚠️ Pending Pickup: ${Number(remaining) || 0} ${escapeHtml(it.unit || 'pcs')})</span>`
           : `<br><span style="font-size: 10px; color: #047857;">(Delivered: ${Number(delivered) || 0})</span>`;
         return `
@@ -155,8 +157,8 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
             <td style="border: 1px solid #9ca3af; padding: 6px 8px; text-align: center;">${idx + 1}</td>
             <td style="border: 1px solid #9ca3af; padding: 6px 8px;"><strong>${escapeHtml(it.product_name)}</strong>${delNote}</td>
             <td style="border: 1px solid #9ca3af; padding: 6px 8px; text-align: center;">${Number(it.quantity) || 0} ${escapeHtml(it.unit || 'pcs')}</td>
-            <td style="border: 1px solid #9ca3af; padding: 6px 8px; text-align: right;">Rs. ${Number(it.unit_price || 0).toLocaleString()}</td>
-            <td style="border: 1px solid #9ca3af; padding: 6px 8px; text-align: right; font-weight: bold;">Rs. ${Number(it.line_total || 0).toLocaleString()}</td>
+            <td style="border: 1px solid #9ca3af; padding: 6px 8px; text-align: right;">Rs. ${formatMoney(it.unit_price || 0)}</td>
+            <td style="border: 1px solid #9ca3af; padding: 6px 8px; text-align: right; font-weight: bold;">Rs. ${formatMoney(it.line_total || 0)}</td>
           </tr>
         `;
       }).join('');
@@ -367,34 +369,34 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
   <table class="totals-tbl">
     <tr>
       <td>Subtotal:</td>
-      <td style="text-align: right;">Rs. ${Number(sale.subtotal || 0).toLocaleString()}</td>
+      <td style="text-align: right;">Rs. ${formatMoney(sale.subtotal || 0)}</td>
     </tr>
     ${sale.discount_amount > 0 ? `
     <tr style="color: #047857;">
       <td>Discount:</td>
-      <td style="text-align: right;">-Rs. ${Number(sale.discount_amount).toLocaleString()}</td>
+      <td style="text-align: right;">-Rs. ${formatMoney(sale.discount_amount)}</td>
     </tr>` : ''}
     ${sale.tax_amount > 0 ? `
     <tr>
       <td>Included Tax:</td>
-      <td style="text-align: right;">Rs. ${Number(sale.tax_amount).toLocaleString()}</td>
+      <td style="text-align: right;">Rs. ${formatMoney(sale.tax_amount)}</td>
     </tr>` : ''}
     ${loadingFee > 0 ? `
     <tr style="font-weight: bold;">
       <td>Loading / Unloading Fee:</td>
-      <td style="text-align: right;">Rs. ${loadingFee.toLocaleString()}</td>
+      <td style="text-align: right;">Rs. ${formatMoney(loadingFee)}</td>
     </tr>` : ''}
     <tr class="grand-row">
       <td>GRAND TOTAL:</td>
-      <td style="text-align: right;">Rs. ${effectiveGrandTotal.toLocaleString()}</td>
+      <td style="text-align: right;">Rs. ${formatMoney(effectiveGrandTotal)}</td>
     </tr>
     <tr>
       <td>Paid Amount:</td>
-      <td style="text-align: right;">Rs. ${Number(sale.paid_amount || 0).toLocaleString()}</td>
+      <td style="text-align: right;">Rs. ${formatMoney(sale.paid_amount || 0)}</td>
     </tr>
-    ${advanceApplied > 0 ? `<tr><td>Advance Applied:</td><td style="text-align: right;">Rs. ${advanceApplied.toLocaleString()}</td></tr>` : ''}
-    ${tenderedAmount > 0 ? `<tr><td>Cash Tendered:</td><td style="text-align: right;">Rs. ${tenderedAmount.toLocaleString()}</td></tr>` : ''}
-    ${changeAmount > 0 ? `<tr><td>Change Returned:</td><td style="text-align: right;">Rs. ${changeAmount.toLocaleString()}</td></tr>` : ''}
+    ${advanceApplied > 0 ? `<tr><td>Advance Applied:</td><td style="text-align: right;">Rs. ${formatMoney(advanceApplied)}</td></tr>` : ''}
+    ${tenderedAmount > 0 ? `<tr><td>Cash Tendered:</td><td style="text-align: right;">Rs. ${formatMoney(tenderedAmount)}</td></tr>` : ''}
+    ${changeAmount > 0 ? `<tr><td>Change Returned:</td><td style="text-align: right;">Rs. ${formatMoney(changeAmount)}</td></tr>` : ''}
     ${isVoidSale ? `
     <tr style="color: #b91c1c; font-weight: bold;">
       <td>Sale Status:</td>
@@ -402,7 +404,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
     </tr>` : effectiveDueAmount > 0 ? `
     <tr class="due-row">
       <td>Current Balance Due:</td>
-      <td style="text-align: right;">Rs. ${effectiveDueAmount.toLocaleString()}</td>
+      <td style="text-align: right;">Rs. ${formatMoney(effectiveDueAmount)}</td>
     </tr>` : `
     <tr style="color: #047857; font-weight: bold;">
       <td>Payment Status:</td>
@@ -470,7 +472,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
           </tr>
           <tr>
             <td style="color: #555; font-size: 10px;">${Number(it.quantity) || 0} ${escapeHtml(it.unit || 'pcs')} @ ${Number(it.unit_price) || 0}</td>
-            <td style="text-align: right; font-weight: bold; font-size: 11px;">Rs. ${Number(it.line_total || 0).toLocaleString()}</td>
+            <td style="text-align: right; font-weight: bold; font-size: 11px;">Rs. ${formatMoney(it.line_total || 0)}</td>
           </tr>
         `;
       }).join('');
@@ -557,16 +559,16 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
   <div class="divider"></div>
 
   <table>
-    <tr><td>Subtotal:</td><td class="right">Rs. ${Number(sale.subtotal || 0).toLocaleString()}</td></tr>
-    ${sale.discount_amount > 0 ? `<tr><td>Discount:</td><td class="right">-Rs. ${Number(sale.discount_amount).toLocaleString()}</td></tr>` : ''}
-    ${sale.tax_amount > 0 ? `<tr><td>Included Tax:</td><td class="right">Rs. ${Number(sale.tax_amount).toLocaleString()}</td></tr>` : ''}
-    ${loadingFee > 0 ? `<tr><td class="bold">Loading Fee:</td><td class="right bold">Rs. ${loadingFee.toLocaleString()}</td></tr>` : ''}
-    <tr style="font-size: 12.5px; font-weight: 900;"><td>GRAND TOTAL:</td><td class="right">Rs. ${effectiveGrandTotal.toLocaleString()}</td></tr>
-    <tr><td>Paid:</td><td class="right">Rs. ${Number(sale.paid_amount || 0).toLocaleString()}</td></tr>
-    ${advanceApplied > 0 ? `<tr><td>Advance Applied:</td><td class="right">Rs. ${advanceApplied.toLocaleString()}</td></tr>` : ''}
-    ${tenderedAmount > 0 ? `<tr><td>Cash Tendered:</td><td class="right">Rs. ${tenderedAmount.toLocaleString()}</td></tr>` : ''}
-    ${changeAmount > 0 ? `<tr><td>Change Returned:</td><td class="right">Rs. ${changeAmount.toLocaleString()}</td></tr>` : ''}
-    ${isVoidSale ? `<tr class="bold" style="color: #b91c1c;"><td>STATUS:</td><td class="right bold">VOID</td></tr>` : effectiveDueAmount > 0 ? `<tr class="bold" style="color: #b91c1c;"><td>DUE BALANCE:</td><td class="right">Rs. ${effectiveDueAmount.toLocaleString()}</td></tr>` : `<tr><td class="bold">STATUS:</td><td class="right bold">FULL PAID</td></tr>`}
+    <tr><td>Subtotal:</td><td class="right">Rs. ${formatMoney(sale.subtotal || 0)}</td></tr>
+    ${sale.discount_amount > 0 ? `<tr><td>Discount:</td><td class="right">-Rs. ${formatMoney(sale.discount_amount)}</td></tr>` : ''}
+    ${sale.tax_amount > 0 ? `<tr><td>Included Tax:</td><td class="right">Rs. ${formatMoney(sale.tax_amount)}</td></tr>` : ''}
+    ${loadingFee > 0 ? `<tr><td class="bold">Loading Fee:</td><td class="right bold">Rs. ${formatMoney(loadingFee)}</td></tr>` : ''}
+    <tr style="font-size: 12.5px; font-weight: 900;"><td>GRAND TOTAL:</td><td class="right">Rs. ${formatMoney(effectiveGrandTotal)}</td></tr>
+    <tr><td>Paid:</td><td class="right">Rs. ${formatMoney(sale.paid_amount || 0)}</td></tr>
+    ${advanceApplied > 0 ? `<tr><td>Advance Applied:</td><td class="right">Rs. ${formatMoney(advanceApplied)}</td></tr>` : ''}
+    ${tenderedAmount > 0 ? `<tr><td>Cash Tendered:</td><td class="right">Rs. ${formatMoney(tenderedAmount)}</td></tr>` : ''}
+    ${changeAmount > 0 ? `<tr><td>Change Returned:</td><td class="right">Rs. ${formatMoney(changeAmount)}</td></tr>` : ''}
+    ${isVoidSale ? `<tr class="bold" style="color: #b91c1c;"><td>STATUS:</td><td class="right bold">VOID</td></tr>` : effectiveDueAmount > 0 ? `<tr class="bold" style="color: #b91c1c;"><td>DUE BALANCE:</td><td class="right">Rs. ${formatMoney(effectiveDueAmount)}</td></tr>` : `<tr><td class="bold">STATUS:</td><td class="right bold">FULL PAID</td></tr>`}
   </table>
 
   ${totalRemainingDelivery > 0 ? `
@@ -726,85 +728,61 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
     }
   };
 
-  // Open receipt HTML in new tab
-  const handleOpenReceiptTab = (htmlContent: string) => {
-    const win = window.open('', '_blank');
-    if (win) {
-      win.document.open();
-      win.document.write(htmlContent);
-      win.document.close();
-      win.focus();
-    }
-  };
-
   // Standard Print Trigger
   const handlePrint = () => {
     executeCleanPrint(printFormat);
   };
 
-  // Save as PDF / Download Receipt with Save As Picker & Downloads folder fallback
+  // Save as PDF: a real PDF file (same html2canvas + jspdf rendering as
+  // the WhatsApp share), not an .html download. Uses the format currently
+  // selected on screen (thermal slip or A4).
   const handleSaveAsPdf = async () => {
-    const htmlContent = generateReceiptHtml('a4');
-    const fileName = `Invoice-${sale.invoice_number || 'receipt'}.html`;
-    let chosenLocationMsg = "aapke device ke 'Downloads' folder";
-    let savedViaPicker = false;
+    if (isSavingPdf) return;
+    setIsSavingPdf(true);
+    try {
+      const billFile = await generateBillPdfFile();
+      let chosenLocationMsg = "aapke device ke 'Downloads' folder";
+      let savedViaPicker = false;
 
-    // Check for File System Access API (Desktop Chrome / Edge / Opera)
-    if (typeof window !== 'undefined' && 'showSaveFilePicker' in window) {
-      try {
-        const handle = await (window as any).showSaveFilePicker({
-          suggestedName: fileName,
-          types: [
-            {
-              description: 'HTML Bill / Receipt (Printable to PDF)',
-              accept: { 'text/html': ['.html', '.htm'] },
-            },
-          ],
-        });
-        const writable = await handle.createWritable();
-        await writable.write(htmlContent);
-        await writable.close();
-        chosenLocationMsg = handle.name ? `aapki muntakhib karda location ('${handle.name}')` : "aapke device";
-        savedViaPicker = true;
-      } catch (err: any) {
-        if (err.name === 'AbortError') {
-          // User cancelled save dialog
-          return;
+      if (typeof window !== 'undefined' && 'showSaveFilePicker' in window) {
+        try {
+          const handle = await (window as any).showSaveFilePicker({
+            suggestedName: billFile.name,
+            types: [
+              {
+                description: 'PDF Bill / Receipt',
+                accept: { 'application/pdf': ['.pdf'] },
+              },
+            ],
+          });
+          const writable = await handle.createWritable();
+          await writable.write(billFile);
+          await writable.close();
+          chosenLocationMsg = handle.name
+            ? `aapki muntakhib karda location ('${handle.name}')`
+            : 'aapke device';
+          savedViaPicker = true;
+        } catch (err: any) {
+          if (err?.name === 'AbortError') return; // user cancelled picker
+          console.warn('File picker dismissed or unsupported:', err);
         }
-        console.warn('File picker dismissed or unsupported:', err);
       }
+
+      if (!savedViaPicker) downloadBillFile(billFile);
+
+      setDownloadNotification({
+        isOpen: true,
+        message: `Receipt PDF download ho chuki hai! File ${chosenLocationMsg} mein save hui hai.`,
+        fileName: billFile.name,
+        pdfUrl: URL.createObjectURL(billFile),
+      });
+    } catch (err) {
+      console.warn('Bill PDF generation failed:', err);
+      setPdfNotification('Bill PDF nahi ban saka — Print button se PDF save kar lein.');
+      setTimeout(() => setPdfNotification(null), 5000);
+    } finally {
+      setIsSavingPdf(false);
     }
-
-    // Default download to browser's Downloads folder
-    if (!savedViaPicker) {
-      try {
-        const blob = new Blob([htmlContent], { type: 'text/html;charset=utf-8' });
-        const blobUrl = URL.createObjectURL(blob);
-        const link = document.createElement('a');
-        link.href = blobUrl;
-        link.download = fileName;
-        document.body.appendChild(link);
-        link.click();
-        setTimeout(() => {
-          document.body.removeChild(link);
-          URL.revokeObjectURL(blobUrl);
-        }, 1000);
-        chosenLocationMsg = "aapke device ke 'Downloads' folder";
-      } catch (err) {
-        console.error('Download trigger error:', err);
-      }
-    }
-
-    // Trigger print/save PDF dialog as well so user has native PDF option immediately
-    executeCleanPrint('a4');
-
-    // Show the requested Confirmation Notification
-    setDownloadNotification({
-      isOpen: true,
-      message: `Receipt download ho chuki hai! File ${chosenLocationMsg} mein save hui hai.`,
-      fileName: fileName,
-      htmlContent: htmlContent,
-    });
   };
 
   // Persist loading fee change to server in real time
@@ -854,32 +832,32 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
       const delivered = it.delivered_quantity !== undefined ? it.delivered_quantity : it.quantity;
       const returned = Number(it.returned_quantity || 0);
       const remaining = Math.max(0, it.quantity - returned - delivered);
-      const deliveryStatusTag = remaining > 0 
-        ? `[Delivered: ${delivered} | ⚠️ Pending Pickup: ${remaining}]` 
+      const deliveryStatusTag = remaining > 0
+        ? `[Delivered: ${delivered} | ⚠️ Pending Pickup: ${remaining}]`
         : `[Delivered: ${delivered}]`;
-      return `${idx + 1}. *${it.product_name}*\n   Qty: ${it.quantity} ${it.unit || 'pcs'} ${deliveryStatusTag}\n   Rate: Rs. ${it.unit_price?.toLocaleString()} | Total: Rs. ${it.line_total?.toLocaleString()}`;
+      return `${idx + 1}. *${it.product_name}*\n   Qty: ${it.quantity} ${it.unit || 'pcs'} ${deliveryStatusTag}\n   Rate: Rs. ${formatMoney(it.unit_price)} | Total: Rs. ${formatMoney(it.line_total)}`;
     }).join('\n');
 
     // Financial lines
-    const feeLine = loadingFee > 0 
-      ? `*Loading / Unloading Fee:* Rs. ${loadingFee.toLocaleString()}\n` 
+    const feeLine = loadingFee > 0
+      ? `*Loading / Unloading Fee:* Rs. ${formatMoney(loadingFee)}\n`
       : '';
-    const discountLine = sale.discount_amount > 0 
-      ? `*Discount:* -Rs. ${sale.discount_amount.toLocaleString()}\n` 
+    const discountLine = sale.discount_amount > 0
+      ? `*Discount:* -Rs. ${formatMoney(sale.discount_amount)}\n`
       : '';
-    const taxLine = sale.tax_amount > 0 
-      ? `*Included Tax:* Rs. ${sale.tax_amount.toLocaleString()}\n`
+    const taxLine = sale.tax_amount > 0
+      ? `*Included Tax:* Rs. ${formatMoney(sale.tax_amount)}\n`
       : '';
     const tenderedLine = tenderedAmount > 0
-      ? `*Cash Tendered:* Rs. ${tenderedAmount.toLocaleString()}${changeAmount > 0 ? ` | *Change Returned:* Rs. ${changeAmount.toLocaleString()}` : ''}\n`
+      ? `*Cash Tendered:* Rs. ${formatMoney(tenderedAmount)}${changeAmount > 0 ? ` | *Change Returned:* Rs. ${formatMoney(changeAmount)}` : ''}\n`
       : '';
     const advanceLine = advanceApplied > 0
-      ? `*Advance Applied:* Rs. ${advanceApplied.toLocaleString()}\n`
+      ? `*Advance Applied:* Rs. ${formatMoney(advanceApplied)}\n`
       : '';
     const dueLine = isVoidSale
       ? `*Sale Status:* VOID${sale.void_reason ? ` — ${sale.void_reason}` : ''}\n`
       : effectiveDueAmount > 0
-        ? `*Pending Balance (Khata):* Rs. ${effectiveDueAmount.toLocaleString()}\n`
+        ? `*Pending Balance (Khata):* Rs. ${formatMoney(effectiveDueAmount)}\n`
         : `*Payment Status:* FULL PAID / SETTLED\n`;
 
     // Remaining stock summary
@@ -909,9 +887,9 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
 *ITEMS LIST:*
 ${itemsLines}
 ━━━━━━━━━━━━━━━━━━━━
-*Subtotal:* Rs. ${sale.subtotal?.toLocaleString()}
-${discountLine}${taxLine}${feeLine}*GRAND TOTAL:* Rs. ${effectiveGrandTotal.toLocaleString()}
-*Paid:* Rs. ${sale.paid_amount?.toLocaleString()} (${sale.payment_method})
+*Subtotal:* Rs. ${formatMoney(sale.subtotal)}
+${discountLine}${taxLine}${feeLine}*GRAND TOTAL:* Rs. ${formatMoney(effectiveGrandTotal)}
+*Paid:* Rs. ${formatMoney(sale.paid_amount)} (${sale.payment_method})
 ${advanceLine}${tenderedLine}${dueLine}━━━━━━━━━━━━━━━━━━━━${remainingStockSection}━━━━━━━━━━━━━━━━━━━━
 _${cleanInvoiceFooter(settings.invoice_footer) || 'Goods once sold can be exchanged within 7 days.'}_
 _Store Contact: ${storePhone}_`;
@@ -984,14 +962,9 @@ _Store Contact: ${storePhone}_`;
     if (isSharingWhatsApp) return;
     setIsSharingWhatsApp(true);
     const message = generateWhatsAppMessage();
-    const caption = `${settings.store_name || 'Store'} — Invoice #${sale.invoice_number}\nGrand Total: Rs. ${effectiveGrandTotal.toLocaleString()}${isVoidSale ? '\nStatus: VOID' : effectiveDueAmount > 0 ? `\nBalance Due: Rs. ${effectiveDueAmount.toLocaleString()}` : '\nFULL PAID'}`;
+    const caption = `${settings.store_name || 'Store'} — Invoice #${sale.invoice_number}\nGrand Total: Rs. ${formatMoney(effectiveGrandTotal)}${isVoidSale ? '\nStatus: VOID' : effectiveDueAmount > 0 ? `\nBalance Due: Rs. ${formatMoney(effectiveDueAmount)}` : '\nFULL PAID'}`;
 
-    let customerPhone = (sale.customer_phone || '').replace(/[^\d+]/g, '');
-    if (customerPhone.startsWith('03')) {
-      customerPhone = '92' + customerPhone.substring(1);
-    } else if (customerPhone.startsWith('+')) {
-      customerPhone = customerPhone.substring(1);
-    }
+    const customerPhone = normalizeWhatsAppNumber(sale.customer_phone);
     const whatsappUrl = customerPhone.length >= 10
       ? `https://api.whatsapp.com/send?phone=${customerPhone}&text=${encodeURIComponent(message)}`
       : `https://api.whatsapp.com/send?text=${encodeURIComponent(message)}`;
@@ -1099,10 +1072,10 @@ _Store Contact: ${storePhone}_`;
               type="button"
               onClick={handleSaveAsPdf}
               className="px-3 py-1.5 bg-stone-800 hover:bg-stone-700 text-amber-300 rounded-lg text-xs font-semibold flex items-center space-x-1.5 shadow-sm transition-colors cursor-pointer"
-              title="Save Bill as A4 PDF"
+              title="Save bill as PDF (selected format)" disabled={isSavingPdf}
             >
               <FileDown className="w-3.5 h-3.5 text-amber-400" />
-              <span>Save PDF</span>
+              <span>{isSavingPdf ? 'Saving...' : 'Save PDF'}</span>
             </button>
 
             {/* Quick WhatsApp Bill in Header */}
@@ -1263,14 +1236,14 @@ _Store Contact: ${storePhone}_`;
                   <tbody className="divide-y divide-dotted divide-stone-200">
                     {(sale.items || []).map((item, idx) => {
                       const returnedQty = Number(item.returned_quantity || 0);
-                      const remainingQty = item.remaining_quantity !== undefined 
-                        ? Number(item.remaining_quantity) 
+                      const remainingQty = item.remaining_quantity !== undefined
+                        ? Number(item.remaining_quantity)
                         : Math.max(0, Number(item.quantity) - returnedQty);
                       const isFullyReturned = returnedQty >= item.quantity && item.quantity > 0;
                       const isPartiallyReturned = returnedQty > 0 && !isFullyReturned;
-                      const activeLineTotal = isFullyReturned 
-                        ? 0 
-                        : isPartiallyReturned 
+                      const activeLineTotal = isFullyReturned
+                        ? 0
+                        : isPartiallyReturned
                         ? Math.max(0, Math.round((item.unit_price * remainingQty - (item.discount || 0) * (remainingQty / item.quantity)) * 100) / 100)
                         : item.line_total;
 
@@ -1331,19 +1304,19 @@ _Store Contact: ${storePhone}_`;
                             {isFullyReturned ? (
                               <div>
                                 <span className="line-through text-stone-400 font-normal text-[10px]">
-                                  Rs. {item.line_total?.toLocaleString()}
+                                  Rs. {formatMoney(item.line_total)}
                                 </span>
                                 <span className="block text-[9px] text-rose-700 font-black">Rs. 0</span>
                               </div>
                             ) : isPartiallyReturned ? (
                               <div>
-                                <span className="text-stone-900 font-bold">Rs. {activeLineTotal.toLocaleString()}</span>
+                                <span className="text-stone-900 font-bold">Rs. {formatMoney(activeLineTotal)}</span>
                                 <span className="block text-[8px] text-stone-400 line-through font-normal">
-                                  Orig: Rs. {item.line_total?.toLocaleString()}
+                                  Orig: Rs. {formatMoney(item.line_total)}
                                 </span>
                               </div>
                             ) : (
-                              <span>Rs. {item.line_total?.toLocaleString()}</span>
+                              <span>Rs. {formatMoney(item.line_total)}</span>
                             )}
                           </td>
                         </tr>
@@ -1357,67 +1330,67 @@ _Store Contact: ${storePhone}_`;
               <div className="py-2 space-y-1 text-[11px] border-b border-dashed border-stone-400">
                 <div className="flex justify-between">
                   <span className="text-stone-600">Subtotal:</span>
-                  <span>Rs. {sale.subtotal?.toLocaleString()}</span>
+                  <span>Rs. {formatMoney(sale.subtotal)}</span>
                 </div>
                 {sale.discount_amount > 0 && (
                   <div className="flex justify-between text-emerald-700">
                     <span>Discount:</span>
-                    <span>-Rs. {sale.discount_amount?.toLocaleString()}</span>
+                    <span>-Rs. {formatMoney(sale.discount_amount)}</span>
                   </div>
                 )}
                 {sale.tax_amount > 0 && (
                   <div className="flex justify-between text-stone-600">
                     <span>Included Tax:</span>
-                    <span>Rs. {sale.tax_amount?.toLocaleString()}</span>
+                    <span>Rs. {formatMoney(sale.tax_amount)}</span>
                   </div>
                 )}
                 {loadingFee > 0 && (
                   <div className="flex justify-between text-stone-800 font-semibold">
                     <span>Loading / Unloading Fee:</span>
-                    <span>+Rs. {loadingFee.toLocaleString()}</span>
+                    <span>+Rs. {formatMoney(loadingFee)}</span>
                   </div>
                 )}
                 {hasReturns ? (
                   <>
                     <div className="flex justify-between text-stone-600 pt-1 border-t border-dotted border-stone-300">
                       <span>Original Total:</span>
-                      <span className="font-semibold">Rs. {(originalGrandTotal + feeDelta).toLocaleString()}</span>
+                      <span className="font-semibold">Rs. {formatMoney(originalGrandTotal + feeDelta)}</span>
                     </div>
                     <div className="flex justify-between text-rose-700 font-bold">
                       <span>Less Returns / Refunds:</span>
-                      <span>- Rs. {returnedAmount.toLocaleString()}</span>
+                      <span>- Rs. {formatMoney(returnedAmount)}</span>
                     </div>
                     <div className="flex justify-between text-xs font-black pt-1 border-t border-stone-400 text-stone-900">
                       <span>FINAL NET TOTAL:</span>
-                      <span className="text-sm">Rs. {effectiveNetTotal.toLocaleString()}</span>
+                      <span className="text-sm">Rs. {formatMoney(effectiveNetTotal)}</span>
                     </div>
                   </>
                 ) : (
                   <div className="flex justify-between text-xs font-black pt-1 border-t border-stone-400 text-stone-900">
                     <span>NET TOTAL:</span>
-                    <span>Rs. {effectiveGrandTotal.toLocaleString()}</span>
+                    <span>Rs. {formatMoney(effectiveGrandTotal)}</span>
                   </div>
                 )}
                 <div className="flex justify-between text-stone-700 pt-0.5">
                   <span>Paid ({sale.payment_method}):</span>
-                  <span className="font-bold text-emerald-700">Rs. {sale.paid_amount?.toLocaleString()}</span>
+                  <span className="font-bold text-emerald-700">Rs. {formatMoney(sale.paid_amount)}</span>
                 </div>
                 {advanceApplied > 0 && (
                   <div className="flex justify-between text-stone-600">
                     <span>Advance Applied:</span>
-                    <span>Rs. {advanceApplied.toLocaleString()}</span>
+                    <span>Rs. {formatMoney(advanceApplied)}</span>
                   </div>
                 )}
                 {tenderedAmount > 0 && (
                   <div className="flex justify-between text-stone-600">
                     <span>Cash Tendered:</span>
-                    <span>Rs. {tenderedAmount.toLocaleString()}</span>
+                    <span>Rs. {formatMoney(tenderedAmount)}</span>
                   </div>
                 )}
                 {changeAmount > 0 && (
                   <div className="flex justify-between text-emerald-700 font-bold">
                     <span>Change Returned:</span>
-                    <span>Rs. {changeAmount.toLocaleString()}</span>
+                    <span>Rs. {formatMoney(changeAmount)}</span>
                   </div>
                 )}
                 {isVoidSale ? (
@@ -1428,7 +1401,7 @@ _Store Contact: ${storePhone}_`;
                 ) : effectiveDueAmount > 0 ? (
                   <div className="flex justify-between text-rose-700 font-bold">
                     <span>Balance Due (Khata):</span>
-                    <span>Rs. {effectiveDueAmount.toLocaleString()}</span>
+                    <span>Rs. {formatMoney(effectiveDueAmount)}</span>
                   </div>
                 ) : (
                   <div className="flex justify-between text-emerald-700 font-bold text-[10px]">
@@ -1442,7 +1415,7 @@ _Store Contact: ${storePhone}_`;
                   <div className="mt-2 pt-1 border-t border-dotted border-stone-300 text-[10px] text-stone-600">
                     <div className="flex justify-between font-medium">
                       <span>Total Customer Due:</span>
-                      <span className="font-bold text-stone-900">Rs. {sale.customer_current_balance?.toLocaleString()}</span>
+                      <span className="font-bold text-stone-900">Rs. {formatMoney(sale.customer_current_balance)}</span>
                     </div>
                   </div>
                 )}
@@ -1631,15 +1604,15 @@ _Store Contact: ${storePhone}_`;
                   <tbody className="divide-y divide-stone-200 text-xs">
                     {(sale.items || []).map((item, idx) => {
                       const returnedQty = Number(item.returned_quantity || 0);
-                      const remainingQty = item.remaining_quantity !== undefined 
-                        ? Number(item.remaining_quantity) 
+                      const remainingQty = item.remaining_quantity !== undefined
+                        ? Number(item.remaining_quantity)
                         : Math.max(0, Number(item.quantity) - returnedQty);
                       const isFullyReturned = returnedQty >= item.quantity && item.quantity > 0;
                       const isPartiallyReturned = returnedQty > 0 && !isFullyReturned;
 
-                      const activeLineTotal = isFullyReturned 
-                        ? 0 
-                        : isPartiallyReturned 
+                      const activeLineTotal = isFullyReturned
+                        ? 0
+                        : isPartiallyReturned
                         ? Math.max(0, Math.round((item.unit_price * remainingQty - (item.discount || 0) * (remainingQty / item.quantity)) * 100) / 100)
                         : item.line_total;
 
@@ -1695,7 +1668,7 @@ _Store Contact: ${storePhone}_`;
                               </span>
                             )}
                           </td>
-                          <td className="py-2 px-2.5 text-right">{item.unit_price?.toLocaleString()}</td>
+                          <td className="py-2 px-2.5 text-right">{formatMoney(item.unit_price)}</td>
                           <td className="py-2 px-2.5 text-right text-stone-500">
                             {isFullyReturned ? (
                               <span className="line-through text-stone-300">-</span>
@@ -1709,19 +1682,19 @@ _Store Contact: ${storePhone}_`;
                             {isFullyReturned ? (
                               <div>
                                 <span className="line-through text-stone-400 font-normal text-xs mr-1">
-                                  Rs. {item.line_total?.toLocaleString()}
+                                  Rs. {formatMoney(item.line_total)}
                                 </span>
                                 <span className="text-rose-700 font-bold block text-xs">Rs. 0</span>
                               </div>
                             ) : isPartiallyReturned ? (
                               <div>
-                                <span className="text-stone-900 font-bold">Rs. {activeLineTotal.toLocaleString()}</span>
+                                <span className="text-stone-900 font-bold">Rs. {formatMoney(activeLineTotal)}</span>
                                 <span className="text-[10px] text-stone-400 line-through block font-normal">
-                                  Orig: Rs. {item.line_total?.toLocaleString()}
+                                  Orig: Rs. {formatMoney(item.line_total)}
                                 </span>
                               </div>
                             ) : (
-                              <span>Rs. {item.line_total?.toLocaleString()}</span>
+                              <span>Rs. {formatMoney(item.line_total)}</span>
                             )}
                           </td>
                         </tr>
@@ -1780,72 +1753,72 @@ _Store Contact: ${storePhone}_`;
                 <div className="space-y-1.5 text-xs text-stone-700">
                   <div className="flex justify-between">
                     <span>Subtotal:</span>
-                    <span className="font-medium">Rs. {sale.subtotal?.toLocaleString()}</span>
+                    <span className="font-medium">Rs. {formatMoney(sale.subtotal)}</span>
                   </div>
                   {sale.discount_amount > 0 && (
                     <div className="flex justify-between text-emerald-700">
                       <span>Invoice Discount:</span>
-                      <span className="font-medium">-Rs. {sale.discount_amount?.toLocaleString()}</span>
+                      <span className="font-medium">-Rs. {formatMoney(sale.discount_amount)}</span>
                     </div>
                   )}
                   {sale.tax_amount > 0 && (
                     <div className="flex justify-between">
                       <span>Included Tax:</span>
-                      <span className="font-medium">Rs. {sale.tax_amount?.toLocaleString()}</span>
+                      <span className="font-medium">Rs. {formatMoney(sale.tax_amount)}</span>
                     </div>
                   )}
                   {loadingFee > 0 && (
                     <div className="flex justify-between text-stone-800 font-semibold py-0.5">
                       <span>Loading / Unloading Fee:</span>
-                      <span className="font-bold text-stone-900">+Rs. {loadingFee.toLocaleString()}</span>
+                      <span className="font-bold text-stone-900">+Rs. {formatMoney(loadingFee)}</span>
                     </div>
                   )}
                   {hasReturns ? (
                     <>
                       <div className="flex justify-between text-stone-600 pt-1.5 border-t border-stone-200">
                         <span>Original Invoice Total:</span>
-                        <span className="font-semibold">Rs. {(originalGrandTotal + feeDelta).toLocaleString()}</span>
+                        <span className="font-semibold">Rs. {formatMoney(originalGrandTotal + feeDelta)}</span>
                       </div>
                       <div className="flex justify-between text-rose-700 font-bold">
                         <span>Less Returns / Refunds:</span>
-                        <span>- Rs. {returnedAmount.toLocaleString()}</span>
+                        <span>- Rs. {formatMoney(returnedAmount)}</span>
                       </div>
                       <div className="flex justify-between text-sm font-black pt-2 border-t-2 border-stone-900 text-stone-900">
                         <span>FINAL NET TOTAL:</span>
-                        <span className="text-base text-amber-900 font-black">Rs. {effectiveNetTotal.toLocaleString()}</span>
+                        <span className="text-base text-amber-900 font-black">Rs. {formatMoney(effectiveNetTotal)}</span>
                       </div>
                     </>
                   ) : (
                     <div className="flex justify-between text-sm font-black pt-2 border-t-2 border-stone-900 text-stone-900">
                       <span>GRAND TOTAL:</span>
-                      <span className="text-base text-amber-600 font-black">Rs. {effectiveGrandTotal.toLocaleString()}</span>
+                      <span className="text-base text-amber-600 font-black">Rs. {formatMoney(effectiveGrandTotal)}</span>
                     </div>
                   )}
                   <div className="flex justify-between pt-1">
                     <span>Amount Received:</span>
-                    <span className="font-bold text-emerald-700">Rs. {sale.paid_amount?.toLocaleString()}</span>
+                    <span className="font-bold text-emerald-700">Rs. {formatMoney(sale.paid_amount)}</span>
                   </div>
                   {advanceApplied > 0 && (
                     <div className="flex justify-between">
                       <span>Advance Applied:</span>
-                      <span>Rs. {advanceApplied.toLocaleString()}</span>
+                      <span>Rs. {formatMoney(advanceApplied)}</span>
                     </div>
                   )}
                   {tenderedAmount > 0 && (
                     <div className="flex justify-between">
                       <span>Cash Tendered:</span>
-                      <span>Rs. {tenderedAmount.toLocaleString()}</span>
+                      <span>Rs. {formatMoney(tenderedAmount)}</span>
                     </div>
                   )}
                   {changeAmount > 0 && (
                     <div className="flex justify-between text-emerald-700 font-bold">
                       <span>Change Returned:</span>
-                      <span>Rs. {changeAmount.toLocaleString()}</span>
+                      <span>Rs. {formatMoney(changeAmount)}</span>
                     </div>
                   )}
                   <div className="flex justify-between text-rose-700 font-bold">
                     <span>Current Due (Khata):</span>
-                    <span>Rs. {effectiveDueAmount.toLocaleString()}</span>
+                    <span>Rs. {formatMoney(effectiveDueAmount)}</span>
                   </div>
                 </div>
               </div>
@@ -1887,7 +1860,7 @@ _Store Contact: ${storePhone}_`;
             </div>
             {loadingFee > 0 && (
               <span className="text-[11px] font-bold text-amber-800 bg-amber-100/90 px-2 py-0.5 rounded-md">
-                +Rs. {loadingFee.toLocaleString()} added
+                +Rs. {formatMoney(loadingFee)} added
               </span>
             )}
             {isSavingFee && <span className="text-[10px] text-stone-400 italic">Saving...</span>}
@@ -1911,10 +1884,10 @@ _Store Contact: ${storePhone}_`;
               type="button"
               onClick={handleSaveAsPdf}
               className="px-3.5 py-2 bg-stone-900 hover:bg-black text-white rounded-xl text-xs font-bold flex items-center space-x-1.5 shadow-sm transition-all hover:scale-[1.02] active:scale-[0.98] cursor-pointer"
-              title="Save or Print A4 PDF with clean layout"
+              title="Save bill as PDF (selected format)" disabled={isSavingPdf}
             >
               <FileDown className="w-4 h-4 text-amber-400" />
-              <span>Save as PDF</span>
+              <span>{isSavingPdf ? 'Saving PDF...' : 'Save as PDF'}</span>
             </button>
 
             {/* b) Share on WhatsApp */}
@@ -2013,7 +1986,7 @@ _Store Contact: ${storePhone}_`;
               <button
                 type="button"
                 onClick={() => {
-                  handleOpenReceiptTab(downloadNotification.htmlContent);
+                  window.open(downloadNotification.pdfUrl, '_blank', 'noopener,noreferrer');
                 }}
                 className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold flex items-center space-x-1.5 shadow-sm transition-all hover:scale-[1.02] active:scale-[0.98] cursor-pointer"
               >

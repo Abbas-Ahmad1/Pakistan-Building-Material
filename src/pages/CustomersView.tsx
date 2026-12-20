@@ -14,6 +14,8 @@ import {
   CreditCard,
   Building2,
   Receipt,
+  Pencil,
+  Trash2,
   X,
   RefreshCw,
 } from 'lucide-react';
@@ -118,6 +120,30 @@ export const CustomersView: React.FC = () => {
   const [reversalError, setReversalError] = useState('');
   const [reversalResult, setReversalResult] = useState('');
   const [isReversing, setIsReversing] = useState(false);
+
+  // Edit / Delete Customer (delete is ADMIN only; cashiers may edit
+  // directory fields but not the mobile number or credit limit)
+  const [editCustomer, setEditCustomer] = useState<Customer | null>(null);
+  const [editForm, setEditForm] = useState({
+    name: '',
+    phone: '',
+    email: '',
+    address: '',
+    credit_limit: '',
+  });
+  const [editError, setEditError] = useState('');
+  const [isSavingEdit, setIsSavingEdit] = useState(false);
+  const [deleteCustomer, setDeleteCustomer] = useState<Customer | null>(null);
+  const [deleteError, setDeleteError] = useState('');
+  const [isDeleting, setIsDeleting] = useState(false);
+  const [actionMessage, setActionMessage] = useState('');
+
+  // Void Opening Udhaar (ADMIN) Modal
+  const [voidOpeningEntry, setVoidOpeningEntry] = useState<CustomerLedgerEntry | null>(null);
+  const [voidOpeningReason, setVoidOpeningReason] = useState('');
+  const [voidOpeningError, setVoidOpeningError] = useState('');
+  const [voidOpeningResult, setVoidOpeningResult] = useState('');
+  const [isVoidingOpening, setIsVoidingOpening] = useState(false);
 
   const fetchCustomers = async () => {
     setIsLoading(true);
@@ -479,13 +505,154 @@ export const CustomersView: React.FC = () => {
     }
   };
 
+  // Edit Customer (PUT /api/customers/{id}). Cashiers may edit name,
+  // email and address only: the mobile number (khata identity) and the
+  // credit limit are ADMIN-only on the backend, so a cashier does not
+  // send those fields at all and the stored values stay untouched.
+  const openEditModal = (customer: Customer) => {
+    setEditCustomer(customer);
+    setEditError('');
+    setEditForm({
+      name: customer.name || '',
+      phone: customer.phone || '',
+      email: customer.email || '',
+      address: customer.address || '',
+      credit_limit: String(Number(customer.credit_limit) || 0),
+    });
+  };
+
+  const handleEditSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editCustomer || !editForm.name.trim() || isSavingEdit) return;
+    if (isAdmin && Number(editForm.credit_limit) < 0) {
+      setEditError('Credit limit cannot be negative.');
+      return;
+    }
+
+    setIsSavingEdit(true);
+    setEditError('');
+    try {
+      const res = await apiRequest(`/api/customers/${editCustomer.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          name: editForm.name.trim(),
+          email: editForm.email.trim(),
+          address: editForm.address.trim(),
+          ...(isAdmin
+            ? {
+                phone: editForm.phone.trim(),
+                credit_limit: Number(editForm.credit_limit) || 0,
+              }
+            : {}),
+        }),
+      });
+
+      if (res.success) {
+        setActionMessage(res.message || 'Customer updated successfully.');
+        if (ledgerCustomer?.id === editCustomer.id) {
+          setLedgerCustomer({
+            ...ledgerCustomer,
+            name: editForm.name.trim(),
+            ...(isAdmin ? { phone: editForm.phone.trim() } : {}),
+          });
+        }
+        setEditCustomer(null);
+        fetchCustomers();
+      } else {
+        setEditError(res.message || 'Customer could not be updated. Please try again.');
+      }
+    } catch (err) {
+      console.error('Error updating customer:', err);
+      setEditError('Customer could not be updated. Please try again.');
+    } finally {
+      setIsSavingEdit(false);
+    }
+  };
+
+  // Delete Customer (ADMIN only). The backend refuses (409) when any
+  // financial history exists or for the walk-in customer; that message
+  // is shown in the confirm modal instead of deleting anything.
+  const handleDeleteSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!deleteCustomer || isDeleting) return;
+
+    setIsDeleting(true);
+    setDeleteError('');
+    try {
+      const res = await apiRequest(`/api/customers/${deleteCustomer.id}`, {
+        method: 'DELETE',
+      });
+
+      if (res.success) {
+        setActionMessage(res.message || 'Customer deleted successfully.');
+        if (ledgerCustomer?.id === deleteCustomer.id) {
+          setLedgerCustomer(null);
+        }
+        setDeleteCustomer(null);
+        fetchCustomers();
+      } else {
+        setDeleteError(res.message || 'Customer could not be deleted. Please try again.');
+      }
+    } catch (err) {
+      console.error('Error deleting customer:', err);
+      setDeleteError('Customer could not be deleted. Please try again.');
+    } finally {
+      setIsDeleting(false);
+    }
+  };
+
+  // Void Opening Udhaar (ADMIN only, reason required). Backend only
+  // allows it while the entry is OPEN and unsettled; the ledger button
+  // mirrors that, and any 409 (e.g. payment allocations exist) is
+  // shown in the modal.
+  const openVoidOpeningModal = (entry: CustomerLedgerEntry) => {
+    setVoidOpeningEntry(entry);
+    setVoidOpeningReason('');
+    setVoidOpeningError('');
+    setVoidOpeningResult('');
+  };
+
+  const handleVoidOpeningSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!ledgerCustomer || !voidOpeningEntry || !voidOpeningReason.trim() || isVoidingOpening) return;
+
+    setIsVoidingOpening(true);
+    setVoidOpeningError('');
+    setVoidOpeningResult('');
+    try {
+      const res = await apiRequest<any>(
+        `/api/customers/${ledgerCustomer.id}/opening-receivables/${voidOpeningEntry.id}/void`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ reason: voidOpeningReason.trim() }),
+        }
+      );
+
+      if (res.success && res.data) {
+        setVoidOpeningResult(
+          `Opening udhaar voided. New balance: Rs. ${Number(res.data.new_balance || 0).toLocaleString()}.`
+        );
+        setVoidOpeningReason('');
+        fetchCustomers();
+        openLedger(ledgerCustomer);
+      } else {
+        setVoidOpeningError(res.message || 'Opening udhaar could not be voided. Please try again.');
+      }
+    } catch (err) {
+      console.error('Error voiding opening receivable:', err);
+      setVoidOpeningError('Opening udhaar could not be voided. Please try again.');
+    } finally {
+      setIsVoidingOpening(false);
+    }
+  };
+
   // Stats: unfiltered KPI totals only (item 39); '—' until first load.
   const totalMarketDue = kpiTotals?.totalMarketDue;
   const customersWithDueCount = kpiTotals?.accountsWithDue;
   const totalAccounts = kpiTotals?.totalAccounts;
 
   return (
-    <div className="flex-1 p-6 lg:p-8 bg-stone-50 overflow-y-auto space-y-6">
+    <div className="flex-1 p-3 sm:p-6 lg:p-8 bg-stone-50 overflow-y-auto space-y-6">
       {/* Top Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
@@ -513,6 +680,13 @@ export const CustomersView: React.FC = () => {
         <div className="p-3.5 rounded-lg bg-red-50 border border-red-200 text-red-800 text-xs font-semibold flex items-center space-x-2">
           <AlertCircle className="w-4 h-4 shrink-0" />
           <span>{listError}</span>
+        </div>
+      )}
+
+      {actionMessage && (
+        <div className="p-3.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-semibold flex items-center space-x-2">
+          <CheckCircle2 className="w-4 h-4 shrink-0" />
+          <span>{actionMessage}</span>
         </div>
       )}
 
@@ -662,7 +836,7 @@ export const CustomersView: React.FC = () => {
                     </td>
 
                     <td className="py-3 px-4 text-center">
-                      <div className="flex items-center justify-center space-x-1.5">
+                      <div className="flex flex-wrap items-center justify-center gap-1.5">
                         {!c.is_walk_in && (
                           <button
                             type="button"
@@ -708,6 +882,33 @@ export const CustomersView: React.FC = () => {
                         >
                           Invoices
                         </button>
+
+                        {!c.is_walk_in && (
+                          <button
+                            type="button"
+                            onClick={() => openEditModal(c)}
+                            className="inline-flex items-center space-x-1 px-2 py-1 bg-stone-100 hover:bg-stone-200 text-stone-700 font-semibold rounded-lg text-[10px] transition-colors"
+                            title="Edit customer details"
+                          >
+                            <Pencil className="w-3 h-3" />
+                            <span>Edit</span>
+                          </button>
+                        )}
+
+                        {isAdmin && !c.is_walk_in && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setDeleteError('');
+                              setDeleteCustomer(c);
+                            }}
+                            className="inline-flex items-center space-x-1 px-2 py-1 bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 font-semibold rounded-lg text-[10px] transition-colors"
+                            title="Delete customer (Admin, only if no financial history)"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                            <span>Delete</span>
+                          </button>
+                        )}
                       </div>
                     </td>
                   </tr>
@@ -1127,6 +1328,253 @@ export const CustomersView: React.FC = () => {
         </div>
       )}
 
+      {/* ================= MODAL: EDIT CUSTOMER ================= */}
+      {editCustomer && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/60 backdrop-blur-xs p-4">
+          <div className="bg-white rounded-xl shadow-2xl max-w-md w-full p-6 space-y-4">
+            <div className="flex justify-between items-start border-b border-stone-100 pb-3">
+              <div>
+                <h3 className="text-base font-bold text-stone-900">Edit Customer</h3>
+                <p className="text-xs text-stone-500 mt-0.5">
+                  {editCustomer.name} (ID #{editCustomer.id})
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditCustomer(null)}
+                className="text-stone-400 hover:text-stone-700"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {editError && (
+              <div className="p-3 bg-rose-50 rounded-lg border border-rose-200 text-xs text-rose-800">
+                {editError}
+              </div>
+            )}
+
+            <form onSubmit={handleEditSubmit} className="space-y-3">
+              <div>
+                <label className="block text-xs font-semibold text-stone-700 mb-1">
+                  Full Name / Firm Name *
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={editForm.name}
+                  onChange={(e) => setEditForm({ ...editForm, name: e.target.value })}
+                  className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-xs font-semibold text-stone-700 mb-1">
+                    Mobile Number{isAdmin ? '' : ' (Admin only)'}
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="0300-1234567"
+                    disabled={!isAdmin}
+                    value={editForm.phone}
+                    onChange={(e) => setEditForm({ ...editForm, phone: e.target.value })}
+                    className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs disabled:bg-stone-100 disabled:text-stone-500"
+                  />
+                </div>
+                {isAdmin && (
+                  <div>
+                    <label className="block text-xs font-semibold text-stone-700 mb-1">
+                      Credit Limit (Rs.)
+                    </label>
+                    <input
+                      type="number"
+                      min="0"
+                      value={editForm.credit_limit}
+                      onChange={(e) => setEditForm({ ...editForm, credit_limit: e.target.value })}
+                      className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs"
+                    />
+                  </div>
+                )}
+              </div>
+              {!isAdmin && (
+                <p className="text-[11px] text-stone-500">
+                  Mobile number aur credit limit sirf ADMIN change kar sakta hai.
+                </p>
+              )}
+
+              <div>
+                <label className="block text-xs font-semibold text-stone-700 mb-1">Email</label>
+                <input
+                  type="email"
+                  placeholder="customer@example.com"
+                  value={editForm.email}
+                  onChange={(e) => setEditForm({ ...editForm, email: e.target.value })}
+                  className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-stone-700 mb-1">
+                  Site / Workshop Address
+                </label>
+                <input
+                  type="text"
+                  placeholder="Project site or office address"
+                  value={editForm.address}
+                  onChange={(e) => setEditForm({ ...editForm, address: e.target.value })}
+                  className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs"
+                />
+              </div>
+
+              <div className="flex justify-end space-x-2 pt-3 border-t border-stone-100">
+                <button
+                  type="button"
+                  onClick={() => setEditCustomer(null)}
+                  className="px-4 py-2 border border-stone-300 text-stone-700 rounded-lg text-xs font-semibold hover:bg-stone-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSavingEdit || !editForm.name.trim()}
+                  className="px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-xs font-bold transition-colors"
+                >
+                  {isSavingEdit ? 'Saving...' : 'Save Changes'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ================= MODAL: DELETE CUSTOMER (ADMIN) ================= */}
+      {deleteCustomer && isAdmin && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/60 backdrop-blur-xs p-4">
+          <div className="bg-white rounded-xl shadow-2xl max-w-md w-full p-6 space-y-4">
+            <div className="flex justify-between items-start border-b border-stone-100 pb-3">
+              <div>
+                <h3 className="text-base font-bold text-stone-900">Delete Customer?</h3>
+                <p className="text-xs text-stone-500 mt-0.5">
+                  {deleteCustomer.name} (ID #{deleteCustomer.id})
+                  {deleteCustomer.phone ? ` - ${deleteCustomer.phone}` : ''}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDeleteCustomer(null)}
+                className="text-stone-400 hover:text-stone-700"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <p className="text-xs text-stone-600">
+              Ye customer hamesha ke liye delete ho jayega, wapas nahi aayega. Sirf wohi customer
+              delete ho sakta hai jis ki koi bill, payment ya opening udhaar history na ho — history
+              wale customer ko system delete nahi karega.
+            </p>
+
+            {deleteError && (
+              <div className="p-3 bg-rose-50 rounded-lg border border-rose-200 text-xs text-rose-800">
+                {deleteError}
+              </div>
+            )}
+
+            <form onSubmit={handleDeleteSubmit} className="flex justify-end space-x-2 pt-3 border-t border-stone-100">
+              <button
+                type="button"
+                onClick={() => setDeleteCustomer(null)}
+                className="px-4 py-2 border border-stone-300 text-stone-700 rounded-lg text-xs font-semibold hover:bg-stone-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={isDeleting}
+                className="px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-xs font-bold transition-colors"
+              >
+                {isDeleting ? 'Deleting...' : 'Delete Customer'}
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ================= MODAL: VOID OPENING UDHAAR (ADMIN) ================= */}
+      {voidOpeningEntry && isAdmin && ledgerCustomer && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-stone-900/60 backdrop-blur-xs p-4">
+          <div className="bg-white rounded-xl shadow-2xl max-w-md w-full p-6 space-y-4">
+            <div className="flex justify-between items-start border-b border-stone-100 pb-3">
+              <div>
+                <h3 className="text-base font-bold text-stone-900">Void Opening Udhaar</h3>
+                <p className="text-xs text-stone-500 mt-0.5">
+                  {ledgerCustomer.name} - {voidOpeningEntry.reference} - Rs.{' '}
+                  {voidOpeningEntry.debit.toLocaleString()}
+                  {voidOpeningEntry.branch_name ? ` (${voidOpeningEntry.branch_name})` : ''}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setVoidOpeningEntry(null)}
+                className="text-stone-400 hover:text-stone-700"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <p className="text-xs text-stone-600">
+              Ye opening udhaar khata se khatam ho jayega aur balance kam ho jayega. Record ledger
+              mein Void nazar aayega. Sirf wohi opening udhaar void ho sakta hai jis par abhi tak
+              koi payment na lagi ho.
+            </p>
+
+            {voidOpeningError && (
+              <div className="p-3 bg-rose-50 rounded-lg border border-rose-200 text-xs text-rose-800">
+                {voidOpeningError}
+              </div>
+            )}
+            {voidOpeningResult && (
+              <div className="p-3 bg-emerald-50 rounded-lg border border-emerald-200 text-xs text-emerald-800">
+                {voidOpeningResult}
+              </div>
+            )}
+
+            <form onSubmit={handleVoidOpeningSubmit} className="space-y-3">
+              <div>
+                <label className="block text-xs font-semibold text-stone-700 mb-1">Reason *</label>
+                <input
+                  type="text"
+                  required
+                  maxLength={1000}
+                  placeholder="e.g. Ghalat amount / ghalat customer par lag gaya tha"
+                  value={voidOpeningReason}
+                  onChange={(e) => setVoidOpeningReason(e.target.value)}
+                  className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs"
+                />
+              </div>
+
+              <div className="flex justify-end space-x-2 pt-3 border-t border-stone-100">
+                <button
+                  type="button"
+                  onClick={() => setVoidOpeningEntry(null)}
+                  className="px-4 py-2 border border-stone-300 text-stone-700 rounded-lg text-xs font-semibold hover:bg-stone-50"
+                >
+                  Close
+                </button>
+                <button
+                  type="submit"
+                  disabled={isVoidingOpening || !voidOpeningReason.trim() || Boolean(voidOpeningResult)}
+                  className="px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-xs font-bold transition-colors"
+                >
+                  {isVoidingOpening ? 'Voiding...' : 'Void Opening Udhaar'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
       {/* ================= MODAL: CUSTOMER STATEMENT / KHATA LEDGER ================= */}
       {ledgerCustomer && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/60 backdrop-blur-xs p-4">
@@ -1466,6 +1914,18 @@ export const CustomersView: React.FC = () => {
                                 title="Reverse this payment (Admin)"
                               >
                                 Reverse Payment
+                              </button>
+                            )}
+                          {isAdmin &&
+                            entry.type === 'OPENING_RECEIVABLE' &&
+                            entry.payment_status === 'OPEN' && (
+                              <button
+                                type="button"
+                                onClick={() => openVoidOpeningModal(entry)}
+                                className="mt-1 px-2 py-0.5 bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 rounded text-[10px] font-bold"
+                                title="Void this opening udhaar (Admin, only while unsettled)"
+                              >
+                                Void Opening Udhaar
                               </button>
                             )}
                         </td>

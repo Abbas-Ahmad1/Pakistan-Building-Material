@@ -76,7 +76,7 @@ Then open **phpMyAdmin**, select the new database, *Import* tab, and
 import from your computer, in this order:
 
 1. `php-backend/database.sql` — all tables. A fresh install already
-   includes and records **migrations 001–017** in `schema_migrations`;
+   includes and records **migrations 001–018** in `schema_migrations`;
    do **not** import the individual files in `php-backend/migrations/`
    on a fresh install.
 2. `php-backend/seed.sql` — clean fresh-start seed: roles, one main
@@ -167,6 +167,12 @@ permissions **755** (775 if the host runs PHP as a different group).
 Never 777. In File Manager: right-click `uploads` → Permissions.
 Uploaded product images live here and are **not** in the database dump —
 back this folder up separately (step 9) and preserve it on updates.
+They are served at `https://your-domain.example/php-backend/uploads/<file>`
+(the API returns that URL; `/uploads/...` without the `php-backend`
+prefix is the frontend app, not the image). Leave `UPLOAD_URL` unset
+for this standard layout — set it in `php-backend/.env` only if
+uploads are served from another path or a CDN. After the first product
+image upload, open the image in the browser and confirm it displays.
 
 ## 7. SSL and force HTTPS
 
@@ -189,7 +195,7 @@ back this folder up separately (step 9) and preserve it on updates.
 ## 8. Migrations and updates (CLI only — never in the browser)
 
 - **Fresh install:** nothing to run; `database.sql` already records
-  migrations **001–017**. If you have shell access, confirm:
+  migrations **001–018**. If you have shell access, confirm:
   `cd ~/public_html/php-backend && php migrate_schema.php --status`
   → `Pending Migrations: 0`.
 - **Updating an existing live database:** back up first (step 9), upload
@@ -219,16 +225,25 @@ Daily database backup via the bundled CLI script (reads credentials
 from `php-backend/.env`, password never appears in the process list):
 
 ```bash
-php ~/public_html/php-backend/scripts/backup.php ~/backups
+php ~/public_html/php-backend/scripts/backup.php
 ```
 
-- `~/backups` is **outside** `public_html` on purpose — dumps contain
-  full business data and must never be web-accessible or committed.
+- With no argument the script writes to `~/backups`, **outside**
+  `public_html` on purpose — dumps contain full business data and
+  must never be web-accessible or committed. An explicit directory
+  argument (or `BACKUP_DIR` in `php-backend/.env`) may override it,
+  but the script **refuses** any directory inside the web root
+  (`public_html`, the backend folder, `DOCUMENT_ROOT`).
+- The backup directory is kept at permissions **700** and each dump
+  at **600**. After each successful backup the script prunes this
+  database's dumps older than **14 days** in that directory, so the
+  daily cron keeps a rolling 14 days without filling the account.
 - Schedule it: hPanel *Advanced → Cron Jobs* / cPanel *Cron Jobs*,
   daily (e.g. 02:30), command as above (use the full PHP path the panel
   shows, e.g. `/usr/bin/php`, if plain `php` is not found).
-- Keep at least 14 daily dumps, copy one off-server weekly, and also
-  copy `php-backend/uploads/` (images are not in the dump).
+- Copy one dump off-server weekly (the 14-day prune is local
+  rotation, not an archive), and also copy `php-backend/uploads/`
+  (images are not in the dump).
 - Manual equivalent if needed:
 
   ```bash
@@ -291,13 +306,15 @@ screen shows a one-time **Create Administrator Account** form.
 - [ ] Cashier created, branch-assigned, can log in and open a shift
 - [ ] One cash sale with change, one khata payment, one bill print
 - [ ] Daily branch report figures look right
-- [ ] Product image upload works (`uploads/` writable)
+- [ ] Product image upload works (`uploads/` writable) and the image
+      opens at `/php-backend/uploads/<file>`
 - [ ] Public storefront logged-out: items show, no prices/stock
 - [ ] Floating WhatsApp button opens the correct shop number;
       test inquiry submitted successfully
 - [ ] Page refresh on an inner route (e.g. `/sales`) does not 404
-- [ ] `php migrate_schema.php --status` → 0 pending (001–017 applied)
-- [ ] Backup script run once by hand; dump exists outside `public_html`;
+- [ ] `php migrate_schema.php --status` → 0 pending (001–018 applied)
+- [ ] Backup script run once by hand; dump exists outside `public_html`
+      (default `~/backups`, permissions 700/600, 14-day prune active);
       cron scheduled; one restore tested into a disposable database
 - [ ] `seed-demo.sql` / `migrate.php` / SQL dumps not reachable on server
 

@@ -3,6 +3,7 @@ import { useSettings } from '../context/SettingsContext';
 import { useAuth } from '../context/AuthContext';
 import { Category } from '../types';
 import { apiRequest, SESSION_EXPIRED_KEY } from '../services/api';
+import { normalizeWhatsAppNumber } from '../utils/format';
 import {
   Store,
   Phone,
@@ -374,10 +375,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
   const primaryPhone = store.phone_primary || store.phone || '+92 300 5936652';
   const secondaryPhone = store.phone_secondary || '+92 300 1801818';
 
-  const cleanPhone = (num: string) => {
-    const digits = (num || '').replace(/[^0-9]/g, '');
-    return digits.startsWith('92') ? digits : '92' + digits.replace(/^0/, '');
-  };
+  const cleanPhone = (num: string) => normalizeWhatsAppNumber(num);
 
   const waNumber1 = cleanPhone(primaryPhone);
   const waNumber2 = cleanPhone(secondaryPhone);

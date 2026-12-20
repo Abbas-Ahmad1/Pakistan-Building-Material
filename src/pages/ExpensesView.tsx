@@ -58,7 +58,7 @@ export const ExpensesView: React.FC = () => {
     custom_category: '',
     amount: '',
     payment_method: 'Cash',
-    expense_date: new Date().toISOString().split('T')[0],
+    expense_date: new Date().toLocaleDateString('en-CA'),
     description: '',
   });
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -190,7 +190,7 @@ export const ExpensesView: React.FC = () => {
           custom_category: '',
           amount: '',
           payment_method: 'Cash',
-          expense_date: new Date().toISOString().split('T')[0],
+          expense_date: new Date().toLocaleDateString('en-CA'),
           description: '',
         });
         fetchExpenses();
@@ -237,7 +237,7 @@ export const ExpensesView: React.FC = () => {
   ).sort((a: any, b: any) => b.total_amount - a.total_amount);
 
   return (
-    <div className="flex-1 p-6 lg:p-8 bg-stone-50 overflow-y-auto space-y-6">
+    <div className="flex-1 p-3 sm:p-6 lg:p-8 bg-stone-50 overflow-y-auto space-y-6">
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>

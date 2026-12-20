@@ -26,6 +26,7 @@ import { useAuth } from '../context/AuthContext';
 import { useSettings } from '../context/SettingsContext';
 import { apiRequest } from '../services/api';
 import { Branch, ProductBranchStockMatrix, StockTransfer } from '../types';
+import { isTruthyFlag } from '../utils/format';
 
 // GET /api/branches/analytics/comparison (ADMIN only) returns a flat array
 // of per-branch aggregates for the period (default: month to date).
@@ -241,7 +242,7 @@ export const MultiBranchView: React.FC = () => {
               >
                 {branches.map((b) => (
                   <option key={b.id} value={b.id}>
-                    {b.name} ({b.code}){b.is_main ? ' ★ Main' : ''}
+                    {b.name} ({b.code}){isTruthyFlag(b.is_main) ? ' ★ Main' : ''}
                   </option>
                 ))}
               </select>
@@ -427,7 +428,7 @@ export const MultiBranchView: React.FC = () => {
                           <div className="flex flex-col items-center">
                             <span>{branch.name}</span>
                             <span className="text-[9px] font-normal text-amber-400 font-mono">
-                              ({branch.code}){branch.is_main ? ' ★' : ''}
+                              ({branch.code}){isTruthyFlag(branch.is_main) ? ' ★' : ''}
                             </span>
                           </div>
                         </th>
@@ -607,7 +608,7 @@ export const MultiBranchView: React.FC = () => {
                 <>
                   <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                     {analytics.map((bp) => {
-                      const isMain = Boolean(branches.find((b) => b.id === bp.id)?.is_main);
+                      const isMain = isTruthyFlag(branches.find((b) => b.id === bp.id)?.is_main);
                       return (
                         <div
                           key={bp.id}
@@ -752,7 +753,7 @@ export const MultiBranchView: React.FC = () => {
                           </span>
                         </div>
                       </div>
-                      {Boolean(b.is_main) && (
+                      {isTruthyFlag(b.is_main) && (
                         <span className="px-2 py-0.5 bg-amber-100 text-amber-900 text-[10px] font-black rounded uppercase">
                           Central Hub
                         </span>

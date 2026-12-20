@@ -69,6 +69,60 @@ function newIdempotencyKey(): string {
   return `pos-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}-${Math.random().toString(36).slice(2, 12)}`;
 }
 
+// Fractional-quantity input (e.g. 0.5 trolley of sand). Keeps the raw
+// text while typing so "0", "0." and "" are not forced back to 1 the
+// way Math.max(1, Number(...)) did; only a valid positive number is
+// committed to the cart, and an invalid/empty entry reverts on blur
+// instead of deleting the line. step 0.5 makes the spinner arrows
+// move in half units; typing any fraction (0.25) still works.
+const QuantityInput: React.FC<{
+  value: number;
+  onCommit: (qty: number) => void;
+  className?: string;
+  ariaLabel: string;
+  allowZero?: boolean;
+}> = ({ value, onCommit, className, ariaLabel, allowZero = false }) => {
+  const [text, setText] = useState(String(value));
+  const [focused, setFocused] = useState(false);
+  useEffect(() => {
+    if (!focused) setText(String(value));
+  }, [value, focused]);
+  return (
+    <input
+      type="number"
+      inputMode="decimal"
+      step="0.5"
+      min="0"
+      aria-label={ariaLabel}
+      value={text}
+      onFocus={(e) => {
+        setFocused(true);
+        e.target.select();
+      }}
+      onChange={(e) => {
+        const raw = e.target.value;
+        setText(raw);
+        const n = Number(raw);
+        if (raw.trim() !== '' && Number.isFinite(n) && (allowZero ? n >= 0 : n > 0)) {
+          onCommit(Math.round(n * 1000) / 1000);
+        }
+      }}
+      onBlur={() => {
+        setFocused(false);
+        const n = Number(text);
+        if (text.trim() === '' || !Number.isFinite(n) || (allowZero ? n < 0 : n <= 0)) {
+          setText(String(value));
+        }
+      }}
+      className={className}
+    />
+  );
+};
+
+// +/- step: half units for fractional/small quantities (0.5 trolley),
+// whole units for normal bag/piece counts.
+const qtyStep = (qty: number): number => (qty <= 1 || qty % 1 !== 0 ? 0.5 : 1);
+
 export const PosTerminal: React.FC = () => {
   const { user, branches, currentBranch, switchBranch } = useAuth();
   const { settings } = useSettings();
@@ -88,7 +142,10 @@ export const PosTerminal: React.FC = () => {
 
   // Customers & Contractor Khata State
   const [customers, setCustomers] = useState<Customer[]>([]);
-  const [selectedCustomerId, setSelectedCustomerId] = useState<number>(1);
+  // No customer selected until a mobile matches / one is picked:
+  // defaulting to id 1 (or customers[0]) showed a real customer's
+  // khata due before anyone was selected.
+  const [selectedCustomerId, setSelectedCustomerId] = useState<number | null>(null);
   const [showAddCustomerModal, setShowAddCustomerModal] = useState(false);
   const [isContractorDropdownOpen, setIsContractorDropdownOpen] = useState(false);
   const [contractorSearchQuery, setContractorSearchQuery] = useState('');
@@ -374,11 +431,6 @@ export const PosTerminal: React.FC = () => {
     });
   }, [products, selectedCategory, searchQuery]);
 
-  // Selected customer object (dropdown display / credit projection)
-  const selectedCustomer = useMemo(() => {
-    return customers.find((c) => c.id === selectedCustomerId) || customers[0];
-  }, [customers, selectedCustomerId]);
-
   // Mobile identity: typed number normalized, matched against the
   // directory in any stored format (last-10-digit comparison).
   const canonicalMobile = useMemo(() => normalizePkMobile(customerMobile), [customerMobile]);
@@ -393,12 +445,15 @@ export const PosTerminal: React.FC = () => {
   }, [customers, canonicalMobile]);
   const isNewMobileCustomer = !!canonicalMobile && !matchedCustomer;
 
-  // Keep dropdown/credit projection in sync with the mobile match.
+  // Displayed customer = the mobile-matched khata only. With no
+  // number entered, a new number, or walk-in chosen there is NO
+  // selected customer, so no other customer's due can show. Clearing
+  // the mobile (or finishing a bill, which clears it) hides the due.
+  const selectedCustomer = matchedCustomer;
+
+  // Keep the dropdown highlight in sync with the mobile match.
   useEffect(() => {
-    if (matchedCustomer && matchedCustomer.id !== selectedCustomerId) {
-      setSelectedCustomerId(matchedCustomer.id);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    setSelectedCustomerId(matchedCustomer ? matchedCustomer.id : null);
   }, [matchedCustomer?.id]);
 
   // Add product to cart
@@ -445,6 +500,8 @@ export const PosTerminal: React.FC = () => {
 
   // Update total purchased quantity
   const updateQuantity = (productId: number, qty: number) => {
+    if (!Number.isFinite(qty)) return;
+    qty = Math.round(qty * 1000) / 1000;
     if (qty <= 0) {
       removeFromCart(productId);
       return;
@@ -469,6 +526,8 @@ export const PosTerminal: React.FC = () => {
 
   // Update delivered / picked up quantity
   const updateDeliveredQuantity = (productId: number, deliveredQty: number) => {
+    if (!Number.isFinite(deliveredQty)) return;
+    deliveredQty = Math.round(deliveredQty * 1000) / 1000;
     setCart((prev) =>
       prev.map((item) => {
         if (item.product.id === productId) {
@@ -552,23 +611,46 @@ export const PosTerminal: React.FC = () => {
   };
 
   // Aggregate stock check across all lines of a product (audit item 3).
-  const aggregateStockError = (): string | null => {
+  // Computed on every cart change so the cart line itself can warn
+  // inline as soon as quantity passes stock, long before checkout
+  // (checkout still blocks with the same figures via aggregateStockError).
+  const overStockByProduct = useMemo(() => {
     const allowNegative = (settings as any)?.allow_negative_stock;
-    if (allowNegative === true || allowNegative === 'true' || allowNegative === 1 || allowNegative === '1') return null;
+    const map = new Map<number, { name: string; qty: number; stock: number; unit: string }>();
+    if (allowNegative === true || allowNegative === 'true' || allowNegative === 1 || allowNegative === '1') return map;
     const qtyByProduct = new Map<number, { name: string; qty: number; stock: number; unit: string }>();
     for (const item of cart) {
       const cur = qtyByProduct.get(item.product.id) || {
         name: item.product.name, qty: 0, stock: Number(item.product.current_stock || 0), unit: item.product.unit,
       };
-      cur.qty += item.quantity;
+      cur.qty = Math.round((cur.qty + item.quantity) * 1000) / 1000;
       qtyByProduct.set(item.product.id, cur);
     }
-    for (const entry of qtyByProduct.values()) {
-      if (entry.qty > entry.stock) {
-        return `Insufficient stock for '${entry.name}': cart has ${entry.qty}, available ${Math.max(0, entry.stock)} ${entry.unit}.`;
-      }
+    for (const [productId, entry] of qtyByProduct) {
+      if (entry.qty > entry.stock) map.set(productId, entry);
+    }
+    return map;
+  }, [cart, settings]);
+
+  const aggregateStockError = (): string | null => {
+    for (const entry of overStockByProduct.values()) {
+      return `Insufficient stock for '${entry.name}': cart has ${entry.qty}, available ${Math.max(0, entry.stock)} ${entry.unit}.`;
     }
     return null;
+  };
+
+  // Inline per-line warning shown in both desktop and mobile carts.
+  const renderOverStockWarning = (item: CartItem) => {
+    const over = overStockByProduct.get(item.product.id);
+    if (!over) return null;
+    return (
+      <div className="flex items-start space-x-1.5 px-2 py-1.5 rounded-lg bg-rose-50 border border-rose-300 text-rose-800 text-[11px] font-bold" role="alert">
+        <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-px" />
+        <span>
+          Stock se zyada: cart mein {over.qty} {over.unit}, available sirf {Math.max(0, over.stock)} {over.unit} — quantity kam karein, warna checkout par bill nahi banega.
+        </span>
+      </div>
+    );
   };
 
   // Delivery Units Summary for Cart
@@ -925,7 +1007,7 @@ export const PosTerminal: React.FC = () => {
           fullSale = {
             id: res.data.sale_id,
             invoice_number: res.data.invoice_number,
-            customer_id: res.data.customer_id || matchedCustomer?.id || selectedCustomerId,
+            customer_id: res.data.customer_id || matchedCustomer?.id || 0,
             customer_name: res.data.customer_name || matchedCustomer?.name || customerNameInput.trim(),
             customer_phone: res.data.customer_phone || canonicalMobile || undefined,
             sale_date: new Date().toISOString(),
@@ -1659,30 +1741,32 @@ export const PosTerminal: React.FC = () => {
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center space-x-2">
                       <span className="text-xs font-bold text-stone-900 truncate">
-                        {selectedCustomer?.name || 'Walk-in Cash Customer'}
+                        {selectedCustomer?.name || 'No customer selected'}
                       </span>
-                      {selectedCustomer?.is_walk_in ? (
-                        <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-stone-200 text-stone-700">
-                          Walk-in
-                        </span>
-                      ) : (
+                      {selectedCustomer ? (
                         <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800">
                           Khata Account
+                        </span>
+                      ) : (
+                        <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-stone-200 text-stone-700">
+                          Mobile likhein
                         </span>
                       )}
                     </div>
                     <p className="text-[11px] text-stone-500 mt-0.5 truncate">
-                      {selectedCustomer?.phone || 'No phone recorded'} • {selectedCustomer?.address || 'Kumber Bazar'}
+                      {selectedCustomer
+                        ? `${selectedCustomer.phone || 'No phone recorded'}${selectedCustomer.address ? ` • ${selectedCustomer.address}` : ''}`
+                        : 'Customer mobile number se khata select hoga'}
                     </p>
                   </div>
                 </div>
 
                 <div className="flex items-center space-x-2 shrink-0 ml-2">
-                  {!selectedCustomer?.is_walk_in && (
+                  {selectedCustomer && !selectedCustomer.is_walk_in && (
                     <div className="text-right">
                       <div className="text-[9px] uppercase font-bold text-stone-400">Khata Due</div>
                       <div className="text-xs font-black text-rose-700">
-                        Rs. {selectedCustomer?.outstanding_balance?.toLocaleString()}
+                        Rs. {Number(selectedCustomer.outstanding_balance || 0).toLocaleString()}
                       </div>
                     </div>
                   )}
@@ -1906,21 +1990,20 @@ export const PosTerminal: React.FC = () => {
                           <div className="flex items-center space-x-1">
                             <button
                               type="button"
-                              onClick={() => updateQuantity(item.product.id, item.quantity - 1)}
+                              onClick={() => updateQuantity(item.product.id, item.quantity - qtyStep(item.quantity))}
                               className="w-6 h-6 rounded-md bg-white hover:bg-stone-200 border border-stone-300 flex items-center justify-center font-bold text-stone-700 shadow-2xs"
                             >
                               <Minus className="w-3 h-3" />
                             </button>
-                            <input
-                              type="number"
-                              min="1"
+                            <QuantityInput
                               value={item.quantity}
-                              onChange={(e) => updateQuantity(item.product.id, Math.max(1, Number(e.target.value)))}
-                              className="w-full text-center text-xs font-black bg-white border border-stone-300 rounded py-1 text-stone-900 focus:ring-1 focus:ring-amber-500"
+                              onCommit={(qty) => updateQuantity(item.product.id, qty)}
+                              ariaLabel={`Quantity for ${item.product.name} (${item.product.unit})`}
+                              className={`w-full text-center text-xs font-black bg-white border rounded py-1 text-stone-900 focus:ring-1 focus:ring-amber-500 ${overStockByProduct.has(item.product.id) ? 'border-rose-400 bg-rose-50' : 'border-stone-300'}`}
                             />
                             <button
                               type="button"
-                              onClick={() => updateQuantity(item.product.id, item.quantity + 1)}
+                              onClick={() => updateQuantity(item.product.id, item.quantity + qtyStep(item.quantity))}
                               className="w-6 h-6 rounded-md bg-white hover:bg-stone-200 border border-stone-300 flex items-center justify-center font-bold text-stone-700 shadow-2xs"
                             >
                               <Plus className="w-3 h-3" />
@@ -1944,15 +2027,11 @@ export const PosTerminal: React.FC = () => {
                             </button>
                           </div>
                           <div className="flex items-center space-x-1">
-                            <input
-                              type="number"
-                              min="0"
-                              max={item.quantity}
+                            <QuantityInput
                               value={delivered}
-                              onChange={(e) => {
-                                const val = e.target.value === '' ? 0 : Number(e.target.value);
-                                updateDeliveredQuantity(item.product.id, isNaN(val) ? 0 : val);
-                              }}
+                              allowZero
+                              onCommit={(qty) => updateDeliveredQuantity(item.product.id, qty)}
+                              ariaLabel={`Delivered quantity for ${item.product.name} (${item.product.unit})`}
                               className={`w-full text-center text-xs font-black bg-white border rounded py-1 focus:ring-1 focus:ring-amber-500 ${
                                 remaining > 0 ? 'border-amber-400 text-amber-950 bg-amber-50/50' : 'border-stone-300 text-stone-900'
                               }`}
@@ -1988,6 +2067,8 @@ export const PosTerminal: React.FC = () => {
                         )}
                       </div>
                     </div>
+
+                    {renderOverStockWarning(item)}
 
                     {/* Pricing Row: Price Tier, Unit Price & Grand Charged Line Total */}
                     <div className="flex items-center justify-between text-xs pt-1 border-t border-stone-100">
@@ -2328,28 +2409,28 @@ export const PosTerminal: React.FC = () => {
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center space-x-2">
                           <span className="text-xs font-bold text-stone-900 truncate">
-                            {selectedCustomer?.name || 'Walk-in Cash Customer'}
+                            {selectedCustomer?.name || 'No customer selected'}
                           </span>
-                          {selectedCustomer?.is_walk_in ? (
-                            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-stone-200 text-stone-700">
-                              Walk-in
-                            </span>
-                          ) : (
+                          {selectedCustomer ? (
                             <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800">
                               Khata
+                            </span>
+                          ) : (
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-stone-200 text-stone-700">
+                              Mobile likhein
                             </span>
                           )}
                         </div>
                         <p className="text-[11px] text-stone-500 mt-0.5 truncate">
-                          {selectedCustomer?.phone || 'No phone'}
+                          {selectedCustomer?.phone || 'Customer mobile se khata select hoga'}
                         </p>
                       </div>
                     </div>
 
                     <div className="flex items-center space-x-2 shrink-0 ml-2">
-                      {!selectedCustomer?.is_walk_in && (
+                      {selectedCustomer && !selectedCustomer.is_walk_in && (
                         <span className="text-xs font-black text-rose-700">
-                          Rs. {selectedCustomer?.outstanding_balance?.toLocaleString()}
+                          Rs. {Number(selectedCustomer.outstanding_balance || 0).toLocaleString()}
                         </span>
                       )}
                       <div className="w-6 h-6 rounded-md bg-white border border-stone-200 flex items-center justify-center text-stone-600">
@@ -2393,6 +2474,13 @@ export const PosTerminal: React.FC = () => {
                               type="button"
                               onClick={() => {
                                 setSelectedCustomerId(cust.id);
+                                if (cust.is_walk_in) {
+                                  setCustomerMobile('');
+                                  setCustomerNameInput('');
+                                } else {
+                                  setCustomerMobile(cust.phone || '');
+                                  setCustomerNameInput(cust.name || '');
+                                }
                                 setIsContractorDropdownOpen(false);
                                 setContractorSearchQuery('');
                               }}
@@ -2478,15 +2566,20 @@ export const PosTerminal: React.FC = () => {
                             <div className="flex items-center space-x-1">
                               <button
                                 type="button"
-                                onClick={() => updateQuantity(item.product.id, item.quantity - 1)}
+                                onClick={() => updateQuantity(item.product.id, item.quantity - qtyStep(item.quantity))}
                                 className="w-6 h-6 rounded bg-white border border-stone-300 font-bold"
                               >
                                 -
                               </button>
-                              <span className="font-black px-2">{item.quantity}</span>
+                              <QuantityInput
+                                value={item.quantity}
+                                onCommit={(qty) => updateQuantity(item.product.id, qty)}
+                                ariaLabel={`Quantity for ${item.product.name} (${item.product.unit})`}
+                                className={`w-16 text-center font-black border rounded py-0.5 bg-white text-xs ${overStockByProduct.has(item.product.id) ? 'border-rose-400 bg-rose-50' : 'border-stone-300'}`}
+                              />
                               <button
                                 type="button"
-                                onClick={() => updateQuantity(item.product.id, item.quantity + 1)}
+                                onClick={() => updateQuantity(item.product.id, item.quantity + qtyStep(item.quantity))}
                                 className="w-6 h-6 rounded bg-white border border-stone-300 font-bold"
                               >
                                 +
@@ -2497,13 +2590,12 @@ export const PosTerminal: React.FC = () => {
                           <div>
                             <span className="text-[10px] font-bold text-stone-600 block mb-0.5">Picked:</span>
                             <div className="flex items-center space-x-1">
-                              <input
-                                type="number"
-                                min="0"
-                                max={item.quantity}
+                              <QuantityInput
                                 value={delivered}
-                                onChange={(e) => updateDeliveredQuantity(item.product.id, Number(e.target.value) || 0)}
-                                className="w-14 text-center font-bold border rounded py-0.5 bg-white text-xs"
+                                allowZero
+                                onCommit={(qty) => updateDeliveredQuantity(item.product.id, qty)}
+                                ariaLabel={`Delivered quantity for ${item.product.name} (${item.product.unit})`}
+                                className="w-14 text-center font-bold border border-stone-300 rounded py-0.5 bg-white text-xs"
                               />
                               <button
                                 type="button"
@@ -2516,6 +2608,7 @@ export const PosTerminal: React.FC = () => {
                           </div>
                         </div>
 
+                        {renderOverStockWarning(item)}
                         {remaining > 0 && (
                           <div className="text-[10px] font-black text-amber-800 bg-amber-50 border border-amber-200 rounded px-2 py-1">
                             Picked: {delivered} | Remaining: {remaining} {item.product.unit}

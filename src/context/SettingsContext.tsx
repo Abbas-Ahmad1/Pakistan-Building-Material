@@ -2,6 +2,7 @@ import React, { createContext, useContext, useState, useEffect } from 'react';
 import { StoreSettings } from '../types';
 import { useAuth } from './AuthContext';
 import { apiRequest } from '../services/api';
+import { formatMoney } from '../utils/format';
 
 // Neutral defaults only: real shop identity (name/owner/address/phone)
 // comes from the settings table after login, never hard-coded here.
@@ -20,6 +21,7 @@ const defaultSettings: StoreSettings = {
   default_discount: 0,
   low_stock_threshold: 10,
   zakat_rate: 2.5,
+  silver_rate_per_gram: 260,
   invoice_footer: 'Goods once sold can be exchanged within 7 days with original invoice.',
 };
 
@@ -41,10 +43,10 @@ export const SettingsProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     const res = await apiRequest('/api/settings');
     if (res.success && res.data) {
       const data: any = { ...res.data };
-      for (const key of ['tax_rate', 'default_discount', 'low_stock_threshold', 'zakat_rate']) {
+      for (const key of ['tax_rate', 'default_discount', 'low_stock_threshold', 'zakat_rate', 'silver_rate_per_gram']) {
         if (data[key] !== undefined) data[key] = Number(data[key]) || 0;
       }
-      setSettings((prev) => ({ ...prev, ...data }));
+      setSettings({ ...defaultSettings, ...data });
     }
     setIsLoading(false);
   };
@@ -53,19 +55,19 @@ export const SettingsProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   // and whenever the signed-in user changes.
   useEffect(() => {
     if (user) {
+      // Fresh user: drop any previous user's settings before reloading.
+      setSettings(defaultSettings);
       refreshSettings();
     } else {
+      // Logged out: clear shop settings so the next user starts clean.
+      setSettings(defaultSettings);
       setIsLoading(false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [user?.id]);
 
-  const formatCurrency = (amount: number = 0): string => {
-    return `${settings.currency} ${Number(amount || 0).toLocaleString('en-US', {
-      minimumFractionDigits: 0,
-      maximumFractionDigits: 2,
-    })}`;
-  };
+  const formatCurrency = (amount: number = 0): string =>
+    `${settings.currency} ${formatMoney(amount)}`;
 
   return (
     <SettingsContext.Provider

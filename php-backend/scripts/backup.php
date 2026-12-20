@@ -2,15 +2,24 @@
 declare(strict_types=1);
 
 /**
- * CLI-only database backup (Stage F).
+ * CLI-only database backup (Stage F, hardened Batch 3).
  *
  * Usage (server shell / cPanel cron, never via web):
  *   php php-backend/scripts/backup.php [output-directory]
  *
  * Reads DB_HOST/DB_PORT/DB_NAME/DB_USER/DB_PASS from the environment or
  * php-backend/.env, runs mysqldump, and writes a timestamped .sql file.
- * The dump contains full business data: store it outside public_html,
- * never commit it to git, and test restores into a disposable database.
+ * The dump contains full business data, so:
+ *  - the default directory is OUTSIDE the web root (~/backups when the
+ *    backend lives in public_html/php-backend; BACKUP_DIR env or the
+ *    argument overrides it),
+ *  - a directory inside the web root (public_html, the backend folder
+ *    itself, DOCUMENT_ROOT) is refused outright,
+ *  - the directory is 0700 and each dump 0600,
+ *  - dumps of this database older than 14 days in that directory are
+ *    pruned after a successful backup.
+ * Never commit a dump to git, copy one off-server weekly, and test
+ * restores into a disposable database.
  */
 
 if (php_sapi_name() !== 'cli') {
@@ -35,6 +44,12 @@ if (is_file($envFile)) {
     }
 }
 
+$appTimezone = getenv('APP_TIMEZONE') ?: 'Asia/Karachi';
+if (!in_array($appTimezone, timezone_identifiers_list(), true)) {
+    $appTimezone = 'Asia/Karachi';
+}
+date_default_timezone_set($appTimezone);
+
 $host = getenv('DB_HOST') ?: '127.0.0.1';
 $port = getenv('DB_PORT') ?: '3306';
 $name = getenv('DB_NAME') ?: '';
@@ -45,12 +60,63 @@ if ($name === '' || $user === '' || $pass === false) {
     exit(1);
 }
 
-$outDir = $argv[1] ?? ($backendDir . '/backups');
-if (!is_dir($outDir) && !mkdir($outDir, 0700, true)) {
-    fwrite(STDERR, "Cannot create backup directory: {$outDir}\n");
+// Default outside the web root: backend is <home>/public_html/php-backend,
+// so two levels up is the account home and ~/backups is not web-served.
+$outDir = $argv[1] ?? (getenv('BACKUP_DIR') ?: dirname(dirname($backendDir)) . '/backups');
+$createdDir = false;
+if (!is_dir($outDir)) {
+    if (!mkdir($outDir, 0700, true)) {
+        fwrite(STDERR, "Cannot create backup directory: {$outDir}\n");
+        exit(1);
+    }
+    $createdDir = true;
+}
+$realOutDir = realpath($outDir);
+if ($realOutDir === false) {
+    fwrite(STDERR, "Cannot resolve backup directory: {$outDir}\n");
     exit(1);
 }
-$file = rtrim($outDir, '/\\') . '/' . $name . '-' . date('Ymd-His') . '.sql';
+
+// Refuse any directory inside the web root: dumps must never be
+// downloadable. Covers the backend folder itself, a public_html /
+// www / htdocs / public parent, DOCUMENT_ROOT, and any path with a
+// public_html segment.
+$webRoots = [$backendDir];
+$parentDir = dirname($backendDir);
+if (in_array(basename($parentDir), ['public_html', 'www', 'htdocs', 'public', 'html'], true)) {
+    $webRoots[] = $parentDir;
+}
+$documentRoot = getenv('DOCUMENT_ROOT');
+if ($documentRoot) {
+    $webRoots[] = $documentRoot;
+}
+$normalizedOut = str_replace('\\', '/', $realOutDir);
+$insideWebRoot = str_contains($normalizedOut . '/', '/public_html/');
+foreach ($webRoots as $webRoot) {
+    $realWebRoot = realpath($webRoot);
+    if ($realWebRoot === false) {
+        continue;
+    }
+    $normalizedRoot = rtrim(str_replace('\\', '/', $realWebRoot), '/');
+    if ($normalizedOut === $normalizedRoot || str_starts_with($normalizedOut, $normalizedRoot . '/')) {
+        $insideWebRoot = true;
+        break;
+    }
+}
+if ($insideWebRoot) {
+    if ($createdDir) {
+        @rmdir($realOutDir);
+    }
+    fwrite(STDERR, "Refusing to write backups inside the web root: {$realOutDir}\n");
+    fwrite(STDERR, "Use a directory outside public_html, e.g. ~/backups.\n");
+    exit(1);
+}
+@chmod($realOutDir, 0700);
+
+$file = $realOutDir . '/' . $name . '-' . date('Ymd-His') . '.sql';
+
+// Restrictive umask so the dump is never briefly world-readable.
+$previousUmask = umask(0077);
 
 // Password via MYSQL_PWD so it never appears in the process list.
 putenv('MYSQL_PWD=' . $pass);
@@ -64,10 +130,37 @@ $cmd = sprintf(
 );
 exec($cmd, $output, $exitCode);
 putenv('MYSQL_PWD');
+umask($previousUmask);
 
 if ($exitCode !== 0 || !is_file($file) || filesize($file) === 0) {
+    // Remove the partial/empty file so it is never mistaken for a backup.
+    if (is_file($file)) {
+        @unlink($file);
+    }
     fwrite(STDERR, "Backup FAILED (mysqldump exit {$exitCode}). Check credentials and that mysqldump is installed.\n");
     exit(1);
 }
+@chmod($file, 0600);
 echo "Backup written: {$file} (" . filesize($file) . " bytes)\n";
+
+// Prune this database's dumps older than 14 days (only files this
+// script's naming pattern produces; nothing else in the directory).
+$cutoff = time() - 14 * 86400;
+$pruned = 0;
+foreach (scandir($realOutDir) ?: [] as $entry) {
+    if (!str_starts_with($entry, $name . '-') || !str_ends_with($entry, '.sql')) {
+        continue;
+    }
+    $oldFile = $realOutDir . '/' . $entry;
+    if ($oldFile === $file || !is_file($oldFile) || is_link($oldFile)) {
+        continue;
+    }
+    $mtime = filemtime($oldFile);
+    if ($mtime !== false && $mtime < $cutoff && @unlink($oldFile)) {
+        $pruned++;
+    }
+}
+if ($pruned > 0) {
+    echo "Pruned {$pruned} backup(s) older than 14 days.\n";
+}
 echo "Keep daily backups for at least 14 days, copy one off-server weekly, and test restore monthly into a disposable database.\n";

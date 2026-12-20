@@ -7,10 +7,12 @@
     "node": ">=22.5.0"
   },
   "scripts": {
-    "dev": "tsx server/server.ts",
+    "dev": "vite",
     "build": "vite build",
+    "start": "vite preview",
+    "dev:legacy": "tsx server/server.ts",
     "build:legacy": "vite build && esbuild server/server.ts --bundle --platform=node --format=cjs --packages=external --sourcemap --outfile=dist/server.cjs",
-    "start": "node dist/server.cjs",
+    "start:legacy": "node dist/server.cjs",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit"

@@ -54,6 +54,14 @@ class UsersController
             Response::error('Name, username, and password are required.', 400);
             return;
         }
+        // users.email is NOT NULL UNIQUE and doubles as a login
+        // identifier, so it is required and must be valid (Batch 3:
+        // an empty email used to reach the INSERT as NULL and fail
+        // with a raw database error instead of a clear message).
+        if ($email === '' || !filter_var($email, FILTER_VALIDATE_EMAIL)) {
+            Response::error('A valid email address is required for the user account.', 422);
+            return;
+        }
         if (strlen($password) < 8) {
             Response::error('Password must be at least 8 characters.', 422);
             return;
@@ -72,6 +80,12 @@ class UsersController
             Response::error('A user with this username already exists.', 400);
             return;
         }
+        $emailCheck = $pdo->prepare("SELECT id FROM users WHERE email = ?");
+        $emailCheck->execute([$email]);
+        if ($emailCheck->fetch()) {
+            Response::error('A user with this email address already exists.', 422);
+            return;
+        }
 
         $branchCheck = $pdo->prepare("SELECT status FROM branches WHERE id = ?");
         $branchCheck->execute([$branchId]);
@@ -86,7 +100,7 @@ class UsersController
             INSERT INTO users (name, username, email, password_hash, role_id, branch_id, status)
             VALUES (?, ?, ?, ?, ?, ?, 'active')
         ");
-        $stmt->execute([$name, $username, $email ?: null, $hash, $roleId, $branchId]);
+        $stmt->execute([$name, $username, $email, $hash, $roleId, $branchId]);
         $id = (int)$pdo->lastInsertId();
 
         Auth::logAudit($session['userId'], 'CREATE_USER', 'Users', $id, "Created user: {$username}", $request->getClientIp());
@@ -114,7 +128,7 @@ class UsersController
         }
 
         $name = trim((string)$request->body('name', $existing['name']));
-        $email = trim((string)$request->body('email', (string)$existing['email'])) ?: null;
+        $email = trim((string)$request->body('email', (string)$existing['email']));
         $roleId = (int)$request->body('role_id', $existing['role_id']);
         $branchId = (int)$request->body('branch_id', $existing['branch_id']);
         $status = $request->body('status', $existing['status']);
@@ -122,6 +136,19 @@ class UsersController
 
         if (!in_array($roleId, [1, 2], true) || !in_array($status, ['active', 'inactive'], true)) {
             Response::error('Invalid role or status.', 422);
+            return;
+        }
+        // users.email is NOT NULL UNIQUE (login identifier): clearing
+        // it or reusing another user's email is a clear 422, never a
+        // raw database error.
+        if ($email === '' || !filter_var($email, FILTER_VALIDATE_EMAIL)) {
+            Response::error('A valid email address is required for the user account.', 422);
+            return;
+        }
+        $emailCheck = $pdo->prepare("SELECT id FROM users WHERE email = ? AND id != ?");
+        $emailCheck->execute([$email, $id]);
+        if ($emailCheck->fetch()) {
+            Response::error('Another user with this email address already exists.', 422);
             return;
         }
         $branchCheck = $pdo->prepare("SELECT status FROM branches WHERE id = ?");

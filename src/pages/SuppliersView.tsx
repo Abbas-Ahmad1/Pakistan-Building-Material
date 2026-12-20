@@ -84,6 +84,13 @@ export const SuppliersView: React.FC = () => {
   const [reversalResult, setReversalResult] = useState('');
   const [isReversing, setIsReversing] = useState(false);
 
+  // Void Opening Payable (ADMIN) Modal
+  const [voidOpeningEntry, setVoidOpeningEntry] = useState<SupplierLedgerEntry | null>(null);
+  const [voidOpeningReason, setVoidOpeningReason] = useState('');
+  const [voidOpeningError, setVoidOpeningError] = useState('');
+  const [voidOpeningResult, setVoidOpeningResult] = useState('');
+  const [isVoidingOpening, setIsVoidingOpening] = useState(false);
+
   const fmt = (v: number | string | null | undefined) => Number(v || 0).toLocaleString();
 
   const fetchSuppliers = async () => {
@@ -375,6 +382,51 @@ export const SuppliersView: React.FC = () => {
     }
   };
 
+  // Void Opening Payable (ADMIN only, reason required). Backend only
+  // allows it while the entry is OPEN and unsettled; the ledger button
+  // mirrors that, and any 409 (e.g. payment allocations exist) is
+  // shown in the modal.
+  const openVoidOpeningModal = (entry: SupplierLedgerEntry) => {
+    setVoidOpeningEntry(entry);
+    setVoidOpeningReason('');
+    setVoidOpeningError('');
+    setVoidOpeningResult('');
+  };
+
+  const handleVoidOpeningSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!ledgerSupplier || !voidOpeningEntry || !voidOpeningReason.trim() || isVoidingOpening) return;
+
+    setIsVoidingOpening(true);
+    setVoidOpeningError('');
+    setVoidOpeningResult('');
+    try {
+      const res = await apiRequest<any>(
+        `/api/suppliers/${ledgerSupplier.id}/opening-payables/${voidOpeningEntry.id}/void`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ reason: voidOpeningReason.trim() }),
+        }
+      );
+
+      if (res.success && res.data) {
+        setVoidOpeningResult(
+          `Opening payable voided. New payable balance: Rs. ${fmt(res.data.new_balance)}.`
+        );
+        setVoidOpeningReason('');
+        fetchSuppliers();
+        openLedger(ledgerSupplier);
+      } else {
+        setVoidOpeningError(res.message || 'Opening payable could not be voided. Please try again.');
+      }
+    } catch (err) {
+      console.error('Error voiding opening payable:', err);
+      setVoidOpeningError('Opening payable could not be voided. Please try again.');
+    } finally {
+      setIsVoidingOpening(false);
+    }
+  };
+
   const totalPayable = suppliers.reduce((sum, s) => sum + (s.payable_balance || 0), 0);
   const suppliersWithPayableCount = suppliers.filter((s) => s.payable_balance > 0).length;
   const displayedSuppliers = hasPayableOnly
@@ -382,7 +434,7 @@ export const SuppliersView: React.FC = () => {
     : suppliers;
 
   return (
-    <div className="flex-1 p-6 lg:p-8 bg-stone-50 overflow-y-auto space-y-6">
+    <div className="flex-1 p-3 sm:p-6 lg:p-8 bg-stone-50 overflow-y-auto space-y-6">
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
@@ -998,6 +1050,80 @@ export const SuppliersView: React.FC = () => {
         </div>
       )}
 
+      {/* ================= MODAL: VOID OPENING PAYABLE (ADMIN) ================= */}
+      {voidOpeningEntry && isAdmin && ledgerSupplier && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-stone-900/60 backdrop-blur-xs p-4">
+          <div className="bg-white rounded-xl shadow-2xl max-w-md w-full p-6 space-y-4">
+            <div className="flex justify-between items-start border-b border-stone-100 pb-3">
+              <div>
+                <h3 className="text-base font-bold text-stone-900">Void Opening Payable</h3>
+                <p className="text-xs text-stone-500 mt-0.5">
+                  {ledgerSupplier.company || ledgerSupplier.name} - {voidOpeningEntry.reference} -
+                  Rs. {fmt(voidOpeningEntry.credit)}
+                  {voidOpeningEntry.branch_name ? ` (${voidOpeningEntry.branch_name})` : ''}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setVoidOpeningEntry(null)}
+                className="text-stone-400 hover:text-stone-700"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <p className="text-xs text-stone-600">
+              Ye opening payable supplier ke khata se khatam ho jayega aur payable balance kam ho
+              jayega. Record ledger mein Void nazar aayega. Sirf wohi opening payable void ho sakta
+              hai jis par abhi tak koi payment na lagi ho.
+            </p>
+
+            {voidOpeningError && (
+              <div className="p-3 bg-rose-50 rounded-lg border border-rose-200 text-xs text-rose-800">
+                {voidOpeningError}
+              </div>
+            )}
+            {voidOpeningResult && (
+              <div className="p-3 bg-emerald-50 rounded-lg border border-emerald-200 text-xs text-emerald-800">
+                {voidOpeningResult}
+              </div>
+            )}
+
+            <form onSubmit={handleVoidOpeningSubmit} className="space-y-3">
+              <div>
+                <label className="block text-xs font-semibold text-stone-700 mb-1">Reason *</label>
+                <input
+                  type="text"
+                  required
+                  maxLength={1000}
+                  placeholder="e.g. Ghalat amount / ghalat supplier par lag gaya tha"
+                  value={voidOpeningReason}
+                  onChange={(e) => setVoidOpeningReason(e.target.value)}
+                  className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs"
+                />
+              </div>
+
+              <div className="flex justify-end space-x-2 pt-3 border-t border-stone-100">
+                <button
+                  type="button"
+                  onClick={() => setVoidOpeningEntry(null)}
+                  className="px-4 py-2 border border-stone-300 text-stone-700 rounded-lg text-xs font-semibold hover:bg-stone-50"
+                >
+                  Close
+                </button>
+                <button
+                  type="submit"
+                  disabled={isVoidingOpening || !voidOpeningReason.trim() || Boolean(voidOpeningResult)}
+                  className="px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-xs font-bold transition-colors"
+                >
+                  {isVoidingOpening ? 'Voiding...' : 'Void Opening Payable'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
       {/* ================= MODAL: SUPPLIER LEDGER ================= */}
       {ledgerSupplier && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/60 backdrop-blur-xs p-4">
@@ -1132,6 +1258,18 @@ export const SuppliersView: React.FC = () => {
                                   title="Reverse this payment (Admin)"
                                 >
                                   Reverse Payment
+                                </button>
+                              )}
+                            {isAdmin &&
+                              entry.type === 'OPENING_PAYABLE' &&
+                              entry.payment_status === 'OPEN' && (
+                                <button
+                                  type="button"
+                                  onClick={() => openVoidOpeningModal(entry)}
+                                  className="mt-1 px-2 py-0.5 bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 rounded text-[10px] font-bold"
+                                  title="Void this opening payable (Admin, only while unsettled)"
+                                >
+                                  Void Opening Payable
                                 </button>
                               )}
                           </td>

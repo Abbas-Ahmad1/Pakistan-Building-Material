@@ -322,6 +322,7 @@ export interface StoreSettings {
   default_discount: number;
   low_stock_threshold: number;
   zakat_rate: number;
+  silver_rate_per_gram?: number;
   invoice_footer: string;
 }
 
@@ -961,6 +962,7 @@ export interface CashDrawerShift {
   expected_closing_cash: number;
   actual_closing_cash?: number | null;
   cash_difference?: number | null;
+  opening_notes?: string | null;
   closing_notes?: string | null;
   created_at?: string;
   runningMetrics?: ShiftRunningMetrics;

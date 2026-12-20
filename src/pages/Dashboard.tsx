@@ -93,7 +93,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ onNavigate }) => {
   }
 
   return (
-    <div className="flex-1 p-6 lg:p-8 space-y-6 overflow-y-auto bg-stone-50">
+    <div className="flex-1 p-3 sm:p-6 lg:p-8 space-y-6 overflow-y-auto bg-stone-50">
       {/* Top Welcome & Quick Actions Bar */}
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div>

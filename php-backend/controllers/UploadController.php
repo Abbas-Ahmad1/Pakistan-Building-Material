@@ -59,7 +59,13 @@ class UploadController
         ];
         $ext = $extensionMap[$mime] ?? 'jpg';
 
-        $uploadDir = __DIR__ . '/../uploads/';
+        // Single source for the on-disk dir and its public URL prefix
+        // (config/config.php): files in php-backend/uploads/ are
+        // served at /php-backend/uploads/<file> on the cPanel layout.
+        // The old hard-coded '/uploads/...' URL pointed at the SPA
+        // and every uploaded image 404'd / rendered the app shell.
+        $config = require __DIR__ . '/../config/config.php';
+        $uploadDir = rtrim((string)($config['upload_dir'] ?? (__DIR__ . '/../uploads')), '/\\') . '/';
         if (!is_dir($uploadDir)) {
             mkdir($uploadDir, 0755, true);
         }
@@ -71,8 +77,9 @@ class UploadController
             Response::error('Failed to move uploaded file to destination.', 500);
             return;
         }
+        @chmod($destination, 0644);
 
-        $publicUrl = '/uploads/' . $filename;
+        $publicUrl = rtrim((string)($config['upload_url'] ?? '/php-backend/uploads'), '/') . '/' . $filename;
 
         Response::success([
             'url'      => $publicUrl,

@@ -213,6 +213,7 @@ CREATE TABLE `cash_drawer_shifts` (
   `closed_at` DATETIME DEFAULT NULL,
   `status` ENUM('OPEN', 'CLOSED') NOT NULL DEFAULT 'OPEN',
   `opening_balance` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  `opening_notes` TEXT DEFAULT NULL,
   `cash_sales_amount` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
   `other_sales_amount` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
   `total_sales_amount` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
@@ -1039,7 +1040,7 @@ CREATE TABLE `opening_balances` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- 33. SCHEMA MIGRATIONS (Migration tracking)
--- NOTE: Migrations 001-017 are pre-applied in fresh installs: their schema changes
+-- NOTE: Migrations 001-018 are pre-applied in fresh installs: their schema changes
 -- are already reflected in the table definitions above and their data changes in
 -- seed.sql, so they are recorded here as applied to keep the migrator in sync.
 CREATE TABLE IF NOT EXISTS `schema_migrations` (
@@ -1065,7 +1066,8 @@ INSERT INTO `schema_migrations` (`migration`) VALUES
   ('014_sale_void.sql'),
   ('015_purchase_return_batch.sql'),
   ('016_batch1_critical_fixes.sql'),
-  ('017_customer_mobile_unique.sql')
+  ('017_customer_mobile_unique.sql'),
+  ('018_cash_drawer_opening_notes.sql')
 ON DUPLICATE KEY UPDATE `migration` = `migration`;
 
 SET FOREIGN_KEY_CHECKS = 1;

@@ -21,6 +21,7 @@ import {
 import { apiRequest } from '../../services/api';
 import { CashDrawerShift, DrawerExpense } from '../../types';
 import { ShiftThermalSlip } from './ShiftThermalSlip';
+import { formatMoney } from '../../utils/format';
 
 interface CashDrawerModalProps {
   branchId: number;
@@ -135,8 +136,9 @@ export const CashDrawerModal: React.FC<CashDrawerModalProps> = ({
     setIsOpeningShift(true);
 
     try {
-      // Backend open() returns flat { shift_id, shift_code, opening_balance }
-      // and accepts only branch_id + opening_balance.
+      // Backend open() returns flat { shift_id, shift_code, opening_balance }.
+      // opening_notes is sent so the note is saved once the backend
+      // accepts/stores it (currently ignored server-side — Batch 3 report).
       const res = await apiRequest<{ shift_id: number; shift_code: string; opening_balance: number }>(
         '/api/cash-drawer/open',
         {
@@ -144,6 +146,7 @@ export const CashDrawerModal: React.FC<CashDrawerModalProps> = ({
           body: JSON.stringify({
             branch_id: branchId,
             opening_balance: Number(openingBalance) || 0,
+            opening_notes: openingNotes.trim(),
           }),
         }
       );
@@ -504,7 +507,7 @@ export const CashDrawerModal: React.FC<CashDrawerModalProps> = ({
                           onClick={() => setOpeningBalance(amt.toString())}
                           className="px-2.5 py-1 bg-stone-100 hover:bg-stone-200 text-stone-700 rounded-lg text-xs font-semibold transition-colors"
                         >
-                          Rs. {amt.toLocaleString()}
+                          Rs. {formatMoney(amt)}
                         </button>
                       ))}
                     </div>
@@ -551,14 +554,14 @@ export const CashDrawerModal: React.FC<CashDrawerModalProps> = ({
                             <span className="text-[10px] font-normal text-stone-500">({s.cashier_name})</span>
                           </div>
                           <div className="text-[10px] text-stone-500">
-                            {new Date(s.opened_at).toLocaleDateString()} • Cash Sales: Rs. {Number(s.cash_sales_amount || 0).toLocaleString()}
+                            {new Date(s.opened_at).toLocaleDateString()} • Cash Sales: Rs. {formatMoney(s.cash_sales_amount || 0)}
                           </div>
                         </div>
 
                         <div className="flex items-center space-x-3">
                           <div className="text-right">
                             <span className="text-[10px] text-stone-400 block">Actual Cash</span>
-                            <span className="font-bold text-stone-900">Rs. {Number(s.actual_closing_cash || s.expected_closing_cash).toLocaleString()}</span>
+                            <span className="font-bold text-stone-900">Rs. {formatMoney(s.actual_closing_cash || s.expected_closing_cash)}</span>
                           </div>
 
                           <button
@@ -587,7 +590,7 @@ export const CashDrawerModal: React.FC<CashDrawerModalProps> = ({
                       Expected Cash in Hand (Drawer)
                     </span>
                     <div className="text-3xl sm:text-4xl font-black text-white tracking-tight">
-                      Rs. {expectedCash.toLocaleString()}
+                      Rs. {formatMoney(expectedCash)}
                     </div>
                     <p className="text-xs text-stone-300 mt-1">
                       Shift Started: {new Date(activeShift.opened_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} • {activeShift.shift_code}
@@ -619,21 +622,21 @@ export const CashDrawerModal: React.FC<CashDrawerModalProps> = ({
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
                 <div className="p-3 bg-stone-50 border border-stone-200 rounded-xl space-y-1">
                   <span className="text-[10px] font-bold uppercase text-stone-500">Opening Float</span>
-                  <div className="text-sm font-black text-stone-800">Rs. {opening.toLocaleString()}</div>
+                  <div className="text-sm font-black text-stone-800">Rs. {formatMoney(opening)}</div>
                   <span className="text-[10px] text-stone-400">Cash in drawer at start</span>
                 </div>
 
                 <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl space-y-1">
                   <span className="text-[10px] font-bold uppercase text-emerald-700">(+) Cash Sales</span>
-                  <div className="text-sm font-black text-emerald-800">Rs. {cashSales.toLocaleString()}</div>
+                  <div className="text-sm font-black text-emerald-800">Rs. {formatMoney(cashSales)}</div>
                   <span className="text-[10px] text-emerald-600 font-medium">
-                    Total sales Rs. {totalRev.toLocaleString()}
+                    Total sales Rs. {formatMoney(totalRev)}
                   </span>
                 </div>
 
                 <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl space-y-1">
                   <span className="text-[10px] font-bold uppercase text-rose-700">(-) Drawer Expenses</span>
-                  <div className="text-sm font-black text-rose-800">Rs. {expensesTotal.toLocaleString()}</div>
+                  <div className="text-sm font-black text-rose-800">Rs. {formatMoney(expensesTotal)}</div>
                   <span className="text-[10px] text-rose-600 font-medium">
                     {expensesList.length} petty payouts
                   </span>
@@ -641,7 +644,7 @@ export const CashDrawerModal: React.FC<CashDrawerModalProps> = ({
 
                 <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl space-y-1">
                   <span className="text-[10px] font-bold uppercase text-amber-800">Digital / Credit</span>
-                  <div className="text-sm font-black text-amber-900">Rs. {otherSales.toLocaleString()}</div>
+                  <div className="text-sm font-black text-amber-900">Rs. {formatMoney(otherSales)}</div>
                   <span className="text-[10px] text-amber-700">Bank, Card, Khata</span>
                 </div>
               </div>
@@ -678,7 +681,7 @@ export const CashDrawerModal: React.FC<CashDrawerModalProps> = ({
                         </div>
 
                         <div className="text-right">
-                          <span className="font-black text-rose-700">-Rs. {Number(e.amount).toLocaleString()}</span>
+                          <span className="font-black text-rose-700">-Rs. {formatMoney(e.amount)}</span>
                           <span className="block text-[10px] text-stone-400">
                             {new Date(e.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                           </span>
@@ -701,7 +704,7 @@ export const CashDrawerModal: React.FC<CashDrawerModalProps> = ({
                 </div>
                 <div className="text-right">
                   <span className="text-[10px] uppercase font-bold text-rose-600 block">Available Cash</span>
-                  <span className="text-sm font-black text-rose-900">Rs. {expectedCash.toLocaleString()}</span>
+                  <span className="text-sm font-black text-rose-900">Rs. {formatMoney(expectedCash)}</span>
                 </div>
               </div>
 
@@ -744,7 +747,7 @@ export const CashDrawerModal: React.FC<CashDrawerModalProps> = ({
                         onClick={() => setExpenseAmount(amt.toString())}
                         className="px-2.5 py-1 bg-stone-100 hover:bg-stone-200 text-stone-700 rounded-lg text-xs font-semibold transition-colors"
                       >
-                        Rs. {amt.toLocaleString()}
+                        Rs. {formatMoney(amt)}
                       </button>
                     ))}
                   </div>
@@ -802,11 +805,11 @@ export const CashDrawerModal: React.FC<CashDrawerModalProps> = ({
                   End of Shift Reconciliation
                 </h4>
                 <p className="text-xs text-amber-800">
-                  Formula: <span className="font-mono font-bold">Expected = Opening (Rs. {opening.toLocaleString()}) + Cash Sales (Rs. {cashSales.toLocaleString()}) + Khata Cash Received (Rs. {khataCash.toLocaleString()}) - Cash Refunds (Rs. {refunds.toLocaleString()}) - Drawer Expenses (Rs. {expensesTotal.toLocaleString()})</span>
+                  Formula: <span className="font-mono font-bold">Expected = Opening (Rs. {formatMoney(opening)}) + Cash Sales (Rs. {formatMoney(cashSales)}) + Khata Cash Received (Rs. {formatMoney(khataCash)}) - Cash Refunds (Rs. {formatMoney(refunds)}) - Drawer Expenses (Rs. {formatMoney(expensesTotal)})</span>
                 </p>
                 <div className="pt-2 border-t border-amber-200 flex justify-between items-center">
                   <span className="text-xs font-bold text-amber-900">Expected Closing Cash:</span>
-                  <span className="text-base font-black text-amber-950">Rs. {expectedCash.toLocaleString()}</span>
+                  <span className="text-base font-black text-amber-950">Rs. {formatMoney(expectedCash)}</span>
                 </div>
               </div>
 
@@ -857,8 +860,8 @@ export const CashDrawerModal: React.FC<CashDrawerModalProps> = ({
                       {liveDifference === 0
                         ? 'Rs. 0 (Perfect)'
                         : liveDifference > 0
-                        ? `+Rs. ${liveDifference.toLocaleString()} SURPLUS`
-                        : `-Rs. ${Math.abs(liveDifference).toLocaleString()} SHORTAGE`}
+                        ? `+Rs. ${formatMoney(liveDifference)} SURPLUS`
+                        : `-Rs. ${formatMoney(Math.abs(liveDifference))} SHORTAGE`}
                     </div>
                   </div>
                 )}
@@ -928,7 +931,7 @@ export const CashDrawerModal: React.FC<CashDrawerModalProps> = ({
                         <div className="text-right">
                           <span className="text-[10px] text-stone-400 block">Cash Sales</span>
                           <span className="font-bold text-stone-900">
-                            Rs. {Number(s.cash_sales_amount || 0).toLocaleString()}
+                            Rs. {formatMoney(s.cash_sales_amount || 0)}
                           </span>
                         </div>
 
@@ -946,8 +949,8 @@ export const CashDrawerModal: React.FC<CashDrawerModalProps> = ({
                             {Number(s.cash_difference || 0) === 0
                               ? '0.00'
                               : Number(s.cash_difference || 0) > 0
-                              ? `+${Number(s.cash_difference).toLocaleString()}`
-                              : `-${Math.abs(Number(s.cash_difference)).toLocaleString()}`}
+                              ? `+${formatMoney(s.cash_difference)}`
+                              : `-${formatMoney(Math.abs(Number(s.cash_difference)))}`}
                           </span>
                         </div>
 
