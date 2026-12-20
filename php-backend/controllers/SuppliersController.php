@@ -7,6 +7,8 @@ use App\Core\Auth;
 use App\Core\Database;
 use App\Core\Request;
 use App\Core\Response;
+use App\Core\SupplierPaymentException;
+use App\Core\SupplierPaymentService;
 use PDO;
 
 class SuppliersController
@@ -137,6 +139,10 @@ class SuppliersController
         $email = trim((string)$request->body('email', '')) ?: null;
         $address = trim((string)$request->body('address', '')) ?: null;
         $openingBalance = (float)$request->body('opening_balance', 0);
+        if ($openingBalance > 0) {
+            Response::error('Opening payable cannot be added while creating a supplier. Create the supplier first, then ADMIN adds Opening Payable with branch selection.', 422);
+            return;
+        }
 
         if ($name === '' && $company === '') {
             Response::error('Supplier contact person or company name is required.', 400);
@@ -150,9 +156,9 @@ class SuppliersController
 
         $stmt = $pdo->prepare("
             INSERT INTO suppliers (name, company, phone, email, address, payable_balance, total_purchases)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, 0, 0)
         ");
-        $stmt->execute([$displayName, $companyName, $phone, $email, $address, $openingBalance, $openingBalance]);
+        $stmt->execute([$displayName, $companyName, $phone, $email, $address]);
         $id = (int)$pdo->lastInsertId();
 
         Auth::logAudit($session['userId'], 'CREATE_SUPPLIER', 'Suppliers', $id, "Added supplier: {$companyName}", $request->getClientIp());
@@ -208,10 +214,29 @@ class SuppliersController
 
         $pdo = Database::getConnection();
 
-        $pCheck = $pdo->prepare("SELECT COUNT(*) FROM purchases WHERE supplier_id = ?");
-        $pCheck->execute([$id]);
-        if ((int)$pCheck->fetchColumn() > 0) {
-            Response::error('Cannot delete supplier with recorded purchase orders. You may mark them as INACTIVE.', 400);
+        $exists = $pdo->prepare("SELECT id FROM suppliers WHERE id = ?");
+        $exists->execute([$id]);
+        if (!$exists->fetch(PDO::FETCH_ASSOC)) {
+            Response::error('Supplier not found.', 404);
+            return;
+        }
+        $counts = [];
+        foreach ([
+            'purchases' => 'purchases', 'payments' => 'supplier_payments',
+            'opening_payables' => 'supplier_opening_payables',
+            'allocations' => 'supplier_payment_allocations',
+            'purchase_returns' => 'purchase_returns',
+        ] as $label => $table) {
+            $check = $pdo->prepare("SELECT COUNT(*) FROM {$table} WHERE supplier_id = ?");
+            $check->execute([$id]);
+            $counts[$label] = (int)$check->fetchColumn();
+        }
+        if (array_sum($counts) > 0) {
+            Response::error(
+                'Cannot delete supplier with financial history (' .
+                implode(', ', array_map(static fn ($k, $v) => "{$k}: {$v}", array_keys($counts), $counts)) .
+                '). You may mark them as INACTIVE.', 409
+            );
             return;
         }
 
@@ -223,99 +248,385 @@ class SuppliersController
     }
 
     /**
-     * POST /api/suppliers/{id}/payments (Supplier Ledger Payment)
+     * POST /api/suppliers/{id}/payments (ADMIN only, Stage D allocation)
      */
     public function recordPayment(Request $request, array $params = []): void
     {
         $session = Auth::requireAuth($request);
         Auth::requireAdmin($session);
         $id = (int)($params['id'] ?? 0);
-        $amount = (float)$request->body('amount', 0);
-        $method = trim((string)$request->body('payment_method', 'Bank Transfer'));
-        $reference = trim((string)$request->body('reference_no', ''));
-        $notes = trim((string)$request->body('notes', 'Supplier ledger disbursement'));
-
-        if ($amount <= 0) {
-            Response::error('Payment amount must be greater than zero.', 400);
+        if ($id <= 0) {
+            Response::error('Invalid supplier ID.', 422);
             return;
+        }
+        $headerKey = $request->header('idempotency-key');
+        $bodyKey = $request->body('idempotency_key');
+        if ($headerKey !== null && $bodyKey !== null
+            && (!is_string($bodyKey) || trim($headerKey) !== trim($bodyKey))) {
+            Response::error('Idempotency-Key header and idempotency_key field do not match.', 422);
+            return;
+        }
+        try {
+            $result = SupplierPaymentService::recordGeneralPayment($session, $id, [
+                'amount' => $request->body('amount'),
+                'payment_method' => $request->body('payment_method', 'Bank Transfer'),
+                'reference_no' => $request->body('reference_no'),
+                'notes' => $request->body('notes'),
+                'idempotency_key' => $headerKey ?? $bodyKey,
+            ], $request->getClientIp());
+        } catch (SupplierPaymentException $e) {
+            Response::error($e->getMessage(), $e->status());
+            return;
+        } catch (\Throwable $e) {
+            error_log('Failed to record supplier payment: ' . $e->getMessage());
+            Response::error('Unable to record supplier payment. Please check details and try again.', 500);
+            return;
+        }
+        Response::success($result,
+            $result['idempotent_replay']
+                ? 'Payment already recorded. Returning the original payment.'
+                : 'Supplier payment recorded and allocated successfully!',
+            $result['idempotent_replay'] ? 200 : 201);
+    }
+
+    /** POST /api/suppliers/{id}/payments/{paymentId}/reverse (ADMIN only) */
+    public function reversePayment(Request $request, array $params = []): void
+    {
+        $session = Auth::requireAuth($request);
+        Auth::requireAdmin($session);
+        $id = (int)($params['id'] ?? 0);
+        $paymentId = (int)($params['paymentId'] ?? 0);
+        if ($id <= 0 || $paymentId <= 0) {
+            Response::error('Invalid supplier or payment ID.', 422);
+            return;
+        }
+        try {
+            $result = SupplierPaymentService::reversePayment(
+                $session, $id, $paymentId, $request->body('reason'), $request->getClientIp()
+            );
+        } catch (SupplierPaymentException $e) {
+            Response::error($e->getMessage(), $e->status());
+            return;
+        } catch (\Throwable $e) {
+            error_log('Failed to reverse supplier payment: ' . $e->getMessage());
+            Response::error('Unable to reverse supplier payment. Please check details and try again.', 500);
+            return;
+        }
+        Response::success($result, 'Supplier payment reversed successfully. Payable has been reopened.');
+    }
+
+    /**
+     * GET /api/suppliers/{id}/ledger
+     * Credit = we owe more (opening payable, purchase bill).
+     * Debit = we owe less (payment, purchase return).
+     * Running balance is payable-positive. Allocations are nested detail.
+     */
+    public function ledger(Request $request, array $params = []): void
+    {
+        $session = Auth::requireAuth($request);
+        $id = (int)($params['id'] ?? 0);
+        if ($id <= 0) {
+            Response::error('Invalid supplier ID.', 422);
+            return;
+        }
+        $isAdmin = (($session['role'] ?? '') === 'ADMIN');
+        $requestedBranch = $request->query('branch_id');
+        $branchScope = null;
+        if ($requestedBranch !== null && $requestedBranch !== '') {
+            if (!is_string($requestedBranch) && !is_int($requestedBranch)) {
+                Response::error('Branch ID must be a positive integer.', 422);
+                return;
+            }
+            $branchScope = (int)$requestedBranch;
+            if ($branchScope <= 0 || (string)$branchScope !== trim((string)$requestedBranch)) {
+                Response::error('Branch ID must be a positive integer.', 422);
+                return;
+            }
+        }
+        if (!$isAdmin) {
+            $sessionBranchId = (int)($session['branchId'] ?? 0);
+            if ($branchScope !== null && $branchScope !== $sessionBranchId) {
+                Response::error('Forbidden: You can only view the ledger for your branch.', 403);
+                return;
+            }
+            $branchScope = $sessionBranchId;
         }
 
         $pdo = Database::getConnection();
-        $stmt = $pdo->prepare("SELECT * FROM suppliers WHERE id = ?");
+        $stmt = $pdo->prepare(
+            'SELECT id, name, company, total_purchases, paid_amount, payable_balance FROM suppliers WHERE id = ?'
+        );
         $stmt->execute([$id]);
         $supplier = $stmt->fetch(PDO::FETCH_ASSOC);
-
         if (!$supplier) {
             Response::error('Supplier not found.', 404);
             return;
         }
 
-        Database::beginTransaction();
+        $entries = [];
+        $scopePayableCents = 0;
 
-        try {
-            // 1. Insert supplier payment
-            $ins = $pdo->prepare("
-                INSERT INTO supplier_payments (
-                    supplier_id, purchase_id, amount, payment_method, reference_no, notes, paid_by
-                ) VALUES (?, NULL, ?, ?, ?, ?, ?)
-            ");
-            $ins->execute([$id, $amount, $method, $reference ?: null, $notes, $session['userId']]);
-            $paymentId = (int)$pdo->lastInsertId();
-
-            // 2. Update supplier ledger
-            $upd = $pdo->prepare("
-                UPDATE suppliers SET
-                    paid_amount = paid_amount + ?,
-                    payable_balance = payable_balance - ?
-                WHERE id = ?
-            ");
-            $upd->execute([$amount, $amount, $id]);
-
-            // 3. Auto-settle oldest unpaid purchases
-            $unpaidStmt = $pdo->prepare("
-                SELECT id, due_amount, paid_amount FROM purchases
-                WHERE supplier_id = ? AND due_amount > 0
-                ORDER BY purchase_date ASC, id ASC
-            ");
-            $unpaidStmt->execute([$id]);
-            $unpaidPurchases = $unpaidStmt->fetchAll(PDO::FETCH_ASSOC);
-
-            $rem = $amount;
-            $updPurch = $pdo->prepare("UPDATE purchases SET paid_amount = ?, due_amount = ?, payment_status = ? WHERE id = ?");
-
-            foreach ($unpaidPurchases as $po) {
-                if ($rem <= 0) break;
-                $poDue = (float)$po['due_amount'];
-                $settle = min($rem, $poDue);
-                $newPaid = (float)$po['paid_amount'] + $settle;
-                $newDue = $poDue - $settle;
-                $newStatus = ($newDue <= 0.01) ? 'PAID' : 'PARTIAL';
-
-                $updPurch->execute([$newPaid, $newDue, $newStatus, $po['id']]);
-                $rem -= $settle;
-            }
-
-            Auth::logAudit(
-                $session['userId'],
-                'SUPPLIER_PAYMENT',
-                'Suppliers',
-                $id,
-                "Disbursed Rs. " . number_format($amount, 2) . " to {$supplier['company']} via {$method}",
-                $request->getClientIp()
-            );
-
-            Database::commit();
-
-            Response::success([
-                'payment_id'      => $paymentId,
-                'supplier_id'     => $id,
-                'amount'          => $amount,
-                'new_balance'     => (float)$supplier['payable_balance'] - $amount,
-            ], 'Supplier payment recorded successfully', 201);
-        } catch (\Throwable $e) {
-            Database::rollBack();
-            error_log("Failed to record supplier payment: " . $e->getMessage());
-            Response::error('Unable to record supplier payment. Please check details and try again.', 400);
+        // Opening payables (credit).
+        $sql = 'SELECT r.id, r.branch_id, b.name AS branch_name, r.amount, r.remaining_amount,
+                       r.status, r.original_debt_date, r.ordering_date, r.source_reference, r.notes
+                FROM supplier_opening_payables r
+                INNER JOIN branches b ON b.id = r.branch_id
+                WHERE r.supplier_id = ?';
+        $bindings = [$id];
+        if ($branchScope !== null) {
+            $sql .= ' AND r.branch_id = ?';
+            $bindings[] = $branchScope;
         }
+        $stmt = $pdo->prepare($sql);
+        $stmt->execute($bindings);
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $isVoid = ($row['status'] ?? '') === 'VOID';
+            if (!$isVoid) {
+                $scopePayableCents += SupplierPaymentService::decimalToCents((string)$row['remaining_amount']);
+            }
+            $unknownDate = $row['original_debt_date'] === null;
+            $entries[] = [
+                'id' => (int)$row['id'],
+                'reference' => 'Opening Payable #' . (int)$row['id']
+                    . ($row['source_reference'] ? ' (' . $row['source_reference'] . ')' : ''),
+                'date' => $unknownDate ? (string)$row['ordering_date'] : (string)$row['original_debt_date'],
+                'original_date_unknown' => $unknownDate,
+                'debit_cents' => 0,
+                'credit_cents' => $isVoid ? 0 : SupplierPaymentService::decimalToCents((string)$row['amount']),
+                'due_amount' => SupplierPaymentService::decimalToCents((string)$row['remaining_amount']) / 100,
+                'payment_status' => (string)$row['status'],
+                'payment_method' => null,
+                'notes' => trim(($unknownDate ? 'Original date unknown. ' : '')
+                    . ($isVoid ? 'Voided. ' : '') . (string)($row['notes'] ?? '')),
+                'type' => 'OPENING_PAYABLE',
+                'branch_id' => (int)$row['branch_id'],
+                'branch_name' => $row['branch_name'],
+                'allocations' => [],
+                'type_order' => 0,
+            ];
+        }
+
+        // Purchase bills (credit).
+        $sql = 'SELECT p.id, p.purchase_number, p.purchase_date, p.grand_total, p.paid_amount,
+                       p.due_amount, p.returned_amount, p.payment_status, p.branch_id, b.name AS branch_name
+                FROM purchases p
+                LEFT JOIN branches b ON b.id = p.branch_id
+                WHERE p.supplier_id = ?';
+        $bindings = [$id];
+        if ($branchScope !== null) {
+            $sql .= ' AND p.branch_id = ?';
+            $bindings[] = $branchScope;
+        }
+        $stmt = $pdo->prepare($sql);
+        $stmt->execute($bindings);
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $scopePayableCents += SupplierPaymentService::decimalToCents((string)$row['due_amount']);
+            $entries[] = [
+                'id' => (int)$row['id'],
+                'reference' => (string)$row['purchase_number'],
+                'date' => substr((string)$row['purchase_date'], 0, 10),
+                'original_date_unknown' => false,
+                'debit_cents' => 0,
+                'credit_cents' => SupplierPaymentService::decimalToCents((string)$row['grand_total']),
+                'due_amount' => SupplierPaymentService::decimalToCents((string)$row['due_amount']) / 100,
+                'payment_status' => (string)$row['payment_status'],
+                'payment_method' => null,
+                'notes' => $row['branch_id'] === null ? 'Legacy purchase: branch not recorded.' : null,
+                'type' => 'PURCHASE',
+                'branch_id' => $row['branch_id'] !== null ? (int)$row['branch_id'] : null,
+                'branch_name' => $row['branch_name'],
+                'allocations' => [],
+                'type_order' => 1,
+            ];
+        }
+
+        // Allocations nested under payment/return entries (detail only).
+        $sql = 'SELECT a.id, a.payment_id, a.purchase_return_id, a.purchase_id, a.opening_payable_id,
+                       a.entry_type, a.amount, p.purchase_number
+                FROM supplier_payment_allocations a
+                LEFT JOIN purchases p ON p.id = a.purchase_id
+                WHERE a.supplier_id = ?';
+        $bindings = [$id];
+        if ($branchScope !== null) {
+            $sql .= ' AND a.branch_id = ?';
+            $bindings[] = $branchScope;
+        }
+        $sql .= ' ORDER BY a.id ASC';
+        $stmt = $pdo->prepare($sql);
+        $stmt->execute($bindings);
+        $allocationsByPayment = [];
+        $allocationsByReturn = [];
+        $netAllocatedCents = 0;
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $cents = SupplierPaymentService::decimalToCents((string)$row['amount']);
+            $netAllocatedCents += ($row['entry_type'] ?? '') === 'REVERSAL' ? -$cents : $cents;
+            $detail = [
+                'allocation_id' => (int)$row['id'],
+                'target_type' => $row['purchase_id'] !== null ? 'purchase' : 'opening_payable',
+                'purchase_id' => $row['purchase_id'] !== null ? (int)$row['purchase_id'] : null,
+                'purchase_number' => $row['purchase_number'],
+                'opening_payable_id' => $row['opening_payable_id'] !== null ? (int)$row['opening_payable_id'] : null,
+                'entry_type' => (string)$row['entry_type'],
+                'amount' => $cents / 100,
+            ];
+            if ($row['payment_id'] !== null) {
+                $allocationsByPayment[(int)$row['payment_id']][] = $detail;
+            }
+            if ($row['purchase_return_id'] !== null) {
+                $allocationsByReturn[(int)$row['purchase_return_id']][] = $detail;
+            }
+        }
+
+        // Payments (debit).
+        $sql = 'SELECT sp.id, sp.purchase_id, sp.branch_id, b.name AS branch_name, sp.amount,
+                       sp.payment_method, sp.payment_date, sp.reference_no, sp.notes, sp.status,
+                       sp.reversed_at, sp.reversal_reason
+                FROM supplier_payments sp
+                LEFT JOIN branches b ON b.id = sp.branch_id
+                WHERE sp.supplier_id = ?';
+        $bindings = [$id];
+        if ($branchScope !== null) {
+            $sql .= ' AND (sp.branch_id = ? OR (sp.branch_id IS NULL AND sp.purchase_id IN
+                        (SELECT id FROM purchases WHERE supplier_id = ? AND branch_id = ?)))';
+            $bindings[] = $branchScope;
+            $bindings[] = $id;
+            $bindings[] = $branchScope;
+        }
+        $stmt = $pdo->prepare($sql);
+        $stmt->execute($bindings);
+        $branchAdvanceSourceCents = 0;
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $isReversed = ($row['status'] ?? 'COMPLETED') === 'REVERSED';
+            $amountCents = SupplierPaymentService::decimalToCents((string)$row['amount']);
+            if (!$isReversed && $row['branch_id'] !== null) {
+                $branchAdvanceSourceCents += $amountCents;
+            }
+            $entries[] = [
+                'id' => (int)$row['id'],
+                'reference' => $row['reference_no'] !== null && $row['reference_no'] !== ''
+                    ? (string)$row['reference_no'] : 'Payment #' . (int)$row['id'],
+                'date' => substr((string)$row['payment_date'], 0, 10),
+                'original_date_unknown' => false,
+                'debit_cents' => $isReversed ? 0 : $amountCents,
+                'credit_cents' => 0,
+                'due_amount' => null,
+                'payment_status' => (string)($row['status'] ?? 'COMPLETED'),
+                'payment_method' => (string)$row['payment_method'],
+                'notes' => trim(($isReversed
+                        ? 'Reversed payment' . ($row['reversal_reason'] ? ': ' . $row['reversal_reason'] : '') . '. '
+                        : '') . (string)($row['notes'] ?? '')),
+                'type' => 'PAYMENT',
+                'payment_id' => (int)$row['id'],
+                'reversal_reason' => $row['reversal_reason'] ?? null,
+                'reversed_at' => $row['reversed_at'] ?? null,
+                'can_reverse' => !$isReversed && $row['branch_id'] !== null,
+                'branch_id' => $row['branch_id'] !== null ? (int)$row['branch_id'] : null,
+                'branch_name' => $row['branch_name'],
+                'allocations' => $allocationsByPayment[(int)$row['id']] ?? [],
+                'type_order' => 2,
+            ];
+        }
+
+        // Purchase returns (debit).
+        $sql = 'SELECT pr.id, pr.return_number, pr.purchase_id, pr.branch_id, b.name AS branch_name,
+                       pr.total_amount, pr.reason, pr.status, pr.created_at, p.purchase_number
+                FROM purchase_returns pr
+                INNER JOIN branches b ON b.id = pr.branch_id
+                LEFT JOIN purchases p ON p.id = pr.purchase_id
+                WHERE pr.supplier_id = ?';
+        $bindings = [$id];
+        if ($branchScope !== null) {
+            $sql .= ' AND pr.branch_id = ?';
+            $bindings[] = $branchScope;
+        }
+        $stmt = $pdo->prepare($sql);
+        $stmt->execute($bindings);
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $amountCents = SupplierPaymentService::decimalToCents((string)$row['total_amount']);
+            $branchAdvanceSourceCents += $amountCents;
+            $entries[] = [
+                'id' => (int)$row['id'],
+                'reference' => (string)$row['return_number']
+                    . ($row['purchase_number'] ? ' (' . $row['purchase_number'] . ')' : ''),
+                'date' => substr((string)$row['created_at'], 0, 10),
+                'original_date_unknown' => false,
+                'debit_cents' => $amountCents,
+                'credit_cents' => 0,
+                'due_amount' => null,
+                'payment_status' => (string)$row['status'],
+                'payment_method' => null,
+                'notes' => (string)$row['reason'],
+                'type' => 'PURCHASE_RETURN',
+                'branch_id' => (int)$row['branch_id'],
+                'branch_name' => $row['branch_name'],
+                'allocations' => $allocationsByReturn[(int)$row['id']] ?? [],
+                'type_order' => 3,
+            ];
+        }
+
+        usort($entries, static fn (array $a, array $b): int =>
+            [$a['date'], $a['type_order'], $a['id']] <=> [$b['date'], $b['type_order'], $b['id']]);
+
+        $runningCents = 0;
+        $totalDebitCents = 0;
+        $totalCreditCents = 0;
+        $ledger = [];
+        foreach ($entries as $entry) {
+            $runningCents += $entry['credit_cents'] - $entry['debit_cents'];
+            $totalDebitCents += $entry['debit_cents'];
+            $totalCreditCents += $entry['credit_cents'];
+            $ledger[] = [
+                'id' => $entry['id'],
+                'reference' => $entry['reference'],
+                'date' => $entry['date'],
+                'original_date_unknown' => $entry['original_date_unknown'],
+                'debit' => $entry['debit_cents'] / 100,
+                'credit' => $entry['credit_cents'] / 100,
+                'due_amount' => $entry['due_amount'],
+                'running_balance' => $runningCents / 100,
+                'payment_status' => $entry['payment_status'],
+                'payment_method' => $entry['payment_method'],
+                'notes' => $entry['notes'] !== '' && $entry['notes'] !== null ? $entry['notes'] : null,
+                'type' => $entry['type'],
+                'branch_id' => $entry['branch_id'],
+                'branch_name' => $entry['branch_name'],
+                'allocations' => $entry['allocations'],
+                'payment_id' => $entry['payment_id'] ?? null,
+                'reversal_reason' => $entry['reversal_reason'] ?? null,
+                'reversed_at' => $entry['reversed_at'] ?? null,
+                'can_reverse' => $entry['can_reverse'] ?? false,
+            ];
+        }
+
+        $advanceCents = max(0, $branchAdvanceSourceCents - $netAllocatedCents);
+        $storedBalanceCents = SupplierPaymentService::decimalToCents((string)$supplier['payable_balance']);
+        if ($branchScope === null) {
+            $scopePayableCents = $storedBalanceCents;
+        }
+        $ledgerNetCents = $totalCreditCents - $totalDebitCents;
+
+        Response::success([
+            'supplier' => [
+                'id' => (int)$supplier['id'],
+                'name' => (string)$supplier['name'],
+                'company' => (string)$supplier['company'],
+                'total_purchases' => SupplierPaymentService::decimalToCents((string)$supplier['total_purchases']) / 100,
+                'paid_amount' => SupplierPaymentService::decimalToCents((string)$supplier['paid_amount']) / 100,
+                'payable_balance' => $storedBalanceCents / 100,
+            ],
+            'ledger' => $ledger,
+            'summary' => [
+                'branch_id' => $branchScope,
+                'branch_scope' => $branchScope === null ? 'ALL_BRANCHES' : 'BRANCH',
+                'payable_balance' => $scopePayableCents / 100,
+                'stored_payable_balance' => $storedBalanceCents / 100,
+                'advance_amount' => $advanceCents / 100,
+                'total_credit' => $totalCreditCents / 100,
+                'total_debit' => $totalDebitCents / 100,
+                'ledger_net' => $ledgerNetCents / 100,
+                'reconciliation_difference' =>
+                    ($ledgerNetCents - ($scopePayableCents - $advanceCents)) / 100,
+            ],
+        ]);
     }
 }

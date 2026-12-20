@@ -85,6 +85,8 @@ class CashDrawerController
                 'drawer_expenses_amount' => $liveExpenses,
                 'customer_cash_payments_amount' => $metrics['customer_cash_payments_amount'],
                 'reversal_cash_out_amount' => $metrics['reversal_cash_out_amount'],
+                'supplier_cash_payments_amount' => $metrics['supplier_cash_payments_amount'],
+                'supplier_reversal_cash_in_amount' => $metrics['supplier_reversal_cash_in_amount'],
                 'settlement_allocations_on_cash_sales_amount' => $metrics['settlement_allocations_on_cash_sales_amount'],
                 'expected_closing_cash'  => $expectedCash,
                 'expenses_list'          => $expenses,
@@ -329,6 +331,8 @@ class CashDrawerController
                 'drawer_expenses_amount'=> $finalExpenses,
                 'customer_cash_payments_amount' => $metrics['customer_cash_payments_amount'],
                 'reversal_cash_out_amount' => $metrics['reversal_cash_out_amount'],
+                'supplier_cash_payments_amount' => $metrics['supplier_cash_payments_amount'],
+                'supplier_reversal_cash_in_amount' => $metrics['supplier_reversal_cash_in_amount'],
                 'settlement_allocations_on_cash_sales_amount' => $metrics['settlement_allocations_on_cash_sales_amount'],
                 'expected_closing_cash' => $expectedCash,
                 'actual_closing_cash'   => $actualClosingCash,
@@ -420,6 +424,28 @@ class CashDrawerController
         );
         $reversalCashOutStmt->execute([$shiftId, $shiftId]);
 
+        // Stage D: cash paid out to suppliers in this shift. A payment
+        // reversed in a LATER shift still counts here (closed report
+        // unchanged); same-shift reversal nets to zero. Initial purchase
+        // cash payments carry shift_id and are counted here exactly once;
+        // no other drawer term represents purchase cash.
+        $supplierCashStmt = $pdo->prepare(
+            "SELECT COALESCE(SUM(amount), 0) FROM supplier_payments
+             WHERE shift_id = ? AND payment_method = 'Cash'
+               AND (status = 'COMPLETED' OR reversal_shift_id IS NULL OR reversal_shift_id <> ?)"
+        );
+        $supplierCashStmt->execute([$shiftId, $shiftId]);
+
+        // Cash back in from reversing a supplier payment paid in an
+        // earlier shift. Same-shift reversals already netted above.
+        $supplierReversalStmt = $pdo->prepare(
+            "SELECT COALESCE(SUM(amount), 0) FROM supplier_payments
+             WHERE reversal_shift_id = ? AND payment_method = 'Cash'
+               AND status = 'REVERSED'
+               AND (shift_id IS NULL OR shift_id <> ?)"
+        );
+        $supplierReversalStmt->execute([$shiftId, $shiftId]);
+
         $settlementStmt = $pdo->prepare(
             "SELECT COALESCE(SUM(
                         CASE WHEN a.entry_type = 'REVERSAL' THEN -a.amount ELSE a.amount END
@@ -448,6 +474,8 @@ class CashDrawerController
             'other_sales_amount' => self::decimalToCents((string)$otherSalesStmt->fetchColumn()) / 100,
             'customer_cash_payments_amount' => self::decimalToCents((string)$customerCashStmt->fetchColumn()) / 100,
             'reversal_cash_out_amount' => self::decimalToCents((string)$reversalCashOutStmt->fetchColumn()) / 100,
+            'supplier_cash_payments_amount' => self::decimalToCents((string)$supplierCashStmt->fetchColumn()) / 100,
+            'supplier_reversal_cash_in_amount' => self::decimalToCents((string)$supplierReversalStmt->fetchColumn()) / 100,
             'settlement_allocations_on_cash_sales_amount' => self::decimalToCents((string)$settlementStmt->fetchColumn()) / 100,
             'drawer_expenses_amount' => self::decimalToCents((string)$expStmt->fetchColumn()) / 100,
             'cash_refunds_amount' => self::decimalToCents((string)$refStmt->fetchColumn()) / 100,
@@ -461,6 +489,8 @@ class CashDrawerController
             - (int)round($metrics['settlement_allocations_on_cash_sales_amount'] * 100)
             + (int)round($metrics['customer_cash_payments_amount'] * 100)
             - (int)round(($metrics['reversal_cash_out_amount'] ?? 0) * 100)
+            - (int)round(($metrics['supplier_cash_payments_amount'] ?? 0) * 100)
+            + (int)round(($metrics['supplier_reversal_cash_in_amount'] ?? 0) * 100)
             - (int)round($metrics['cash_refunds_amount'] * 100)
             - (int)round($metrics['drawer_expenses_amount'] * 100);
         return $cents / 100;
@@ -565,6 +595,8 @@ class CashDrawerController
         $shift['drawer_expenses_amount'] = $metrics['drawer_expenses_amount'];
         $shift['customer_cash_payments_amount'] = $metrics['customer_cash_payments_amount'];
         $shift['reversal_cash_out_amount'] = $metrics['reversal_cash_out_amount'];
+        $shift['supplier_cash_payments_amount'] = $metrics['supplier_cash_payments_amount'];
+        $shift['supplier_reversal_cash_in_amount'] = $metrics['supplier_reversal_cash_in_amount'];
         $shift['expected_closing_cash'] = self::expectedCash((float)$shift['opening_balance'], $metrics);
         $expStmt = $pdo->prepare("SELECT * FROM drawer_expenses WHERE shift_id = ? ORDER BY id DESC LIMIT 50");
         $expStmt->execute([$id]);

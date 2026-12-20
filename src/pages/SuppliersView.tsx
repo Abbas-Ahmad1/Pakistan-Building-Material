@@ -15,9 +15,22 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import { apiRequest } from '../services/api';
-import { Supplier } from '../types';
+import {
+  Branch,
+  OpeningPayableResult,
+  Supplier,
+  SupplierLedgerEntry,
+  SupplierLedgerResponse,
+  SupplierLedgerSummary,
+  SupplierPaymentResult,
+  SupplierPaymentReversalResult,
+} from '../types';
+import { useAuth } from '../context/AuthContext';
 
 export const SuppliersView: React.FC = () => {
+  const { user, currentBranch } = useAuth();
+  const isAdmin = user?.role === 'ADMIN';
+  const [branchOptions, setBranchOptions] = useState<Branch[]>([]);
   const [suppliers, setSuppliers] = useState<Supplier[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [search, setSearch] = useState('');
@@ -31,8 +44,8 @@ export const SuppliersView: React.FC = () => {
     phone: '',
     email: '',
     address: '',
-    opening_balance: '',
   });
+  const [createError, setCreateError] = useState('');
 
   // Pay Supplier Modal
   const [paySupplier, setPaySupplier] = useState<Supplier | null>(null);
@@ -44,8 +57,34 @@ export const SuppliersView: React.FC = () => {
   const [paymentError, setPaymentError] = useState<string | null>(null);
   const [actionMessage, setActionMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
-  // Ledger Modal (no supplier ledger route yet — Stage D)
+  // Opening Payable (ADMIN) Modal
+  const [openingSupplier, setOpeningSupplier] = useState<Supplier | null>(null);
+  const [openingForm, setOpeningForm] = useState({
+    amount: '',
+    branch_id: '',
+    original_debt_date: '',
+    source_reference: '',
+    notes: '',
+  });
+  const [openingError, setOpeningError] = useState('');
+  const [openingResult, setOpeningResult] = useState('');
+  const [isSavingOpening, setIsSavingOpening] = useState(false);
+
+  // Ledger Modal
   const [ledgerSupplier, setLedgerSupplier] = useState<Supplier | null>(null);
+  const [ledgerData, setLedgerData] = useState<SupplierLedgerEntry[]>([]);
+  const [ledgerSummary, setLedgerSummary] = useState<SupplierLedgerSummary | null>(null);
+  const [ledgerError, setLedgerError] = useState('');
+  const [isLoadingLedger, setIsLoadingLedger] = useState(false);
+
+  // Payment Reversal (ADMIN) Modal
+  const [reversalEntry, setReversalEntry] = useState<SupplierLedgerEntry | null>(null);
+  const [reversalReason, setReversalReason] = useState('');
+  const [reversalError, setReversalError] = useState('');
+  const [reversalResult, setReversalResult] = useState('');
+  const [isReversing, setIsReversing] = useState(false);
+
+  const fmt = (v: number | string | null | undefined) => Number(v || 0).toLocaleString();
 
   const fetchSuppliers = async () => {
     setIsLoading(true);
@@ -68,6 +107,7 @@ export const SuppliersView: React.FC = () => {
       }
     } catch (err) {
       console.error('Error fetching suppliers:', err);
+      setActionMessage({ type: 'error', text: 'Failed to load suppliers. Please try again.' });
     } finally {
       setIsLoading(false);
     }
@@ -86,6 +126,7 @@ export const SuppliersView: React.FC = () => {
     e.preventDefault();
     if (!newSupplier.name.trim()) return;
 
+    setCreateError('');
     try {
       const res = await apiRequest<{ success: boolean; data: Supplier }>('/api/suppliers', {
         method: 'POST',
@@ -95,7 +136,6 @@ export const SuppliersView: React.FC = () => {
           phone: newSupplier.phone.trim(),
           email: newSupplier.email.trim(),
           address: newSupplier.address.trim(),
-          opening_balance: Number(newSupplier.opening_balance) || 0,
         }),
       });
 
@@ -108,14 +148,14 @@ export const SuppliersView: React.FC = () => {
           phone: '',
           email: '',
           address: '',
-          opening_balance: '',
         });
         fetchSuppliers();
       } else {
-        setActionMessage({ type: 'error', text: res.message || 'Failed to add supplier.' });
+        setCreateError(res.message || 'Failed to add supplier. Please try again.');
       }
     } catch (err) {
       console.error('Error adding supplier:', err);
+      setCreateError('Failed to add supplier. Please try again.');
     }
   };
 
@@ -128,10 +168,15 @@ export const SuppliersView: React.FC = () => {
     try {
       // Backend: POST /api/suppliers/{id}/payments (plural, ADMIN only),
       // body { amount, payment_method, reference_no, notes }.
-      const res = await apiRequest<{ payment_id: number; new_balance: number }>(
+      const idempotencyKey =
+        typeof crypto !== 'undefined' && 'randomUUID' in crypto
+          ? crypto.randomUUID()
+          : `supplier-pay-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      const res = await apiRequest<SupplierPaymentResult>(
         `/api/suppliers/${paySupplier.id}/payments`,
         {
           method: 'POST',
+          headers: { 'Idempotency-Key': idempotencyKey },
           body: JSON.stringify({
             amount: Number(paymentAmount),
             payment_method: paymentMethod,
@@ -141,10 +186,15 @@ export const SuppliersView: React.FC = () => {
         }
       );
 
-      if (res.success) {
+      if (res.success && res.data) {
+        const allocated = Number(res.data.allocated_amount || 0);
+        const advance = Number(res.data.advance_amount || 0);
         setActionMessage({
           type: 'success',
-          text: res.message || 'Supplier payment recorded successfully.',
+          text:
+            `Supplier payment recorded. Allocated to payable: Rs. ${fmt(allocated)}` +
+            (advance > 0 ? `, advance: Rs. ${fmt(advance)}` : '') +
+            `. New payable balance: Rs. ${fmt(res.data.new_balance)}.`,
         });
         setPaySupplier(null);
         setPaymentAmount('');
@@ -162,11 +212,167 @@ export const SuppliersView: React.FC = () => {
     }
   };
 
-  // There is no supplier-ledger route yet (planned Stage D),
-  // so the modal shows an honest not-available state instead of calling a
-  // dead route or showing fake entries.
-  const openLedger = (supplier: Supplier) => {
+  // View Ledger
+  const openLedger = async (supplier: Supplier) => {
     setLedgerSupplier(supplier);
+    setLedgerData([]);
+    setLedgerSummary(null);
+    setLedgerError('');
+    setIsLoadingLedger(true);
+    try {
+      const res = await apiRequest<SupplierLedgerResponse>(
+        `/api/suppliers/${supplier.id}/ledger`
+      );
+      if (res.success && res.data) {
+        setLedgerData(
+          (res.data.ledger || []).map((e) => ({
+            ...e,
+            debit: Number(e.debit || 0),
+            credit: Number(e.credit || 0),
+            running_balance: Number(e.running_balance || 0),
+            allocations: (e.allocations || []).map((a) => ({
+              ...a,
+              amount: Number(a.amount || 0),
+            })),
+          }))
+        );
+        setLedgerSummary(res.data.summary || null);
+        if (res.data.supplier) {
+          setLedgerSupplier({
+            ...supplier,
+            total_purchases: Number(res.data.supplier.total_purchases || 0),
+            paid_amount: Number(res.data.supplier.paid_amount || 0),
+            payable_balance: Number(res.data.supplier.payable_balance || 0),
+          });
+        }
+      } else {
+        setLedgerError(res.message || 'Supplier ledger could not be loaded. Please try again.');
+      }
+    } catch (err) {
+      console.error('Error fetching supplier ledger:', err);
+      setLedgerError('Supplier ledger could not be loaded. Please try again.');
+    } finally {
+      setIsLoadingLedger(false);
+    }
+  };
+
+  // Opening Payable (ADMIN only)
+  const openOpeningModal = async (supplier: Supplier) => {
+    setOpeningSupplier(supplier);
+    setOpeningError('');
+    setOpeningResult('');
+    setOpeningForm({
+      amount: '',
+      branch_id: currentBranch?.id ? String(currentBranch.id) : '',
+      original_debt_date: '',
+      source_reference: '',
+      notes: '',
+    });
+    if (branchOptions.length === 0) {
+      const res = await apiRequest<Branch[]>('/api/branches');
+      if (res.success && res.data) {
+        setBranchOptions(res.data);
+      } else {
+        setOpeningError(res.message || 'Branches could not be loaded. Please try again.');
+      }
+    }
+  };
+
+  const handleOpeningSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!openingSupplier || !openingForm.amount || !openingForm.branch_id) return;
+
+    setIsSavingOpening(true);
+    setOpeningError('');
+    setOpeningResult('');
+    try {
+      const res = await apiRequest<OpeningPayableResult>(
+        `/api/suppliers/${openingSupplier.id}/opening-payables`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            amount: Number(openingForm.amount),
+            branch_id: Number(openingForm.branch_id),
+            original_debt_date: openingForm.original_debt_date || undefined,
+            source_reference: openingForm.source_reference.trim() || undefined,
+            notes: openingForm.notes.trim() || undefined,
+          }),
+        }
+      );
+
+      if (res.success && res.data) {
+        const applied = Number(res.data.advance_applied || 0);
+        setOpeningResult(
+          'Opening payable added.' +
+            (applied > 0
+              ? ` Existing advance Rs. ${fmt(applied)} applied immediately` +
+                (Number(res.data.advance_remaining || 0) > 0
+                  ? ` (advance remaining: Rs. ${fmt(res.data.advance_remaining)})`
+                  : '') +
+                '.'
+              : '') +
+            ` New payable balance: Rs. ${fmt(res.data.new_balance)}.`
+        );
+        setOpeningForm({ ...openingForm, amount: '', source_reference: '', notes: '' });
+        fetchSuppliers();
+        if (ledgerSupplier?.id === openingSupplier.id) {
+          openLedger(openingSupplier);
+        }
+      } else {
+        setOpeningError(res.message || 'Opening payable could not be added. Please try again.');
+      }
+    } catch (err) {
+      console.error('Error adding opening payable:', err);
+      setOpeningError('Opening payable could not be added. Please try again.');
+    } finally {
+      setIsSavingOpening(false);
+    }
+  };
+
+  // Reverse Payment (ADMIN only)
+  const openReversalModal = (entry: SupplierLedgerEntry) => {
+    setReversalEntry(entry);
+    setReversalReason('');
+    setReversalError('');
+    setReversalResult('');
+  };
+
+  const handleReversalSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!ledgerSupplier || !reversalEntry?.payment_id || !reversalReason.trim()) return;
+
+    setIsReversing(true);
+    setReversalError('');
+    setReversalResult('');
+    try {
+      const res = await apiRequest<SupplierPaymentReversalResult>(
+        `/api/suppliers/${ledgerSupplier.id}/payments/${reversalEntry.payment_id}/reverse`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ reason: reversalReason.trim() }),
+        }
+      );
+
+      if (res.success && res.data) {
+        setReversalResult(
+          `Payment reversed. Payable reopened: Rs. ${fmt(res.data.allocated_reopened)}` +
+            (Number(res.data.advance_removed || 0) > 0
+              ? `, advance removed: Rs. ${fmt(res.data.advance_removed)}`
+              : '') +
+            `. New payable balance: Rs. ${fmt(res.data.new_balance)}.`
+        );
+        setReversalReason('');
+        fetchSuppliers();
+        openLedger(ledgerSupplier);
+      } else {
+        setReversalError(res.message || 'Payment could not be reversed. Please try again.');
+      }
+    } catch (err) {
+      console.error('Error reversing supplier payment:', err);
+      setReversalError('Payment could not be reversed. Please try again.');
+    } finally {
+      setIsReversing(false);
+    }
   };
 
   const totalPayable = suppliers.reduce((sum, s) => sum + (s.payable_balance || 0), 0);
@@ -352,6 +558,17 @@ export const SuppliersView: React.FC = () => {
                           Pay Vendor
                         </button>
 
+                        {isAdmin && (
+                          <button
+                            type="button"
+                            onClick={() => openOpeningModal(s)}
+                            className="px-2.5 py-1 bg-amber-600 hover:bg-amber-700 text-white font-bold rounded-lg text-[10px] transition-colors shadow-xs"
+                            title="Add Opening Payable (Admin)"
+                          >
+                            Opening Payable
+                          </button>
+                        )}
+
                         <button
                           type="button"
                           onClick={() => openLedger(s)}
@@ -525,12 +742,12 @@ export const SuppliersView: React.FC = () => {
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-stone-700 mb-1">Opening Payable (Rs.)</label>
+                  <label className="block text-xs font-semibold text-stone-700 mb-1">Email</label>
                   <input
-                    type="number"
-                    placeholder="0"
-                    value={newSupplier.opening_balance}
-                    onChange={(e) => setNewSupplier({ ...newSupplier, opening_balance: e.target.value })}
+                    type="email"
+                    placeholder="vendor@example.com"
+                    value={newSupplier.email}
+                    onChange={(e) => setNewSupplier({ ...newSupplier, email: e.target.value })}
                     className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs"
                   />
                 </div>
@@ -546,6 +763,16 @@ export const SuppliersView: React.FC = () => {
                   className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs"
                 />
               </div>
+
+              <p className="text-[11px] text-stone-500">
+                Purana register payable supplier banne ke baad ADMIN &quot;Opening Payable&quot; button
+                se branch ke saath add karega.
+              </p>
+              {createError && (
+                <div className="p-3 bg-rose-50 rounded-lg border border-rose-200 text-xs text-rose-800">
+                  {createError}
+                </div>
+              )}
 
               <div className="flex justify-end space-x-2 pt-3 border-t border-stone-100">
                 <button
@@ -567,14 +794,220 @@ export const SuppliersView: React.FC = () => {
         </div>
       )}
 
+      {/* ================= MODAL: OPENING PAYABLE (ADMIN) ================= */}
+      {openingSupplier && isAdmin && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/60 backdrop-blur-xs p-4">
+          <div className="bg-white rounded-xl shadow-2xl max-w-md w-full p-6 space-y-4">
+            <div className="flex justify-between items-start border-b border-stone-100 pb-3">
+              <div>
+                <h3 className="text-base font-bold text-stone-900">Add Opening Payable</h3>
+                <p className="text-xs text-stone-500 mt-0.5">
+                  {openingSupplier.company || openingSupplier.name}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setOpeningSupplier(null)}
+                className="text-stone-400 hover:text-stone-700"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {openingError && (
+              <div className="p-3 bg-rose-50 rounded-lg border border-rose-200 text-xs text-rose-800">
+                {openingError}
+              </div>
+            )}
+            {openingResult && (
+              <div className="p-3 bg-emerald-50 rounded-lg border border-emerald-200 text-xs text-emerald-800">
+                {openingResult}
+              </div>
+            )}
+
+            <form onSubmit={handleOpeningSubmit} className="space-y-3">
+              <div>
+                <label className="block text-xs font-semibold text-stone-700 mb-1">
+                  Opening Payable Amount (Rs.) *
+                </label>
+                <input
+                  type="number"
+                  min="1"
+                  step="0.01"
+                  required
+                  placeholder="Enter amount"
+                  value={openingForm.amount}
+                  onChange={(e) => setOpeningForm({ ...openingForm, amount: e.target.value })}
+                  className="w-full px-3 py-2 border border-stone-300 rounded-lg text-sm font-bold text-stone-900 focus:ring-1 focus:ring-amber-500"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-stone-700 mb-1">Branch *</label>
+                <select
+                  required
+                  value={openingForm.branch_id}
+                  onChange={(e) => setOpeningForm({ ...openingForm, branch_id: e.target.value })}
+                  className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs"
+                >
+                  <option value="">Select branch</option>
+                  {branchOptions
+                    .filter((b) => b.status === 'ACTIVE')
+                    .map((b) => (
+                      <option key={b.id} value={b.id}>
+                        {b.name} ({b.code})
+                      </option>
+                    ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-stone-700 mb-1">
+                  Original Debt Date (optional)
+                </label>
+                <input
+                  type="date"
+                  value={openingForm.original_debt_date}
+                  onChange={(e) =>
+                    setOpeningForm({ ...openingForm, original_debt_date: e.target.value })
+                  }
+                  className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs"
+                />
+                <span className="text-[10px] text-stone-500">
+                  Agar asal date maloom nahi to khali chhor dein, koi date invent nahi hogi.
+                </span>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-stone-700 mb-1">
+                  Source Reference (optional)
+                </label>
+                <input
+                  type="text"
+                  placeholder="e.g. Old register page 42"
+                  value={openingForm.source_reference}
+                  onChange={(e) =>
+                    setOpeningForm({ ...openingForm, source_reference: e.target.value })
+                  }
+                  className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-stone-700 mb-1">Notes</label>
+                <input
+                  type="text"
+                  placeholder="Optional note"
+                  value={openingForm.notes}
+                  onChange={(e) => setOpeningForm({ ...openingForm, notes: e.target.value })}
+                  className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs"
+                />
+              </div>
+
+              <div className="flex justify-end space-x-2 pt-3 border-t border-stone-100">
+                <button
+                  type="button"
+                  onClick={() => setOpeningSupplier(null)}
+                  className="px-4 py-2 border border-stone-300 text-stone-700 rounded-lg text-xs font-semibold hover:bg-stone-50"
+                >
+                  Close
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSavingOpening}
+                  className="px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-xs font-bold transition-colors"
+                >
+                  {isSavingOpening ? 'Saving...' : 'Add Opening Payable'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ================= MODAL: REVERSE PAYMENT (ADMIN) ================= */}
+      {reversalEntry && isAdmin && ledgerSupplier && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-stone-900/60 backdrop-blur-xs p-4">
+          <div className="bg-white rounded-xl shadow-2xl max-w-md w-full p-6 space-y-4">
+            <div className="flex justify-between items-start border-b border-stone-100 pb-3">
+              <div>
+                <h3 className="text-base font-bold text-stone-900">Reverse Payment</h3>
+                <p className="text-xs text-stone-500 mt-0.5">
+                  {ledgerSupplier.company || ledgerSupplier.name} - {reversalEntry.reference} - Rs.{' '}
+                  {fmt(reversalEntry.credit)} ({reversalEntry.payment_method || 'Cash'})
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setReversalEntry(null)}
+                className="text-stone-400 hover:text-stone-700"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <p className="text-xs text-stone-600">
+              Poori payment reverse hogi. Jin purchase bills / opening payables par ye lagi thi woh
+              dobara due ho jayenge, advance khatam ho jayega, aur asal record ledger mein reversed
+              nazar aayega.
+            </p>
+
+            {reversalError && (
+              <div className="p-3 bg-rose-50 rounded-lg border border-rose-200 text-xs text-rose-800">
+                {reversalError}
+              </div>
+            )}
+            {reversalResult && (
+              <div className="p-3 bg-emerald-50 rounded-lg border border-emerald-200 text-xs text-emerald-800">
+                {reversalResult}
+              </div>
+            )}
+
+            <form onSubmit={handleReversalSubmit} className="space-y-3">
+              <div>
+                <label className="block text-xs font-semibold text-stone-700 mb-1">Reason *</label>
+                <input
+                  type="text"
+                  required
+                  maxLength={255}
+                  placeholder="e.g. Ghalat amount likha gaya tha"
+                  value={reversalReason}
+                  onChange={(e) => setReversalReason(e.target.value)}
+                  className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs"
+                />
+              </div>
+
+              <div className="flex justify-end space-x-2 pt-3 border-t border-stone-100">
+                <button
+                  type="button"
+                  onClick={() => setReversalEntry(null)}
+                  className="px-4 py-2 border border-stone-300 text-stone-700 rounded-lg text-xs font-semibold hover:bg-stone-50"
+                >
+                  Close
+                </button>
+                <button
+                  type="submit"
+                  disabled={isReversing || !reversalReason.trim()}
+                  className="px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-xs font-bold transition-colors"
+                >
+                  {isReversing ? 'Reversing...' : 'Reverse Payment'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
       {/* ================= MODAL: SUPPLIER LEDGER ================= */}
       {ledgerSupplier && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/60 backdrop-blur-xs p-4">
-          <div className="bg-white rounded-xl shadow-2xl max-w-2xl w-full max-h-[85vh] flex flex-col overflow-hidden">
+          <div className="bg-white rounded-xl shadow-2xl max-w-3xl w-full max-h-[85vh] flex flex-col overflow-hidden">
             <div className="p-4 bg-stone-900 text-white flex justify-between items-center shrink-0">
               <div>
                 <h3 className="font-bold text-sm">Supplier Ledger & Stock Bill History</h3>
-                <p className="text-xs text-stone-300">{ledgerSupplier.company || ledgerSupplier.name}</p>
+                <p className="text-xs text-stone-300">
+                  {ledgerSupplier.company || ledgerSupplier.name} (ID #{ledgerSupplier.id})
+                </p>
               </div>
               <button
                 type="button"
@@ -585,24 +1018,148 @@ export const SuppliersView: React.FC = () => {
               </button>
             </div>
 
-            <div className="p-4 bg-stone-50 border-b border-stone-200 flex justify-between items-center text-xs shrink-0">
+            <div className="p-4 bg-stone-50 border-b border-stone-200 flex flex-wrap gap-4 justify-between items-center text-xs shrink-0">
+              <div>
+                <span className="text-stone-500 block">Total Purchases:</span>
+                <span className="font-bold text-stone-900">
+                  Rs. {fmt(ledgerSupplier.total_purchases)}
+                </span>
+              </div>
+              <div>
+                <span className="text-stone-500 block">Total Paid:</span>
+                <span className="font-bold text-emerald-700">
+                  Rs. {fmt(ledgerSupplier.paid_amount)}
+                </span>
+              </div>
               <div>
                 <span className="text-stone-500 block">Current Payable Liability:</span>
                 <span className="font-black text-rose-700 text-sm">
-                  Rs. {ledgerSupplier.payable_balance?.toLocaleString()}
+                  Rs. {fmt(ledgerSummary?.payable_balance ?? ledgerSupplier.payable_balance)}
+                </span>
+                {ledgerSummary && (
+                  <span className="block text-[10px] text-stone-500">
+                    {ledgerSummary.branch_scope === 'ALL_BRANCHES'
+                      ? 'All branches'
+                      : 'Your branch only'}
+                  </span>
+                )}
+              </div>
+              <div>
+                <span className="text-stone-500 block">Advance:</span>
+                <span className="font-bold text-emerald-700">
+                  Rs. {fmt(ledgerSummary?.advance_amount ?? 0)}
                 </span>
               </div>
             </div>
 
             <div className="flex-1 overflow-y-auto p-4">
-              <div className="py-12 text-center space-y-2">
-                <FileText className="w-8 h-8 mx-auto text-stone-300" />
-                <p className="text-xs font-bold text-stone-700">Supplier ledger is not available yet.</p>
-                <p className="text-xs text-stone-500 max-w-sm mx-auto">
-                  Purchase bills and payment history for this supplier will appear here once the
-                  supplier ledger (Stage D) is added. The current payable balance above is up to date.
-                </p>
-              </div>
+              {isLoadingLedger ? (
+                <div className="py-12 text-center text-stone-400">
+                  <RefreshCw className="w-6 h-6 animate-spin mx-auto mb-2 text-amber-600" />
+                  Loading supplier ledger...
+                </div>
+              ) : ledgerError ? (
+                <div className="py-12 text-center text-rose-700 text-xs">{ledgerError}</div>
+              ) : ledgerData.length === 0 ? (
+                <div className="py-12 text-center text-stone-400 text-xs">
+                  <FileText className="w-8 h-8 mx-auto mb-2 text-stone-300" />
+                  No purchase, payment or opening payable entries on record yet.
+                </div>
+              ) : (
+                <table className="w-full text-left text-xs border-collapse">
+                  <thead>
+                    <tr className="border-b border-stone-300 text-[10px] font-bold uppercase text-stone-600">
+                      <th className="pb-2 pr-2">Date</th>
+                      <th className="pb-2 pr-2">Reference</th>
+                      <th className="pb-2 pr-2">Type</th>
+                      <th className="pb-2 pr-2">Branch</th>
+                      <th className="pb-2 pr-2 text-right">Debit (Bill)</th>
+                      <th className="pb-2 pr-2 text-right">Credit (Paid)</th>
+                      <th className="pb-2 text-right">Running Balance</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-stone-200">
+                    {ledgerData.map((entry, idx) => {
+                      const isVoid =
+                        entry.payment_status === 'REVERSED' || entry.payment_status === 'VOID';
+                      return (
+                        <tr
+                          key={idx}
+                          className={isVoid ? 'bg-rose-50/60 opacity-70' : 'hover:bg-stone-50'}
+                        >
+                          <td className="py-2 pr-2 text-stone-600 whitespace-nowrap">
+                            {entry.original_date_unknown
+                              ? 'Date unknown'
+                              : new Date(entry.date).toLocaleDateString('en-PK')}
+                          </td>
+                          <td className="py-2 pr-2">
+                            <span
+                              className={`font-mono font-semibold text-stone-800 ${isVoid ? 'line-through' : ''}`}
+                            >
+                              {entry.reference}
+                            </span>
+                            {entry.notes && (
+                              <span className="block text-[10px] text-stone-400">{entry.notes}</span>
+                            )}
+                            {entry.allocations && entry.allocations.length > 0 && (
+                              <span className="block text-[10px] text-emerald-700">
+                                Allocated:{' '}
+                                {entry.allocations
+                                  .map(
+                                    (a) =>
+                                      `${a.entry_type === 'REVERSAL' ? 'Reversal: ' : ''}${
+                                        a.target_type === 'purchase'
+                                          ? a.purchase_number || `Purchase #${a.purchase_id}`
+                                          : `Opening Payable #${a.opening_payable_id}`
+                                      } Rs. ${fmt(a.amount)}`
+                                  )
+                                  .join(', ')}
+                              </span>
+                            )}
+                            {isVoid && entry.reversal_reason && (
+                              <span className="block text-[10px] text-rose-700">
+                                Reversal reason: {entry.reversal_reason}
+                              </span>
+                            )}
+                            {isAdmin &&
+                              entry.type === 'PAYMENT' &&
+                              entry.can_reverse &&
+                              entry.payment_id && (
+                                <button
+                                  type="button"
+                                  onClick={() => openReversalModal(entry)}
+                                  className="mt-1 px-2 py-0.5 bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 rounded text-[10px] font-bold"
+                                  title="Reverse this payment (Admin)"
+                                >
+                                  Reverse Payment
+                                </button>
+                              )}
+                          </td>
+                          <td className="py-2 pr-2 text-stone-600">
+                            {entry.type === 'PURCHASE'
+                              ? 'Purchase Bill'
+                              : entry.type === 'OPENING_PAYABLE'
+                                ? `Opening Payable${entry.payment_status === 'VOID' ? ' (Void)' : ''}`
+                                : entry.type === 'PURCHASE_RETURN'
+                                  ? 'Purchase Return'
+                                  : `Payment (${entry.payment_method || 'Cash'})${entry.payment_status === 'REVERSED' ? ' (Reversed)' : ''}`}
+                          </td>
+                          <td className="py-2 pr-2 text-stone-600">{entry.branch_name || '-'}</td>
+                          <td className="py-2 pr-2 text-right font-medium text-stone-900">
+                            {entry.debit > 0 ? `Rs. ${fmt(entry.debit)}` : '-'}
+                          </td>
+                          <td className="py-2 pr-2 text-right font-semibold text-emerald-700">
+                            {entry.credit > 0 ? `Rs. ${fmt(entry.credit)}` : '-'}
+                          </td>
+                          <td className="py-2 text-right font-black text-stone-900">
+                            Rs. {fmt(entry.running_balance)}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              )}
             </div>
           </div>
         </div>

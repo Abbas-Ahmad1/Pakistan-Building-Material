@@ -317,6 +317,7 @@ CREATE TABLE `purchases` (
   `id` INT AUTO_INCREMENT PRIMARY KEY,
   `purchase_number` VARCHAR(100) NOT NULL UNIQUE,
   `supplier_id` INT NOT NULL,
+  `branch_id` INT NULL,
   `purchase_date` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   `subtotal` DECIMAL(14,2) NOT NULL,
   `tax_amount` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
@@ -324,13 +325,16 @@ CREATE TABLE `purchases` (
   `grand_total` DECIMAL(14,2) NOT NULL,
   `paid_amount` DECIMAL(14,2) NOT NULL,
   `due_amount` DECIMAL(14,2) NOT NULL,
+  `returned_amount` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
   `payment_status` ENUM('PAID', 'PARTIAL', 'DUE') NOT NULL,
   `notes` TEXT DEFAULT NULL,
   `created_by` INT DEFAULT NULL,
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   INDEX `idx_purchases_supplier` (`supplier_id`),
   INDEX `idx_purchases_date` (`purchase_date`),
+  INDEX `idx_purchases_branch_date` (`branch_id`, `purchase_date`, `id`),
   CONSTRAINT `fk_purchases_supplier` FOREIGN KEY (`supplier_id`) REFERENCES `suppliers` (`id`),
+  CONSTRAINT `fk_purchases_branch` FOREIGN KEY (`branch_id`) REFERENCES `branches` (`id`),
   CONSTRAINT `fk_purchases_user` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
@@ -355,17 +359,40 @@ DROP TABLE IF EXISTS `supplier_payments`;
 CREATE TABLE `supplier_payments` (
   `id` INT AUTO_INCREMENT PRIMARY KEY,
   `supplier_id` INT NOT NULL,
+  `branch_id` INT NULL,
+  `shift_id` INT NULL,
   `purchase_id` INT DEFAULT NULL,
   `amount` DECIMAL(12,2) NOT NULL,
   `payment_method` VARCHAR(50) NOT NULL,
+  `status` ENUM('COMPLETED', 'REVERSED') NOT NULL DEFAULT 'COMPLETED',
   `payment_date` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   `reference_no` VARCHAR(100) DEFAULT NULL,
   `notes` TEXT DEFAULT NULL,
   `paid_by` INT DEFAULT NULL,
+  `idempotency_key` VARCHAR(128) NULL,
+  `idempotency_request_hash` CHAR(64) NULL,
+  `reversed_at` DATETIME NULL,
+  `reversal_reason` VARCHAR(255) NULL,
+  `reversed_by` INT NULL,
+  `reversal_shift_id` INT NULL,
+  UNIQUE KEY `uq_sup_payments_idempotency` (`idempotency_key`),
   INDEX `idx_sup_payments_supplier` (`supplier_id`),
   INDEX `idx_sup_payments_purchase` (`purchase_id`),
+  INDEX `idx_sup_payments_branch_date` (`branch_id`, `payment_date`, `id`),
+  INDEX `idx_sup_payments_shift` (`shift_id`),
+  INDEX `idx_sup_payments_reversal_shift` (`reversal_shift_id`),
+  INDEX `idx_sup_payments_status` (`status`),
   CONSTRAINT `fk_sup_payments_supplier` FOREIGN KEY (`supplier_id`) REFERENCES `suppliers` (`id`),
-  CONSTRAINT `fk_sup_payments_user` FOREIGN KEY (`paid_by`) REFERENCES `users` (`id`) ON DELETE SET NULL
+  CONSTRAINT `fk_sup_payments_branch` FOREIGN KEY (`branch_id`) REFERENCES `branches` (`id`),
+  CONSTRAINT `fk_sup_payments_shift` FOREIGN KEY (`shift_id`) REFERENCES `cash_drawer_shifts` (`id`),
+  CONSTRAINT `fk_sup_payments_reversed_by` FOREIGN KEY (`reversed_by`) REFERENCES `users` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `fk_sup_payments_reversal_shift` FOREIGN KEY (`reversal_shift_id`) REFERENCES `cash_drawer_shifts` (`id`),
+  CONSTRAINT `fk_sup_payments_user` FOREIGN KEY (`paid_by`) REFERENCES `users` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `chk_sup_payments_idempotency_hash` CHECK (`idempotency_request_hash` IS NULL OR CHAR_LENGTH(`idempotency_request_hash`) = 64),
+  CONSTRAINT `chk_sup_payments_reversal` CHECK (
+    (`status` = 'COMPLETED' AND `reversed_at` IS NULL AND `reversal_reason` IS NULL)
+    OR (`status` = 'REVERSED' AND `reversed_at` IS NOT NULL AND `reversal_reason` IS NOT NULL AND TRIM(`reversal_reason`) <> '')
+  )
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- 19. SALES (Invoices)
@@ -765,6 +792,136 @@ BEFORE DELETE ON `customer_payment_allocations`
 FOR EACH ROW
 SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Customer payment allocations are immutable';
 
+-- SUPPLIER OPENING PAYABLES / PURCHASE RETURNS / ALLOCATIONS (Stage D, migration 009)
+-- No opening balances are seeded or backfilled; original_debt_date stays
+-- NULL when unknown and ordering_date is never shown as the original date.
+DROP TABLE IF EXISTS `supplier_opening_payables`;
+CREATE TABLE `supplier_opening_payables` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `supplier_id` INT NOT NULL,
+  `branch_id` INT NOT NULL,
+  `amount` DECIMAL(14,2) NOT NULL,
+  `settled_amount` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+  `remaining_amount` DECIMAL(14,2) GENERATED ALWAYS AS (CASE WHEN `status` = 'VOID' THEN 0.00 ELSE `amount` - `settled_amount` END) STORED,
+  `status` ENUM('OPEN', 'PARTIAL', 'SETTLED', 'VOID') NOT NULL DEFAULT 'OPEN',
+  `original_debt_date` DATE NULL,
+  `ordering_date` DATE NOT NULL,
+  `source_reference` VARCHAR(255) NULL,
+  `notes` TEXT NULL,
+  `created_by` INT NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  INDEX `idx_opening_pay_supplier_status` (`supplier_id`, `status`, `ordering_date`, `id`),
+  INDEX `idx_opening_pay_branch_status` (`branch_id`, `status`, `ordering_date`, `id`),
+  INDEX `idx_opening_pay_ordering_date` (`ordering_date`),
+  CONSTRAINT `fk_opening_pay_supplier` FOREIGN KEY (`supplier_id`) REFERENCES `suppliers` (`id`),
+  CONSTRAINT `fk_opening_pay_branch` FOREIGN KEY (`branch_id`) REFERENCES `branches` (`id`),
+  CONSTRAINT `fk_opening_pay_created_by` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `chk_opening_pay_amount` CHECK (`amount` > 0),
+  CONSTRAINT `chk_opening_pay_settled` CHECK (`settled_amount` >= 0 AND `settled_amount` <= `amount`),
+  CONSTRAINT `chk_opening_pay_status` CHECK (
+    (`status` = 'OPEN' AND `settled_amount` = 0)
+    OR (`status` = 'PARTIAL' AND `settled_amount` > 0 AND `settled_amount` < `amount`)
+    OR (`status` = 'SETTLED' AND `settled_amount` = `amount`)
+    OR (`status` = 'VOID' AND `settled_amount` = 0)
+  )
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+DROP TABLE IF EXISTS `purchase_returns`;
+CREATE TABLE `purchase_returns` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `return_number` VARCHAR(100) NOT NULL UNIQUE,
+  `purchase_id` INT NOT NULL,
+  `supplier_id` INT NOT NULL,
+  `branch_id` INT NOT NULL,
+  `total_amount` DECIMAL(14,2) NOT NULL,
+  `credit_applied_amount` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+  `advance_amount` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+  `reason` VARCHAR(1000) NOT NULL,
+  `status` ENUM('COMPLETED') NOT NULL DEFAULT 'COMPLETED',
+  `created_by` INT NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  INDEX `idx_purchase_returns_purchase` (`purchase_id`),
+  INDEX `idx_purchase_returns_supplier_branch` (`supplier_id`, `branch_id`, `created_at`, `id`),
+  CONSTRAINT `fk_purchase_returns_purchase` FOREIGN KEY (`purchase_id`) REFERENCES `purchases` (`id`),
+  CONSTRAINT `fk_purchase_returns_supplier` FOREIGN KEY (`supplier_id`) REFERENCES `suppliers` (`id`),
+  CONSTRAINT `fk_purchase_returns_branch` FOREIGN KEY (`branch_id`) REFERENCES `branches` (`id`),
+  CONSTRAINT `fk_purchase_returns_created_by` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `chk_purchase_returns_amounts` CHECK (`total_amount` >= 0 AND `credit_applied_amount` >= 0 AND `advance_amount` >= 0 AND `credit_applied_amount` + `advance_amount` = `total_amount`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+DROP TABLE IF EXISTS `purchase_return_items`;
+CREATE TABLE `purchase_return_items` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `return_id` INT NOT NULL,
+  `purchase_item_id` INT NOT NULL,
+  `product_id` INT NOT NULL,
+  `quantity` DECIMAL(12,2) NOT NULL,
+  `unit_cost` DECIMAL(12,2) NOT NULL,
+  `line_total` DECIMAL(14,2) NOT NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  INDEX `idx_purchase_return_items_return` (`return_id`),
+  INDEX `idx_purchase_return_items_purchase_item` (`purchase_item_id`),
+  INDEX `idx_purchase_return_items_product` (`product_id`),
+  CONSTRAINT `fk_purchase_return_items_return` FOREIGN KEY (`return_id`) REFERENCES `purchase_returns` (`id`),
+  CONSTRAINT `fk_purchase_return_items_purchase_item` FOREIGN KEY (`purchase_item_id`) REFERENCES `purchase_items` (`id`),
+  CONSTRAINT `fk_purchase_return_items_product` FOREIGN KEY (`product_id`) REFERENCES `products` (`id`),
+  CONSTRAINT `chk_purchase_return_items_qty` CHECK (`quantity` > 0 AND `unit_cost` >= 0 AND `line_total` >= 0)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+DROP TABLE IF EXISTS `supplier_payment_allocations`;
+CREATE TABLE `supplier_payment_allocations` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `payment_id` INT NULL,
+  `purchase_return_id` INT NULL,
+  `supplier_id` INT NOT NULL,
+  `branch_id` INT NOT NULL,
+  `purchase_id` INT NULL,
+  `opening_payable_id` INT NULL,
+  `entry_type` ENUM('ALLOCATION', 'REVERSAL') NOT NULL DEFAULT 'ALLOCATION',
+  `amount` DECIMAL(14,2) NOT NULL,
+  `reversal_of_allocation_id` INT NULL,
+  `reversal_reason` VARCHAR(255) NULL,
+  `created_by` INT NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE KEY `uq_sup_alloc_reversal_of` (`reversal_of_allocation_id`),
+  INDEX `idx_sup_alloc_payment` (`payment_id`),
+  INDEX `idx_sup_alloc_return` (`purchase_return_id`),
+  INDEX `idx_sup_alloc_supplier` (`supplier_id`, `branch_id`, `created_at`, `id`),
+  INDEX `idx_sup_alloc_branch` (`branch_id`, `created_at`, `id`),
+  INDEX `idx_sup_alloc_purchase` (`purchase_id`),
+  INDEX `idx_sup_alloc_opening` (`opening_payable_id`),
+  CONSTRAINT `fk_sup_alloc_payment` FOREIGN KEY (`payment_id`) REFERENCES `supplier_payments` (`id`),
+  CONSTRAINT `fk_sup_alloc_return` FOREIGN KEY (`purchase_return_id`) REFERENCES `purchase_returns` (`id`),
+  CONSTRAINT `fk_sup_alloc_supplier` FOREIGN KEY (`supplier_id`) REFERENCES `suppliers` (`id`),
+  CONSTRAINT `fk_sup_alloc_branch` FOREIGN KEY (`branch_id`) REFERENCES `branches` (`id`),
+  CONSTRAINT `fk_sup_alloc_purchase` FOREIGN KEY (`purchase_id`) REFERENCES `purchases` (`id`),
+  CONSTRAINT `fk_sup_alloc_opening` FOREIGN KEY (`opening_payable_id`) REFERENCES `supplier_opening_payables` (`id`),
+  CONSTRAINT `fk_sup_alloc_reversal_of` FOREIGN KEY (`reversal_of_allocation_id`) REFERENCES `supplier_payment_allocations` (`id`),
+  CONSTRAINT `fk_sup_alloc_created_by` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `chk_sup_alloc_amount` CHECK (`amount` > 0),
+  CONSTRAINT `chk_sup_alloc_source` CHECK ((`payment_id` IS NOT NULL) + (`purchase_return_id` IS NOT NULL) = 1),
+  CONSTRAINT `chk_sup_alloc_target` CHECK ((`purchase_id` IS NOT NULL) + (`opening_payable_id` IS NOT NULL) = 1),
+  CONSTRAINT `chk_sup_alloc_entry` CHECK (
+    (`entry_type` = 'ALLOCATION' AND `reversal_of_allocation_id` IS NULL AND `reversal_reason` IS NULL)
+    OR (`entry_type` = 'REVERSAL' AND `reversal_of_allocation_id` IS NOT NULL AND `reversal_reason` IS NOT NULL AND TRIM(`reversal_reason`) <> '')
+  )
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+DROP TRIGGER IF EXISTS `trg_sup_alloc_no_update`;
+
+CREATE TRIGGER `trg_sup_alloc_no_update`
+BEFORE UPDATE ON `supplier_payment_allocations`
+FOR EACH ROW
+SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Supplier payment allocations are immutable';
+
+DROP TRIGGER IF EXISTS `trg_sup_alloc_no_delete`;
+
+CREATE TRIGGER `trg_sup_alloc_no_delete`
+BEFORE DELETE ON `supplier_payment_allocations`
+FOR EACH ROW
+SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Supplier payment allocations are immutable';
+
 -- LOGIN ATTEMPTS (login rate limiting; migration 007)
 DROP TABLE IF EXISTS `login_attempts`;
 CREATE TABLE `login_attempts` (
@@ -778,7 +935,7 @@ CREATE TABLE `login_attempts` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- 33. SCHEMA MIGRATIONS (Migration tracking)
--- NOTE: Migrations 001-008 are pre-applied in fresh installs: their schema changes
+-- NOTE: Migrations 001-009 are pre-applied in fresh installs: their schema changes
 -- are already reflected in the table definitions above and their data changes in
 -- seed.sql, so they are recorded here as applied to keep the migrator in sync.
 CREATE TABLE IF NOT EXISTS `schema_migrations` (
@@ -795,7 +952,8 @@ INSERT INTO `schema_migrations` (`migration`) VALUES
   ('005_customer_opening_debt_settlement.sql'),
   ('006_payment_reversal.sql'),
   ('007_security_hardening.sql'),
-  ('008_checkout_tendered_change.sql')
+  ('008_checkout_tendered_change.sql'),
+  ('009_supplier_ledger_purchase_returns.sql')
 ON DUPLICATE KEY UPDATE `migration` = `migration`;
 
 SET FOREIGN_KEY_CHECKS = 1;

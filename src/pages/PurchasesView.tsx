@@ -17,9 +17,12 @@ import {
   RotateCcw,
 } from 'lucide-react';
 import { apiRequest } from '../services/api';
-import { Supplier, Product } from '../types';
+import { Purchase, PurchaseItem, PurchaseReturnResult, Supplier, Product } from '../types';
+import { useAuth } from '../context/AuthContext';
 
 export const PurchasesView: React.FC = () => {
+  const { user } = useAuth();
+  const isAdmin = user?.role === 'ADMIN';
   const [purchases, setPurchases] = useState<any[]>([]);
   // GET /api/purchases summary: { total_orders, total_inward_value,
   // total_paid, total_due } (values may arrive as numeric strings).
@@ -30,6 +33,7 @@ export const PurchasesView: React.FC = () => {
     total_due: 0,
   });
   const [pageError, setPageError] = useState<string | null>(null);
+  const [successMessage, setSuccessMessage] = useState<string | null>(null);
   const [suppliers, setSuppliers] = useState<Supplier[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
   const [isLoading, setIsLoading] = useState(true);
@@ -56,10 +60,35 @@ export const PurchasesView: React.FC = () => {
   const [selectedPurchase, setSelectedPurchase] = useState<any | null>(null);
   const [isLoadingDetails, setIsLoadingDetails] = useState(false);
 
-  // Purchase Return Modal State. NOTE: purchase returns have no backend
-  // endpoint yet (planned Stage D), so the modal only shows an honest
-  // not-available message and never posts anywhere.
-  const [returnPurchase, setReturnPurchase] = useState<any | null>(null);
+  // Purchase Return Modal State (ADMIN: POST /api/purchases/{id}/returns)
+  const [returnPurchase, setReturnPurchase] = useState<Purchase | null>(null);
+  const [returnQty, setReturnQty] = useState<Record<number, string>>({});
+  const [returnReason, setReturnReason] = useState('');
+  const [returnError, setReturnError] = useState<string | null>(null);
+  const [returnResult, setReturnResult] = useState<string | null>(null);
+  const [isSubmittingReturn, setIsSubmittingReturn] = useState(false);
+
+  const fmt = (v: number | string | null | undefined) => Number(v || 0).toLocaleString();
+
+  // Already-returned qty per purchase item: prefer an explicit
+  // returned_quantity on the item, else sum the returns history.
+  const alreadyReturnedFor = (purchase: Purchase, item: PurchaseItem): number => {
+    if (item.returned_quantity != null) return Number(item.returned_quantity) || 0;
+    let total = 0;
+    for (const ret of purchase.returns || []) {
+      for (const ri of ret.items || []) {
+        const matches =
+          ri.purchase_item_id != null
+            ? Number(ri.purchase_item_id) === Number(item.id)
+            : ri.product_id != null && item.product_id != null &&
+              Number(ri.product_id) === Number(item.product_id);
+        if (matches) {
+          total += Number(ri.quantity ?? ri.returned_quantity ?? 0) || 0;
+        }
+      }
+    }
+    return total;
+  };
 
   const fetchData = async () => {
     setIsLoading(true);
@@ -225,8 +254,12 @@ export const PurchasesView: React.FC = () => {
 
   const openReturnModal = async (id: number) => {
     setIsLoadingDetails(true);
+    setReturnError(null);
+    setReturnResult(null);
+    setReturnReason('');
+    setReturnQty({});
     try {
-      const res = await apiRequest<any>(`/api/purchases/${id}`);
+      const res = await apiRequest<Purchase>(`/api/purchases/${id}`);
       if (res.success && res.data) {
         setReturnPurchase(res.data);
         setPageError(null);
@@ -238,6 +271,82 @@ export const PurchasesView: React.FC = () => {
       setPageError('Failed to load purchase details.');
     } finally {
       setIsLoadingDetails(false);
+    }
+  };
+
+  const handleReturnSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!returnPurchase) return;
+    setReturnError(null);
+    setReturnResult(null);
+
+    if (!returnReason.trim()) {
+      setReturnError('Return reason is required.');
+      return;
+    }
+    const items: { purchase_item_id: number; quantity: number }[] = [];
+    for (const item of returnPurchase.items || []) {
+      const qty = Number(returnQty[item.id] || 0);
+      if (!qty || qty <= 0) continue;
+      const maxReturnable = Math.max(
+        0,
+        Number(item.quantity || 0) - alreadyReturnedFor(returnPurchase, item)
+      );
+      if (qty > maxReturnable) {
+        setReturnError(
+          `Return quantity for "${item.product_name || `Item #${item.id}`}" cannot exceed ${maxReturnable} (purchased minus already returned).`
+        );
+        return;
+      }
+      items.push({ purchase_item_id: item.id, quantity: qty });
+    }
+    if (items.length === 0) {
+      setReturnError('Enter a return quantity greater than 0 for at least one item.');
+      return;
+    }
+
+    setIsSubmittingReturn(true);
+    try {
+      const res = await apiRequest<PurchaseReturnResult>(
+        `/api/purchases/${returnPurchase.id}/returns`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ reason: returnReason.trim(), items }),
+        }
+      );
+      if (res.success && res.data) {
+        const msg =
+          `Return ${res.data.return_number} recorded. Total: Rs. ${fmt(res.data.total_amount)}, ` +
+          `credit applied to payable: Rs. ${fmt(res.data.credit_applied)}` +
+          (Number(res.data.advance_amount || 0) > 0
+            ? `, advance: Rs. ${fmt(res.data.advance_amount)}`
+            : '') +
+          `. New payable balance: Rs. ${fmt(res.data.new_payable_balance)}.`;
+        setReturnResult(msg);
+        setSuccessMessage(msg);
+        setReturnQty({});
+        setReturnReason('');
+        fetchData();
+        // Refresh the detail in the modal (and the details modal if open).
+        const detail = await apiRequest<Purchase>(`/api/purchases/${returnPurchase.id}`);
+        if (detail.success && detail.data) {
+          setReturnPurchase(detail.data);
+          if (selectedPurchase?.id === returnPurchase.id) {
+            setSelectedPurchase(detail.data);
+          }
+        } else {
+          setReturnError(
+            detail.message || 'Return recorded, but purchase details could not be refreshed.'
+          );
+        }
+      } else {
+        setReturnError(res.message || 'Purchase return could not be recorded. Please try again.');
+      }
+    } catch (err: any) {
+      console.error('Error recording purchase return:', err);
+      setReturnError(err?.message || 'Purchase return could not be recorded. Please try again.');
+    } finally {
+      setIsSubmittingReturn(false);
     }
   };
 
@@ -275,6 +384,16 @@ export const PurchasesView: React.FC = () => {
           <span>Record Stock Inward Bill</span>
         </button>
       </div>
+
+      {successMessage && (
+        <div className="p-3.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-semibold flex items-center space-x-2">
+          <CheckCircle2 className="w-4 h-4 shrink-0" />
+          <span className="flex-1">{successMessage}</span>
+          <button type="button" onClick={() => setSuccessMessage(null)} className="opacity-60 hover:opacity-100">
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       {pageError && (
         <div className="p-3.5 rounded-lg bg-red-50 border border-red-200 text-red-800 text-xs font-semibold flex items-center space-x-2">
@@ -435,6 +554,7 @@ export const PurchasesView: React.FC = () => {
                           <FileText className="w-3.5 h-3.5" />
                           <span className="text-[10px] font-semibold">Details</span>
                         </button>
+                        {isAdmin && (
                         <button
                           type="button"
                           onClick={() => openReturnModal(po.id)}
@@ -444,6 +564,7 @@ export const PurchasesView: React.FC = () => {
                           <RotateCcw className="w-3.5 h-3.5" />
                           <span className="text-[10px] font-semibold">Return</span>
                         </button>
+                        )}
                       </div>
                     </td>
                   </tr>
@@ -731,7 +852,19 @@ export const PurchasesView: React.FC = () => {
 
             <div className="text-xs space-y-1">
               <div>Date: {new Date(selectedPurchase.purchase_date).toLocaleDateString('en-PK')}</div>
+              {selectedPurchase.branch_name && <div>Branch: {selectedPurchase.branch_name}</div>}
               <div>Notes: {selectedPurchase.notes || 'N/A'}</div>
+              {selectedPurchase.returns && selectedPurchase.returns.length > 0 && (
+                <div className="pt-1">
+                  <span className="font-bold text-stone-700">Returns:</span>
+                  {selectedPurchase.returns.map((ret: any) => (
+                    <div key={ret.id} className="text-amber-700">
+                      {ret.return_number} - Rs. {fmt(ret.total_amount)}
+                      {ret.reason ? ` (${ret.reason})` : ''}
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
 
             <table className="w-full text-left text-xs border border-stone-200">
@@ -777,6 +910,7 @@ export const PurchasesView: React.FC = () => {
             </div>
 
             <div className="flex justify-between items-center pt-3 border-t border-stone-100">
+              {isAdmin ? (
               <button
                 type="button"
                 onClick={() => {
@@ -789,6 +923,9 @@ export const PurchasesView: React.FC = () => {
                 <RotateCcw className="w-3.5 h-3.5" />
                 <span>Return Items to Supplier</span>
               </button>
+              ) : (
+                <span />
+              )}
 
               <button
                 type="button"
@@ -805,8 +942,8 @@ export const PurchasesView: React.FC = () => {
       {/* ================= MODAL: RETURN ITEMS TO SUPPLIER ================= */}
       {returnPurchase && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/60 backdrop-blur-xs p-4">
-          <div className="bg-white rounded-xl shadow-2xl max-w-xl w-full p-6 space-y-4">
-            <div className="flex justify-between items-start border-b border-stone-100 pb-3">
+          <div className="bg-white rounded-xl shadow-2xl max-w-2xl w-full max-h-[90vh] flex flex-col overflow-hidden">
+            <div className="p-6 pb-3 flex justify-between items-start border-b border-stone-100 shrink-0">
               <div>
                 <div className="flex items-center space-x-2">
                   <RotateCcw className="w-5 h-5 text-rose-600" />
@@ -815,7 +952,13 @@ export const PurchasesView: React.FC = () => {
                 <p className="text-xs text-stone-500 mt-0.5">
                   Purchase: <strong className="text-stone-700">{returnPurchase.purchase_number}</strong> | Supplier:{' '}
                   {returnPurchase.supplier_company || returnPurchase.supplier_contact || '-'}
+                  {returnPurchase.branch_name ? ` | Branch: ${returnPurchase.branch_name}` : ''}
                 </p>
+                {Number(returnPurchase.returned_amount || 0) > 0 && (
+                  <p className="text-xs text-amber-700 font-bold mt-0.5">
+                    Already returned: Rs. {fmt(returnPurchase.returned_amount)}
+                  </p>
+                )}
               </div>
               <button
                 type="button"
@@ -826,28 +969,122 @@ export const PurchasesView: React.FC = () => {
               </button>
             </div>
 
-            <div className="p-4 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-900 space-y-1.5">
-              <div className="flex items-center space-x-2 font-bold">
-                <AlertCircle className="w-4 h-4 shrink-0 text-amber-700" />
-                <span>Purchase returns are not available yet.</span>
-              </div>
-              <p>
-                Supplier returns (stock deduction, vendor ledger credit / cash refund) are planned for a
-                later stage and have no backend support in the current version, so nothing can be
-                recorded from here. Please note the return in the physical register for now; it can be
-                entered once purchase returns are enabled.
-              </p>
-            </div>
+            <form onSubmit={handleReturnSubmit} className="flex-1 overflow-y-auto p-6 pt-4 space-y-4">
+              {returnError && (
+                <div className="p-3 bg-rose-50 border border-rose-200 rounded-lg text-xs font-semibold text-rose-800 flex items-center space-x-2">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>{returnError}</span>
+                </div>
+              )}
+              {returnResult && (
+                <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-xs font-semibold text-emerald-800 flex items-center space-x-2">
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  <span>{returnResult}</span>
+                </div>
+              )}
 
-            <div className="flex justify-end pt-2 border-t border-stone-100">
-              <button
-                type="button"
-                onClick={() => setReturnPurchase(null)}
-                className="px-4 py-2 bg-stone-100 hover:bg-stone-200 text-stone-700 rounded-lg text-xs font-semibold"
-              >
-                Close
-              </button>
-            </div>
+              <table className="w-full text-left text-xs border border-stone-200">
+                <thead className="bg-stone-100 text-stone-700 font-bold uppercase text-[10px]">
+                  <tr>
+                    <th className="p-2">Item</th>
+                    <th className="p-2 text-center">Purchased</th>
+                    <th className="p-2 text-center">Already Returned</th>
+                    <th className="p-2 text-center w-28">Return Qty</th>
+                    <th className="p-2 text-right">Unit Cost</th>
+                    <th className="p-2 text-right">Credit</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-stone-200">
+                  {(returnPurchase.items || []).map((item) => {
+                    const purchased = Number(item.quantity || 0);
+                    const already = alreadyReturnedFor(returnPurchase, item);
+                    const maxReturnable = Math.max(0, purchased - already);
+                    const qty = Number(returnQty[item.id] || 0);
+                    return (
+                      <tr key={item.id} className={qty > 0 ? 'bg-amber-50/60' : ''}>
+                        <td className="p-2 font-medium">
+                          {item.product_name || `Item #${item.id}`}
+                          {item.unit ? <span className="text-stone-400"> ({item.unit})</span> : null}
+                        </td>
+                        <td className="p-2 text-center">{purchased}</td>
+                        <td className="p-2 text-center">
+                          {already > 0 ? (
+                            <span className="text-rose-700 font-bold">{already}</span>
+                          ) : (
+                            '0'
+                          )}
+                        </td>
+                        <td className="p-2 text-center">
+                          {maxReturnable <= 0 ? (
+                            <span className="text-[11px] text-stone-400 italic">Fully Returned</span>
+                          ) : (
+                            <input
+                              type="number"
+                              min="0"
+                              max={maxReturnable}
+                              step="any"
+                              placeholder="0"
+                              value={returnQty[item.id] ?? ''}
+                              onChange={(e) =>
+                                setReturnQty((prev) => ({ ...prev, [item.id]: e.target.value }))
+                              }
+                              className="w-20 px-2 py-1 border border-stone-300 rounded text-xs font-bold text-center"
+                            />
+                          )}
+                        </td>
+                        <td className="p-2 text-right">Rs. {fmt(item.unit_cost)}</td>
+                        <td className="p-2 text-right font-bold">
+                          {qty > 0 ? `Rs. ${fmt(qty * Number(item.unit_cost || 0))}` : '-'}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                  {(returnPurchase.items || []).length === 0 && (
+                    <tr>
+                      <td colSpan={6} className="p-4 text-center text-stone-400">
+                        No items on this purchase bill.
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+
+              <div>
+                <label className="block text-xs font-semibold text-stone-700 mb-1">
+                  Return Reason *
+                </label>
+                <input
+                  type="text"
+                  required
+                  maxLength={255}
+                  placeholder="e.g. Damaged bags / wrong size delivered"
+                  value={returnReason}
+                  onChange={(e) => setReturnReason(e.target.value)}
+                  className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs"
+                />
+                <span className="text-[10px] text-stone-500">
+                  Stock branch se deduct hoga aur supplier payable mein credit lagega; zyada credit
+                  advance ban jayega.
+                </span>
+              </div>
+
+              <div className="flex justify-end space-x-2 pt-3 border-t border-stone-100">
+                <button
+                  type="button"
+                  onClick={() => setReturnPurchase(null)}
+                  className="px-4 py-2 border border-stone-300 text-stone-700 rounded-lg text-xs font-semibold hover:bg-stone-50"
+                >
+                  Close
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSubmittingReturn}
+                  className="px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-xs font-bold transition-colors"
+                >
+                  {isSubmittingReturn ? 'Recording...' : 'Confirm Return'}
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

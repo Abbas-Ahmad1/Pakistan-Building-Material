@@ -65,6 +65,7 @@ use App\Controllers\SalesController;
 use App\Controllers\CustomersController;
 use App\Controllers\OpeningReceivablesController;
 use App\Controllers\SuppliersController;
+use App\Controllers\OpeningPayablesController;
 use App\Controllers\PurchasesController;
 use App\Controllers\CashDrawerController;
 use App\Controllers\BranchesController;
@@ -198,11 +199,18 @@ $router->post('/api/suppliers', [SuppliersController::class, 'store']);
 $router->put('/api/suppliers/{id}', [SuppliersController::class, 'update']);
 $router->delete('/api/suppliers/{id}', [SuppliersController::class, 'destroy']);
 $router->post('/api/suppliers/{id}/payments', [SuppliersController::class, 'recordPayment']);
+$router->post('/api/suppliers/{id}/payments/{paymentId}/reverse', [SuppliersController::class, 'reversePayment']);
+$router->get('/api/suppliers/{id}/ledger', [SuppliersController::class, 'ledger']);
+$router->get('/api/suppliers/{id}/opening-payables', [OpeningPayablesController::class, 'index']);
+$router->post('/api/suppliers/{id}/opening-payables', [OpeningPayablesController::class, 'store']);
+$router->post('/api/suppliers/{id}/opening-payables/{payableId}/void', [OpeningPayablesController::class, 'void']);
 
 // Purchase Orders & Stock Inward Routes
 $router->get('/api/purchases', [PurchasesController::class, 'index']);
 $router->get('/api/purchases/{id}', [PurchasesController::class, 'show']);
 $router->post('/api/purchases', [PurchasesController::class, 'store']);
+$router->post('/api/purchases/{id}/payments', [PurchasesController::class, 'recordPayment']);
+$router->post('/api/purchases/{id}/returns', [PurchasesController::class, 'createReturn']);
 
 // Cash Drawer & Shift Management (Z-Report) Routes
 $router->get('/api/cash-drawer/status', [CashDrawerController::class, 'status']);

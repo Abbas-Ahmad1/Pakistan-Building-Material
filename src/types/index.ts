@@ -549,6 +549,179 @@ export interface CustomerLedgerSummary {
   reconciliation_difference: number;
 }
 
+// ---- Stage D: supplier ledger, opening payables, purchase returns ----
+export interface OpeningPayable {
+  id: number;
+  supplier_id: number;
+  branch_id: number;
+  branch_name?: string | null;
+  amount: number;
+  settled_amount: number;
+  remaining_amount: number;
+  status: string;
+  original_debt_date?: string | null;
+  fifo_ordering_date?: string | null;
+  source_reference?: string | null;
+  notes?: string | null;
+  created_at?: string;
+}
+
+export interface SupplierLedgerAllocation {
+  allocation_id: number;
+  target_type: 'purchase' | 'opening_payable';
+  purchase_id?: number | null;
+  purchase_number?: string | null;
+  opening_payable_id?: number | null;
+  entry_type: string;
+  amount: number;
+}
+
+export interface SupplierLedgerEntry {
+  id: number;
+  reference: string;
+  date: string;
+  original_date_unknown?: boolean;
+  debit: number;
+  credit: number;
+  due_amount?: number | null;
+  running_balance: number;
+  payment_status?: string;
+  payment_method?: string | null;
+  notes?: string | null;
+  type: 'OPENING_PAYABLE' | 'PURCHASE' | 'PAYMENT' | 'PURCHASE_RETURN';
+  branch_id?: number | null;
+  branch_name?: string | null;
+  allocations?: SupplierLedgerAllocation[];
+  payment_id?: number | null;
+  reversal_reason?: string | null;
+  reversed_at?: string | null;
+  can_reverse?: boolean;
+}
+
+export interface SupplierLedgerSummary {
+  branch_id: number | null;
+  branch_scope: 'ALL_BRANCHES' | 'BRANCH';
+  payable_balance: number;
+  stored_payable_balance: number;
+  advance_amount: number;
+  total_credit: number;
+  total_debit: number;
+  ledger_net: number;
+  reconciliation_difference: number;
+}
+
+export interface SupplierLedgerResponse {
+  supplier: {
+    id: number;
+    name: string;
+    company?: string | null;
+    total_purchases: number;
+    paid_amount: number;
+    payable_balance: number;
+  };
+  ledger: SupplierLedgerEntry[];
+  summary: SupplierLedgerSummary;
+}
+
+export interface OpeningPayableResult {
+  opening_payable: OpeningPayable;
+  new_balance: number;
+  advance_applied: number;
+  advance_remaining: number;
+  allocations: SupplierLedgerAllocation[];
+}
+
+export interface SupplierPaymentResult {
+  payment_id: number;
+  supplier_id: number;
+  branch_id?: number | null;
+  shift_id?: number | null;
+  purchase_id?: number | null;
+  amount: number;
+  payment_method: string;
+  allocated_amount: number;
+  advance_amount: number;
+  new_balance: number;
+  allocations: SupplierLedgerAllocation[];
+  idempotent_replay?: boolean;
+}
+
+export interface SupplierPaymentReversalResult {
+  payment_id: number;
+  amount: number;
+  status: string;
+  allocated_reopened: number;
+  advance_removed: number;
+  new_balance: number;
+}
+
+export interface PurchaseItem {
+  id: number;
+  purchase_id?: number;
+  product_id?: number;
+  product_name?: string;
+  sku?: string;
+  unit?: string;
+  quantity: number;
+  unit_cost: number;
+  line_total?: number;
+  returned_quantity?: number;
+}
+
+export interface PurchaseReturnItem {
+  id?: number;
+  return_id?: number;
+  purchase_item_id?: number;
+  product_id?: number;
+  product_name?: string;
+  quantity?: number;
+  returned_quantity?: number;
+  unit_cost?: number;
+  line_total?: number;
+}
+
+export interface PurchaseReturn {
+  id: number;
+  return_number: string;
+  purchase_id: number;
+  total_amount: number;
+  credit_applied?: number;
+  advance_amount?: number;
+  reason?: string | null;
+  created_at?: string;
+  items?: PurchaseReturnItem[];
+}
+
+export interface Purchase {
+  id: number;
+  purchase_number: string;
+  supplier_id?: number;
+  supplier_company?: string | null;
+  supplier_contact?: string | null;
+  branch_id?: number | null;
+  branch_name?: string | null;
+  purchase_date: string;
+  grand_total: number;
+  paid_amount: number;
+  due_amount: number;
+  returned_amount?: number;
+  payment_status?: string;
+  notes?: string | null;
+  items?: PurchaseItem[];
+  returns?: PurchaseReturn[];
+}
+
+export interface PurchaseReturnResult {
+  return_id: number;
+  return_number: string;
+  purchase_id: number;
+  total_amount: number;
+  credit_applied: number;
+  advance_amount: number;
+  new_payable_balance: number;
+  items: PurchaseReturnItem[];
+}
+
 export interface DrawerExpense {
   id: number;
   shift_id: number;
