@@ -521,7 +521,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
     // server confirmed the save; otherwise an amber not-saved notice
     // with the WhatsApp fallback stated plainly.
     if (savedInStoreSystem) {
-      setInquirySuccessInfo({ quotationNumber: createdQuotationNumber, whatsappOpened });
+      setInquirySuccessInfo({ quotationNumber: createdQuotationNumber, whatsappOpened: whatsAppOpened });
     } else {
       setInquiryError(
         (saveFailureMessage ? `${saveFailureMessage} ` : '') +
