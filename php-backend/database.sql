@@ -824,8 +824,10 @@ CREATE TABLE `customer_opening_receivables` (
 
 -- 32. CUSTOMER PAYMENT ALLOCATIONS (Immutable settlement records)
 -- Each row targets exactly one sale invoice or one opening receivable.
--- Corrections are REVERSAL rows. Advance is calculated as payment amount
--- minus net allocations, so there is no separate advances table.
+-- Corrections are REVERSAL rows; several may point at one allocation
+-- (partial reversals, migration 019), so net allocated is the ALLOCATION
+-- amount minus the SUM of its REVERSAL amounts. Advance is calculated as
+-- payment amount minus net allocations, so there is no advances table.
 DROP TABLE IF EXISTS `customer_payment_allocations`;
 CREATE TABLE `customer_payment_allocations` (
   `id` INT AUTO_INCREMENT PRIMARY KEY,
@@ -840,7 +842,7 @@ CREATE TABLE `customer_payment_allocations` (
   `reversal_reason` VARCHAR(255) NULL,
   `created_by` INT NULL,
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  UNIQUE KEY `uq_payment_alloc_reversal_of` (`reversal_of_allocation_id`),
+  INDEX `idx_payment_alloc_reversal_of` (`reversal_of_allocation_id`),
   INDEX `idx_payment_alloc_payment` (`payment_id`),
   INDEX `idx_payment_alloc_customer` (`customer_id`, `branch_id`, `created_at`, `id`),
   INDEX `idx_payment_alloc_branch` (`branch_id`, `created_at`, `id`),
@@ -970,7 +972,7 @@ CREATE TABLE `supplier_payment_allocations` (
   `reversal_reason` VARCHAR(255) NULL,
   `created_by` INT NULL,
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  UNIQUE KEY `uq_sup_alloc_reversal_of` (`reversal_of_allocation_id`),
+  INDEX `idx_sup_alloc_reversal_of` (`reversal_of_allocation_id`),
   INDEX `idx_sup_alloc_payment` (`payment_id`),
   INDEX `idx_sup_alloc_return` (`purchase_return_id`),
   INDEX `idx_sup_alloc_supplier` (`supplier_id`, `branch_id`, `created_at`, `id`),
@@ -1040,7 +1042,7 @@ CREATE TABLE `opening_balances` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- 33. SCHEMA MIGRATIONS (Migration tracking)
--- NOTE: Migrations 001-018 are pre-applied in fresh installs: their schema changes
+-- NOTE: Migrations 001-019 are pre-applied in fresh installs: their schema changes
 -- are already reflected in the table definitions above and their data changes in
 -- seed.sql, so they are recorded here as applied to keep the migrator in sync.
 CREATE TABLE IF NOT EXISTS `schema_migrations` (
@@ -1067,7 +1069,8 @@ INSERT INTO `schema_migrations` (`migration`) VALUES
   ('015_purchase_return_batch.sql'),
   ('016_batch1_critical_fixes.sql'),
   ('017_customer_mobile_unique.sql'),
-  ('018_cash_drawer_opening_notes.sql')
+  ('018_cash_drawer_opening_notes.sql'),
+  ('019_partial_allocation_reversals.sql')
 ON DUPLICATE KEY UPDATE `migration` = `migration`;
 
 SET FOREIGN_KEY_CHECKS = 1;

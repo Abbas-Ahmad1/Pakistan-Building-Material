@@ -1377,11 +1377,13 @@ class SalesController
      *       khata payment). Refunded to the customer on void; the cash
      *       part leaves the void shift's drawer, the rest is an external
      *       (bank/card/cheque/wallet) refund with a reference.
-     *   A = net khata allocations targeting this sale (ALLOCATION rows
-     *       with no REVERSAL row; entry_type is ALLOCATION/REVERSAL).
-     *       Covers advance consumed at checkout and later settlements.
-     *       On void each gets a REVERSAL row, so the payments stay
-     *       COMPLETED and the money becomes customer advance again.
+     *   A = net khata allocations targeting this sale (each ALLOCATION
+     *       amount minus the SUM of REVERSAL amounts pointing at it; a
+     *       partially reversed allocation counts only its remaining
+     *       net). Covers advance consumed at checkout and later
+     *       settlements. On void each remaining net gets a REVERSAL
+     *       row, so the payments stay COMPLETED and the money becomes
+     *       customer advance again.
      *   D = sales.due_amount still unpaid; cancelled on void.
      * paid_amount must equal C + A. Any mismatch over 1 cent, any
      * sales_returns row, an unknown branch, a reversed/credit-method
@@ -1460,23 +1462,41 @@ class SalesController
             $checkoutCents += $cents;
         }
 
-        // A: net allocations (ALLOCATION rows not yet reversed).
+        // A: net allocations (ALLOCATION amount minus the SUM of
+        // REVERSAL amounts pointing at it; a partially reversed
+        // allocation contributes only its remaining net).
         $allocStmt = $pdo->prepare(
-            "SELECT a.id, a.payment_id, a.customer_id, a.branch_id, a.amount,
+            "SELECT a.id, a.payment_id, a.customer_id, a.branch_id,
+                    a.amount - COALESCE(r.reversed_amount, 0) AS net_amount,
                     cp.status AS payment_status
              FROM customer_payment_allocations a
              INNER JOIN customer_payments cp ON cp.id = a.payment_id
-             LEFT JOIN customer_payment_allocations r
-                    ON r.reversal_of_allocation_id = a.id
-             WHERE a.sale_id = ? AND a.entry_type = 'ALLOCATION' AND r.id IS NULL
+             LEFT JOIN (
+                 SELECT reversal_of_allocation_id, SUM(amount) AS reversed_amount
+                 FROM customer_payment_allocations
+                 WHERE entry_type = 'REVERSAL'
+                 GROUP BY reversal_of_allocation_id
+             ) r ON r.reversal_of_allocation_id = a.id
+             WHERE a.sale_id = ? AND a.entry_type = 'ALLOCATION'
              ORDER BY a.id ASC"
         );
         $allocStmt->execute([$saleId]);
-        $allocations = $allocStmt->fetchAll(PDO::FETCH_ASSOC);
+        $allocations = [];
         $advanceCents = 0;
         $paymentIds = [];
-        foreach ($allocations as $allocation) {
-            $advanceCents += self::voidCents($allocation['amount']);
+        foreach ($allocStmt->fetchAll(PDO::FETCH_ASSOC) as $allocation) {
+            $netCents = self::voidCents($allocation['net_amount']);
+            if ($netCents < 0) {
+                $addBlocker('allocation_over_reversed', 'An allocation on this sale has been reversed by more than its amount. Please review the customer ledger manually.');
+                continue;
+            }
+            if ($netCents === 0) {
+                continue; // Fully reversed already; no advance left in it.
+            }
+            // The void REVERSAL row reverses only this remaining net.
+            $allocation['amount'] = self::voidDecimal($netCents);
+            $allocations[] = $allocation;
+            $advanceCents += $netCents;
             $paymentIds[(int)$allocation['payment_id']] = true;
             if (($allocation['payment_status'] ?? '') !== 'COMPLETED') {
                 $addBlocker('allocation_payment_not_completed', 'A payment allocated to this sale is not COMPLETED. Please review the customer ledger manually.');
@@ -2379,17 +2399,27 @@ class SalesController
             // Khata credit excess becomes usable advance: reverse net
             // allocations to this sale first (newest first), then record
             // any checkout-money remainder as a Store Credit payment in
-            // the sale branch. The SALES_RETURN marker mirrors SALE_VOID
-            // so drawer settlement terms can exclude these reversals.
+            // the sale branch. Net is ALLOCATION amount minus the SUM of
+            // REVERSAL amounts pointing at it, so a second return can
+            // reverse the remainder of an allocation an earlier return
+            // only partially reversed (migration 019 allows several
+            // REVERSAL rows per allocation). The SALES_RETURN marker
+            // mirrors SALE_VOID so drawer settlement terms can exclude
+            // these reversals.
             $advanceRestored = 0.00;
             $storeCredit = 0.00;
             if ($ledgerExcess > 0.005) {
                 $allocStmt = $pdo->prepare(
-                    "SELECT a.id, a.payment_id, a.branch_id, a.amount
+                    "SELECT a.id, a.payment_id, a.branch_id,
+                            a.amount - COALESCE(r.reversed_amount, 0) AS net_amount
                      FROM customer_payment_allocations a
-                     LEFT JOIN customer_payment_allocations r
-                            ON r.reversal_of_allocation_id = a.id
-                     WHERE a.sale_id = ? AND a.entry_type = 'ALLOCATION' AND r.id IS NULL
+                     LEFT JOIN (
+                         SELECT reversal_of_allocation_id, SUM(amount) AS reversed_amount
+                         FROM customer_payment_allocations
+                         WHERE entry_type = 'REVERSAL'
+                         GROUP BY reversal_of_allocation_id
+                     ) r ON r.reversal_of_allocation_id = a.id
+                     WHERE a.sale_id = ? AND a.entry_type = 'ALLOCATION'
                      ORDER BY a.id DESC"
                 );
                 $allocStmt->execute([$saleId]);
@@ -2401,7 +2431,15 @@ class SalesController
                     if ($ledgerLeft <= 0.005) {
                         break;
                     }
-                    $reverseAmount = round(min($ledgerLeft, (float)$allocation['amount']), 2);
+                    $netAmount = round((float)$allocation['net_amount'], 2);
+                    if ($netAmount < -0.005) {
+                        throw new CustomerPaymentException(
+                            'An allocation on this sale has been reversed by more than its amount. '
+                            . 'Please review the customer ledger manually before processing this return.',
+                            409
+                        );
+                    }
+                    $reverseAmount = round(min($ledgerLeft, max(0.00, $netAmount)), 2);
                     if ($reverseAmount <= 0.005) {
                         continue;
                     }

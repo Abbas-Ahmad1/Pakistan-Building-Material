@@ -76,7 +76,7 @@ Then open **phpMyAdmin**, select the new database, *Import* tab, and
 import from your computer, in this order:
 
 1. `php-backend/database.sql` — all tables. A fresh install already
-   includes and records **migrations 001–018** in `schema_migrations`;
+   includes and records **migrations 001–019** in `schema_migrations`;
    do **not** import the individual files in `php-backend/migrations/`
    on a fresh install.
 2. `php-backend/seed.sql` — clean fresh-start seed: roles, one main
@@ -195,7 +195,7 @@ image upload, open the image in the browser and confirm it displays.
 ## 8. Migrations and updates (CLI only — never in the browser)
 
 - **Fresh install:** nothing to run; `database.sql` already records
-  migrations **001–018**. If you have shell access, confirm:
+  migrations **001–019**. If you have shell access, confirm:
   `cd ~/public_html/php-backend && php migrate_schema.php --status`
   → `Pending Migrations: 0`.
 - **Updating an existing live database:** back up first (step 9), upload
@@ -312,7 +312,7 @@ screen shows a one-time **Create Administrator Account** form.
 - [ ] Floating WhatsApp button opens the correct shop number;
       test inquiry submitted successfully
 - [ ] Page refresh on an inner route (e.g. `/sales`) does not 404
-- [ ] `php migrate_schema.php --status` → 0 pending (001–018 applied)
+- [ ] `php migrate_schema.php --status` → 0 pending (001–019 applied)
 - [ ] Backup script run once by hand; dump exists outside `public_html`
       (default `~/backups`, permissions 700/600, 14-day prune active);
       cron scheduled; one restore tested into a disposable database

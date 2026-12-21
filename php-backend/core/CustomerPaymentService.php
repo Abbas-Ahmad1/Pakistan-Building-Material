@@ -524,19 +524,46 @@ class CustomerPaymentService
                 );
             }
 
-            // Net allocations of this payment: ALLOCATION rows with no
-            // REVERSAL row yet. This includes advance-consumption
-            // allocations created later against new debt.
+            // Net allocations of this payment: each ALLOCATION amount
+            // minus the SUM of REVERSAL amounts pointing at it. A sales
+            // return credit can partially reverse an allocation (e.g.
+            // Rs. 400 of Rs. 1,000), so an allocation with a REVERSAL row
+            // is NOT fully reversed: only its remaining net (Rs. 600)
+            // reopens here, and a further REVERSAL row records that
+            // remainder (migration 019 allows several REVERSAL rows per
+            // allocation). This includes advance-consumption allocations
+            // created later against new debt.
             $allocStmt = $pdo->prepare(
-                "SELECT a.id, a.sale_id, a.opening_receivable_id, a.amount
+                "SELECT a.id, a.sale_id, a.opening_receivable_id,
+                        a.amount - COALESCE(r.reversed_amount, 0) AS net_amount
                  FROM customer_payment_allocations a
-                 LEFT JOIN customer_payment_allocations r
-                        ON r.reversal_of_allocation_id = a.id
-                 WHERE a.payment_id = ? AND a.entry_type = 'ALLOCATION' AND r.id IS NULL
+                 LEFT JOIN (
+                     SELECT reversal_of_allocation_id, SUM(amount) AS reversed_amount
+                     FROM customer_payment_allocations
+                     WHERE entry_type = 'REVERSAL'
+                     GROUP BY reversal_of_allocation_id
+                 ) r ON r.reversal_of_allocation_id = a.id
+                 WHERE a.payment_id = ? AND a.entry_type = 'ALLOCATION'
                  ORDER BY a.id ASC"
             );
             $allocStmt->execute([$paymentId]);
-            $allocations = $allocStmt->fetchAll(PDO::FETCH_ASSOC);
+            $allocations = [];
+            foreach ($allocStmt->fetchAll(PDO::FETCH_ASSOC) as $allocation) {
+                $netCents = self::decimalToCents((string)$allocation['net_amount']);
+                if ($netCents < 0) {
+                    throw new CustomerPaymentException(
+                        'Allocations of this payment have been reversed by more than their amount, '
+                        . 'so the ledger is inconsistent. Please review the customer ledger manually before reversing.',
+                        409
+                    );
+                }
+                if ($netCents === 0) {
+                    continue; // Already fully reversed; nothing left to reopen.
+                }
+                // Downstream reopens/reverses only the remaining net.
+                $allocation['amount'] = self::centsToDecimal($netCents);
+                $allocations[] = $allocation;
+            }
 
             // Lock targets in a stable order (opening receivables by id,
             // then sales by id) before changing any of them.

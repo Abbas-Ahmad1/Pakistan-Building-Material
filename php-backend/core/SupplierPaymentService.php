@@ -313,15 +313,42 @@ class SupplierPaymentService
                 );
             }
 
+            // Net allocations: ALLOCATION amount minus the SUM of
+            // REVERSAL amounts pointing at it, mirroring the customer
+            // side. A partially reversed allocation still has a
+            // remaining net to reopen; only a net of zero is fully
+            // reversed (migration 019 allows several REVERSAL rows per
+            // allocation).
             $allocStmt = $pdo->prepare(
-                "SELECT a.id, a.purchase_id, a.opening_payable_id, a.amount
+                "SELECT a.id, a.purchase_id, a.opening_payable_id,
+                        a.amount - COALESCE(r.reversed_amount, 0) AS net_amount
                  FROM supplier_payment_allocations a
-                 LEFT JOIN supplier_payment_allocations r ON r.reversal_of_allocation_id = a.id
-                 WHERE a.payment_id = ? AND a.entry_type = 'ALLOCATION' AND r.id IS NULL
+                 LEFT JOIN (
+                     SELECT reversal_of_allocation_id, SUM(amount) AS reversed_amount
+                     FROM supplier_payment_allocations
+                     WHERE entry_type = 'REVERSAL'
+                     GROUP BY reversal_of_allocation_id
+                 ) r ON r.reversal_of_allocation_id = a.id
+                 WHERE a.payment_id = ? AND a.entry_type = 'ALLOCATION'
                  ORDER BY a.id ASC"
             );
             $allocStmt->execute([$paymentId]);
-            $allocations = $allocStmt->fetchAll(PDO::FETCH_ASSOC);
+            $allocations = [];
+            foreach ($allocStmt->fetchAll(PDO::FETCH_ASSOC) as $allocation) {
+                $netCents = self::decimalToCents((string)$allocation['net_amount']);
+                if ($netCents < 0) {
+                    throw new SupplierPaymentException(
+                        'Allocations of this payment have been reversed by more than their amount, '
+                        . 'so the ledger is inconsistent. Please review the supplier ledger manually before reversing.', 409
+                    );
+                }
+                if ($netCents === 0) {
+                    continue; // Already fully reversed; nothing left to reopen.
+                }
+                // Downstream reopens/reverses only the remaining net.
+                $allocation['amount'] = self::centsToDecimal($netCents);
+                $allocations[] = $allocation;
+            }
 
             $openingIds = [];
             $purchaseIds = [];

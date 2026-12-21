@@ -145,8 +145,14 @@ class QuotationsController
         return trim($key);
     }
 
-    /** Replay response for an already-created quotation key. */
-    private static function replayQuotation(PDO $pdo, string $key, array $session): bool
+    /**
+     * Replay response for an already-created quotation key. Staff
+     * only today (public inquiries never carry a key, see store());
+     * a null session is treated as public and gets the same
+     * money-free generic payload as a public inquiry, so this path
+     * can never become a price oracle if that ever changes.
+     */
+    private static function replayQuotation(PDO $pdo, string $key, ?array $session): bool
     {
         $stmt = $pdo->prepare(
             'SELECT id, quotation_number, subtotal, discount_amount, loading_fee,
@@ -157,6 +163,15 @@ class QuotationsController
         $existing = $stmt->fetch(PDO::FETCH_ASSOC);
         if (!$existing) {
             return false;
+        }
+        if ($session === null) {
+            Response::success([
+                'id' => (int)$existing['id'],
+                'quotation_number' => $existing['quotation_number'],
+                'status' => $existing['status'],
+                'idempotent_replay' => true,
+            ], 'Inquiry recorded successfully', 200);
+            return true; // unreachable: Response::success exits
         }
         if (self::hiddenFromCashier($session, $existing)) {
             Response::error('Idempotency-Key was already used for another quotation.', 409);
@@ -299,7 +314,12 @@ class QuotationsController
      * subtotal, discount, loading fee, customer_id, branch and status
      * are all ignored), no customer khata is created or linked, and
      * size/rate sanity limits apply. A present-but-invalid token still
-     * gets 401, mirroring the public products catalog.
+     * gets 401, mirroring the public products catalog. The public
+     * response carries no money fields at all (no subtotal,
+     * discount, loading fee or grand total): the storefront shows no
+     * prices, so echoing the server-computed totals would turn this
+     * endpoint into a price oracle for anyone probing quantities.
+     * Staff responses keep the full totals, unchanged.
      */
     public function store(Request $request, array $params = []): void
     {
@@ -559,6 +579,20 @@ class QuotationsController
 
             Database::commit();
 
+            if ($isPublic) {
+                // Generic acknowledgement only: id, quotation number
+                // and DRAFT status. No subtotal / discount_amount /
+                // loading_fee / grand_total / branch_id — the inquiry
+                // is still saved with server-side prices for staff
+                // follow-up, but the unauthenticated caller learns
+                // nothing about pricing.
+                Response::success([
+                    'id' => $quoteId,
+                    'quotation_number' => $quoteNumber,
+                    'status' => $status,
+                ], 'Inquiry recorded successfully', 201);
+            }
+
             Response::success([
                 'id' => $quoteId,
                 'quotation_number' => $quoteNumber,
@@ -568,7 +602,7 @@ class QuotationsController
                 'grand_total' => $grandTotal,
                 'status' => $status,
                 'branch_id' => $branchId,
-            ], $isPublic ? 'Inquiry recorded successfully' : 'Quotation created successfully', 201);
+            ], 'Quotation created successfully', 201);
         } catch (\PDOException $e) {
             Database::rollBack();
             if ($idempotencyKey !== null
