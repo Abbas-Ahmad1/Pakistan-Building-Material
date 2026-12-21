@@ -9,7 +9,9 @@ use App\Core\CustomerPaymentService;
 use App\Core\Database;
 use App\Core\Request;
 use App\Core\Response;
+use App\Core\Idempotency;
 use App\Core\InvoiceHelper;
+use App\Core\Policy;
 use App\Core\InventoryBatchHelper;
 use App\Core\PhoneNumber;
 use PDO;
@@ -32,8 +34,8 @@ class SalesController
         $dateTo = $request->query('date_to');
         $customerId = $request->query('customer_id');
         $branchId = $request->query('branch_id');
-        $limit = (int)($request->query('limit', 100));
-        $offset = (int)($request->query('offset', 0));
+        $limit = max(1, min(1000, (int)($request->query('limit', 100))));
+        $offset = max(0, (int)($request->query('offset', 0)));
 
         $pdo = Database::getConnection();
 
@@ -82,58 +84,61 @@ class SalesController
             LEFT JOIN customers c ON s.customer_id = c.id
             LEFT JOIN users u ON s.cashier_id = u.id
             LEFT JOIN branches b ON s.branch_id = b.id
-            WHERE 1=1
         ";
 
+        // One WHERE for list AND summary KPI (re-audit major 14): the
+        // totals must describe the filtered set the user is looking
+        // at, not every sale ever recorded.
+        $where = " WHERE 1=1";
         $bindings = [];
 
         if ($search !== '') {
-            $query .= " AND (s.invoice_number LIKE :search_1 OR c.name LIKE :search_2 OR c.phone LIKE :search_3)";
+            $where .= " AND (s.invoice_number LIKE :search_1 OR c.name LIKE :search_2 OR c.phone LIKE :search_3)";
             $bindings[':search_1'] = "%{$search}%";
             $bindings[':search_2'] = "%{$search}%";
             $bindings[':search_3'] = "%{$search}%";
         }
 
         if ($paymentStatus && $paymentStatus !== 'all') {
-            $query .= " AND s.payment_status = :status";
+            $where .= " AND s.payment_status = :status";
             $bindings[':status'] = $paymentStatus;
         }
 
         if ($saleStatus && $saleStatus !== 'all') {
-            $query .= " AND s.status = :sale_status";
+            $where .= " AND s.status = :sale_status";
             $bindings[':sale_status'] = strtoupper((string)$saleStatus);
         }
 
         if ($paymentMethod && $paymentMethod !== 'all') {
-            $query .= " AND s.payment_method = :method";
+            $where .= " AND s.payment_method = :method";
             $bindings[':method'] = $paymentMethod;
         }
 
         if ($customerId) {
-            $query .= " AND s.customer_id = :cust_id";
+            $where .= " AND s.customer_id = :cust_id";
             $bindings[':cust_id'] = (int)$customerId;
         }
 
         if (!$isAdmin) {
             // Cashiers only ever see their session branch.
-            $query .= " AND s.branch_id = :branch_id";
+            $where .= " AND s.branch_id = :branch_id";
             $bindings[':branch_id'] = (int)$session['branchId'];
         } elseif ($branchId && $branchId !== 'all') {
-            $query .= " AND s.branch_id = :branch_id";
+            $where .= " AND s.branch_id = :branch_id";
             $bindings[':branch_id'] = (int)$branchId;
         }
 
         if ($dateFrom) {
-            $query .= " AND DATE(s.sale_date) >= :date_from";
+            $where .= " AND DATE(s.sale_date) >= :date_from";
             $bindings[':date_from'] = $dateFrom;
         }
 
         if ($dateTo) {
-            $query .= " AND DATE(s.sale_date) <= :date_to";
+            $where .= " AND DATE(s.sale_date) <= :date_to";
             $bindings[':date_to'] = $dateTo;
         }
 
-        $query .= " ORDER BY s.sale_date DESC, s.id DESC LIMIT :limit OFFSET :offset";
+        $query .= $where . " ORDER BY s.sale_date DESC, s.id DESC LIMIT :limit OFFSET :offset";
 
         $stmt = $pdo->prepare($query);
         foreach ($bindings as $k => $v) {
@@ -173,22 +178,40 @@ class SalesController
             $s['items_count'] = (int)$s['items_count'];
         }
 
-        // Calculate summary KPI totals for the filtered set
+        // Summary KPI totals for the SAME filtered set as the list
+        // (major 14). VOID sales stay out of the money totals unless
+        // the user explicitly filtered status=VOID.
         $summaryStmt = $pdo->prepare("
-            SELECT 
+            SELECT
                 COUNT(*) as total_invoices,
-                COALESCE(SUM(COALESCE(net_total, grand_total)), 0) as total_sales,
-                COALESCE(SUM(paid_amount), 0) as total_paid,
-                COALESCE(SUM(due_amount), 0) as total_due,
-                COALESCE(SUM(returned_amount), 0) as total_returned,
-                " . ($isAdmin ? "COALESCE(SUM(gross_profit), 0) as total_profit" : "0 as total_profit") . "
+                COALESCE(SUM(COALESCE(s.net_total, s.grand_total)), 0) as total_sales,
+                COALESCE(SUM(s.paid_amount), 0) as total_paid,
+                COALESCE(SUM(s.due_amount), 0) as total_due,
+                COALESCE(SUM(s.returned_amount), 0) as total_returned,
+                " . ($isAdmin ? "COALESCE(SUM(s.gross_profit), 0) as total_profit" : "0 as total_profit") . "
             FROM sales s
-            WHERE s.status <> 'VOID'" . ($isAdmin ? "" : " AND s.branch_id = :summary_branch_id") . "
+            LEFT JOIN customers c ON s.customer_id = c.id
+            " . $where . (($saleStatus && $saleStatus !== 'all') ? "" : " AND s.status <> 'VOID'") . "
         ");
-        $summaryStmt->execute($isAdmin ? [] : [':summary_branch_id' => (int)$session['branchId']]);
+        $summaryStmt->execute($bindings);
         $summary = $summaryStmt->fetch(PDO::FETCH_ASSOC);
 
-        Response::success($sales, '', 200, ['summary' => $summary]);
+        // Pagination `total`: filtered list count (VOID rows included,
+        // as in the list) — summary.total_invoices excludes VOID and
+        // must not be used as the page total.
+        $countStmt = $pdo->prepare(
+            "SELECT COUNT(*) FROM sales s
+             LEFT JOIN customers c ON s.customer_id = c.id" . $where
+        );
+        $countStmt->execute($bindings);
+        $total = (int)$countStmt->fetchColumn();
+
+        Response::success($sales, '', 200, [
+            'summary' => $summary,
+            'total' => $total,
+            'limit' => $limit,
+            'offset' => $offset,
+        ]);
     }
 
     /**
@@ -405,12 +428,13 @@ class SalesController
             Response::error('Forbidden: Only an ADMIN can add a loading fee. Cashier sales must have loading fee 0.', 403);
             return;
         }
-        $idempotencyError = null;
-        $idempotencyKey = self::parseIdempotencyKey($request, $idempotencyError);
-        if ($idempotencyError !== null) {
-            Response::error($idempotencyError, 422);
-            return;
-        }
+        $idempotencyKey = Idempotency::parseKey($request);
+        $idempotencyHash = $idempotencyKey !== null
+            ? Idempotency::requestHash(
+                ['scope' => 'sale', 'user_id' => $userId, 'branch_id' => $branchId],
+                $request->body()
+            )
+            : null;
         // Requested delivery summary; the stored status is re-derived
         // from the per-line picked quantities below, never trusted.
         $deliveryStatus = strtoupper(trim((string)$request->body('delivery_status', 'DELIVERED')));
@@ -445,6 +469,8 @@ class SalesController
         if ($idempotencyKey !== null) {
             $existingSale = self::findSaleByIdempotencyKey($pdo, $idempotencyKey);
             if ($existingSale !== null) {
+                // Same key, different request: 409, never replay (major 12).
+                Idempotency::assertHashMatches($existingSale['idempotency_request_hash'] ?? null, $idempotencyHash);
                 if ((int)($existingSale['branch_id'] ?? 0) !== $branchId) {
                     Response::error('Idempotency-Key has already been used for a sale in another branch.', 409);
                     return;
@@ -666,6 +692,12 @@ class SalesController
                 } else {
                     $tier = 'retail';
                 }
+                // Wholesale tier is ADMIN-only (owner decision, major 1):
+                // a cashier cannot select it explicitly or by sending
+                // the wholesale price as the unit price.
+                if ($tier === 'wholesale' && !Policy::isAdmin($session)) {
+                    throw new \Exception('WHOLESALE_FORBIDDEN: Wholesale price sirf ADMIN de sakta hai. Cashier retail price par sale karega. (Wholesale pricing is ADMIN-only.)');
+                }
                 $quote = InventoryBatchHelper::quoteBatchPricing(
                     $pdo, $pId, $branchId, $qty, $tier,
                     $sellingPrice, $wholesalePrice, $alreadyReserved, true
@@ -736,6 +768,20 @@ class SalesController
             $itemDiscountTotal = 0.00;
             foreach ($processedItems as $piCheck) {
                 $itemDiscountTotal += (float)$piCheck['discount'];
+            }
+            // Cashier total discount (line + order) capped at 5% of
+            // the goods subtotal (owner decision, major 1).
+            if (!Policy::isAdmin($session)) {
+                $totalDiscount = round($itemDiscountTotal + $discountAmount, 2);
+                $discountCap = Policy::cashierDiscountCap($subtotal);
+                if ($totalDiscount > $discountCap + 0.01) {
+                    throw new \Exception(
+                        'DISCOUNT_CAP: Cashier discount zyada se zyada 5% (Rs. '
+                        . number_format($discountCap, 2)
+                        . ') ho sakta hai. Is se zyada discount ke liye ADMIN se kahein. '
+                        . '(Cashier discount is capped at 5% of the subtotal.)'
+                    );
+                }
             }
             $grandTotal = round($subtotal - $itemDiscountTotal - $discountAmount + $loadingFee, 2);
             if ($grandTotal < 0) {
@@ -815,12 +861,12 @@ class SalesController
                     invoice_number, customer_id, sale_date, subtotal, tax_amount, discount_amount,
                     grand_total, original_grand_total, net_total, returned_amount, cogs_total,
                     gross_profit, paid_amount, tendered_amount, change_amount, due_amount, payment_method, payment_status,
-                    cashier_id, cashier_name, branch_id, shift_id, delivery_status, loading_fee, idempotency_key
+                    cashier_id, cashier_name, branch_id, shift_id, delivery_status, loading_fee, idempotency_key, idempotency_request_hash
                 ) VALUES (
                     ?, ?, NOW(), ?, ?, ?,
                     ?, ?, ?, 0.00, 0.00,
                     ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?
                 )
             ");
 
@@ -828,7 +874,8 @@ class SalesController
                 $invoiceNumber, $customerId, $subtotal, $taxAmount, $discountAmount,
                 $grandTotal, $grandTotal, $grandTotal,
                 $grandTotal, $paidAmount, $tenderedAmount, $changeAmount, $dueAmount, $paymentMethod, $paymentStatus,
-                $userId, $session['name'], $branchId, $shiftId, $deliveryStatus, $loadingFee, $idempotencyKey
+                $userId, $session['name'], $branchId, $shiftId, $deliveryStatus, $loadingFee, $idempotencyKey,
+                $idempotencyKey !== null ? $idempotencyHash : null
             ]);
 
             $saleId = (int)$pdo->lastInsertId();
@@ -1091,6 +1138,7 @@ class SalesController
             if ($idempotencyKey !== null && self::isUniqueViolation($e)) {
                 $existingSale = self::findSaleByIdempotencyKey($pdo, $idempotencyKey);
                 if ($existingSale !== null) {
+                    Idempotency::assertHashMatches($existingSale['idempotency_request_hash'] ?? null, $idempotencyHash);
                     if ((int)($existingSale['branch_id'] ?? 0) !== $branchId) {
                         Response::error('Idempotency-Key has already been used for a sale in another branch.', 409);
                         return;
@@ -1117,6 +1165,12 @@ class SalesController
             if (str_contains($msg, 'CREDIT_OVERRIDE_FORBIDDEN:')) {
                 Response::error(trim(str_replace('CREDIT_OVERRIDE_FORBIDDEN:', '', $msg)), 403);
                 return;
+            }
+            foreach (['WHOLESALE_FORBIDDEN:', 'DISCOUNT_CAP:'] as $prefix) {
+                if (str_contains($msg, $prefix)) {
+                    Response::error(trim(str_replace($prefix, '', $msg)), 403);
+                    return;
+                }
             }
             if (str_contains($msg, 'CREDIT_LIMIT_EXCEEDED:')) {
                 Response::error(trim(str_replace('CREDIT_LIMIT_EXCEEDED:', '', $msg)), 422);
@@ -1175,6 +1229,10 @@ class SalesController
             }
             $tier = strtolower(trim((string)($item['price_tier'] ?? 'retail'))) === 'wholesale'
                 ? 'wholesale' : 'retail';
+            if ($tier === 'wholesale' && !Policy::isAdmin($session)) {
+                Response::error('Wholesale price sirf ADMIN de sakta hai. (Wholesale pricing is ADMIN-only.)', 403);
+                return;
+            }
             $reservedQty = $reservedByProduct[$pId] ?? 0.0;
             $quote = InventoryBatchHelper::quoteBatchPricing(
                 $pdo, $pId, $branchId, $qty, $tier,
@@ -1223,36 +1281,6 @@ class SalesController
     }
 
 
-    /**
-     * Idempotency-Key (Batch 1, audit item 4): header wins, body field
-     * idempotency_key is accepted for clients that cannot set headers;
-     * both present must match (same rule as khata payments). Returns
-     * null when no key was sent; sets $error for a malformed key.
-     */
-    private static function parseIdempotencyKey(Request $request, ?string &$error): ?string
-    {
-        $error = null;
-        $headerKey = $request->header('idempotency-key');
-        $bodyKey = $request->body('idempotency_key');
-        if ($bodyKey !== null && !is_string($bodyKey)) {
-            $error = 'Idempotency-Key must be text of at most 128 characters.';
-            return null;
-        }
-        if ($headerKey !== null && $bodyKey !== null
-            && trim($headerKey) !== trim($bodyKey)) {
-            $error = 'Idempotency-Key header and idempotency_key field do not match.';
-            return null;
-        }
-        $key = trim((string)($headerKey ?? $bodyKey ?? ''));
-        if ($key === '') {
-            return null;
-        }
-        if (strlen($key) > 128 || preg_match('/\s/', $key)) {
-            $error = 'Idempotency-Key must be text of at most 128 characters.';
-            return null;
-        }
-        return $key;
-    }
 
     private static function isUniqueViolation(\Throwable $e): bool
     {
@@ -1338,6 +1366,8 @@ class SalesController
             'sale_id' => (int)$ret['sale_id'],
             'total_refund_amount' => (float)$ret['total_refund_amount'],
             'cash_refund_amount' => (float)$ret['cash_refund_amount'],
+            'external_refund_amount' => (float)($ret['external_refund_amount'] ?? 0),
+            'external_refund_reference' => $ret['external_refund_reference'] ?? null,
             'ledger_credit' => (float)$ret['ledger_credit_amount'],
             'refund_type' => (string)$ret['refund_type'],
             'refund_shift_id' => isset($ret['shift_id']) && $ret['shift_id'] !== null ? (int)$ret['shift_id'] : null,
@@ -1981,12 +2011,13 @@ class SalesController
         $saleId = (int)($params['id'] ?? 0);
         $userId = (int)$session['userId'];
 
-        $idempotencyError = null;
-        $idempotencyKey = self::parseIdempotencyKey($request, $idempotencyError);
-        if ($idempotencyError !== null) {
-            Response::error($idempotencyError, 422);
-            return;
-        }
+        $idempotencyKey = Idempotency::parseKey($request);
+        $idempotencyHash = $idempotencyKey !== null
+            ? Idempotency::requestHash(
+                ['scope' => 'sale_return', 'sale_id' => $saleId, 'user_id' => $userId],
+                $request->body()
+            )
+            : null;
 
         $returnItems = $request->body('items', []);
         if (empty($returnItems) || !is_array($returnItems)) {
@@ -2010,6 +2041,16 @@ class SalesController
             return;
         }
         $cashRequested = round((float)$cashRequestedRaw, 2);
+        // External (bank/card/wallet) refund reference: required and
+        // recorded whenever part of the excess leaves outside the
+        // drawer (major 8). Accept both field names.
+        $externalRefundReference = trim((string)(
+            $request->body('external_refund_reference') ?? $request->body('refund_reference') ?? ''
+        ));
+        if (strlen($externalRefundReference) > 100) {
+            Response::error('external_refund_reference must be 100 characters or less.', 422);
+            return;
+        }
         $reason = trim((string)$request->body('reason', 'Customer return'));
         if ($reason === '') {
             $reason = 'Customer return';
@@ -2020,6 +2061,7 @@ class SalesController
         if ($idempotencyKey !== null) {
             $existingReturn = self::findReturnByIdempotencyKey($pdo, $idempotencyKey);
             if ($existingReturn !== null) {
+                Idempotency::assertHashMatches($existingReturn['idempotency_request_hash'] ?? null, $idempotencyHash);
                 if ((int)$existingReturn['sale_id'] !== $saleId) {
                     Response::error('Idempotency-Key has already been used for a return on another invoice.', 409);
                     return;
@@ -2252,20 +2294,98 @@ class SalesController
             // Due first, excess capped at actually paid (see docblock).
             $dueOffset = round(min($dueBefore, $totalRefund), 2);
             $excess = round(min(max(0.00, $totalRefund - $dueOffset), $paidBefore), 2);
-            if ($refundMode === 'CASH_REFUND') {
-                $cashRefund = $excess;
-                $ledgerExcess = 0.00;
-            } elseif ($refundMode === 'LEDGER_ADJUSTMENT') {
+
+            // How was this bill actually paid? (major 8) Cash capacity
+            // is money received in cash (checkout row + net khata
+            // allocations from cash payments) minus cash already
+            // refunded on earlier returns; external capacity is the
+            // same for bank/card/wallet/cheque money. Store-credit
+            // allocations are neither: that part can only go back to
+            // the khata. A bank/card bill's excess therefore leaves
+            // as an external refund with a reference, never as drawer
+            // cash the shop never received in cash.
+            $cashCapacity = 0.00;
+            $externalCapacity = 0.00;
+            $methodRows = [];
+            $checkoutStmt = $pdo->prepare(
+                "SELECT payment_method, SUM(amount) AS total FROM customer_payments
+                 WHERE sale_id = ? AND branch_id IS NULL AND status = 'COMPLETED'
+                 GROUP BY payment_method"
+            );
+            $checkoutStmt->execute([$saleId]);
+            foreach ($checkoutStmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+                $methodRows[] = [(string)$row['payment_method'], (float)$row['total']];
+            }
+            $allocStmt = $pdo->prepare(
+                "SELECT cp.payment_method,
+                        SUM(CASE WHEN a.entry_type = 'REVERSAL' THEN -a.amount ELSE a.amount END) AS total
+                 FROM customer_payment_allocations a
+                 INNER JOIN customer_payments cp ON cp.id = a.payment_id
+                 WHERE a.sale_id = ?
+                 GROUP BY cp.payment_method"
+            );
+            $allocStmt->execute([$saleId]);
+            foreach ($allocStmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+                $methodRows[] = [(string)$row['payment_method'], (float)$row['total']];
+            }
+            foreach ($methodRows as [$method, $amount]) {
+                if (strcasecmp($method, 'Cash') === 0) {
+                    $cashCapacity += $amount;
+                } elseif (!in_array(strtolower($method), ['store credit', 'credit'], true)) {
+                    $externalCapacity += $amount;
+                }
+            }
+            if ($methodRows === [] && $paidBefore > 0.005) {
+                // Legacy bill with no payment rows: trust its method.
+                if (strcasecmp((string)$sale['payment_method'], 'Cash') === 0) {
+                    $cashCapacity = $paidBefore;
+                } elseif (strcasecmp((string)$sale['payment_method'], 'Credit') !== 0) {
+                    $externalCapacity = $paidBefore;
+                }
+            }
+            $priorStmt = $pdo->prepare(
+                "SELECT COALESCE(SUM(cash_refund_amount), 0) AS cash_prior,
+                        COALESCE(SUM(external_refund_amount), 0) AS external_prior
+                 FROM sales_returns WHERE sale_id = ?"
+            );
+            $priorStmt->execute([$saleId]);
+            $prior = $priorStmt->fetch(PDO::FETCH_ASSOC) ?: [];
+            $cashCapacity = round(max(0.00, min($paidBefore, $cashCapacity - (float)($prior['cash_prior'] ?? 0))), 2);
+            $externalCapacity = round(max(0.00, min($paidBefore - $cashCapacity, $externalCapacity - (float)($prior['external_prior'] ?? 0))), 2);
+
+            $externalRefund = 0.00;
+            if ($refundMode === 'LEDGER_ADJUSTMENT') {
                 $cashRefund = 0.00;
                 $ledgerExcess = $excess;
             } else {
-                $cashRefund = round(min($cashRequested, $excess), 2);
-                $ledgerExcess = round($excess - $cashRefund, 2);
+                $desiredCash = $refundMode === 'CASH_REFUND'
+                    ? $excess
+                    : round(min($cashRequested, $excess), 2);
+                $ledgerExcess = round($excess - $desiredCash, 2);
+                $cashRefund = round(min($desiredCash, $cashCapacity), 2);
+                $shortfall = round($desiredCash - $cashRefund, 2);
+                if ($shortfall > 0.005) {
+                    $externalRefund = round(min($shortfall, $externalCapacity), 2);
+                    $ledgerExcess = round($ledgerExcess + ($shortfall - $externalRefund), 2);
+                }
+            }
+            if ($externalRefund > 0.005 && $externalRefundReference === '') {
+                throw new CustomerPaymentException(
+                    'Is bill ki payment bank/card se hui thi, is liye Rs. '
+                    . number_format($externalRefund, 2)
+                    . ' external refund hoga. External refund reference (bank/card transaction id) lazmi likhein. '
+                    . '(This bill was paid by bank/card, so part of the refund is external; an external refund reference is required.)',
+                    422
+                );
             }
             $ledgerCredit = round($dueOffset + $ledgerExcess, 2);
-            $storedRefundType = $cashRefund > 0.005 && $ledgerCredit > 0.005
+            $refundParts = ($cashRefund > 0.005 ? 1 : 0)
+                + ($externalRefund > 0.005 ? 1 : 0)
+                + ($ledgerCredit > 0.005 ? 1 : 0);
+            $storedRefundType = $refundParts > 1
                 ? 'MIXED'
-                : ($cashRefund > 0.005 ? 'CASH_REFUND' : 'LEDGER_ADJUSTMENT');
+                : ($cashRefund > 0.005 ? 'CASH_REFUND'
+                    : ($externalRefund > 0.005 ? 'EXTERNAL_REFUND' : 'LEDGER_ADJUSTMENT'));
 
             // Cash refund: current OPEN shift of the sale branch only.
             $refundShiftId = null;
@@ -2298,12 +2418,16 @@ class SalesController
             $retInsert = $pdo->prepare("
                 INSERT INTO sales_returns (
                     return_number, sale_id, customer_id, branch_id, shift_id, total_refund_amount, refund_type,
-                    cash_refund_amount, ledger_credit_amount, excess_amount, reason, processed_by, idempotency_key
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    cash_refund_amount, external_refund_amount, external_refund_reference,
+                    ledger_credit_amount, excess_amount, reason, processed_by, idempotency_key, idempotency_request_hash
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ");
             $retInsert->execute([
                 $returnNumber, $saleId, $customerId, $branchId, $refundShiftId, $totalRefund, $storedRefundType,
-                $cashRefund, $ledgerCredit, $excess, $reason, $userId, $idempotencyKey,
+                $cashRefund, $externalRefund,
+                $externalRefund > 0.005 ? $externalRefundReference : null,
+                $ledgerCredit, $excess, $reason, $userId, $idempotencyKey,
+                $idempotencyKey !== null ? $idempotencyHash : null,
             ]);
             $returnId = (int)$pdo->lastInsertId();
 
@@ -2507,7 +2631,7 @@ class SalesController
                     total_paid = GREATEST(0, total_paid - ?),
                     outstanding_balance = GREATEST(0, outstanding_balance - ?)
                  WHERE id = ?'
-            )->execute([$totalRefund, $cashRefund, $dueOffset, $customerId]);
+            )->execute([$totalRefund, round($cashRefund + $externalRefund, 2), $dueOffset, $customerId]);
 
             if ($refundShiftId !== null && $cashRefund > 0.005) {
                 $pdo->prepare(
@@ -2524,13 +2648,15 @@ class SalesController
             )->execute([
                 $userId, $saleId,
                 sprintf(
-                    'Processed return #%s for Rs. %s on invoice #%s: due cancelled Rs. %s, cash refund Rs. %s%s, khata credit Rs. %s (advance restored Rs. %s, store credit Rs. %s). Reason: %s',
+                    'Processed return #%s for Rs. %s on invoice #%s: due cancelled Rs. %s, cash refund Rs. %s%s, external refund Rs. %s%s, khata credit Rs. %s (advance restored Rs. %s, store credit Rs. %s). Reason: %s',
                     $returnNumber,
                     number_format($totalRefund, 2),
                     (string)$sale['invoice_number'],
                     number_format($dueOffset, 2),
                     number_format($cashRefund, 2),
                     $refundShiftId !== null ? ' from open shift #' . $refundShiftId : '',
+                    number_format($externalRefund, 2),
+                    $externalRefund > 0.005 ? ' (reference ' . $externalRefundReference . ')' : '',
                     number_format($ledgerExcess, 2),
                     number_format($advanceRestored, 2),
                     number_format($storeCredit, 2),
@@ -2551,6 +2677,8 @@ class SalesController
                 'sale_id' => $saleId,
                 'total_refund_amount' => $totalRefund,
                 'cash_refund_amount' => $cashRefund,
+                'external_refund_amount' => $externalRefund,
+                'external_refund_reference' => $externalRefund > 0.005 ? $externalRefundReference : null,
                 'ledger_credit' => $ledgerCredit,
                 'due_offset_amount' => $dueOffset,
                 'ledger_excess_amount' => $ledgerExcess,
@@ -2588,6 +2716,9 @@ class SalesController
             // Lost idempotency race: return the original return.
             if ($idempotencyKey !== null && self::isUniqueViolation($e)) {
                 $existingReturn = self::findReturnByIdempotencyKey($pdo, $idempotencyKey);
+                if ($existingReturn !== null) {
+                    Idempotency::assertHashMatches($existingReturn['idempotency_request_hash'] ?? null, $idempotencyHash);
+                }
                 if ($existingReturn !== null && (int)$existingReturn['sale_id'] === $saleId) {
                     self::returnReplayResponse($existingReturn);
                     return;
@@ -2689,6 +2820,22 @@ class SalesController
             Response::error('Sale invoice not found.', 404);
             return;
         }
+        // Idempotency (major 12): a retried pickup must not deliver
+        // the same goods twice.
+        $idempotencyKey = Idempotency::parseKey($request);
+        $idempotencyHash = $idempotencyKey !== null
+            ? Idempotency::requestHash(
+                ['scope' => 'sale_delivery', 'sale_id' => $saleId, 'user_id' => (int)$session['userId']],
+                $request->body()
+            )
+            : null;
+        if ($idempotencyKey !== null) {
+            $record = Idempotency::findRecord($pdo, 'sale_delivery', $idempotencyKey, $idempotencyHash);
+            if ($record !== null) {
+                Idempotency::replayRecord($record, 'Delivery already recorded. Returning the original delivery.');
+            }
+        }
+
         if (($saleLookup['status'] ?? 'COMPLETED') === 'VOID') {
             Response::error('This sale has been voided; delivery cannot be recorded against it.', 409);
             return;
@@ -2696,6 +2843,9 @@ class SalesController
 
         Database::beginTransaction();
         try {
+            $idempotencyRecordId = $idempotencyKey !== null
+                ? Idempotency::claim($pdo, 'sale_delivery', $idempotencyKey, $idempotencyHash, (int)$session['userId'])
+                : null;
             $lockStmt = $pdo->prepare('SELECT * FROM sales WHERE id = ? FOR UPDATE');
             $lockStmt->execute([$saleId]);
             $sale = $lockStmt->fetch(PDO::FETCH_ASSOC);
@@ -2868,20 +3018,31 @@ class SalesController
                 $request->getClientIp(),
             ]);
 
-            Database::commit();
-
-            Response::success([
+            $deliveryPayload = [
                 'sale_id' => $saleId,
                 'delivery_status' => $newDeliveryStatus,
                 'delivered_total' => round($deliveredAfterTotal, 2),
                 'remaining_total' => round($remainingAfterTotal, 2),
                 'items' => $resultItems,
-            ], 'Delivery updated successfully');
+            ];
+            if ($idempotencyRecordId !== null) {
+                Idempotency::complete($pdo, $idempotencyRecordId, 'sale_delivery', $saleId, $deliveryPayload);
+            }
+            Database::commit();
+
+            $deliveryPayload['idempotent_replay'] = false;
+            Response::success($deliveryPayload, 'Delivery updated successfully');
         } catch (CustomerPaymentException $e) {
             Database::rollBack();
             Response::error($e->getMessage(), $e->status());
         } catch (\Throwable $e) {
             Database::rollBack();
+            if ($idempotencyKey !== null && Idempotency::isUniqueViolation($e)) {
+                $record = Idempotency::findRecord($pdo, 'sale_delivery', $idempotencyKey, $idempotencyHash);
+                if ($record !== null) {
+                    Idempotency::replayRecord($record, 'Delivery already recorded. Returning the original delivery.');
+                }
+            }
             error_log('Failed to update delivery: ' . $e->getMessage());
             Response::error('Failed to update delivery. Please try again.', 500);
         }

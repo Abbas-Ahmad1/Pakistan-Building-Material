@@ -156,18 +156,40 @@ class CategoriesController
         $id = (int)($params['id'] ?? 0);
 
         $pdo = Database::getConnection();
-
-        $check = $pdo->prepare("SELECT COUNT(*) FROM products WHERE category_id = ?");
-        $check->execute([$id]);
-        if ((int)$check->fetchColumn() > 0) {
-            Response::error('Cannot delete category containing products. Reassign or delete products first.', 400);
+        Database::beginTransaction();
+        try {
+            $catStmt = $pdo->prepare("SELECT name FROM categories WHERE id = ? FOR UPDATE");
+            $catStmt->execute([$id]);
+            $category = $catStmt->fetch(PDO::FETCH_ASSOC);
+            if (!$category) {
+                Database::rollBack();
+                Response::error('Category not found.', 404);
+                return;
+            }
+            $check = $pdo->prepare("SELECT COUNT(*) FROM products WHERE category_id = ?");
+            $check->execute([$id]);
+            if ((int)$check->fetchColumn() > 0) {
+                Database::rollBack();
+                Response::error('Cannot delete category containing products. Reassign or delete products first.', 400);
+                return;
+            }
+            $pdo->prepare("DELETE FROM subcategories WHERE category_id = ?")->execute([$id]);
+            $pdo->prepare("DELETE FROM categories WHERE id = ?")->execute([$id]);
+            $pdo->prepare(
+                'INSERT INTO audit_logs (user_id, action, module, record_id, details, ip_address)
+                 VALUES (?, ?, ?, ?, ?, ?)'
+            )->execute([
+                (int)$session['userId'], 'DELETE_CATEGORY', 'Categories', $id,
+                "Deleted category ID: {$id} ({$category['name']})",
+                substr($request->getClientIp(), 0, 45),
+            ]);
+            Database::commit();
+        } catch (\Throwable $e) {
+            Database::rollBack();
+            error_log('Failed to delete category: ' . $e->getMessage());
+            Response::error('Unable to delete category. Please try again.', 500);
             return;
         }
-
-        $pdo->prepare("DELETE FROM subcategories WHERE category_id = ?")->execute([$id]);
-        $pdo->prepare("DELETE FROM categories WHERE id = ?")->execute([$id]);
-
-        Auth::logAudit($session['userId'], 'DELETE_CATEGORY', 'Categories', $id, "Deleted category ID: {$id}", $request->getClientIp());
 
         Response::success(null, 'Category deleted successfully');
     }
@@ -216,8 +238,33 @@ class CategoriesController
         $id = (int)($params['id'] ?? 0);
 
         $pdo = Database::getConnection();
-        $pdo->prepare("UPDATE products SET subcategory_id = NULL WHERE subcategory_id = ?")->execute([$id]);
-        $pdo->prepare("DELETE FROM subcategories WHERE id = ?")->execute([$id]);
+        Database::beginTransaction();
+        try {
+            $subStmt = $pdo->prepare("SELECT name, category_id FROM subcategories WHERE id = ? FOR UPDATE");
+            $subStmt->execute([$id]);
+            $subcategory = $subStmt->fetch(PDO::FETCH_ASSOC);
+            if (!$subcategory) {
+                Database::rollBack();
+                Response::error('Subcategory not found.', 404);
+                return;
+            }
+            $pdo->prepare("UPDATE products SET subcategory_id = NULL WHERE subcategory_id = ?")->execute([$id]);
+            $pdo->prepare("DELETE FROM subcategories WHERE id = ?")->execute([$id]);
+            $pdo->prepare(
+                'INSERT INTO audit_logs (user_id, action, module, record_id, details, ip_address)
+                 VALUES (?, ?, ?, ?, ?, ?)'
+            )->execute([
+                (int)$session['userId'], 'DELETE_SUBCATEGORY', 'Categories', $id,
+                "Deleted subcategory ID: {$id} ({$subcategory['name']}, category {$subcategory['category_id']})",
+                substr($request->getClientIp(), 0, 45),
+            ]);
+            Database::commit();
+        } catch (\Throwable $e) {
+            Database::rollBack();
+            error_log('Failed to delete subcategory: ' . $e->getMessage());
+            Response::error('Unable to delete subcategory. Please try again.', 500);
+            return;
+        }
 
         Response::success(null, 'Subcategory deleted successfully');
     }

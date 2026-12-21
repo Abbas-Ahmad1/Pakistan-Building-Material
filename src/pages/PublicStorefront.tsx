@@ -32,6 +32,8 @@ import {
   Send,
   HelpCircle,
   BrickWall,
+  AlertCircle,
+  RefreshCw,
   Droplets,
   Hammer,
   Bath,
@@ -238,6 +240,8 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
   // GET /api/settings, which returns only store_name / owner_name /
   // address / phone(s) / email to logged-out visitors.
   const [publicSettings, setPublicSettings] = useState<Record<string, string> | null>(null);
+  // Item 22: a failed catalog request must not look like an empty shop.
+  const [catalogError, setCatalogError] = useState<string | null>(null);
 
   // Audit item 20: landed here because the staff session expired —
   // go straight to the login form instead of the public page.
@@ -251,37 +255,52 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Fetch public products and categories
-  useEffect(() => {
-    const fetchData = async () => {
-      setIsLoading(true);
-      try {
-        // skipAuth: public payloads only, even if a staff token exists —
-        // a stale token must not turn the public page into a 401.
-        const [prodRes, catRes, settingsRes] = await Promise.all([
-          apiRequest<PublicProduct[]>('/api/products?limit=100', { skipAuth: true }),
-          apiRequest<Category[]>('/api/categories', { skipAuth: true }),
-          apiRequest<Record<string, string>>('/api/settings', { skipAuth: true }),
-        ]);
+  // Fetch public products and categories (retryable: item 22)
+  const fetchCatalog = async () => {
+    setIsLoading(true);
+    setCatalogError(null);
+    try {
+      // skipAuth: public payloads only, even if a staff token exists —
+      // a stale token must not turn the public page into a 401.
+      const [prodRes, catRes, settingsRes] = await Promise.all([
+        apiRequest<PublicProduct[]>('/api/products?limit=100', { skipAuth: true }),
+        apiRequest<Category[]>('/api/categories', { skipAuth: true }),
+        apiRequest<Record<string, string>>('/api/settings', { skipAuth: true }),
+      ]);
 
-        if (settingsRes.success && settingsRes.data) {
-          setPublicSettings(settingsRes.data);
-        }
-
-        if (prodRes.success && Array.isArray(prodRes.data)) {
-          setProducts(prodRes.data);
-        }
-        if (catRes.success && Array.isArray(catRes.data)) {
-          setCategories(catRes.data);
-        }
-      } catch (err) {
-        console.error('Failed to load public catalog:', err);
-      } finally {
-        setIsLoading(false);
+      if (settingsRes.success && settingsRes.data) {
+        setPublicSettings(settingsRes.data);
       }
-    };
 
-    fetchData();
+      const failures: string[] = [];
+      if (prodRes.success && Array.isArray(prodRes.data)) {
+        setProducts(prodRes.data);
+      } else {
+        failures.push('products could not be loaded');
+      }
+      if (catRes.success && Array.isArray(catRes.data)) {
+        setCategories(catRes.data);
+      } else {
+        failures.push('categories could not be loaded');
+      }
+      if (failures.length > 0) {
+        setCatalogError(
+          `Sorry — ${failures.join(' and ')}. This does not mean the store has no stock; please retry, or contact us on WhatsApp.`
+        );
+      }
+    } catch (err) {
+      console.error('Failed to load public catalog:', err);
+      setCatalogError(
+        'Sorry — the product catalog could not be loaded. This does not mean the store has no stock; please retry, or contact us on WhatsApp.'
+      );
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    fetchCatalog();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Filtered products
@@ -907,6 +926,19 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
           )}
         </div>
 
+        {catalogError && !isLoading && (
+          <div role="alert" className="mb-5 p-4 bg-red-50 border border-red-200 rounded-2xl text-xs font-semibold text-red-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <span className="flex items-start space-x-2">
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>{catalogError}</span>
+            </span>
+            <button type="button" onClick={fetchCatalog} className="inline-flex items-center justify-center space-x-1.5 px-4 py-2 bg-red-700 hover:bg-red-800 text-white rounded-lg font-bold shrink-0">
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Retry</span>
+            </button>
+          </div>
+        )}
+
         {/* Products Grid */}
         {isLoading ? (
           <div className="py-20 text-center text-stone-500 space-y-3">
@@ -916,9 +948,13 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
         ) : filteredProducts.length === 0 ? (
           <div className="bg-white rounded-2xl border border-stone-200 p-12 text-center max-w-md mx-auto space-y-3">
             <Search className="w-10 h-10 text-stone-400 mx-auto" />
-            <h3 className="font-bold text-stone-800 text-sm">No items found matching your search</h3>
+            <h3 className="font-bold text-stone-800 text-sm">
+              {catalogError ? 'Catalog could not be loaded' : 'No items found matching your search'}
+            </h3>
             <p className="text-xs text-stone-500">
-              Try searching with a broader word or contact Imtayaz Ali on WhatsApp for custom orders.
+              {catalogError
+                ? 'Please use Retry above, or contact us on WhatsApp for prices and availability.'
+                : 'Try searching with a broader word or contact Imtayaz Ali on WhatsApp for custom orders.'}
             </p>
             <button
               type="button"

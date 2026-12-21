@@ -123,6 +123,9 @@ try {
             foreach ($results['applied'] as $mig) {
                 echo "[SUCCESS] Applied: {$mig}\n";
             }
+            foreach ($results['warnings'] ?? [] as $warn) {
+                echo "[WARNING] " . $warn . "\n";
+            }
             foreach ($results['errors'] as $err) {
                 echo "[ERROR] Failed: " . json_encode($err) . "\n";
             }

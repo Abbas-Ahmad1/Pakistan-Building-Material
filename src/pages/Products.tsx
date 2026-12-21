@@ -97,7 +97,12 @@ export const Products: React.FC<ProductsProps> = ({ onNavigate }) => {
     if (selectedCategory !== 'all') url += `&category_id=${selectedCategory}`;
     // Brand is filtered client-side below: ProductsController::index has no
     // brand query parameter.
-    if (stockFilter !== 'all') url += `&stock_status=${stockFilter}`;
+    // Backend stock_status values are low_stock / out_of_stock only.
+    // 'in_stock' has no backend filter, so it is applied client-side
+    // below instead of sending a value the backend would ignore.
+    if (stockFilter === 'low_stock' || stockFilter === 'out_of_stock') {
+      url += `&stock_status=${stockFilter}`;
+    }
     if (statusFilter !== 'all') url += `&status=${statusFilter}`;
 
     const res = await apiRequest<Product[]>(url);
@@ -108,10 +113,14 @@ export const Products: React.FC<ProductsProps> = ({ onNavigate }) => {
           new Set([...prev, ...res.data!.map((p) => (p.brand || '').trim()).filter(Boolean)])
         ).sort((a, b) => a.localeCompare(b))
       );
+      let rows = res.data;
+      if (stockFilter === 'in_stock') {
+        rows = rows.filter((p) => Number(p.current_stock) > Number(p.minimum_stock));
+      }
       setProducts(
         selectedBrand === 'all'
-          ? res.data
-          : res.data.filter(
+          ? rows
+          : rows.filter(
               (p) => (p.brand || '').trim().toLowerCase() === selectedBrand.trim().toLowerCase()
             )
       );
@@ -273,8 +282,8 @@ export const Products: React.FC<ProductsProps> = ({ onNavigate }) => {
             >
               <option value="all">Stock: All</option>
               <option value="in_stock">In Stock (&gt; Min)</option>
-              <option value="low">Low Stock Alert (&le; Min)</option>
-              <option value="out">Out of Stock (0)</option>
+              <option value="low_stock">Low Stock Alert (&le; Min)</option>
+              <option value="out_of_stock">Out of Stock (0)</option>
             </select>
           </div>
         </div>

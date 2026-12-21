@@ -1,5 +1,26 @@
 @import "tailwindcss";
 
+/* Item 24 (contrast): white text on amber-500 (#f59e0b, ~2.1:1) and
+   amber-600 (#d97706, ~3.2:1) fails WCAG AA, and amber-500/600 text on
+   white fails too. Remap the two mid shades one/two steps darker
+   globally (amber-700 #b45309 is ~4.7:1 on white and under white text;
+   amber-800 #92400e ~6.8:1) so every existing bg-amber-500/600 primary
+   button, badge and text-amber-500/600 label passes without sweeping
+   every file. amber-400 and lighter are untouched: they are used as
+   text/icons on dark stone/amber-900 surfaces, where darkening would
+   hurt. Hover states (hover:bg-amber-500/700) stay darker-or-equal. */
+@theme {
+  --color-amber-500: #b45309;
+  --color-amber-600: #92400e;
+}
+
+@layer components {
+  /* Primary action: amber-700 background, white text (AA contrast). */
+  .btn-primary {
+    @apply inline-flex items-center justify-center gap-1.5 rounded-lg bg-amber-700 px-4 py-2 text-xs font-bold text-white shadow-xs transition-colors hover:bg-amber-800 focus:outline-none focus:ring-2 focus:ring-amber-700 focus:ring-offset-2 disabled:opacity-50;
+  }
+}
+
 @layer utilities {
   /* Mobile touch & smooth scrolling helpers */
   .touch-scroll {
@@ -38,11 +59,66 @@
     print-color-adjust: exact !important;
   }
 
-  /* Hide headers, sidebars, POS controls, action buttons, close buttons */
+  /* Hide app chrome on every print: sidebar (aside/nav), top navbar
+     (header), and all buttons (print/close/action controls are
+     screen-only). Content headings use div/h1-h3, not header/nav,
+     so report/receipt content is unaffected. */
+  aside,
+  header,
+  nav,
+  button,
   .no-print,
   .no-print * {
     display: none !important;
     visibility: hidden !important;
+  }
+
+  /* Isolate the receipt when one is open (Ctrl+P fallback; the
+     ReceiptModal Print button prints via its own clean iframe and
+     does not use this stylesheet). Everything that is neither the
+     receipt, inside it, nor an ancestor of it is removed, so the
+     page behind the modal never prints. Receipt takes priority
+     over a [data-print-area] page behind it. */
+  body:has(#invoice-container)
+    *:not(:has(#invoice-container)):not(#invoice-container):not(#invoice-container *) {
+    display: none !important;
+  }
+
+  /* Isolate [data-print-area] (reports, profit & loss, barcode
+     labels) when present and no receipt is open: only the print
+     area, its contents and its ancestors survive. In browsers
+     without :has() this rule is dropped and the chrome-hiding
+     above still applies. */
+  body:not(:has(#invoice-container)):has([data-print-area])
+    *:not(:has([data-print-area])):not([data-print-area]):not([data-print-area] *) {
+    display: none !important;
+  }
+
+  /* Ancestors of the print target are screen layout shells
+     (h-screen / overflow-hidden / fixed modal backdrops): unclip
+     them so multi-page reports and receipts are not cut to one
+     screenful. */
+  body:has([data-print-area]) *:has([data-print-area]),
+  body:has(#invoice-container) *:has(#invoice-container) {
+    height: auto !important;
+    max-height: none !important;
+    overflow: visible !important;
+    position: static !important;
+  }
+
+  [data-print-area] {
+    flex: none !important;
+    max-height: none !important;
+    overflow: visible !important;
+    box-shadow: none !important;
+  }
+
+  /* Shift Z-report slip keeps its 80mm thermal width when isolated
+     (its screen print:w-full would otherwise stretch it). */
+  #thermal-shift-slip {
+    width: 80mm !important;
+    max-width: 80mm !important;
+    margin: 0 auto !important;
   }
 
   /* Ensure modal backdrop and scroll containers don't collapse or hide */

@@ -46,6 +46,14 @@ export const PurchasesView: React.FC = () => {
   const [products, setProducts] = useState<Product[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [search, setSearch] = useState('');
+  // Item 16 pagination (tolerant): backend may send `total`; until then
+  // hasMore = a full page came back, and appends dedupe by id so a
+  // backend ignoring offset cannot duplicate rows.
+  const PAGE_SIZE = 100;
+  const [totalCount, setTotalCount] = useState<number | null>(null);
+  const [hasMore, setHasMore] = useState(false);
+  const [isLoadingMore, setIsLoadingMore] = useState(false);
+
 
   // New Purchase Inward Modal State
   const [showInwardModal, setShowInwardModal] = useState(false);
@@ -65,6 +73,19 @@ export const PurchasesView: React.FC = () => {
   // the user types it by hand; item/discount changes after that must not
   // overwrite the amount actually paid to the supplier.
   const [paidAmountTouched, setPaidAmountTouched] = useState(false);
+  // Upfront payment method, sent as payment_method. Default matches the
+  // backend's previous silent default ('Bank Transfer'); choosing Cash
+  // requires an open cash shift (backend enforces and reports it).
+  const [upfrontPaymentMethod, setUpfrontPaymentMethod] = useState('Bank Transfer');
+  // Pay an existing bill: POST /api/purchases/{id}/payments (ADMIN).
+  const [payBill, setPayBill] = useState<any | null>(null);
+  const [payBillAmount, setPayBillAmount] = useState('');
+  const [payBillMethod, setPayBillMethod] = useState('Bank Transfer');
+  const [payBillRef, setPayBillRef] = useState('');
+  const [payBillNotes, setPayBillNotes] = useState('');
+  const [payBillError, setPayBillError] = useState<string | null>(null);
+  const [isPayingBill, setIsPayingBill] = useState(false);
+  const payBillIdempotencyKeyRef = useRef<string | null>(null);
   const [notes, setNotes] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -109,31 +130,43 @@ export const PurchasesView: React.FC = () => {
     return total;
   };
 
-  const fetchData = async () => {
-    setIsLoading(true);
+  const fetchData = async (append = false) => {
+    if (append) setIsLoadingMore(true); else setIsLoading(true);
     try {
       const [purchRes, supRes, prodRes] = await Promise.all([
         apiRequest<any[]>(
-          `/api/purchases?search=${encodeURIComponent(search)}`
+          `/api/purchases?search=${encodeURIComponent(search)}&limit=${PAGE_SIZE}&offset=${append ? purchases.length : 0}`
         ),
         apiRequest<Supplier[]>('/api/suppliers'),
         apiRequest<Product[]>('/api/products'),
       ]);
 
+      const failures: string[] = [];
       if (purchRes.success && Array.isArray(purchRes.data)) {
-        setPurchases(purchRes.data);
+        const merged = append
+          ? [...purchases, ...purchRes.data.filter((r: any) => !purchases.some((x: any) => x.id === r.id))]
+          : purchRes.data;
+        setPurchases(merged);
         if (purchRes.summary) setSummary(purchRes.summary);
-        setPageError(null);
+        const total = purchRes.total !== undefined && purchRes.total !== null ? Number(purchRes.total) : null;
+        setTotalCount(total);
+        setHasMore(total !== null ? merged.length < total : purchRes.data.length >= PAGE_SIZE && merged.length > (append ? purchases.length : 0));
       } else {
-        setPageError(purchRes.message || 'Failed to load purchases.');
+        failures.push(purchRes.message || 'Failed to load purchases.');
       }
+      // Item 22: suppliers/products feed the inward form — a silent
+      // failure there looks like "no suppliers/products exist".
       if (supRes.success && Array.isArray(supRes.data)) setSuppliers(supRes.data);
+      else failures.push(supRes.message || 'Suppliers could not be loaded for the purchase form.');
       if (prodRes.success && Array.isArray(prodRes.data)) setProducts(prodRes.data);
+      else failures.push(prodRes.message || 'Products could not be loaded for the purchase form.');
+      setPageError(failures.length ? failures.join(' ') : null);
     } catch (err) {
       console.error('Error fetching purchases data:', err);
-      setPageError('Failed to load purchases.');
+      setPageError(append ? 'Could not load more purchases. Loaded rows are unchanged.' : 'Failed to load purchases.');
     } finally {
       setIsLoading(false);
+      setIsLoadingMore(false);
     }
   };
 
@@ -261,6 +294,7 @@ export const PurchasesView: React.FC = () => {
           items: mergedItems,
           discount_amount: Number(discountAmount) || 0,
           paid_amount: Number(paidAmount) || 0,
+          payment_method: upfrontPaymentMethod,
           notes,
         }),
       });
@@ -270,6 +304,7 @@ export const PurchasesView: React.FC = () => {
         setShowInwardModal(false);
         setPaidAmount('');
         setPaidAmountTouched(false);
+        setUpfrontPaymentMethod('Bank Transfer');
         setDiscountAmount(0);
         setInwardItems([]);
         setSelectedSupplierId('');
@@ -282,6 +317,55 @@ export const PurchasesView: React.FC = () => {
       setErrorMessage(err.message || 'Failed to record purchase.');
     } finally {
       setIsSubmitting(false);
+    }
+  };
+
+  const openPayBill = (po: any) => {
+    payBillIdempotencyKeyRef.current = newIdempotencyKey('purchase-payment');
+    setPayBillError(null);
+    setPayBillAmount(Number(po.due_amount) > 0 ? String(Number(po.due_amount)) : '');
+    setPayBillMethod('Bank Transfer');
+    setPayBillRef('');
+    setPayBillNotes('');
+    setPayBill(po);
+  };
+
+  const handlePayBillSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!payBill || isPayingBill) return;
+    const amount = Number(payBillAmount);
+    if (!(amount > 0)) {
+      setPayBillError('Payment amount must be greater than zero.');
+      return;
+    }
+    if (!payBillIdempotencyKeyRef.current) {
+      payBillIdempotencyKeyRef.current = newIdempotencyKey('purchase-payment');
+    }
+    setIsPayingBill(true);
+    setPayBillError(null);
+    try {
+      const res = await apiRequest(`/api/purchases/${payBill.id}/payments`, {
+        method: 'POST',
+        headers: { 'Idempotency-Key': payBillIdempotencyKeyRef.current },
+        body: JSON.stringify({
+          amount,
+          payment_method: payBillMethod,
+          reference_no: payBillRef.trim() || undefined,
+          notes: payBillNotes.trim() || undefined,
+        }),
+      });
+      if (res.success) {
+        payBillIdempotencyKeyRef.current = null;
+        setSuccessMessage(res.message || 'Purchase bill payment recorded successfully!');
+        setPayBill(null);
+        fetchData();
+      } else {
+        setPayBillError(res.message || 'Failed to record purchase payment.');
+      }
+    } catch (err: any) {
+      setPayBillError(err.message || 'Failed to record purchase payment.');
+    } finally {
+      setIsPayingBill(false);
     }
   };
 
@@ -678,6 +762,17 @@ export const PurchasesView: React.FC = () => {
                           <FileText className="w-3.5 h-3.5" />
                           <span className="text-[10px] font-semibold">Details</span>
                         </button>
+                        {isAdmin && Number(po.due_amount) > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => openPayBill(po)}
+                          className="p-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg transition-colors inline-flex items-center space-x-1"
+                          title="Record payment against this bill"
+                        >
+                          <DollarSign className="w-3.5 h-3.5" />
+                          <span className="text-[10px] font-semibold">Pay</span>
+                        </button>
+                        )}
                         {isAdmin && (
                         <button
                           type="button"
@@ -697,6 +792,23 @@ export const PurchasesView: React.FC = () => {
             </tbody>
           </table>
         </div>
+      </div>
+
+      {/* Item 16 pagination: X of Y (Y = backend total when sent, else
+          loaded count, '+' while a full page suggests more) + Load More. */}
+      <div className="flex items-center justify-between gap-3 px-1">
+        <span className="text-xs text-stone-500">
+          Showing <strong className="text-stone-800">{purchases.length}</strong> of{' '}
+          <strong className="text-stone-800">
+            {totalCount !== null ? totalCount : hasMore ? `${purchases.length}+` : purchases.length}
+          </strong> purchase bills loaded
+        </span>
+        {hasMore && (
+          <button type="button" onClick={() => fetchData(true)} disabled={isLoadingMore} className="inline-flex items-center space-x-1.5 px-4 py-2 bg-amber-700 hover:bg-amber-800 disabled:opacity-50 text-white rounded-lg text-xs font-bold shadow-xs transition-colors">
+            <RefreshCw className={`w-3.5 h-3.5 ${isLoadingMore ? 'animate-spin' : ''}`} />
+            <span>{isLoadingMore ? 'Loading...' : 'Load More'}</span>
+          </button>
+        )}
       </div>
 
       {/* ================= MODAL: RECORD STOCK INWARD BILL ================= */}
@@ -915,7 +1027,7 @@ export const PurchasesView: React.FC = () => {
                   <span className="text-emerald-700">Rs. {modalGrandTotal.toLocaleString()}</span>
                 </div>
 
-                <div className="grid grid-cols-2 gap-4 pt-2">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-2">
                   <div>
                     <label className="block text-[10px] uppercase font-bold text-stone-600 mb-0.5">
                       Amount Paid Upfront (Rs.)
@@ -930,6 +1042,29 @@ export const PurchasesView: React.FC = () => {
                       }}
                       className="w-full p-1.5 border border-stone-300 rounded font-bold"
                     />
+                  </div>
+
+                  <div>
+                    <label className="block text-[10px] uppercase font-bold text-stone-600 mb-0.5">
+                      Upfront Payment Method
+                    </label>
+                    <select
+                      value={upfrontPaymentMethod}
+                      onChange={(e) => setUpfrontPaymentMethod(e.target.value)}
+                      disabled={!(Number(paidAmount) > 0)}
+                      className="w-full p-1.5 border border-stone-300 rounded font-bold bg-white disabled:opacity-50"
+                    >
+                      <option value="Cash">Cash</option>
+                      <option value="Bank Transfer">Bank Transfer</option>
+                      <option value="Card">Card</option>
+                      <option value="EasyPaisa/JazzCash">EasyPaisa / JazzCash</option>
+                      <option value="Cheque">Cheque</option>
+                    </select>
+                    {upfrontPaymentMethod === 'Cash' && Number(paidAmount) > 0 && (
+                      <span className="block text-[10px] text-stone-500 mt-0.5">
+                        Cash payment needs an open cash shift.
+                      </span>
+                    )}
                   </div>
 
                   <div>
@@ -970,6 +1105,68 @@ export const PurchasesView: React.FC = () => {
                   className="px-5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold transition-colors"
                 >
                   {isSubmitting ? 'Updating Inventory...' : 'Confirm Stock Inward'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ================= MODAL: PAY PURCHASE BILL (ADMIN) ================= */}
+      {payBill && isAdmin && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/60 backdrop-blur-xs p-4">
+          <div className="bg-white rounded-xl shadow-2xl max-w-md w-full p-6 space-y-4">
+            <div className="flex justify-between items-start border-b border-stone-100 pb-3">
+              <div>
+                <h3 className="text-base font-bold text-stone-900">Record Bill Payment</h3>
+                <p className="text-xs text-stone-500 mt-0.5">
+                  {payBill.purchase_number} — {payBill.supplier_company || payBill.supplier_contact || ''}
+                </p>
+              </div>
+              <button type="button" onClick={() => setPayBill(null)} className="text-stone-400 hover:text-stone-700">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="p-3 bg-rose-50 rounded-lg border border-rose-200 text-xs text-rose-900 flex justify-between">
+              <span>Balance Due on this Bill:</span>
+              <span className="font-black text-rose-700">Rs. {fmt(payBill.due_amount)}</span>
+            </div>
+            {payBillError && (
+              <div className="p-3 bg-rose-50 border border-rose-200 rounded-lg text-xs font-semibold text-rose-800 flex items-center space-x-2">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span>{payBillError}</span>
+              </div>
+            )}
+            <form onSubmit={handlePayBillSubmit} className="space-y-3">
+              <div>
+                <label className="block text-xs font-semibold text-stone-700 mb-1">Payment Amount (Rs.) *</label>
+                <input type="number" min="0" step="any" required value={payBillAmount} onChange={(e) => setPayBillAmount(e.target.value)} className="w-full px-3 py-2 border border-stone-300 rounded-lg text-sm font-bold text-stone-900 focus:ring-1 focus:ring-amber-500" />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-stone-700 mb-1">Payment Method</label>
+                <select value={payBillMethod} onChange={(e) => setPayBillMethod(e.target.value)} className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs bg-white">
+                  <option value="Cash">Cash</option>
+                  <option value="Bank Transfer">Bank Transfer</option>
+                  <option value="Card">Card</option>
+                  <option value="EasyPaisa/JazzCash">EasyPaisa / JazzCash</option>
+                  <option value="Cheque">Cheque</option>
+                </select>
+                {payBillMethod === 'Cash' && (
+                  <span className="block text-[10px] text-stone-500 mt-0.5">Cash payment needs an open cash shift.</span>
+                )}
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-stone-700 mb-1">Cheque / Transfer Ref No.</label>
+                <input type="text" value={payBillRef} onChange={(e) => setPayBillRef(e.target.value)} placeholder="e.g. CHQ-99081 or Trx ID" className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs" />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-stone-700 mb-1">Notes</label>
+                <input type="text" value={payBillNotes} onChange={(e) => setPayBillNotes(e.target.value)} className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs" />
+              </div>
+              <div className="flex justify-end space-x-2 pt-3 border-t border-stone-100">
+                <button type="button" onClick={() => setPayBill(null)} className="px-4 py-2 border border-stone-300 text-stone-700 rounded-lg text-xs font-semibold hover:bg-stone-50">Cancel</button>
+                <button type="submit" disabled={isPayingBill} className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-lg text-xs font-bold">
+                  {isPayingBill ? 'Saving...' : 'Confirm Payment'}
                 </button>
               </div>
             </form>

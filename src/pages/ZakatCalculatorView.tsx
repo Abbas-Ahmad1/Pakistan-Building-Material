@@ -22,6 +22,9 @@ export const ZakatCalculatorView: React.FC = () => {
   const [saveSuccess, setSaveSuccess] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
+  // Item 22: delete/history failures get their own visible banner.
+  const [historyError, setHistoryError] = useState<string | null>(null);
+  const [historySuccess, setHistorySuccess] = useState<string | null>(null);
 
   // Form State
   const [fiscalYear, setFiscalYear] = useState('1447 AH / 2026');
@@ -83,6 +86,9 @@ export const ZakatCalculatorView: React.FC = () => {
 
       if (histRes.success && histRes.data) {
         setHistoryRecords(histRes.data);
+        setHistoryError(null);
+      } else {
+        setHistoryError(histRes.message || 'Saved Zakat history could not be loaded. An empty list below does not mean no records exist.');
       }
     } catch (err) {
       console.error('Error fetching Zakat baseline:', err);
@@ -152,6 +158,9 @@ export const ZakatCalculatorView: React.FC = () => {
         const histRes = await apiRequest<any[]>('/api/zakat/records');
         if (histRes.success && histRes.data) {
           setHistoryRecords(histRes.data);
+          setHistoryError(null);
+        } else {
+          setHistoryError('Record saved, but the history list could not be refreshed. Use Retry below.');
         }
         setTimeout(() => setSaveSuccess(false), 4000);
       } else {
@@ -167,13 +176,19 @@ export const ZakatCalculatorView: React.FC = () => {
 
   const handleDeleteHistory = async (id: number) => {
     if (!window.confirm('Delete this historical Zakat record?')) return;
+    setHistoryError(null);
+    setHistorySuccess(null);
     try {
       const res = await apiRequest(`/api/zakat/records/${id}`, { method: 'DELETE' });
       if (res.success) {
         setHistoryRecords((prev) => prev.filter((r) => r.id !== id));
+        setHistorySuccess('Zakat record deleted.');
+      } else {
+        setHistoryError(res.message || 'This Zakat record could not be deleted. It has NOT been removed.');
       }
     } catch (err) {
       console.error('Error deleting record:', err);
+      setHistoryError('This Zakat record could not be deleted. It has NOT been removed — please try again.');
     }
   };
 
@@ -450,6 +465,18 @@ export const ZakatCalculatorView: React.FC = () => {
                 </button>
               </div>
             </form>
+
+            {(historyError || historySuccess) && (
+              <div role="alert" className={`p-3.5 rounded-xl border text-xs font-semibold flex items-center justify-between gap-3 ${historyError ? 'bg-red-50 border-red-200 text-red-800' : 'bg-emerald-50 border-emerald-200 text-emerald-800'}`}>
+                <span className="flex items-center space-x-2">
+                  {historyError ? <AlertCircle className="w-4 h-4 shrink-0" /> : <CheckCircle2 className="w-4 h-4 shrink-0" />}
+                  <span>{historyError || historySuccess}</span>
+                </span>
+                {historyError && (
+                  <button type="button" onClick={fetchBaseline} className="shrink-0 px-3 py-1.5 bg-red-700 hover:bg-red-800 text-white rounded-lg font-bold">Retry</button>
+                )}
+              </div>
+            )}
 
             {/* Saved History Table */}
             <div className="bg-white rounded-xl border border-stone-200 shadow-xs overflow-hidden">

@@ -71,6 +71,14 @@ class UsersController
             return;
         }
 
+        // Login identifiers must stay unambiguous (re-audit major 6):
+        // a username may not look like an email, and neither field may
+        // equal another account's other identifier.
+        if (str_contains($username, '@')) {
+            Response::error('Username cannot be an email address. Choose a plain username without @.', 422);
+            return;
+        }
+
         $pdo = Database::getConnection();
 
         // Check unique username
@@ -84,6 +92,14 @@ class UsersController
         $emailCheck->execute([$email]);
         if ($emailCheck->fetch()) {
             Response::error('A user with this email address already exists.', 422);
+            return;
+        }
+        $crossCheck = $pdo->prepare(
+            "SELECT id FROM users WHERE email = ? OR username = ?"
+        );
+        $crossCheck->execute([$username, $email]);
+        if ($crossCheck->fetch()) {
+            Response::error('Username and email must not match another account\'s login identifier.', 422);
             return;
         }
 
@@ -149,6 +165,14 @@ class UsersController
         $emailCheck->execute([$email, $id]);
         if ($emailCheck->fetch()) {
             Response::error('Another user with this email address already exists.', 422);
+            return;
+        }
+        // New email must not equal any username (including this
+        // account's own), or login would be ambiguous (major 6).
+        $crossCheck = $pdo->prepare("SELECT id FROM users WHERE username = ?");
+        $crossCheck->execute([$email]);
+        if ($crossCheck->fetch()) {
+            Response::error('Email must not match a username. Choose a different email address.', 422);
             return;
         }
         $branchCheck = $pdo->prepare("SELECT status FROM branches WHERE id = ?");
@@ -234,10 +258,26 @@ class UsersController
                 return;
             }
         }
-        $pdo->prepare("UPDATE users SET status = 'inactive' WHERE id = ?")->execute([$id]);
+        Database::beginTransaction();
+        try {
+            $pdo->prepare("UPDATE users SET status = 'inactive' WHERE id = ?")->execute([$id]);
+            // Direct audit insert in the same transaction (major 11):
+            // every delete/deactivation is audited or it does not happen.
+            $pdo->prepare(
+                'INSERT INTO audit_logs (user_id, action, module, record_id, details, ip_address)
+                 VALUES (?, ?, ?, ?, ?, ?)'
+            )->execute([
+                (int)$session['userId'], 'DEACTIVATE_USER', 'Users', $id,
+                "Deactivated user ID: {$id}", substr($request->getClientIp(), 0, 45),
+            ]);
+            Database::commit();
+        } catch (\Throwable $e) {
+            Database::rollBack();
+            error_log('Failed to deactivate user: ' . $e->getMessage());
+            Response::error('Unable to deactivate user. Please try again.', 500);
+            return;
+        }
         Auth::revokeAllSessions($id);
-
-        Auth::logAudit($session['userId'], 'DEACTIVATE_USER', 'Users', $id, "Deactivated user ID: {$id}", $request->getClientIp());
 
         Response::success(null, 'User deactivated successfully');
     }

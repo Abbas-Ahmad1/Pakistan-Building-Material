@@ -353,6 +353,7 @@ CREATE TABLE `purchases` (
   `notes` TEXT DEFAULT NULL,
   `created_by` INT DEFAULT NULL,
   `idempotency_key` VARCHAR(128) NULL,
+  `idempotency_request_hash` CHAR(64) NULL,
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   UNIQUE INDEX `uq_purchases_idempotency` (`idempotency_key`),
   INDEX `idx_purchases_supplier` (`supplier_id`),
@@ -455,6 +456,7 @@ CREATE TABLE `sales` (
   -- cash part of it, advance restored, due cancelled).
   `status` ENUM('COMPLETED', 'VOID') NOT NULL DEFAULT 'COMPLETED',
   `idempotency_key` VARCHAR(128) NULL,
+  `idempotency_request_hash` CHAR(64) NULL,
   UNIQUE INDEX `uq_sales_idempotency` (`idempotency_key`),
   `voided_at` DATETIME NULL,
   `voided_by` INT NULL,
@@ -542,13 +544,16 @@ CREATE TABLE `sales_returns` (
   `branch_id` INT NULL,
   `shift_id` INT NULL,
   `total_refund_amount` DECIMAL(14,2) NOT NULL,
-  `refund_type` ENUM('CASH_REFUND', 'LEDGER_ADJUSTMENT', 'MIXED') NOT NULL,
+  `refund_type` ENUM('CASH_REFUND', 'LEDGER_ADJUSTMENT', 'MIXED', 'EXTERNAL_REFUND') NOT NULL,
   `cash_refund_amount` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+  `external_refund_amount` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+  `external_refund_reference` VARCHAR(100) NULL,
   `ledger_credit_amount` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
   `excess_amount` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
   `reason` TEXT DEFAULT NULL,
   `processed_by` INT DEFAULT NULL,
   `idempotency_key` VARCHAR(128) NULL,
+  `idempotency_request_hash` CHAR(64) NULL,
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   UNIQUE INDEX `uq_sales_returns_idempotency` (`idempotency_key`),
   INDEX `idx_returns_sale` (`sale_id`),
@@ -689,6 +694,7 @@ CREATE TABLE `expenses` (
   `recorded_by` INT DEFAULT NULL,
   `branch_id` INT NULL,
   `idempotency_key` VARCHAR(128) NULL,
+  `idempotency_request_hash` CHAR(64) NULL,
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   UNIQUE INDEX `uq_expenses_idempotency` (`idempotency_key`),
   INDEX `idx_expenses_category` (`category`),
@@ -716,12 +722,16 @@ CREATE TABLE `quotations` (
   `notes` TEXT DEFAULT NULL,
   `created_by` INT DEFAULT NULL,
   `branch_id` INT DEFAULT NULL,
+  `source_ip` VARCHAR(45) NULL,
   `idempotency_key` VARCHAR(128) NULL,
+  `idempotency_request_hash` CHAR(64) NULL,
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   UNIQUE INDEX `uq_quotations_idempotency` (`idempotency_key`),
   INDEX `idx_quotations_status` (`status`),
   INDEX `idx_quotations_customer` (`customer_id`),
   INDEX `idx_quotations_branch` (`branch_id`),
+  INDEX `idx_quotations_source_ip_time` (`source_ip`, `created_at`),
+  INDEX `idx_quotations_phone_time` (`customer_phone`, `created_at`),
   CONSTRAINT `fk_quotations_customer` FOREIGN KEY (`customer_id`) REFERENCES `customers` (`id`) ON DELETE SET NULL,
   CONSTRAINT `fk_quotations_user` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`) ON DELETE SET NULL,
   CONSTRAINT `fk_quotations_branch` FOREIGN KEY (`branch_id`) REFERENCES `branches` (`id`) ON DELETE SET NULL
@@ -924,6 +934,7 @@ CREATE TABLE `purchase_returns` (
   `status` ENUM('COMPLETED') NOT NULL DEFAULT 'COMPLETED',
   `created_by` INT NULL,
   `idempotency_key` VARCHAR(128) NULL,
+  `idempotency_request_hash` CHAR(64) NULL,
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   UNIQUE INDEX `uq_purchase_returns_idempotency` (`idempotency_key`),
   INDEX `idx_purchase_returns_purchase` (`purchase_id`),
@@ -1019,6 +1030,7 @@ CREATE TABLE `login_attempts` (
   `success` TINYINT(1) NOT NULL DEFAULT 0,
   `attempted_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   INDEX `idx_login_attempts_user_ip_time` (`username`, `ip_address`, `attempted_at`),
+  INDEX `idx_login_attempts_user_time` (`username`, `attempted_at`),
   INDEX `idx_login_attempts_time` (`attempted_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
@@ -1041,14 +1053,40 @@ CREATE TABLE `opening_balances` (
   CONSTRAINT `fk_opening_user` FOREIGN KEY (`created_by`) REFERENCES `users`(`id`) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+-- IDEMPOTENCY RECORDS (migration 020: drawer expense / transfer /
+-- inventory adjustment / sale delivery keys with request hashes)
+DROP TABLE IF EXISTS `idempotency_records`;
+CREATE TABLE `idempotency_records` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `scope` VARCHAR(50) NOT NULL,
+  `idempotency_key` VARCHAR(128) NOT NULL,
+  `request_hash` CHAR(64) NOT NULL,
+  `user_id` INT DEFAULT NULL,
+  `resource_type` VARCHAR(50) DEFAULT NULL,
+  `resource_id` INT DEFAULT NULL,
+  `response_json` TEXT DEFAULT NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE KEY `uq_idempotency_scope_key` (`scope`, `idempotency_key`),
+  INDEX `idx_idempotency_created` (`created_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 -- 33. SCHEMA MIGRATIONS (Migration tracking)
--- NOTE: Migrations 001-019 are pre-applied in fresh installs: their schema changes
+-- NOTE: Migrations 001-020 are pre-applied in fresh installs: their schema changes
 -- are already reflected in the table definitions above and their data changes in
 -- seed.sql, so they are recorded here as applied to keep the migrator in sync.
 CREATE TABLE IF NOT EXISTS `schema_migrations` (
   `id` INT AUTO_INCREMENT PRIMARY KEY,
   `migration` VARCHAR(255) NOT NULL UNIQUE,
   `applied_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Per-statement tracking for the failure-safe migrator (migration 020).
+CREATE TABLE IF NOT EXISTS `schema_migration_statements` (
+  `migration` VARCHAR(255) NOT NULL,
+  `statement_index` INT NOT NULL,
+  `statement_hash` CHAR(64) NOT NULL,
+  `applied_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`migration`, `statement_index`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 INSERT INTO `schema_migrations` (`migration`) VALUES
@@ -1070,7 +1108,8 @@ INSERT INTO `schema_migrations` (`migration`) VALUES
   ('016_batch1_critical_fixes.sql'),
   ('017_customer_mobile_unique.sql'),
   ('018_cash_drawer_opening_notes.sql'),
-  ('019_partial_allocation_reversals.sql')
+  ('019_partial_allocation_reversals.sql'),
+  ('020_major_backend_fixes.sql')
 ON DUPLICATE KEY UPDATE `migration` = `migration`;
 
 SET FOREIGN_KEY_CHECKS = 1;

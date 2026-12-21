@@ -132,7 +132,7 @@ export const ProfitLossView: React.FC = () => {
   ];
 
   return (
-    <div className="flex-1 p-3 sm:p-6 lg:p-8 bg-stone-50 overflow-y-auto space-y-6">
+    <div data-print-area="profit-loss" className="flex-1 p-3 sm:p-6 lg:p-8 bg-stone-50 overflow-y-auto space-y-6 print:p-0 print:bg-white print:overflow-visible">
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
@@ -147,7 +147,7 @@ export const ProfitLossView: React.FC = () => {
         <button
           type="button"
           onClick={() => window.print()}
-          className="inline-flex items-center space-x-1.5 px-3.5 py-2 bg-stone-900 hover:bg-stone-800 text-white rounded-lg text-xs font-bold shadow-xs transition-colors"
+          className="inline-flex items-center space-x-1.5 px-3.5 py-2 bg-stone-900 hover:bg-stone-800 text-white rounded-lg text-xs font-bold shadow-xs transition-colors print:hidden"
         >
           <Printer className="w-4 h-4" />
           <span>Print Income Statement</span>
@@ -155,7 +155,7 @@ export const ProfitLossView: React.FC = () => {
       </div>
 
       {/* Date Range Selector */}
-      <div className="bg-white p-3 rounded-xl border border-stone-200 shadow-xs flex flex-wrap items-center justify-between gap-3">
+      <div className="bg-white p-3 rounded-xl border border-stone-200 shadow-xs flex flex-wrap items-center justify-between gap-3 print:hidden">
         <div className="flex flex-wrap gap-1.5">
           {rangeButtons.map((b) => (
             <button

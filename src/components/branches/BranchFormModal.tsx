@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { X, Building2, CheckCircle2, AlertCircle, RefreshCw } from 'lucide-react';
+import { X, Building2, CheckCircle2, AlertCircle, RefreshCw, Trash2 } from 'lucide-react';
 import { Branch } from '../../types';
 import { apiRequest } from '../../services/api';
 import { isTruthyFlag } from '../../utils/format';
@@ -22,6 +22,32 @@ export const BranchFormModal: React.FC<BranchFormModalProps> = ({ branch, onClos
 
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  // Delete (edit mode only): backend DELETE /api/branches/{id} refuses
+  // the main branch (id 1) and branches with historical sales — its
+  // message is shown here and INACTIVE status is the alternative.
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const [isDeleting, setIsDeleting] = useState(false);
+
+  const handleDelete = async () => {
+    if (!branch || isDeleting) return;
+    setIsDeleting(true);
+    setErrorMessage(null);
+    try {
+      const res = await apiRequest(`/api/branches/${branch.id}`, { method: 'DELETE' });
+      if (res.success) {
+        onSuccess();
+        onClose();
+      } else {
+        setConfirmingDelete(false);
+        setErrorMessage(res.message || 'Failed to delete branch.');
+      }
+    } catch (err: any) {
+      setConfirmingDelete(false);
+      setErrorMessage(err.message || 'Error communicating with server.');
+    } finally {
+      setIsDeleting(false);
+    }
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -191,6 +217,50 @@ export const BranchFormModal: React.FC<BranchFormModalProps> = ({ branch, onClos
               </select>
             </div>
           </div>
+
+          {isEditing && branch.id !== 1 && (
+            <div className="pt-3 border-t border-stone-200">
+              {!confirmingDelete ? (
+                <button
+                  type="button"
+                  onClick={() => setConfirmingDelete(true)}
+                  className="inline-flex items-center space-x-1.5 px-3 py-1.5 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-bold rounded-lg transition-colors"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Delete Branch</span>
+                </button>
+              ) : (
+                <div className="p-3 bg-rose-50 border border-rose-200 rounded-lg space-y-2">
+                  <p className="text-rose-900 font-semibold">
+                    Delete branch &quot;{branch.name}&quot; permanently? A branch with historical
+                    sales cannot be deleted — set its status to INACTIVE instead.
+                  </p>
+                  <div className="flex items-center space-x-2">
+                    <button
+                      type="button"
+                      onClick={handleDelete}
+                      disabled={isDeleting}
+                      className="px-3 py-1.5 bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white font-bold rounded-lg transition-colors"
+                    >
+                      {isDeleting ? 'Deleting...' : 'Yes, Delete Branch'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmingDelete(false)}
+                      className="px-3 py-1.5 bg-white hover:bg-stone-100 text-stone-700 border border-stone-300 font-bold rounded-lg transition-colors"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+          {isEditing && branch.id === 1 && (
+            <p className="pt-3 border-t border-stone-200 text-[11px] text-stone-500">
+              Main Branch cannot be deleted.
+            </p>
+          )}
 
           <div className="pt-4 border-t border-stone-200 flex items-center justify-end space-x-2">
             <button

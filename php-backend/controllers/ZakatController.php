@@ -29,14 +29,18 @@ class ZakatController
      * Definitions (all branches, ADMIN only):
      * - inventory_value: batch remaining qty x batch unit cost, plus
      *   legacy stock beyond batch cover at product purchase price.
-     * - cash: per branch, the latest shift decides — OPEN shift: live
-     *   expected drawer cash (same formula as the Z-report); CLOSED
-     *   shift: its actual closing cash (cash in safe until next
-     *   float); no shift ever: Stage F opening CASH balance.
+     * - cash: ALL branches, latest shift per cashier per branch —
+     *   OPEN shift: live expected drawer cash (same formula as the
+     *   Z-report); CLOSED shift: its actual closing cash; a branch
+     *   with no shift ever: Stage F opening CASH balance. (Counting
+     *   only one latest shift understated cash when several cashiers
+     *   or branches held drawers at once.)
      * - bank: opening BANK balances + non-cash money in (customer
      *   payments by Bank Transfer/Card/EasyPaisa/JazzCash/Cheque,
      *   checkout rows included) - non-cash money out (supplier
-     *   payments and expenses by those methods). REVERSED payments
+     *   payments and expenses by those methods, external sales-return
+     *   refunds and the external part of sale-void refunds).
+     *   REVERSED payments
      *   are excluded (money handed back). When an opening BANK
      *   balance exists, flows before its balance_date are excluded
      *   so the opening figure is not double-counted. Store Credit
@@ -187,25 +191,36 @@ class ZakatController
 
         $branches = $pdo->query("SELECT id FROM branches")
             ->fetchAll(PDO::FETCH_COLUMN);
-        $latestShift = $pdo->prepare(
-            "SELECT id, status, opening_balance, expected_closing_cash,
-                    actual_closing_cash
-             FROM cash_drawer_shifts WHERE branch_id = ?
-             ORDER BY id DESC LIMIT 1"
-        );
 
+        // Latest shift per (branch, cashier) across ALL branches
+        // (major 15): every drawer/safe pile a cashier last held
+        // counts, not only the single most recent shift overall.
+        $latestShifts = $pdo->query(
+            "SELECT s.id, s.branch_id, s.status, s.opening_balance,
+                    s.expected_closing_cash, s.actual_closing_cash
+             FROM cash_drawer_shifts s
+             WHERE s.id = (
+                 SELECT MAX(s2.id) FROM cash_drawer_shifts s2
+                 WHERE s2.branch_id = s.branch_id
+                   AND s2.cashier_id = s.cashier_id
+             )"
+        )->fetchAll(PDO::FETCH_ASSOC);
+
+        $branchesWithShifts = [];
         $total = 0.00;
-        foreach ($branches as $branchId) {
-            $latestShift->execute([(int)$branchId]);
-            $shift = $latestShift->fetch(PDO::FETCH_ASSOC);
-            if (!$shift) {
-                $total += $openingCash[(int)$branchId] ?? 0.00;
-            } elseif ($shift['status'] === 'OPEN') {
+        foreach ($latestShifts as $shift) {
+            $branchesWithShifts[(int)$shift['branch_id']] = true;
+            if ($shift['status'] === 'OPEN') {
                 $total += self::expectedDrawerCash($pdo, $shift);
             } else {
                 $total += $shift['actual_closing_cash'] !== null
                     ? (float)$shift['actual_closing_cash']
                     : (float)$shift['expected_closing_cash'];
+            }
+        }
+        foreach ($branches as $branchId) {
+            if (!isset($branchesWithShifts[(int)$branchId])) {
+                $total += $openingCash[(int)$branchId] ?? 0.00;
             }
         }
         return $total;
@@ -342,6 +357,26 @@ class ZakatController
         $expStmt->execute($params);
         $moneyOut += (float)$expStmt->fetchColumn();
 
+        // Non-cash refunds leave the bank (major 15): external
+        // sales-return refunds (bank/card bills, migration 020) and
+        // the external part of sale-void refunds. Cash refunds are
+        // already reflected in drawer cash, never here.
+        $retDateClause = $fromDate !== null ? " AND DATE(created_at) >= ?" : "";
+        $retStmt = $pdo->prepare(
+            "SELECT COALESCE(SUM(external_refund_amount), 0) FROM sales_returns
+             WHERE external_refund_amount > 0{$retDateClause}"
+        );
+        $retStmt->execute($params);
+        $moneyOut += (float)$retStmt->fetchColumn();
+
+        $voidDateClause = $fromDate !== null ? " AND DATE(voided_at) >= ?" : "";
+        $voidStmt = $pdo->prepare(
+            "SELECT COALESCE(SUM(void_checkout_refund - void_cash_refund), 0)
+             FROM sales WHERE status = 'VOID'{$voidDateClause}"
+        );
+        $voidStmt->execute($params);
+        $moneyOut += (float)$voidStmt->fetchColumn();
+
         return $opening + $moneyIn - $moneyOut;
     }
 
@@ -453,7 +488,35 @@ class ZakatController
         $id = (int)($params['id'] ?? 0);
 
         $pdo = Database::getConnection();
-        $pdo->prepare("DELETE FROM zakat_records WHERE id = ?")->execute([$id]);
+        Database::beginTransaction();
+        try {
+            $stmt = $pdo->prepare(
+                'SELECT fiscal_year, calculated_zakat FROM zakat_records WHERE id = ? FOR UPDATE'
+            );
+            $stmt->execute([$id]);
+            $record = $stmt->fetch(PDO::FETCH_ASSOC);
+            if (!$record) {
+                Database::rollBack();
+                Response::error('Zakat record not found.', 404);
+                return;
+            }
+            $pdo->prepare("DELETE FROM zakat_records WHERE id = ?")->execute([$id]);
+            $pdo->prepare(
+                'INSERT INTO audit_logs (user_id, action, module, record_id, details, ip_address)
+                 VALUES (?, ?, ?, ?, ?, ?)'
+            )->execute([
+                (int)$session['userId'], 'DELETE_ZAKAT_RECORD', 'Zakat', $id,
+                "Deleted zakat record ID: {$id} ({$record['fiscal_year']}, Rs. "
+                    . number_format((float)$record['calculated_zakat'], 2) . ')',
+                substr($request->getClientIp(), 0, 45),
+            ]);
+            Database::commit();
+        } catch (\Throwable $e) {
+            Database::rollBack();
+            error_log('Failed to delete zakat record: ' . $e->getMessage());
+            Response::error('Unable to delete zakat record. Please try again.', 500);
+            return;
+        }
 
         Response::success(null, 'Zakat record deleted successfully');
     }

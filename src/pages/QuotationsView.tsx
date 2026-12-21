@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useRef, useState, useEffect } from 'react';
 import {
   FileCheck,
   Plus,
@@ -37,6 +37,14 @@ export const QuotationsView: React.FC = () => {
   const [products, setProducts] = useState<Product[]>([]);
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  // Item 16 pagination (tolerant): backend may send `total`; until then
+  // hasMore = a full page came back, and appends dedupe by id so a
+  // backend ignoring offset cannot duplicate rows.
+  const PAGE_SIZE = 100;
+  const [totalCount, setTotalCount] = useState<number | null>(null);
+  const [hasMore, setHasMore] = useState(false);
+  const [isLoadingMore, setIsLoadingMore] = useState(false);
+
 
   // Filters
   const [search, setSearch] = useState('');
@@ -74,24 +82,49 @@ export const QuotationsView: React.FC = () => {
   const [convertPaymentMethod, setConvertPaymentMethod] = useState('Cash');
   const [convertPaidAmount, setConvertPaidAmount] = useState<number>(0);
   const [isConverting, setIsConverting] = useState(false);
+  // Delivery truth on conversion (backend contract): default is
+  // PENDING_DELIVERY — converting an estimate does NOT mean the
+  // customer picked the goods up. PARTIAL_DELIVERY sends per-line
+  // delivery_items [{quotation_item_id, delivered_quantity}].
+  const [convertDeliveryStatus, setConvertDeliveryStatus] = useState<
+    'DELIVERED' | 'PENDING_DELIVERY' | 'PARTIAL_DELIVERY'
+  >('PENDING_DELIVERY');
+  // Quotation lines (with quotation_item ids) for the partial picker;
+  // the list row has no items, so they are fetched on open.
+  const [convertItems, setConvertItems] = useState<any[] | null>(null);
+  const [convertItemsLoading, setConvertItemsLoading] = useState(false);
+  const [convertItemsError, setConvertItemsError] = useState<string | null>(null);
+  const [convertDeliveredQty, setConvertDeliveredQty] = useState<Record<number, number>>({});
+  const [convertError, setConvertError] = useState<string | null>(null);
+  const convertFetchSeqRef = useRef(0);
+  // Status change in flight (per row): PUT /api/quotations/{id}/status.
+  // CONVERTED is set only by convert-to-sale and can never move back.
+  const [statusUpdatingId, setStatusUpdatingId] = useState<number | null>(null);
 
-  const fetchQuotations = async () => {
-    setIsLoading(true);
+  const fetchQuotations = async (append = false) => {
+    if (append) setIsLoadingMore(true); else setIsLoading(true);
     try {
-      let url = `/api/quotations?search=${encodeURIComponent(search)}`;
+      let url = `/api/quotations?search=${encodeURIComponent(search)}&limit=${PAGE_SIZE}&offset=${append ? quotations.length : 0}`;
       if (selectedStatus !== 'all') url += `&status=${selectedStatus}`;
       const res = await apiRequest<any[]>(url);
       if (res.success && res.data) {
-        setQuotations(res.data);
+        const merged = append
+          ? [...quotations, ...res.data.filter((r: any) => !quotations.some((x: any) => x.id === r.id))]
+          : res.data;
+        setQuotations(merged);
+        const total = res.total !== undefined && res.total !== null ? Number(res.total) : null;
+        setTotalCount(total);
+        setHasMore(total !== null ? merged.length < total : res.data.length >= PAGE_SIZE && merged.length > (append ? quotations.length : 0));
         setPageError(null);
       } else {
         setPageError(res.message || 'Quotations could not be loaded. Please try again.');
       }
     } catch (err) {
       console.error('Error loading quotations:', err);
-      setPageError('Quotations could not be loaded. Please try again.');
+      setPageError(append ? 'Could not load more quotations. Loaded rows are unchanged.' : 'Quotations could not be loaded. Please try again.');
     } finally {
       setIsLoading(false);
+      setIsLoadingMore(false);
     }
   };
 
@@ -101,10 +134,17 @@ export const QuotationsView: React.FC = () => {
         apiRequest<Product[]>('/api/products?limit=300'),
         apiRequest<Customer[]>('/api/customers'),
       ]);
+      // Item 22: catalog failures must not look like an empty catalog
+      // inside the create-quotation form.
+      const failures: string[] = [];
       if (prodRes.success && prodRes.data) setProducts(prodRes.data);
+      else failures.push(prodRes.message || 'Products could not be loaded for the quotation form.');
       if (custRes.success && custRes.data) setCustomers(custRes.data);
+      else failures.push(custRes.message || 'Customers could not be loaded for the quotation form.');
+      if (failures.length) setPageError(failures.join(' '));
     } catch (err) {
       console.error('Error loading catalog:', err);
+      setPageError('Products/customers could not be loaded for the quotation form. Please refresh.');
     }
   };
 
@@ -469,13 +509,108 @@ export const QuotationsView: React.FC = () => {
     }
   };
 
-  const handleOpenConvert = (q: any) => {
+  const handleStatusChange = async (q: any, status: string) => {
+    if (status === q.status || statusUpdatingId !== null) return;
+    setStatusUpdatingId(q.id);
+    try {
+      const res = await apiRequest(`/api/quotations/${q.id}/status`, {
+        method: 'PUT',
+        body: JSON.stringify({ status }),
+      });
+      if (res.success) {
+        setPageError(null);
+        // Reflect locally; if a status filter is active the row may no
+        // longer belong, so refetch to keep the list truthful.
+        if (selectedStatus !== 'all') {
+          fetchQuotations();
+        } else {
+          setQuotations((prev) => prev.map((row) => (row.id === q.id ? { ...row, status } : row)));
+        }
+      } else {
+        setPageError(res.message || 'Quotation status could not be updated.');
+      }
+    } catch (err) {
+      console.error('Error updating quotation status:', err);
+      setPageError('Quotation status could not be updated.');
+    } finally {
+      setStatusUpdatingId(null);
+    }
+  };
+
+  const handleOpenConvert = async (q: any) => {
     setConvertingQuotation(q);
     setConvertPaidAmount(q.grand_total);
+    setConvertDeliveryStatus('PENDING_DELIVERY');
+    setConvertItems(null);
+    setConvertDeliveredQty({});
+    setConvertItemsError(null);
+    setConvertError(null);
+    // Fetch lines so Partial can ask per-item delivered quantities
+    // keyed by quotation_item_id. Delivered/Pending do not need them,
+    // so a fetch failure only blocks the Partial choice.
+    setConvertItemsLoading(true);
+    const fetchSeq = ++convertFetchSeqRef.current;
+    try {
+      const res = await apiRequest<any>(`/api/quotations/${q.id}`);
+      if (fetchSeq !== convertFetchSeqRef.current) return; // superseded
+      if (res.success && res.data) {
+        const lines = Array.isArray(res.data.items) ? res.data.items : [];
+        setConvertItems(lines);
+        setConvertDeliveredQty(
+          Object.fromEntries(lines.map((it: any) => [Number(it.id), 0]))
+        );
+      } else {
+        setConvertItemsError(
+          res.message || 'Quotation items could not be loaded, so Partial delivery is unavailable. Delivered / Pending pickup still work.'
+        );
+      }
+    } catch (err) {
+      if (fetchSeq !== convertFetchSeqRef.current) return;
+      console.error('Error loading quotation items for conversion:', err);
+      setConvertItemsError(
+        'Quotation items could not be loaded, so Partial delivery is unavailable. Delivered / Pending pickup still work.'
+      );
+    } finally {
+      if (fetchSeq === convertFetchSeqRef.current) setConvertItemsLoading(false);
+    }
   };
 
   const handleConfirmConvert = async () => {
     if (!convertingQuotation) return;
+    setConvertError(null);
+
+    // Partial: every line needs a delivered qty within 0..quoted,
+    // with some (not all, not none) actually picked up — otherwise
+    // the honest choice is Delivered now / Pending pickup.
+    let deliveryItems: { quotation_item_id: number; delivered_quantity: number }[] | undefined;
+    if (convertDeliveryStatus === 'PARTIAL_DELIVERY') {
+      if (!convertItems || convertItems.length === 0) {
+        setConvertError('Partial delivery needs the quotation items, which have not loaded. Wait for them, or choose Delivered now / Pending pickup.');
+        return;
+      }
+      deliveryItems = convertItems.map((it: any) => ({
+        quotation_item_id: Number(it.id),
+        delivered_quantity: Number(convertDeliveredQty[Number(it.id)] ?? 0),
+      }));
+      const overLine = convertItems.find(
+        (it: any) => Number(convertDeliveredQty[Number(it.id)] ?? 0) > Number(it.quantity)
+      );
+      if (overLine) {
+        setConvertError(`Delivered quantity for "${overLine.product_name || 'an item'}" cannot exceed the quoted ${Number(overLine.quantity)} ${overLine.unit || ''}.`);
+        return;
+      }
+      const totalDelivered = deliveryItems.reduce((sum, d) => sum + d.delivered_quantity, 0);
+      const totalQuoted = convertItems.reduce((sum: number, it: any) => sum + Number(it.quantity || 0), 0);
+      if (!(totalDelivered > 0)) {
+        setConvertError('Partial delivery: enter how much was picked up for at least one item, or choose Pending pickup if nothing was taken.');
+        return;
+      }
+      if (totalDelivered >= totalQuoted) {
+        setConvertError('Everything is being picked up — choose "Delivered now" instead of Partial.');
+        return;
+      }
+    }
+
     setIsConverting(true);
     try {
       const res = await apiRequest(`/api/quotations/${convertingQuotation.id}/convert-to-sale`, {
@@ -483,6 +618,8 @@ export const QuotationsView: React.FC = () => {
         body: JSON.stringify({
           payment_method: convertPaymentMethod,
           paid_amount: convertPaidAmount,
+          delivery_status: convertDeliveryStatus,
+          ...(deliveryItems ? { delivery_items: deliveryItems } : {}),
         }),
       });
 
@@ -491,10 +628,16 @@ export const QuotationsView: React.FC = () => {
         setConvertingQuotation(null);
         fetchQuotations();
       } else {
-        alert('Failed: ' + res.message);
+        // Show the backend reason (incl. 422 delivery validation)
+        // inside the modal, where the user can fix and retry.
+        setConvertError(
+          res.http_status === 422
+            ? `Server rejected this conversion (422): ${res.message || 'Please check the delivery quantities and try again.'}`
+            : res.message || 'Quotation could not be converted. Please try again.'
+        );
       }
     } catch (err: any) {
-      alert('Error: ' + err.message);
+      setConvertError(err.message || 'Quotation could not be converted. Please try again.');
     } finally {
       setIsConverting(false);
     }
@@ -579,14 +722,16 @@ export const QuotationsView: React.FC = () => {
             className="px-3 py-2 bg-stone-50 border border-stone-200 rounded-lg text-xs font-bold focus:ring-1 focus:ring-amber-500"
           >
             <option value="all">All Statuses</option>
+            <option value="DRAFT">Draft</option>
             <option value="SENT">Pending / Sent</option>
+            <option value="ACCEPTED">Accepted</option>
             <option value="CONVERTED">Converted to Sale</option>
             <option value="EXPIRED">Expired</option>
           </select>
 
           <button
             type="button"
-            onClick={fetchQuotations}
+            onClick={() => fetchQuotations()}
             className="p-2 bg-stone-100 hover:bg-stone-200 text-stone-700 rounded-lg text-xs"
             title="Refresh"
           >
@@ -667,6 +812,10 @@ export const QuotationsView: React.FC = () => {
                             ? 'bg-emerald-100 text-emerald-800'
                             : q.status === 'EXPIRED'
                             ? 'bg-rose-100 text-rose-800'
+                            : q.status === 'ACCEPTED'
+                            ? 'bg-teal-100 text-teal-800'
+                            : q.status === 'DRAFT'
+                            ? 'bg-stone-200 text-stone-700'
                             : 'bg-blue-100 text-blue-800'
                         }`}
                       >
@@ -674,8 +823,26 @@ export const QuotationsView: React.FC = () => {
                           ? 'Converted to Invoice'
                           : q.status === 'EXPIRED'
                           ? 'Expired'
+                          : q.status === 'ACCEPTED'
+                          ? 'Accepted'
+                          : q.status === 'DRAFT'
+                          ? 'Draft'
                           : 'Active / Sent'}
                       </span>
+                      {q.status !== 'CONVERTED' && (
+                        <select
+                          aria-label="Change quotation status"
+                          value={q.status}
+                          disabled={statusUpdatingId === q.id}
+                          onChange={(e) => handleStatusChange(q, e.target.value)}
+                          className="mt-1 block mx-auto px-1.5 py-1 bg-white border border-stone-300 rounded text-[10px] font-semibold disabled:opacity-50"
+                        >
+                          <option value="DRAFT">Draft</option>
+                          <option value="SENT">Sent</option>
+                          <option value="ACCEPTED">Accepted</option>
+                          <option value="EXPIRED">Expired</option>
+                        </select>
+                      )}
                     </td>
 
                     <td className="py-3 px-4 text-center">
@@ -726,6 +893,23 @@ export const QuotationsView: React.FC = () => {
             </tbody>
           </table>
         </div>
+      </div>
+
+      {/* Item 16 pagination: X of Y (Y = backend total when sent, else
+          loaded count, '+' while a full page suggests more) + Load More. */}
+      <div className="flex items-center justify-between gap-3 px-1">
+        <span className="text-xs text-stone-500">
+          Showing <strong className="text-stone-800">{quotations.length}</strong> of{' '}
+          <strong className="text-stone-800">
+            {totalCount !== null ? totalCount : hasMore ? `${quotations.length}+` : quotations.length}
+          </strong> quotations loaded
+        </span>
+        {hasMore && (
+          <button type="button" onClick={() => fetchQuotations(true)} disabled={isLoadingMore} className="inline-flex items-center space-x-1.5 px-4 py-2 bg-amber-700 hover:bg-amber-800 disabled:opacity-50 text-white rounded-lg text-xs font-bold shadow-xs transition-colors">
+            <RefreshCw className={`w-3.5 h-3.5 ${isLoadingMore ? 'animate-spin' : ''}`} />
+            <span>{isLoadingMore ? 'Loading...' : 'Load More'}</span>
+          </button>
+        )}
       </div>
 
       {/* ================= MODAL: CREATE ESTIMATE ================= */}
@@ -1157,7 +1341,7 @@ export const QuotationsView: React.FC = () => {
       {/* ================= MODAL: CONVERT TO SALE ================= */}
       {convertingQuotation && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/60 backdrop-blur-xs p-4">
-          <div className="bg-white rounded-xl shadow-2xl max-w-md w-full overflow-hidden">
+          <div className="bg-white rounded-xl shadow-2xl max-w-lg w-full max-h-[92vh] overflow-y-auto">
             <div className="p-4 bg-emerald-900 text-white flex justify-between items-center">
               <div className="flex items-center space-x-2">
                 <CheckCircle className="w-5 h-5 text-emerald-400" />
@@ -1215,6 +1399,89 @@ export const QuotationsView: React.FC = () => {
                   Remaining Rs. {Math.max(0, convertingQuotation.grand_total - convertPaidAmount).toLocaleString()} will be charged to contractor's Khata (Credit).
                 </span>
               </div>
+
+              {/* Delivery / pickup truth: converting does not assume
+                  the customer took the goods. Default: Pending. */}
+              <div>
+                <label className="block text-xs font-bold text-stone-700 mb-1">
+                  Delivery / Pickup
+                </label>
+                <div className="grid grid-cols-3 gap-2" role="radiogroup" aria-label="Delivery status">
+                  {([
+                    { value: 'DELIVERED', label: 'Delivered now', hint: 'Customer took everything' },
+                    { value: 'PENDING_DELIVERY', label: 'Pending pickup', hint: 'Nothing taken yet' },
+                    { value: 'PARTIAL_DELIVERY', label: 'Partial', hint: 'Some items taken' },
+                  ] as const).map((opt) => (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      role="radio"
+                      aria-checked={convertDeliveryStatus === opt.value}
+                      onClick={() => setConvertDeliveryStatus(opt.value)}
+                      className={`px-2 py-2 rounded-lg border text-left transition-colors ${
+                        convertDeliveryStatus === opt.value
+                          ? 'border-emerald-700 bg-emerald-50 text-emerald-900'
+                          : 'border-stone-300 bg-white text-stone-700 hover:bg-stone-50'
+                      }`}
+                    >
+                      <span className="block font-bold">{opt.label}</span>
+                      <span className="block text-[10px] text-stone-500">{opt.hint}</span>
+                    </button>
+                  ))}
+                </div>
+
+                {convertDeliveryStatus === 'PARTIAL_DELIVERY' && (
+                  <div className="mt-2 border border-stone-200 rounded-lg divide-y divide-stone-100 max-h-56 overflow-y-auto">
+                    {convertItemsLoading ? (
+                      <p className="p-3 text-stone-500">Loading quotation items...</p>
+                    ) : convertItemsError ? (
+                      <p className="p-3 text-rose-700 font-semibold" role="alert">{convertItemsError}</p>
+                    ) : !convertItems || convertItems.length === 0 ? (
+                      <p className="p-3 text-stone-500">No items found on this quotation.</p>
+                    ) : (
+                      convertItems.map((it: any) => (
+                        <div key={it.id} className="flex items-center justify-between gap-3 p-2.5">
+                          <div className="min-w-0">
+                            <div className="font-bold text-stone-800 truncate">{it.product_name || 'Item'}</div>
+                            <div className="text-[10px] text-stone-500">
+                              Quoted: {Number(it.quantity)} {it.unit || ''}
+                            </div>
+                          </div>
+                          <label className="flex items-center space-x-1.5 shrink-0">
+                            <span className="text-[10px] font-bold text-stone-500">Delivered</span>
+                            <input
+                              type="number"
+                              min="0"
+                              max={Number(it.quantity)}
+                              step="any"
+                              aria-label={`Delivered quantity for ${it.product_name || 'item'}`}
+                              value={convertDeliveredQty[Number(it.id)] ?? 0}
+                              onChange={(e) =>
+                                setConvertDeliveredQty((prev) => ({
+                                  ...prev,
+                                  [Number(it.id)]: Math.max(0, Number(e.target.value) || 0),
+                                }))
+                              }
+                              className="w-20 px-2 py-1.5 border border-stone-300 rounded-lg font-bold text-stone-800 text-right"
+                            />
+                            <span className="text-[10px] text-stone-500">{it.unit || ''}</span>
+                          </label>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                )}
+                {convertDeliveryStatus !== 'PARTIAL_DELIVERY' && convertItemsError && (
+                  <p className="mt-1.5 text-[10px] text-stone-400">{convertItemsError}</p>
+                )}
+              </div>
+
+              {convertError && (
+                <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-rose-800 font-semibold flex items-start space-x-2" role="alert">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{convertError}</span>
+                </div>
+              )}
 
               <div className="flex justify-end space-x-2 pt-3 border-t border-stone-200">
                 <button

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useRef, useState, useEffect } from 'react';
 import { Product } from '../../types';
 import { apiRequest } from '../../services/api';
 import { X, AlertCircle, CheckCircle2, ArrowRight, Boxes, Plus, Minus } from 'lucide-react';
@@ -24,6 +24,9 @@ export const StockAdjustmentModal: React.FC<StockAdjustmentModalProps> = ({
   const [notes, setNotes] = useState<string>('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Stable Idempotency-Key for one adjustment attempt (retry-safe);
+  // cleared on success so an identical later adjustment is new.
+  const adjustIdempotencyRef = useRef<{ signature: string; key: string } | null>(null);
 
   useEffect(() => {
     if (product) {
@@ -67,17 +70,27 @@ export const StockAdjustmentModal: React.FC<StockAdjustmentModalProps> = ({
     setIsSubmitting(true);
     setError(null);
 
+    const adjustPayload = {
+      product_id: currentProduct.id,
+      adjustment_type: adjustmentType,
+      quantity: numQty,
+      notes: notes.trim() || 'Physical inventory audit adjustment',
+    };
+    const adjustSignature = JSON.stringify(adjustPayload);
+    if (!adjustIdempotencyRef.current || adjustIdempotencyRef.current.signature !== adjustSignature) {
+      adjustIdempotencyRef.current = {
+        signature: adjustSignature,
+        key: `inventory-adjust-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
+      };
+    }
     const res = await apiRequest('/api/inventory/adjust', {
       method: 'POST',
-      body: JSON.stringify({
-        product_id: currentProduct.id,
-        adjustment_type: adjustmentType,
-        quantity: numQty,
-        notes: notes.trim() || 'Physical inventory audit adjustment',
-      }),
+      headers: { 'Idempotency-Key': adjustIdempotencyRef.current.key },
+      body: JSON.stringify(adjustPayload),
     });
 
     if (res.success) {
+      adjustIdempotencyRef.current = null;
       onSuccess();
       onClose();
     } else {

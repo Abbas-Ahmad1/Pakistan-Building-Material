@@ -37,6 +37,20 @@ class Migrator
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
         ";
         $this->pdo->exec($sql);
+        // Per-statement tracking (re-audit major 13): MySQL DDL commits
+        // implicitly, so a migration file cannot run in one transaction.
+        // Recording each applied statement lets a rerun after a mid-file
+        // failure skip what already succeeded instead of dying on the
+        // first duplicate column/index and leaving a partial schema.
+        $this->pdo->exec("
+            CREATE TABLE IF NOT EXISTS `schema_migration_statements` (
+                `migration` VARCHAR(255) NOT NULL,
+                `statement_index` INT NOT NULL,
+                `statement_hash` CHAR(64) NOT NULL,
+                `applied_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (`migration`, `statement_index`)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+        ");
     }
 
     /**
@@ -92,41 +106,63 @@ class Migrator
      */
     public function runPending(): array
     {
-        $pending = $this->getPendingMigrations();
         $results = [
-            'total' => count($pending),
+            'total' => 0,
             'applied' => [],
             'errors' => [],
+            'warnings' => [],
         ];
 
-        if (empty($pending)) {
+        // Serialize migrator runs: two concurrent runners must never
+        // interleave statements of the same file.
+        $lockStmt = $this->pdo->prepare("SELECT GET_LOCK('pos_schema_migrator', 30)");
+        $lockStmt->execute();
+        if ((int)$lockStmt->fetchColumn() !== 1) {
+            $results['errors'][] = 'Another migration run is in progress. Please retry shortly.';
             return $results;
         }
 
-        foreach ($pending as $migrationFile) {
-            $filePath = $this->migrationsDir . '/' . $migrationFile;
-            $sql = file_get_contents($filePath);
+        try {
+            $pending = $this->getPendingMigrations();
+            $results['total'] = count($pending);
 
-            if ($sql === false) {
-                $results['errors'][] = "Unable to read migration file: {$migrationFile}";
-                break;
+            foreach ($pending as $migrationFile) {
+                $filePath = $this->migrationsDir . '/' . $migrationFile;
+                $sql = file_get_contents($filePath);
+
+                if ($sql === false) {
+                    $results['errors'][] = "Unable to read migration file: {$migrationFile}";
+                    break;
+                }
+
+                try {
+                    $this->executeMigrationSql($migrationFile, $sql, $results['warnings']);
+
+                    // Record into schema_migrations (idempotent: a crash
+                    // between the last statement and this insert must
+                    // not make the rerun fail on the unique key).
+                    $stmt = $this->pdo->prepare(
+                        "INSERT INTO `schema_migrations` (`migration`) VALUES (?)
+                         ON DUPLICATE KEY UPDATE `migration` = `migration`"
+                    );
+                    $stmt->execute([$migrationFile]);
+
+                    $results['applied'][] = $migrationFile;
+                } catch (\Throwable $e) {
+                    $results['errors'][] = [
+                        'migration' => $migrationFile,
+                        'error' => $e->getMessage(),
+                    ];
+                    // Halt on first failure to prevent subsequent broken
+                    // migrations. Statements already applied are tracked,
+                    // so fixing the cause and rerunning resumes safely.
+                    break;
+                }
             }
-
+        } finally {
             try {
-                $this->executeMigrationSql($sql);
-
-                // Record into schema_migrations
-                $stmt = $this->pdo->prepare("INSERT INTO `schema_migrations` (`migration`) VALUES (?)");
-                $stmt->execute([$migrationFile]);
-
-                $results['applied'][] = $migrationFile;
-            } catch (\Throwable $e) {
-                $results['errors'][] = [
-                    'migration' => $migrationFile,
-                    'error' => $e->getMessage(),
-                ];
-                // Halt on first failure to prevent subsequent broken migrations
-                break;
+                $this->pdo->prepare("SELECT RELEASE_LOCK('pos_schema_migrator')")->execute();
+            } catch (\Throwable $ignored) {
             }
         }
 
@@ -136,20 +172,114 @@ class Migrator
     /**
      * Execute SQL statements from a migration file
      */
-    private function executeMigrationSql(string $sql): void
+    private function executeMigrationSql(string $migrationFile, string $sql, array &$warnings): void
     {
-        // Remove SQL comments and split by semicolon
-        $cleanedSql = preg_replace('/--.*$/m', '', $sql);
-        $cleanedSql = preg_replace('/\/\*.*?\*\//s', '', $cleanedSql ?? '');
+        $statements = self::splitStatements($sql);
 
-        $statements = array_filter(
-            array_map('trim', explode(';', $cleanedSql ?? '')),
-            fn($stmt) => $stmt !== ''
+        $trackedStmt = $this->pdo->prepare(
+            "SELECT statement_index, statement_hash
+             FROM `schema_migration_statements` WHERE `migration` = ?"
+        );
+        $trackedStmt->execute([$migrationFile]);
+        $tracked = [];
+        foreach ($trackedStmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $tracked[(int)$row['statement_index']] = (string)$row['statement_hash'];
+        }
+        $recordStmt = $this->pdo->prepare(
+            "INSERT INTO `schema_migration_statements`
+                (`migration`, `statement_index`, `statement_hash`)
+             VALUES (?, ?, ?)
+             ON DUPLICATE KEY UPDATE `statement_hash` = VALUES(`statement_hash`)"
         );
 
-        foreach ($statements as $statement) {
-            $this->pdo->exec($statement);
+        foreach ($statements as $index => $statement) {
+            $hash = hash('sha256', $statement);
+            if (isset($tracked[$index])) {
+                if (!hash_equals($tracked[$index], $hash)) {
+                    throw new RuntimeException(
+                        "Migration {$migrationFile} statement " . ($index + 1)
+                        . " changed after it was already applied. "
+                        . "Applied migrations must never be edited; add a new migration instead."
+                    );
+                }
+                continue; // Already applied in an earlier (failed) run.
+            }
+            try {
+                $this->pdo->exec($statement);
+            } catch (PDOException $e) {
+                if (!self::isAlreadyAppliedError($e)) {
+                    throw $e;
+                }
+                // The statement's effect already exists: either a run
+                // before statement tracking existed applied it and then
+                // failed later in the file, or a crash hit between the
+                // DDL commit and recording it. A single MySQL DDL
+                // statement is atomic, so "already exists" means the
+                // whole statement applied; skipping it loses nothing.
+                $warnings[] = "{$migrationFile} statement " . ($index + 1)
+                    . " already applied, skipped ({$e->getMessage()})";
+            }
+            $recordStmt->execute([$migrationFile, $index, $hash]);
         }
+    }
+
+    /**
+     * MySQL errors that mean "this DDL statement's effect is already
+     * in place": 1050 table exists, 1060 duplicate column, 1061
+     * duplicate key name, 1068 multiple primary key, 1091 cannot drop
+     * (already dropped), 1826 duplicate foreign-key constraint name,
+     * 1359 trigger already exists.
+     */
+    private static function isAlreadyAppliedError(PDOException $e): bool
+    {
+        $code = isset($e->errorInfo[1]) ? (int)$e->errorInfo[1] : 0;
+        return in_array($code, [1050, 1060, 1061, 1068, 1091, 1359, 1826], true);
+    }
+
+    /**
+     * Split a migration file into statements. Comment lines are
+     * stripped and semicolons inside single-quoted strings do not
+     * split (the old explode(';') broke on such strings).
+     *
+     * @return string[]
+     */
+    public static function splitStatements(string $sql): array
+    {
+        $cleaned = preg_replace('/--.*$/m', '', $sql);
+        $cleaned = preg_replace('/\/\*.*?\*\//s', '', $cleaned ?? '') ?? '';
+
+        $statements = [];
+        $buffer = '';
+        $inString = false;
+        $length = strlen($cleaned);
+        for ($i = 0; $i < $length; $i++) {
+            $ch = $cleaned[$i];
+            if ($ch === "'") {
+                // '' is an escaped quote inside a string.
+                if ($inString && $i + 1 < $length && $cleaned[$i + 1] === "'") {
+                    $buffer .= "''";
+                    $i++;
+                    continue;
+                }
+                $inString = !$inString;
+                $buffer .= $ch;
+                continue;
+            }
+            if ($ch === ';' && !$inString) {
+                $stmt = trim($buffer);
+                if ($stmt !== '') {
+                    $statements[] = $stmt;
+                }
+                $buffer = '';
+                continue;
+            }
+            $buffer .= $ch;
+        }
+        $stmt = trim($buffer);
+        if ($stmt !== '') {
+            $statements[] = $stmt;
+        }
+        return $statements;
     }
 
     /**

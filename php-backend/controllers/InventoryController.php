@@ -5,6 +5,7 @@ namespace App\Controllers;
 
 use App\Core\Auth;
 use App\Core\Database;
+use App\Core\Idempotency;
 use App\Core\Request;
 use App\Core\Response;
 use PDO;
@@ -110,8 +111,8 @@ class InventoryController
         $branchId = $request->query('branch_id');
         $dateFrom = $request->query('date_from');
         $dateTo = $request->query('date_to');
-        $limit = (int)($request->query('limit', 100));
-        $offset = (int)($request->query('offset', 0));
+        $limit = max(1, min(1000, (int)($request->query('limit', 100))));
+        $offset = max(0, (int)($request->query('offset', 0)));
 
         $pdo = Database::getConnection();
 
@@ -127,37 +128,37 @@ class InventoryController
             LEFT JOIN products p ON it.product_id = p.id
             LEFT JOIN users u ON it.created_by = u.id
             LEFT JOIN branches b ON it.branch_id = b.id
-            WHERE 1=1
         ";
 
+        $where = " WHERE 1=1";
         $bindings = [];
 
         if ($productId) {
-            $query .= " AND it.product_id = :p_id";
+            $where .= " AND it.product_id = :p_id";
             $bindings[':p_id'] = (int)$productId;
         }
 
         if ($type && $type !== 'all') {
-            $query .= " AND it.transaction_type = :tx_type";
+            $where .= " AND it.transaction_type = :tx_type";
             $bindings[':tx_type'] = $type;
         }
 
         if ($branchId && $branchId !== 'all') {
-            $query .= " AND it.branch_id = :b_id";
+            $where .= " AND it.branch_id = :b_id";
             $bindings[':b_id'] = (int)$branchId;
         }
 
         if ($dateFrom) {
-            $query .= " AND DATE(it.created_at) >= :d_from";
+            $where .= " AND DATE(it.created_at) >= :d_from";
             $bindings[':d_from'] = $dateFrom;
         }
 
         if ($dateTo) {
-            $query .= " AND DATE(it.created_at) <= :d_to";
+            $where .= " AND DATE(it.created_at) <= :d_to";
             $bindings[':d_to'] = $dateTo;
         }
 
-        $query .= " ORDER BY it.created_at DESC, it.id DESC LIMIT :limit OFFSET :offset";
+        $query .= $where . " ORDER BY it.created_at DESC, it.id DESC LIMIT :limit OFFSET :offset";
 
         $stmt = $pdo->prepare($query);
         foreach ($bindings as $k => $v) {
@@ -168,7 +169,17 @@ class InventoryController
         $stmt->execute();
         $transactions = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
-        Response::success($transactions);
+        $countStmt = $pdo->prepare(
+            "SELECT COUNT(*) FROM inventory_transactions it" . $where
+        );
+        $countStmt->execute($bindings);
+        $total = (int)$countStmt->fetchColumn();
+
+        Response::success($transactions, '', 200, [
+            'total' => $total,
+            'limit' => $limit,
+            'offset' => $offset,
+        ]);
     }
 
     /**
@@ -197,7 +208,7 @@ class InventoryController
             Response::error('adjustment_type must be ADJUSTMENT_IN or ADJUSTMENT_OUT.', 422);
             return;
         }
-        if ($adjustmentType !== '' && ($quantityRaw === null || (float)$quantityRaw <= 0)) {
+        if ($adjustmentType !== '' && ($quantityRaw === null || !is_numeric($quantityRaw) || (float)$quantityRaw <= 0)) {
             Response::error('Quantity greater than zero is required for adjustment.', 422);
             return;
         }
@@ -205,50 +216,101 @@ class InventoryController
             Response::error('Provide adjustment_type with quantity, or new_stock to set absolute stock.', 422);
             return;
         }
-        if ($newStockRaw !== null && (float)$newStockRaw < 0) {
+        if ($newStockRaw !== null && (!is_numeric($newStockRaw) || (float)$newStockRaw < 0)) {
             Response::error('new_stock cannot be negative.', 422);
             return;
         }
 
         $pdo = Database::getConnection();
 
-        $prodStmt = $pdo->prepare("SELECT id, name, sku, purchase_price, selling_price, wholesale_price, current_stock FROM products WHERE id = ?");
-        $prodStmt->execute([$productId]);
-        $product = $prodStmt->fetch(PDO::FETCH_ASSOC);
-
-        if (!$product) {
-            Response::error('Product not found.', 404);
-            return;
-        }
-
-        // Fetch current branch stock
-        $bsStmt = $pdo->prepare("SELECT current_stock FROM branch_stocks WHERE branch_id = ? AND product_id = ?");
-        $bsStmt->execute([$branchId, $productId]);
-        $currentBranchStock = (float)($bsStmt->fetchColumn() ?: 0.00);
-
-        if ($adjustmentType === 'ADJUSTMENT_IN') {
-            $newStock = $currentBranchStock + (float)$quantityRaw;
-        } elseif ($adjustmentType === 'ADJUSTMENT_OUT') {
-            if ((float)$quantityRaw > $currentBranchStock + 0.001) {
-                Response::error('Cannot deduct more than available branch stock (' . $currentBranchStock . ').', 422);
-                return;
+        // Idempotency (major 12): a retried adjustment must not move
+        // stock twice. Note new_stock retries are naturally harmless,
+        // quantity retries are not.
+        $idempotencyKey = Idempotency::parseKey($request);
+        $idempotencyHash = $idempotencyKey !== null
+            ? Idempotency::requestHash(
+                ['scope' => 'inventory_adjust', 'user_id' => (int)$session['userId']],
+                $request->body()
+            )
+            : null;
+        if ($idempotencyKey !== null) {
+            $record = Idempotency::findRecord($pdo, 'inventory_adjust', $idempotencyKey, $idempotencyHash);
+            if ($record !== null) {
+                Idempotency::replayRecord($record, 'Stock adjustment already recorded. Returning the original adjustment.');
             }
-            $newStock = $currentBranchStock - (float)$quantityRaw;
-        } else {
-            $newStock = (float)$newStockRaw;
         }
-
-        $difference = $newStock - $currentBranchStock;
-        if (abs($difference) < 0.001) {
-            Response::success(null, 'Stock is already at the specified quantity. No adjustment necessary.');
-            return;
-        }
-
-        $txType = ($difference > 0) ? 'ADJUSTMENT_IN' : 'ADJUSTMENT_OUT';
 
         Database::beginTransaction();
-
         try {
+            $idempotencyRecordId = $idempotencyKey !== null
+                ? Idempotency::claim($pdo, 'inventory_adjust', $idempotencyKey, $idempotencyHash, (int)$session['userId'])
+                : null;
+
+            // Row locks inside the transaction (major 9): product row
+            // first (same order as sales/purchases), then the branch
+            // stock row. Current stock is read only after locking, so
+            // two concurrent adjustments (or an adjustment racing a
+            // sale) serialize instead of both computing from a stale
+            // unlocked value and overwriting each other.
+            $prodStmt = $pdo->prepare(
+                "SELECT id, name, sku, purchase_price, selling_price, wholesale_price, current_stock
+                 FROM products WHERE id = ? FOR UPDATE"
+            );
+            $prodStmt->execute([$productId]);
+            $product = $prodStmt->fetch(PDO::FETCH_ASSOC);
+            if (!$product) {
+                Database::rollBack();
+                Response::error('Product not found.', 404);
+                return;
+            }
+            $branchStmt = $pdo->prepare("SELECT id FROM branches WHERE id = ? FOR UPDATE");
+            $branchStmt->execute([$branchId]);
+            if (!$branchStmt->fetchColumn()) {
+                Database::rollBack();
+                Response::error('Branch not found.', 422);
+                return;
+            }
+            $bsStmt = $pdo->prepare(
+                "SELECT current_stock FROM branch_stocks
+                 WHERE branch_id = ? AND product_id = ? FOR UPDATE"
+            );
+            $bsStmt->execute([$branchId, $productId]);
+            $bsValue = $bsStmt->fetchColumn();
+            $currentBranchStock = $bsValue === false ? 0.00 : (float)$bsValue;
+
+            if ($adjustmentType === 'ADJUSTMENT_IN') {
+                $newStock = round($currentBranchStock + (float)$quantityRaw, 2);
+            } elseif ($adjustmentType === 'ADJUSTMENT_OUT') {
+                if ((float)$quantityRaw > $currentBranchStock + 0.001) {
+                    Database::rollBack();
+                    Response::error('Cannot deduct more than available branch stock (' . $currentBranchStock . ').', 422);
+                    return;
+                }
+                $newStock = round($currentBranchStock - (float)$quantityRaw, 2);
+            } else {
+                $newStock = round((float)$newStockRaw, 2);
+            }
+
+            $difference = round($newStock - $currentBranchStock, 2);
+            $payload = [
+                'product_id'   => $productId,
+                'branch_id'    => $branchId,
+                'stock_before' => $currentBranchStock,
+                'stock_after'  => $newStock,
+                'difference'   => $difference,
+            ];
+            if (abs($difference) < 0.001) {
+                if ($idempotencyRecordId !== null) {
+                    Idempotency::complete($pdo, $idempotencyRecordId, 'inventory_adjust', $productId, $payload);
+                }
+                Database::commit();
+                $payload['idempotent_replay'] = false;
+                Response::success($payload, 'Stock is already at the specified quantity. No adjustment necessary.');
+                return;
+            }
+
+            $txType = ($difference > 0) ? 'ADJUSTMENT_IN' : 'ADJUSTMENT_OUT';
+
             // Update branch stock
             $pdo->prepare("
                 INSERT INTO branch_stocks (branch_id, product_id, current_stock, minimum_stock)
@@ -263,9 +325,6 @@ class InventoryController
             // Keep batch layers consistent with branch stock:
             // IN creates an adjustment batch at current cost; OUT depletes FIFO.
             if ($difference > 0) {
-                // Stage G: adjustment batch at current cost with the
-                // product's current selling prices (explicit request
-                // prices win), plus a batch transaction log.
                 $adjRetail = $request->body('retail_selling_price') !== null
                     && (float)$request->body('retail_selling_price') > 0
                     ? (float)$request->body('retail_selling_price')
@@ -331,16 +390,21 @@ class InventoryController
                 $request->getClientIp()
             );
 
+            if ($idempotencyRecordId !== null) {
+                Idempotency::complete($pdo, $idempotencyRecordId, 'inventory_adjust', $productId, $payload);
+            }
             Database::commit();
 
-            Response::success([
-                'product_id'   => $productId,
-                'stock_before' => $currentBranchStock,
-                'stock_after'  => $newStock,
-                'difference'   => $difference,
-            ], 'Inventory stock adjusted successfully!');
+            $payload['idempotent_replay'] = false;
+            Response::success($payload, 'Inventory stock adjusted successfully!');
         } catch (\Throwable $e) {
             Database::rollBack();
+            if ($idempotencyKey !== null && Idempotency::isUniqueViolation($e)) {
+                $record = Idempotency::findRecord($pdo, 'inventory_adjust', $idempotencyKey, $idempotencyHash);
+                if ($record !== null) {
+                    Idempotency::replayRecord($record, 'Stock adjustment already recorded. Returning the original adjustment.');
+                }
+            }
             error_log("Failed to adjust stock: " . $e->getMessage());
             Response::error('Unable to adjust stock. Please check inputs and try again.', 400);
         }

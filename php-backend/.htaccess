@@ -1,48 +1,97 @@
-# Apache Configuration for PHP REST API (Shared Hosting / cPanel compatible)
+# Apache/LiteSpeed configuration for the PHP REST API (cPanel / Hostinger).
+#
+# Supported layouts (item 30):
+#   A) Standard: frontend in public_html/, this folder at
+#      public_html/php-backend/. The root .htaccess rewrites /api/* here,
+#      and uploaded images are served at /php-backend/uploads/<file>.
+#   B) Backend as document root (dev / API-only host): /index.php and
+#      /uploads/<file>.
+#   C) Backend under any other subfolder prefix, e.g. /pos/php-backend/:
+#      images at /pos/php-backend/uploads/<file>.
+# The API derives the image URL prefix from SCRIPT_NAME
+# (config/config.php), so this file must serve uploads at that same
+# relative path in every layout.
+#
+# DO NOT add "RewriteBase /" (or any absolute RewriteBase): in
+# per-directory context Apache already defaults the base to this
+# directory's URL prefix. An absolute base breaks layout A/C --
+# "index.php" would resolve to the frontend /index.php and
+# "uploads/<file>" to /uploads/<file> (the SPA), so API fallthrough
+# and uploaded images break while /api/* (rewritten by the root
+# .htaccess straight to this index.php) misleadingly still works.
+# Every substitution below is deliberately relative.
+
 <IfModule mod_rewrite.c>
     RewriteEngine On
-    RewriteBase /
 
-    # Enable HTTP Authorization header in PHP CGI/FastCGI environments (cPanel/Hostinger/GoDaddy)
+    # Enable HTTP Authorization header in PHP CGI/FastCGI environments
+    # (cPanel/Hostinger/GoDaddy strip it otherwise; Bearer auth breaks).
     SetEnvIf Authorization "(.*)" HTTP_AUTHORIZATION=$1
     <IfModule mod_authz_core.c>
         CGIPassAuth On
     </IfModule>
 
-    # Block direct access to sensitive configuration files and directories
-    RewriteRule ^config/.*$ - [F,L]
-    RewriteRule ^core/.*$ - [F,L]
-    RewriteRule ^controllers/.*$ - [F,L]
-    RewriteRule ^migrations/.*$ - [F,L]
-    RewriteRule ^\.env.*$ - [F,L]
-    RewriteRule ^database\.sql$ - [F,L]
-    RewriteRule ^seed\.sql$ - [F,L]
-    RewriteRule ^seed-demo\.sql$ - [F,L]
-    RewriteRule ^scripts/.*$ - [F,L]
-    RewriteRule ^backups/.*$ - [F,L]
-    RewriteRule ^migrate\.php$ - [F,L]
-    RewriteRule ^migrate_schema\.php$ - [F,L]
+    # --- Deny sensitive files/directories (before any pass-through) ---
+    # Source/config/migration/backup directories: never web-accessible,
+    # even though index.php includes files from them server-side.
+    RewriteRule ^(?:config|core|controllers|migrations|scripts|backups)(?:/|$) - [F,L]
+    # Dotfiles anywhere under the backend: .env, .env.example, .htaccess,
+    # uploads/.htaccess, VCS leftovers.
+    RewriteRule (^|/)\. - [F,L]
+    # Dumps, logs, docs and config leftovers in any backend folder.
+    RewriteRule \.(?:sql|log|bak|old|md|ini|ya?ml|toml)$ - [F,L,NC]
+    # Migration scripts are CLI / ADMIN-API only, never direct web hits.
+    RewriteRule ^migrate(?:_schema)?\.php$ - [F,L]
+    RewriteRule ^composer\.(?:json|lock)$ - [F,L]
+    # index.php is the only executable entry point in this directory.
+    RewriteCond %{REQUEST_URI} !/index\.php$
+    RewriteRule ^[^/]+\.php$ - [F,L]
 
-    # Serve existing static files in uploads directly
+    # --- Uploaded product images: static, image extensions only ---
+    # UploadController only ever writes jpg/png/webp/gif. Serve those
+    # files directly (relative, so the subfolder prefix is preserved);
+    # anything else under uploads/ -- missing file, script, svg, the
+    # directory itself -- is a plain 404, never the API or SPA HTML,
+    # and never executed. uploads/.htaccess adds a second layer.
     RewriteCond %{REQUEST_FILENAME} -f
-    RewriteRule ^uploads/(.*)$ uploads/$1 [L]
+    RewriteRule ^uploads/.*\.(?:jpe?g|png|webp|gif)$ - [L,NC]
+    RewriteRule ^uploads/ - [R=404,L]
 
-    # Route all API and other requests to index.php
+    # --- API routing: everything else that is not a real file/dir ---
+    # Relative "index.php" resolves inside this directory in layouts
+    # A, B and C alike. QSA keeps the query string.
     RewriteCond %{REQUEST_FILENAME} !-f
     RewriteCond %{REQUEST_FILENAME} !-d
-    RewriteRule ^(.*)$ index.php [QSA,L]
+    RewriteRule ^ index.php [QSA,L]
 </IfModule>
 
-# Security Headers
+# Defence in depth if mod_rewrite is unavailable or a rule above is
+# edited away: still refuse the sensitive basenames in this directory
+# and below. (Directory denies above rely on mod_rewrite; the deploy
+# checklist verifies them on the real host.)
+<FilesMatch "(?i)(^\.env.*|\.(sql|log|bak|old|md|ini|ya?ml|toml)$|^migrate(_schema)?\.php$|^composer\.(json|lock)$)">
+    <IfModule mod_authz_core.c>
+        Require all denied
+    </IfModule>
+    <IfModule !mod_authz_core.c>
+        Order allow,deny
+        Deny from all
+    </IfModule>
+</FilesMatch>
+
+# A request for this directory itself runs the API entry point.
+DirectoryIndex index.php
+
+# Disable directory browsing
+Options -Indexes
+
+# Security headers
 <IfModule mod_headers.c>
     Header always set X-Content-Type-Options "nosniff"
     Header always set X-Frame-Options "SAMEORIGIN"
     Header always set X-XSS-Protection "1; mode=block"
     Header always set Referrer-Policy "strict-origin-when-cross-origin"
 </IfModule>
-
-# Disable Directory Browsing
-Options -Indexes
 
 # Set default UTF-8 charset
 AddDefaultCharset UTF-8

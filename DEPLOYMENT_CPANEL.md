@@ -76,7 +76,7 @@ Then open **phpMyAdmin**, select the new database, *Import* tab, and
 import from your computer, in this order:
 
 1. `php-backend/database.sql` — all tables. A fresh install already
-   includes and records **migrations 001–019** in `schema_migrations`;
+   includes and records **migrations 001–020** in `schema_migrations`;
    do **not** import the individual files in `php-backend/migrations/`
    on a fresh install.
 2. `php-backend/seed.sql` — clean fresh-start seed: roles, one main
@@ -85,6 +85,15 @@ import from your computer, in this order:
 
 Never import `php-backend/seed-demo.sql` into a client database — it is
 demo data for disposable test databases only.
+
+> **⚠️ `database.sql` is a fresh-install file, never an update.**
+> It starts with `DROP TABLE IF EXISTS` for every table. Re-importing
+> it into a database that already has data **deletes all users, sales,
+> khata balances, stock and settings** and recreates empty tables.
+> Import it exactly once, into a new empty database. To update a live
+> database use migrations (step 8); to restore data use a backup
+> (step 9). The same applies to re-running `seed.sql` over live
+> settings — it overwrites the seeded settings values.
 
 ## 4. Upload files (exact layout)
 
@@ -122,6 +131,21 @@ Rules:
   is blocked — see step 8).
 - Never overwrite `php-backend/.env` or `php-backend/uploads/` when
   uploading an update.
+- **Never add `RewriteBase /`** (or any absolute `RewriteBase`) to
+  either `.htaccess`. Both files use relative rewrites on purpose:
+  Apache's per-directory default base is the folder's own URL prefix,
+  so `/api/*`, the SPA fallback and uploaded-image URLs
+  (`/php-backend/uploads/<file>`) stay correct with the backend in
+  `public_html/php-backend/`, and the backend file also works if the
+  backend is ever the document root (`/uploads/<file>`). An absolute
+  base silently sends image/API fallthrough requests to the domain
+  root (the SPA) while `/api/*` still appears to work.
+- After uploading, confirm the sensitive paths are refused (403, not
+  file contents): `/php-backend/.env`, `/php-backend/config/config.php`,
+  `/php-backend/database.sql` (if still present),
+  `/php-backend/migrate_schema.php`. If any of them downloads or runs,
+  stop — an `.htaccess` is missing or `mod_rewrite`/`.htaccess` is
+  disabled on the host.
 
 ## 5. Backend configuration (`php-backend/.env`)
 
@@ -150,15 +174,35 @@ Notes:
   `DB_NAME`/`DB_USER`/`DB_PASS` are missing the API refuses to start.
 - `DB_HOST` on Hostinger/cPanel shared hosting is `127.0.0.1` or
   `localhost` (use the value shown on the MySQL Databases page).
-- Do not set `MIGRATION_KEY`. Leaving it unset disables web access to
-  the migration runner, which is what we want (step 8).
+- Do not set `MIGRATION_KEY`. Direct web access to
+  `migrate_schema.php` is blocked by `php-backend/.htaccess` anyway,
+  and neither the CLI runner nor the ADMIN-only migration API route
+  needs the key (step 8).
+- Copying `.env.example` as-is must leave `CORS_ORIGINS` commented
+  out (the example origin is a placeholder, not a real setting). If
+  your `.env` has an active `CORS_ORIGINS=...example.com` line,
+  comment it out for the single-domain setup.
 
-Verify the API before continuing:
+Verify the API before continuing — **two** checks, because the first
+one does not touch the database:
 
 ```
 https://your-domain.example/api/health
 -> {"success":true,"data":{"status":"healthy"}}
 ```
+
+`/api/health` only proves PHP runs and the `/api/*` rewrite reaches
+`php-backend/index.php`; it returns healthy even with wrong database
+credentials. Prove the database connection separately:
+
+```
+https://your-domain.example/api/auth/setup-status
+-> {"success":true,"data":{"setup_required":true}}   (fresh install)
+```
+
+If health is fine but setup-status errors (500), the problem is the
+database name/user/password/host in `php-backend/.env` or the schema
+import (step 3) — not the `.htaccess`.
 
 ## 6. Uploads permissions
 
@@ -169,10 +213,19 @@ Uploaded product images live here and are **not** in the database dump —
 back this folder up separately (step 9) and preserve it on updates.
 They are served at `https://your-domain.example/php-backend/uploads/<file>`
 (the API returns that URL; `/uploads/...` without the `php-backend`
-prefix is the frontend app, not the image). Leave `UPLOAD_URL` unset
-for this standard layout — set it in `php-backend/.env` only if
-uploads are served from another path or a CDN. After the first product
-image upload, open the image in the browser and confirm it displays.
+prefix is the frontend app, not the image). The API derives that
+prefix from its own script path, so the same code returns
+`/uploads/<file>` if the backend is ever the document root, and
+`/<prefix>/php-backend/uploads/<file>` under a subfolder — provided
+neither `.htaccess` gains an absolute `RewriteBase` (step 4). Leave
+`UPLOAD_URL` unset for these layouts — set it in `php-backend/.env`
+only if uploads are served from another path or a CDN. Only
+jpg/png/webp/gif files are served from `uploads/`; a missing or
+non-image upload returns a plain 404 (never the app HTML, never
+executed as a script). After the first product image upload, open the
+image URL in the browser and confirm the picture itself displays —
+if you see the POS login/storefront instead, the URL prefix or an
+`.htaccess` is wrong (step 13).
 
 ## 7. SSL and force HTTPS
 
@@ -192,10 +245,10 @@ image upload, open the image in the browser and confirm it displays.
 4. Test after enabling: open `http://your-domain.example` (must land on
    HTTPS), then log in and submit one form over HTTPS.
 
-## 8. Migrations and updates (CLI only — never in the browser)
+## 8. Migrations and updates (CLI preferred; ADMIN API route exists)
 
 - **Fresh install:** nothing to run; `database.sql` already records
-  migrations **001–019**. If you have shell access, confirm:
+  migrations **001–020**. If you have shell access, confirm:
   `cd ~/public_html/php-backend && php migrate_schema.php --status`
   → `Pending Migrations: 0`.
 - **Updating an existing live database:** back up first (step 9), upload
@@ -210,14 +263,27 @@ image upload, open the image in the browser and confirm it displays.
   ```
 
   Shell access: Hostinger *Advanced → SSH Access* (plan-dependent);
-  cPanel *Terminal* if enabled. If the plan has no shell, ask the host
-  to enable it or run the migration during a maintenance window with
-  host support — do not work around it in the browser.
+  cPanel *Terminal* if enabled. CLI is the preferred route because
+  its output is visible and it does not depend on the web stack.
+- **A browser migration route does exist** (this guide previously
+  said otherwise): `GET /api/system/migrations` (status) and
+  `POST /api/system/migrations/run` (apply pending), both requiring a
+  signed-in **ADMIN** session — cashier/anonymous calls are refused.
+  Use it only as the no-shell fallback: back up first (step 9), sign
+  in as ADMIN over HTTPS, run it once, then confirm the status route
+  reports nothing pending. There is no UI button for it; it is an API
+  call, so prefer CLI whenever shell access is available.
+- Opening `php-backend/migrate_schema.php` directly in a browser is
+  **not** a route: `php-backend/.htaccess` refuses it (403), and with
+  `MIGRATION_KEY` unset (step 5) the script itself also refuses web
+  calls. Do not remove that block or set the key to work around it.
 - `migrate.php` is a one-time legacy SQLite→MySQL script that truncates
   tables. It is CLI-only by design and must **never** be opened in a
   browser or left reachable on the server; a fresh MySQL install does
   not need it at all.
-- There is deliberately no browser-run migration or backup endpoint.
+- There is no browser-run **backup** endpoint; backups are CLI/cron
+  only (step 9). Never "update" a live database by re-importing
+  `database.sql` — it drops every table (step 3 warning).
 
 ## 9. Backups (mysqldump) and restore
 
@@ -274,8 +340,14 @@ screen shows a one-time **Create Administrator Account** form.
    permanently afterwards (`POST /api/auth/setup` returns 409 once any
    user exists) — so do this immediately after deployment, before
    sharing the link.
-2. Sign in → **Settings**: real store name, address, phone/WhatsApp
-   numbers (the seed is neutral on purpose).
+2. Sign in → **Settings**: real store name, address and phone
+   numbers (the seed is neutral on purpose, with the phone fields
+   blank). **Primary Phone is the shop's WhatsApp number**: it drives
+   the floating WhatsApp button and the storefront inquiry chat;
+   Secondary Phone is the second WhatsApp/contact number. Set both
+   before sharing the link — while they are blank the storefront
+   falls back to numbers built into the frontend, which may not be
+   the numbers the client wants customers to reach.
 3. **Users Management**: create cashier accounts, each assigned to their
    branch (cashiers cannot switch branches).
 4. Opening data, in order: branches → products with per-branch opening
@@ -290,17 +362,25 @@ screen shows a one-time **Create Administrator Account** form.
   logged-out visitors — verify this after deployment in a private/
   incognito window (items must show; prices must not).
 - The floating green WhatsApp button (bottom-right) and the inquiry
-  drawer open a `wa.me` chat with the shop number built into the
-  frontend. After deployment, tap it and confirm it opens the correct
-  shop number; changing that number means editing the frontend and
-  redeploying (step 2 + 4), it is not a Settings field.
+  drawer open a `wa.me` chat with the shop number from **Settings →
+  Primary Phone** (Secondary Phone for the second number) — changing
+  the number is a Settings edit, no redeploy needed. The frontend
+  only supplies built-in fallback numbers while those Settings fields
+  are blank, so after deployment tap the button and confirm it opens
+  the number set in Settings; if it opens a different number, the
+  Settings fields were left blank (step 10).
 - Submit one test inquiry from the storefront and confirm it reaches
   the shop (this also proves POST forms survive the HTTPS/.htaccess
   setup).
 
 ## 12. Post-deploy checklist
 
-- [ ] `https://your-domain.example/api/health` → healthy
+- [ ] `https://your-domain.example/api/health` → healthy (PHP +
+      rewrite only; does not prove the database)
+- [ ] `https://your-domain.example/api/auth/setup-status` → success
+      response (proves the database connection and schema)
+- [ ] `/php-backend/.env`, `/php-backend/config/config.php` and
+      `/php-backend/migrate_schema.php` → 403, not contents
 - [ ] HTTP redirects to HTTPS; login works over HTTPS
 - [ ] First ADMIN created; setup form no longer appears
 - [ ] Cashier created, branch-assigned, can log in and open a shift
@@ -309,10 +389,11 @@ screen shows a one-time **Create Administrator Account** form.
 - [ ] Product image upload works (`uploads/` writable) and the image
       opens at `/php-backend/uploads/<file>`
 - [ ] Public storefront logged-out: items show, no prices/stock
-- [ ] Floating WhatsApp button opens the correct shop number;
-      test inquiry submitted successfully
+- [ ] Floating WhatsApp button opens the Settings → Primary Phone
+      number (not a built-in fallback); test inquiry submitted
+      successfully
 - [ ] Page refresh on an inner route (e.g. `/sales`) does not 404
-- [ ] `php migrate_schema.php --status` → 0 pending (001–019 applied)
+- [ ] `php migrate_schema.php --status` → 0 pending (001–020 applied)
 - [ ] Backup script run once by hand; dump exists outside `public_html`
       (default `~/backups`, permissions 700/600, 14-day prune active);
       cron scheduled; one restore tested into a disposable database
@@ -339,6 +420,16 @@ screen shows a one-time **Create Administrator Account** form.
 - **Image upload fails:** `uploads/` permissions (755/775, step 6) or
   PHP `upload_max_filesize`/`post_max_size` too small (PHP Configuration
   page in hPanel / MultiPHP INI Editor in cPanel).
+- **Uploaded image shows the POS/storefront or a broken icon:** open
+  the image URL directly. It must be
+  `/php-backend/uploads/<file>` and return the picture. The app HTML
+  instead means a wrong prefix or an absolute `RewriteBase` crept
+  into an `.htaccess` (step 4); a plain 404 means the file is not in
+  `php-backend/uploads/` or is not jpg/png/webp/gif. Do not "fix" it
+  by setting `UPLOAD_URL` to `/uploads` — that path is the frontend.
+- **`/api/health` healthy but login/setup fails:** health does not
+  check the database (step 5). Check `/api/auth/setup-status`, then
+  the `DB_*` values in `php-backend/.env` and the schema import.
 - **White page after update:** check the host error log (hPanel
   *Advanced → Error Log* / cPanel *Errors*), confirm PHP version is
   still 8.2+, and that `.env`/`uploads/` survived the upload.

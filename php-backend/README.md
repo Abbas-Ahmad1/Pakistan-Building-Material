@@ -28,6 +28,8 @@ php-backend/
 │   ├── UploadController.php         # Product image upload handler
 │   └── UsersController.php          # User accounts management
 ├── core/
+│   ├── Policy.php          # Cashier caps (5% discount, wholesale/custom ADMIN-only, Rs. 5,000 cash expense)
+│   ├── Idempotency.php     # Idempotency-Key parsing + request-hash replay rules
 │   ├── Database.php        # Singleton PDO wrapper with transaction methods
 │   ├── Request.php         # Input parsing, headers & token extractor
 │   ├── Response.php        # Standard JSON API responses
@@ -46,7 +48,7 @@ php-backend/
 ## Setup Instructions
 1. Import `database.sql` into your MySQL 8+ database.
 2. Import `seed.sql` (clean fresh-start seed). For disposable test databases only, additionally import `seed-demo.sql` for demo products/customers.
-3. Verify the fresh install: `cd php-backend && php migrate_schema.php --status` — migrations 001–019 are pre-applied by `database.sql`/`seed.sql` and should show as applied with 0 pending.
+3. Verify the fresh install: `cd php-backend && php migrate_schema.php --status` — migrations 001–020 are pre-applied by `database.sql`/`seed.sql` and should show as applied with 0 pending.
 4. Configure database credentials in `.env` (see `.env.example`); with
    `APP_ENV=production`, `DB_NAME`, `DB_USER` and `DB_PASS` are required.
 5. Open the app and create the first administrator via the one-time setup

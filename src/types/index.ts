@@ -66,7 +66,7 @@ export interface InventoryTransaction {
   product_name: string;
   sku: string;
   unit: string;
-  transaction_type: 'OPENING_STOCK' | 'PURCHASE' | 'SALE' | 'SALE_RETURN' | 'PURCHASE_RETURN' | 'ADJUSTMENT_IN' | 'ADJUSTMENT_OUT';
+  transaction_type: 'OPENING_STOCK' | 'PURCHASE' | 'SALE' | 'SALE_RETURN' | 'PURCHASE_RETURN' | 'SALE_VOID' | 'ADJUSTMENT_IN' | 'ADJUSTMENT_OUT' | string;
   reference_type: string;
   reference_id?: number | null;
   quantity: number;
@@ -75,6 +75,9 @@ export interface InventoryTransaction {
   stock_after: number;
   notes?: string;
   user_name?: string;
+  creator_name?: string;
+  branch_id?: number | null;
+  branch_name?: string | null;
   created_at: string;
 }
 
@@ -426,7 +429,7 @@ export interface Sale {
   void_advance_restored?: number;
   void_due_cancelled?: number;
   void_refund_reference?: string | null;
-  delivery_status?: 'DELIVERED' | 'PARTIAL' | 'PENDING';
+  delivery_status?: 'DELIVERED' | 'PARTIAL_DELIVERY' | 'PENDING_DELIVERY' | 'PARTIAL' | 'PENDING' | string;
   total_purchased_qty?: number;
   total_delivered_qty?: number;
   total_remaining_qty?: number;

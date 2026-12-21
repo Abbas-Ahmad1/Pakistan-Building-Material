@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace App\Controllers;
 
 use App\Core\Auth;
+use App\Core\Policy;
 use App\Core\Database;
 use App\Core\Request;
 use App\Core\Response;
@@ -16,6 +17,20 @@ class AuthController
     private const DUMMY_HASH = '$2y$10$usesomesillystringfore7hnbRJHxXVLeakoG8K30oukPsA.ztMG';
     private const MAX_FAILED_ATTEMPTS = 5;
     private const LOCKOUT_MINUTES = 15;
+    // Distributed-attack guard (re-audit major 7): this many failures
+    // for one account across ALL IPs inside the lockout window means
+    // someone is rotating IPs. From then on only an IP that has
+    // successfully signed in to this account before may keep trying;
+    // unknown IPs get 429 until the window passes. A hard global lock
+    // would let an attacker lock the owner out at will (DoS), so the
+    // owner's known IP is never blocked by other people's failures
+    // (its own per-IP cap above still applies).
+    private const GLOBAL_FAILED_ATTEMPTS = 25;
+    // Credential-stuffing guard: failures from one IP across all
+    // accounts inside the window.
+    private const IP_FAILED_ATTEMPTS = 100;
+    // Change-password: failed current-password guesses per user+IP.
+    private const CHANGE_PASSWORD_MAX_FAILED = 5;
 
     /**
      * GET /api/auth/setup-status
@@ -50,6 +65,13 @@ class AuthController
         }
         if (strlen($password) < 8) {
             Response::error('Password must be at least 8 characters.', 422);
+            return;
+        }
+        // Username and email are both login identifiers: a username
+        // that looks like an email (or equals the email) would make
+        // login ambiguous between accounts (re-audit major 6).
+        if (str_contains($username, '@') || strcasecmp($username, $email) === 0) {
+            Response::error('Username cannot be an email address. Choose a plain username without @.', 422);
             return;
         }
 
@@ -142,9 +164,17 @@ class AuthController
             FROM users u
             INNER JOIN roles r ON u.role_id = r.id
             WHERE u.username = :username OR u.email = :email
+            ORDER BY CASE WHEN :is_email = 1 AND u.email = :email2 THEN 0
+                          WHEN :is_email2 = 0 AND u.username = :username2 THEN 0
+                          ELSE 1 END, u.id ASC
             LIMIT 1
         ");
-        $stmt->execute([':username' => $username, ':email' => $username]);
+        $isEmailIdentifier = str_contains($username, '@') ? 1 : 0;
+        $stmt->execute([
+            ':username' => $username, ':email' => $username,
+            ':is_email' => $isEmailIdentifier, ':email2' => $username,
+            ':is_email2' => $isEmailIdentifier, ':username2' => $username,
+        ]);
         $user = $stmt->fetch(PDO::FETCH_ASSOC);
 
         // Every identifier that maps to this account (submitted value plus
@@ -162,7 +192,9 @@ class AuthController
         // can never split again.
         $attemptKey = $user ? strtolower((string)$user['username']) : strtolower($username);
 
-        if ($this->isLockedOut($pdo, $identifiers, $ip)) {
+        if ($this->isLockedOut($pdo, $identifiers, $ip)
+            || $this->isIpStuffing($pdo, $ip)
+            || $this->isGloballyAttacked($pdo, $identifiers, $ip)) {
             Response::error('Too many failed login attempts. Please try again later.', 429);
             return;
         }
@@ -212,6 +244,7 @@ class AuthController
                 'branch_id'   => $branchId,
                 'branch_name' => $branch['name'],
                 'branch_code' => $branch['code'],
+                'limits'      => Policy::limitsFor(['role' => strtoupper($user['role_name'])]),
             ],
         ], 'Login successful. Welcome back!');
     }
@@ -221,7 +254,7 @@ class AuthController
      *                              all belong to the same account (or just
      *                              the submitted value when unknown).
      */
-    private function isLockedOut(PDO $pdo, array $identifiers, string $ip): bool
+    private function isLockedOut(PDO $pdo, array $identifiers, string $ip, int $maxFailed = self::MAX_FAILED_ATTEMPTS): bool
     {
         try {
             $placeholders = implode(',', array_fill(0, count($identifiers), '?'));
@@ -232,11 +265,63 @@ class AuthController
                   AND attempted_at > (NOW() - INTERVAL ? MINUTE)
             ");
             $stmt->execute([...$identifiers, $ip, self::LOCKOUT_MINUTES]);
-            return (int)$stmt->fetchColumn() >= self::MAX_FAILED_ATTEMPTS;
+            return (int)$stmt->fetchColumn() >= $maxFailed;
         } catch (\Throwable $e) {
             // If migration 007 has not run yet, do not lock everyone out;
             // the migration is part of this stage's deployment checklist.
             error_log('Login rate-limit check unavailable: ' . $e->getMessage());
+            return false;
+        }
+    }
+
+    /**
+     * True when this account is under a distributed guessing attack
+     * (GLOBAL_FAILED_ATTEMPTS failures across all IPs in the window)
+     * AND this IP has never successfully signed in to it. Known IPs
+     * are exempt so an attacker cannot lock the owner out.
+     *
+     * @param string[] $identifiers
+     */
+    private function isGloballyAttacked(PDO $pdo, array $identifiers, string $ip): bool
+    {
+        try {
+            $placeholders = implode(',', array_fill(0, count($identifiers), '?'));
+            $stmt = $pdo->prepare("
+                SELECT COUNT(*) FROM login_attempts
+                WHERE LOWER(username) IN ({$placeholders})
+                  AND success = 0
+                  AND attempted_at > (NOW() - INTERVAL ? MINUTE)
+            ");
+            $stmt->execute([...$identifiers, self::LOCKOUT_MINUTES]);
+            if ((int)$stmt->fetchColumn() < self::GLOBAL_FAILED_ATTEMPTS) {
+                return false;
+            }
+            $knownStmt = $pdo->prepare("
+                SELECT COUNT(*) FROM login_attempts
+                WHERE LOWER(username) IN ({$placeholders})
+                  AND ip_address = ? AND success = 1
+            ");
+            $knownStmt->execute([...$identifiers, $ip]);
+            return (int)$knownStmt->fetchColumn() === 0;
+        } catch (\Throwable $e) {
+            error_log('Login global rate-limit check unavailable: ' . $e->getMessage());
+            return false;
+        }
+    }
+
+    /** True when one IP is failing across many accounts (stuffing). */
+    private function isIpStuffing(PDO $pdo, string $ip): bool
+    {
+        try {
+            $stmt = $pdo->prepare("
+                SELECT COUNT(*) FROM login_attempts
+                WHERE ip_address = ? AND success = 0
+                  AND attempted_at > (NOW() - INTERVAL ? MINUTE)
+            ");
+            $stmt->execute([$ip, self::LOCKOUT_MINUTES]);
+            return (int)$stmt->fetchColumn() >= self::IP_FAILED_ATTEMPTS;
+        } catch (\Throwable $e) {
+            error_log('Login IP rate-limit check unavailable: ' . $e->getMessage());
             return false;
         }
     }
@@ -249,7 +334,7 @@ class AuthController
             );
             $stmt->execute([$username, $ip, $success ? 1 : 0]);
             // Opportunistic cleanup of old rows.
-            $pdo->exec("DELETE FROM login_attempts WHERE attempted_at < (NOW() - INTERVAL 1 DAY)");
+            $pdo->exec("DELETE FROM login_attempts WHERE attempted_at < (NOW() - INTERVAL 30 DAY)");
         } catch (\Throwable $e) {
             error_log('Login attempt recording unavailable: ' . $e->getMessage());
         }
@@ -294,14 +379,26 @@ class AuthController
         }
 
         $pdo = Database::getConnection();
+        // Rate limit current-password guesses (re-audit major 7): a
+        // stolen session must not become an offline-speed password
+        // oracle. Failures are recorded in login_attempts under a
+        // change-password key so they never pollute login lockouts.
+        $attemptKey = 'change-password:' . (int)$session['userId'];
+        $ip = $request->getClientIp();
+        if ($this->isLockedOut($pdo, [$attemptKey], $ip, self::CHANGE_PASSWORD_MAX_FAILED)) {
+            Response::error('Too many failed attempts. Please try again later.', 429);
+            return;
+        }
         $stmt = $pdo->prepare("SELECT password_hash FROM users WHERE id = ?");
         $stmt->execute([$session['userId']]);
         $hash = $stmt->fetchColumn();
 
         if (!$hash || !password_verify($current, (string)$hash)) {
+            $this->recordAttempt($pdo, $attemptKey, $ip, false);
             Response::error('Current password is incorrect.', 401);
             return;
         }
+        $this->clearFailedAttempts($pdo, [$attemptKey], $ip);
 
         $pdo->prepare("UPDATE users SET password_hash = ? WHERE id = ?")
             ->execute([password_hash($new, PASSWORD_BCRYPT), $session['userId']]);
@@ -352,6 +449,7 @@ class AuthController
             'branch_id'   => (int)$session['branchId'],
             'branch_name' => $user['branch_name'] ?? 'Main Branch',
             'branch_code' => $user['branch_code'] ?? 'MB-01',
+            'limits' => Policy::limitsFor($session),
         ]);
     }
 

@@ -13,6 +13,8 @@ import {
   CheckCircle2,
   X,
   RefreshCw,
+  Pencil,
+  Trash2,
 } from 'lucide-react';
 import { apiRequest } from '../services/api';
 import {
@@ -46,6 +48,18 @@ export const SuppliersView: React.FC = () => {
     address: '',
   });
   const [createError, setCreateError] = useState('');
+
+  // Edit / Delete Supplier (ADMIN only; backend PUT/DELETE /api/suppliers/{id}).
+  // Delete is refused by the backend (409) when the supplier has any
+  // financial history — that message is shown, and INACTIVE is the
+  // suggested alternative there.
+  const [editingSupplier, setEditingSupplier] = useState<Supplier | null>(null);
+  const [editForm, setEditForm] = useState({ name: '', company: '', phone: '', email: '', address: '', status: 'ACTIVE' });
+  const [editError, setEditError] = useState('');
+  const [isSavingEdit, setIsSavingEdit] = useState(false);
+  const [deletingSupplier, setDeletingSupplier] = useState<Supplier | null>(null);
+  const [deleteError, setDeleteError] = useState('');
+  const [isDeleting, setIsDeleting] = useState(false);
 
   // Pay Supplier Modal
   const [paySupplier, setPaySupplier] = useState<Supplier | null>(null);
@@ -163,6 +177,77 @@ export const SuppliersView: React.FC = () => {
     } catch (err) {
       console.error('Error adding supplier:', err);
       setCreateError('Failed to add supplier. Please try again.');
+    }
+  };
+
+  const openEditSupplier = (supplier: Supplier) => {
+    setEditError('');
+    setEditForm({
+      name: supplier.name || '',
+      company: supplier.company || '',
+      phone: supplier.phone || '',
+      email: supplier.email || '',
+      address: supplier.address || '',
+      status: supplier.status || 'ACTIVE',
+    });
+    setEditingSupplier(supplier);
+  };
+
+  const handleEditSupplier = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingSupplier || isSavingEdit) return;
+    if (!editForm.name.trim() && !editForm.company.trim()) {
+      setEditError('Supplier contact person or company name is required.');
+      return;
+    }
+    setIsSavingEdit(true);
+    setEditError('');
+    try {
+      const res = await apiRequest(`/api/suppliers/${editingSupplier.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          name: editForm.name.trim(),
+          company: editForm.company.trim(),
+          phone: editForm.phone.trim(),
+          email: editForm.email.trim(),
+          address: editForm.address.trim(),
+          status: editForm.status,
+        }),
+      });
+      if (res.success) {
+        setActionMessage({ type: 'success', text: res.message || 'Supplier updated successfully.' });
+        setEditingSupplier(null);
+        fetchSuppliers();
+      } else {
+        setEditError(res.message || 'Failed to update supplier. Please try again.');
+      }
+    } catch (err) {
+      console.error('Error updating supplier:', err);
+      setEditError('Failed to update supplier. Please try again.');
+    } finally {
+      setIsSavingEdit(false);
+    }
+  };
+
+  const handleDeleteSupplier = async () => {
+    if (!deletingSupplier || isDeleting) return;
+    setIsDeleting(true);
+    setDeleteError('');
+    try {
+      const res = await apiRequest(`/api/suppliers/${deletingSupplier.id}`, { method: 'DELETE' });
+      if (res.success) {
+        setActionMessage({ type: 'success', text: res.message || 'Supplier deleted successfully.' });
+        setDeletingSupplier(null);
+        fetchSuppliers();
+      } else {
+        // e.g. 409: supplier has purchases/payments history.
+        setDeleteError(res.message || 'Failed to delete supplier. Please try again.');
+      }
+    } catch (err) {
+      console.error('Error deleting supplier:', err);
+      setDeleteError('Failed to delete supplier. Please try again.');
+    } finally {
+      setIsDeleting(false);
     }
   };
 
@@ -567,6 +652,11 @@ export const SuppliersView: React.FC = () => {
                     <td className="py-3 px-4">
                       <div className="font-bold text-stone-900">{s.company || s.name}</div>
                       <span className="text-[10px] text-stone-500">ID #{s.id}</span>
+                      {s.status && s.status !== 'ACTIVE' && (
+                        <span className="ml-1.5 inline-flex items-center px-1.5 py-0.5 rounded-full text-[9px] font-bold bg-stone-200 text-stone-700">
+                          {s.status}
+                        </span>
+                      )}
                     </td>
 
                     <td className="py-3 px-4 font-medium text-stone-800">{s.name}</td>
@@ -628,6 +718,27 @@ export const SuppliersView: React.FC = () => {
                         >
                           Ledger
                         </button>
+
+                        {isAdmin && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => openEditSupplier(s)}
+                              className="p-1.5 bg-stone-100 hover:bg-stone-200 text-stone-700 rounded-lg transition-colors"
+                              title="Edit Supplier (Admin)"
+                            >
+                              <Pencil className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => { setDeleteError(''); setDeletingSupplier(s); }}
+                              className="p-1.5 bg-rose-50 hover:bg-rose-100 text-rose-700 rounded-lg transition-colors"
+                              title="Delete Supplier (Admin)"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </>
+                        )}
                       </div>
                     </td>
                   </tr>
@@ -842,6 +953,88 @@ export const SuppliersView: React.FC = () => {
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* ================= MODAL: EDIT SUPPLIER (ADMIN) ================= */}
+      {editingSupplier && isAdmin && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/60 backdrop-blur-xs p-4">
+          <div className="bg-white rounded-xl shadow-2xl max-w-md w-full p-6 space-y-4">
+            <div className="flex justify-between items-start border-b border-stone-100 pb-3">
+              <h3 className="text-base font-bold text-stone-900">Edit Supplier / Vendor</h3>
+              <button type="button" onClick={() => setEditingSupplier(null)} className="text-stone-400 hover:text-stone-700">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <form onSubmit={handleEditSupplier} className="space-y-3">
+              <div>
+                <label className="block text-xs font-semibold text-stone-700 mb-1">Company / Factory Name</label>
+                <input type="text" value={editForm.company} onChange={(e) => setEditForm({ ...editForm, company: e.target.value })} className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs" />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-stone-700 mb-1">Contact Person Name</label>
+                <input type="text" value={editForm.name} onChange={(e) => setEditForm({ ...editForm, name: e.target.value })} className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs" />
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-xs font-semibold text-stone-700 mb-1">Phone Number</label>
+                  <input type="text" value={editForm.phone} onChange={(e) => setEditForm({ ...editForm, phone: e.target.value })} className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs" />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-stone-700 mb-1">Email</label>
+                  <input type="email" value={editForm.email} onChange={(e) => setEditForm({ ...editForm, email: e.target.value })} className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs" />
+                </div>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-stone-700 mb-1">Factory / Warehouse Address</label>
+                <input type="text" value={editForm.address} onChange={(e) => setEditForm({ ...editForm, address: e.target.value })} className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs" />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-stone-700 mb-1">Status</label>
+                <select value={editForm.status} onChange={(e) => setEditForm({ ...editForm, status: e.target.value })} className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs bg-white">
+                  <option value="ACTIVE">ACTIVE</option>
+                  <option value="INACTIVE">INACTIVE</option>
+                </select>
+              </div>
+              {editError && (
+                <div className="p-3 bg-rose-50 rounded-lg border border-rose-200 text-xs text-rose-800">{editError}</div>
+              )}
+              <div className="flex justify-end space-x-2 pt-3 border-t border-stone-100">
+                <button type="button" onClick={() => setEditingSupplier(null)} className="px-4 py-2 border border-stone-300 text-stone-700 rounded-lg text-xs font-semibold hover:bg-stone-50">Cancel</button>
+                <button type="submit" disabled={isSavingEdit} className="px-4 py-2 bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white rounded-lg text-xs font-bold">
+                  {isSavingEdit ? 'Saving...' : 'Update Supplier'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ================= MODAL: DELETE SUPPLIER (ADMIN) ================= */}
+      {deletingSupplier && isAdmin && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/60 backdrop-blur-xs p-4">
+          <div className="bg-white rounded-xl shadow-2xl max-w-md w-full p-6 space-y-4">
+            <div className="flex justify-between items-start border-b border-stone-100 pb-3">
+              <h3 className="text-base font-bold text-stone-900">Delete Supplier?</h3>
+              <button type="button" onClick={() => setDeletingSupplier(null)} className="text-stone-400 hover:text-stone-700">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <p className="text-xs text-stone-600">
+              <span className="font-bold text-stone-900">{deletingSupplier.company || deletingSupplier.name}</span>{' '}
+              will be permanently deleted. A supplier with purchases, payments or opening
+              payables cannot be deleted — mark them INACTIVE from Edit instead.
+            </p>
+            {deleteError && (
+              <div className="p-3 bg-rose-50 rounded-lg border border-rose-200 text-xs text-rose-800">{deleteError}</div>
+            )}
+            <div className="flex justify-end space-x-2 pt-3 border-t border-stone-100">
+              <button type="button" onClick={() => setDeletingSupplier(null)} className="px-4 py-2 border border-stone-300 text-stone-700 rounded-lg text-xs font-semibold hover:bg-stone-50">Cancel</button>
+              <button type="button" onClick={handleDeleteSupplier} disabled={isDeleting} className="px-4 py-2 bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white rounded-lg text-xs font-bold">
+                {isDeleting ? 'Deleting...' : 'Delete Supplier'}
+              </button>
+            </div>
           </div>
         </div>
       )}

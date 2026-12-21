@@ -36,6 +36,15 @@ class ProductsController
             return;
         }
         $branchId = $isAdmin ? (int)($requestedBranch ?: $session['branchId']) : (int)$session['branchId'];
+        // Pagination (integration): limit/offset apply only when the
+        // caller sends them. POS/catalog callers that send no limit
+        // still receive the whole catalog, as before; paged callers
+        // (Inventory/Products) get a top-level `total` either way.
+        $rawLimit = $request->query('limit');
+        $limit = ($rawLimit === null || $rawLimit === '')
+            ? null
+            : max(1, min(1000, (int)$rawLimit));
+        $offset = max(0, (int)($request->query('offset', 0)));
 
         $pdo = Database::getConnection();
 
@@ -75,13 +84,14 @@ class ProductsController
             LEFT JOIN subcategories sc ON p.subcategory_id = sc.id
             LEFT JOIN suppliers s ON p.supplier_id = s.id
             LEFT JOIN branch_stocks bs ON p.id = bs.product_id AND bs.branch_id = :branch_id
-            WHERE 1=1
         ";
 
+        // One WHERE for list AND total count.
+        $where = " WHERE 1=1";
         $bindings = [':branch_id' => $branchId];
 
         if ($search !== '') {
-            $query .= " AND (p.name LIKE :search_1 OR p.sku LIKE :search_2 OR p.barcode LIKE :search_3 OR p.brand LIKE :search_4)";
+            $where .= " AND (p.name LIKE :search_1 OR p.sku LIKE :search_2 OR p.barcode LIKE :search_3 OR p.brand LIKE :search_4)";
             $bindings[':search_1'] = "%{$search}%";
             $bindings[':search_2'] = "%{$search}%";
             $bindings[':search_3'] = "%{$search}%";
@@ -89,28 +99,51 @@ class ProductsController
         }
 
         if ($categoryId && $categoryId !== 'all') {
-            $query .= " AND p.category_id = :cat_id";
+            $where .= " AND p.category_id = :cat_id";
             $bindings[':cat_id'] = (int)$categoryId;
         }
 
         if ($status && $status !== 'all') {
-            $query .= " AND p.status = :status";
+            $where .= " AND p.status = :status";
             $bindings[':status'] = $status;
         } else {
-            $query .= " AND p.status != 'discontinued'";
+            $where .= " AND p.status != 'discontinued'";
         }
 
         if ($stockStatus === 'out_of_stock') {
-            $query .= " AND COALESCE(bs.current_stock, 0) <= 0";
+            $where .= " AND COALESCE(bs.current_stock, 0) <= 0";
         } elseif ($stockStatus === 'low_stock') {
-            $query .= " AND COALESCE(bs.current_stock, 0) > 0 AND COALESCE(bs.current_stock, 0) <= COALESCE(bs.minimum_stock, p.minimum_stock)";
+            $where .= " AND COALESCE(bs.current_stock, 0) > 0 AND COALESCE(bs.current_stock, 0) <= COALESCE(bs.minimum_stock, p.minimum_stock)";
         }
 
-        $query .= " ORDER BY p.name ASC";
+        $query .= $where . " ORDER BY p.name ASC";
+        if ($limit !== null) {
+            $query .= " LIMIT :limit OFFSET :offset";
+        } elseif ($offset > 0) {
+            // Offset without an explicit limit: page from there with
+            // the maximum page size rather than ignoring the offset.
+            $limit = 1000;
+            $query .= " LIMIT :limit OFFSET :offset";
+        }
 
         $stmt = $pdo->prepare($query);
-        $stmt->execute($bindings);
+        foreach ($bindings as $k => $v) {
+            $stmt->bindValue($k, $v);
+        }
+        if ($limit !== null) {
+            $stmt->bindValue(':limit', $limit, PDO::PARAM_INT);
+            $stmt->bindValue(':offset', $offset, PDO::PARAM_INT);
+        }
+        $stmt->execute();
         $products = $stmt->fetchAll(PDO::FETCH_ASSOC);
+
+        $countStmt = $pdo->prepare(
+            "SELECT COUNT(*) FROM products p
+             LEFT JOIN branch_stocks bs ON p.id = bs.product_id AND bs.branch_id = :branch_id"
+            . $where
+        );
+        $countStmt->execute($bindings);
+        $total = (int)$countStmt->fetchColumn();
 
         // Normalize numeric values
         foreach ($products as &$prod) {
@@ -140,7 +173,11 @@ class ProductsController
             $prod['minimum_stock'] = (float)$prod['minimum_stock'];
         }
 
-        Response::success($products);
+        Response::success($products, '', 200, [
+            'total' => $total,
+            'limit' => $limit,
+            'offset' => $offset,
+        ]);
     }
 
     /**
@@ -154,6 +191,8 @@ class ProductsController
     {
         $search = trim((string)$request->query('search', ''));
         $categoryId = $request->query('category_id');
+        $limit = max(1, min(1000, (int)($request->query('limit', 1000))));
+        $offset = max(0, (int)($request->query('offset', 0)));
 
         $pdo = Database::getConnection();
         $query = "
@@ -171,26 +210,35 @@ class ProductsController
                 p.status
             FROM products p
             LEFT JOIN categories c ON p.category_id = c.id
-            WHERE p.status = 'active'
         ";
+        $where = " WHERE p.status = 'active'";
         $bindings = [];
 
         if ($search !== '') {
-            $query .= " AND (p.name LIKE :search_1 OR p.sku LIKE :search_2 OR p.brand LIKE :search_3)";
+            $where .= " AND (p.name LIKE :search_1 OR p.sku LIKE :search_2 OR p.brand LIKE :search_3)";
             $bindings[':search_1'] = "%{$search}%";
             $bindings[':search_2'] = "%{$search}%";
             $bindings[':search_3'] = "%{$search}%";
         }
         if ($categoryId && $categoryId !== 'all') {
-            $query .= " AND p.category_id = :cat_id";
+            $where .= " AND p.category_id = :cat_id";
             $bindings[':cat_id'] = (int)$categoryId;
         }
 
-        $query .= " ORDER BY p.name ASC LIMIT 1000";
+        $query .= $where . " ORDER BY p.name ASC LIMIT :limit OFFSET :offset";
 
         $stmt = $pdo->prepare($query);
-        $stmt->execute($bindings);
+        foreach ($bindings as $k => $v) {
+            $stmt->bindValue($k, $v);
+        }
+        $stmt->bindValue(':limit', $limit, PDO::PARAM_INT);
+        $stmt->bindValue(':offset', $offset, PDO::PARAM_INT);
+        $stmt->execute();
         $products = $stmt->fetchAll(PDO::FETCH_ASSOC);
+
+        $countStmt = $pdo->prepare("SELECT COUNT(*) FROM products p" . $where);
+        $countStmt->execute($bindings);
+        $total = (int)$countStmt->fetchColumn();
 
         foreach ($products as &$prod) {
             $prod['id'] = (int)$prod['id'];
@@ -198,7 +246,11 @@ class ProductsController
             $prod['in_stock'] = (bool)$prod['in_stock'];
         }
 
-        Response::success($products);
+        Response::success($products, '', 200, [
+            'total' => $total,
+            'limit' => $limit,
+            'offset' => $offset,
+        ]);
     }
 
     /**
@@ -890,7 +942,28 @@ class ProductsController
             $products = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
             $updatedCount = 0;
+            $batchesUpdated = 0;
             $updStmt = $pdo->prepare("UPDATE products SET selling_price = ? WHERE id = ?");
+            // POS prices come from the FIFO batches actually consumed
+            // (major 3), so a bulk price change must rewrite the
+            // remaining batches' retail price in the same transaction
+            // or old stock keeps selling at the old price while the
+            // screen says "updated". A batch wholesale price that was
+            // only mirroring the old retail price (equal or unset)
+            // follows the new retail price; a real wholesale price is
+            // left alone. Depleted batches keep their historical price.
+            $batchUpdStmt = $pdo->prepare(
+                "UPDATE inventory_batches
+                 SET retail_selling_price = ?,
+                     wholesale_selling_price = CASE
+                         WHEN wholesale_selling_price <= 0
+                           OR ABS(wholesale_selling_price - ?) < 0.005
+                         THEN ? ELSE wholesale_selling_price END
+                 WHERE product_id = ? AND remaining_quantity > 0
+                   AND (ABS(retail_selling_price - ?) >= 0.005
+                        OR wholesale_selling_price <= 0
+                        OR ABS(wholesale_selling_price - ?) < 0.005)"
+            );
             $histStmt = $pdo->prepare("
                 INSERT INTO product_price_history (
                     product_id, branch_id, old_cost, new_cost, cost_change_percent,
@@ -935,6 +1008,15 @@ class ProductsController
                     $newPrice = round($rounded > 0 ? $rounded : $newPrice, 2);
                 }
 
+                if ($newPrice > 0) {
+                    // Sync remaining batches even when the catalog price
+                    // itself did not move (stale batch prices from
+                    // before this fix get corrected by re-running).
+                    $batchUpdStmt->execute([
+                        $newPrice, $oldPrice, $newPrice, $p['id'], $newPrice, $oldPrice,
+                    ]);
+                    $batchesUpdated += $batchUpdStmt->rowCount();
+                }
                 if (abs($newPrice - $oldPrice) > 0.001 && $newPrice > 0) {
                     $updStmt->execute([$newPrice, $p['id']]);
                     $priceChangePercent = $oldPrice > 0 ? round((($newPrice - $oldPrice) / $oldPrice) * 100, 2) : 0.0;
@@ -958,16 +1040,16 @@ class ProductsController
                 'BULK_PRICE_UPDATE',
                 'Products',
                 null,
-                "Bulk updated prices for {$updatedCount} products ({$actionType}). Reason: {$reason}",
+                "Bulk updated prices for {$updatedCount} products, {$batchesUpdated} remaining batches ({$actionType}). Reason: {$reason}",
                 $request->getClientIp()
             );
 
             Database::commit();
             Response::success(
-                ['updated_count' => $updatedCount],
-                "Successfully updated prices for {$updatedCount} products.",
+                ['updated_count' => $updatedCount, 'batches_updated' => $batchesUpdated],
+                "Successfully updated prices for {$updatedCount} products ({$batchesUpdated} stock batches repriced).",
                 200,
-                ['updated_count' => $updatedCount]
+                ['updated_count' => $updatedCount, 'batches_updated' => $batchesUpdated]
             );
         } catch (\InvalidArgumentException $e) {
             Database::rollBack();
@@ -1010,6 +1092,14 @@ class ProductsController
             if ((int)$saleCheck->fetchColumn() > 0) {
                 // Soft-delete to discontinued to preserve historical accounting
                 $pdo->prepare("UPDATE products SET status = 'discontinued' WHERE id = ?")->execute([$id]);
+                $pdo->prepare(
+                    'INSERT INTO audit_logs (user_id, action, module, record_id, details, ip_address)
+                     VALUES (?, ?, ?, ?, ?, ?)'
+                )->execute([
+                    (int)$session['userId'], 'DELETE_PRODUCT', 'Products', $id,
+                    "Product ID: {$id} has sales history; status changed to discontinued",
+                    substr($request->getClientIp(), 0, 45),
+                ]);
                 Database::commit();
                 Response::success(null, 'Product has historical sales transactions. Status changed to "discontinued" to preserve accounting integrity.');
                 return;

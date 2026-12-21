@@ -71,6 +71,7 @@ export const ShiftThermalSlip: React.FC<ShiftThermalSlipProps> = ({ shift, setti
           {/* Printable 80mm Thermal Slip View */}
           <div
             id="thermal-shift-slip"
+            data-print-area="shift-slip"
             className="w-[80mm] max-w-[80mm] bg-white text-stone-900 p-4 shadow-md rounded-lg font-mono text-xs border border-stone-200 print:shadow-none print:border-none print:w-full print:p-1"
             style={{ fontSize: '11px', lineHeight: '1.4' }}
           >

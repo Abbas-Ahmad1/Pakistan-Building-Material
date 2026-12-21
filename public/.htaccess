@@ -1,20 +1,81 @@
 # Frontend SPA routing + single-domain API (Stage F)
 # Vite copies public/ into dist/, so this lands in public_html on deploy.
 # Layout: public_html/ = frontend dist, public_html/php-backend/ = API.
+#
+# DO NOT add "RewriteBase /": every substitution below is relative, so
+# Apache's per-directory default base (this directory's URL prefix)
+# keeps /api/*, the SPA fallback and uploaded-image URLs correct
+# whether this folder is the document root or sits under a subfolder
+# prefix. An absolute RewriteBase would send them to the domain root.
+
 <IfModule mod_rewrite.c>
     RewriteEngine On
 
-    # API requests go to the PHP backend entry point.
+    # Pass the Authorization header through to PHP (CGI/FastCGI hosts
+    # strip it; the backend .htaccess repeats this for direct hits).
+    SetEnvIf Authorization "(.*)" HTTP_AUTHORIZATION=$1
+    <IfModule mod_authz_core.c>
+        CGIPassAuth On
+    </IfModule>
+
+    # --- Deny sensitive files even if uploaded to the web root ---
+    # Dotfiles (.env, .htaccess, ...), except the ACME challenge path
+    # AutoSSL/Let's Encrypt needs for certificate issuance/renewal.
+    RewriteCond %{REQUEST_URI} !/\.well-known/
+    RewriteRule (^|/)\. - [F,L]
+    # SQL dumps, logs, docs, config leftovers anywhere in the web root.
+    RewriteRule \.(?:sql|log|bak|old|md|ini|ya?ml|toml)$ - [F,L,NC]
+    # Backend internals, repeated here so they stay blocked even if
+    # php-backend/.htaccess is lost in a zip overwrite. (That file is
+    # still the primary guard and must be present -- see deploy guide.)
+    RewriteRule ^php-backend/(?:config|core|controllers|migrations|scripts|backups)(?:/|$) - [F,L]
+    RewriteRule ^php-backend/migrate(?:_schema)?\.php$ - [F,L]
+
+    # --- API: /api/* goes to the PHP backend entry point ---
+    # Relative target: <prefix>/php-backend/index.php. The backend
+    # router reads the original /api/... path from REQUEST_URI.
+    # No redirect, so POST bodies (login, inquiry, sales) survive.
     RewriteRule ^api/(.*)$ php-backend/index.php [QSA,L]
 
-    # Existing files/directories (assets, php-backend) served directly.
+    # --- Uploaded product images: static files, image types only ---
+    # The API returns /php-backend/uploads/<file> URLs; serve the real
+    # file here. A missing or non-image upload is a plain 404, never
+    # the SPA HTML shell (which would mask a broken image URL).
+    RewriteCond %{REQUEST_FILENAME} -f
+    RewriteRule ^php-backend/uploads/.*\.(?:jpe?g|png|webp|gif)$ - [L,NC]
+    RewriteRule ^php-backend/uploads/ - [R=404,L]
+
+    # Existing files/directories (assets, images, php-backend) served
+    # directly. php-backend/.htaccess still applies inside that folder.
     RewriteCond %{REQUEST_FILENAME} -f [OR]
     RewriteCond %{REQUEST_FILENAME} -d
     RewriteRule ^ - [L]
 
-    # SPA fallback: all other routes load the React app.
+    # A missing file-like asset (image/script/style/...) is a real 404,
+    # not the SPA shell. App routes have no file extension.
+    RewriteCond %{REQUEST_URI} \.[A-Za-z0-9]{2,5}$
+    RewriteRule ^ - [R=404,L]
+
+    # SPA fallback: all other routes load the React app (relative, so
+    # a subfolder prefix is preserved).
     RewriteRule ^ index.html [L]
 </IfModule>
+
+# Defence in depth if mod_rewrite is unavailable: refuse sensitive
+# basenames in the web root and below (including php-backend/).
+<FilesMatch "(?i)(^\.env.*|\.(sql|log|bak|old|md|ini|ya?ml|toml)$|^migrate(_schema)?\.php$|^composer\.(json|lock)$)">
+    <IfModule mod_authz_core.c>
+        Require all denied
+    </IfModule>
+    <IfModule !mod_authz_core.c>
+        Order allow,deny
+        Deny from all
+    </IfModule>
+</FilesMatch>
+
+# The web root itself is the frontend, even if the host's default
+# DirectoryIndex lists index.php first.
+DirectoryIndex index.html
 
 <IfModule mod_headers.c>
     Header always set X-Content-Type-Options "nosniff"

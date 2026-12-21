@@ -40,6 +40,14 @@ export const ExpensesView: React.FC = () => {
   const [pageError, setPageError] = useState<string | null>(null);
   const [categories, setCategories] = useState<string[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  // Item 16 pagination (tolerant): backend may send `total`; until then
+  // hasMore = a full page came back, and appends dedupe by id so a
+  // backend ignoring offset cannot duplicate rows.
+  const PAGE_SIZE = 100;
+  const [totalCount, setTotalCount] = useState<number | null>(null);
+  const [hasMore, setHasMore] = useState(false);
+  const [isLoadingMore, setIsLoadingMore] = useState(false);
+
 
   // Filters
   const [search, setSearch] = useState('');
@@ -65,13 +73,13 @@ export const ExpensesView: React.FC = () => {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const expenseIdempotencyKeyRef = useRef<string | null>(null);
 
-  const fetchExpenses = async () => {
-    setIsLoading(true);
+  const fetchExpenses = async (append = false) => {
+    if (append) setIsLoadingMore(true); else setIsLoading(true);
     try {
       // Backend supports search/category/date_from/date_to plus branch_id
       // (ADMIN filter; cashiers are forced to their own branch server-side).
       // The payment method filter is applied to the listed rows below.
-      let url = `/api/expenses?search=${encodeURIComponent(search)}`;
+      let url = `/api/expenses?search=${encodeURIComponent(search)}&limit=${PAGE_SIZE}&offset=${append ? expenses.length : 0}`;
       if (isAdmin && selectedBranch !== 'all') url += `&branch_id=${encodeURIComponent(selectedBranch)}`;
       if (selectedCategory !== 'all') url += `&category=${encodeURIComponent(selectedCategory)}`;
       if (dateFrom) url += `&date_from=${dateFrom}`;
@@ -79,7 +87,13 @@ export const ExpensesView: React.FC = () => {
 
       const res = await apiRequest<Expense[]>(url);
       if (res.success && Array.isArray(res.data)) {
-        setExpenses(res.data);
+        const merged = append
+          ? [...expenses, ...res.data.filter((r) => !expenses.some((x) => x.id === r.id))]
+          : res.data;
+        setExpenses(merged);
+        const total = res.total !== undefined && res.total !== null ? Number(res.total) : null;
+        setTotalCount(total);
+        setHasMore(total !== null ? merged.length < total : res.data.length >= PAGE_SIZE && merged.length > (append ? expenses.length : 0));
         if (res.summary) {
           setSummary(res.summary);
         }
@@ -89,9 +103,10 @@ export const ExpensesView: React.FC = () => {
       }
     } catch (err) {
       console.error('Error fetching expenses:', err);
-      setPageError('Failed to load expenses.');
+      setPageError(append ? 'Could not load more expenses. Loaded rows are unchanged.' : 'Failed to load expenses.');
     } finally {
       setIsLoading(false);
+      setIsLoadingMore(false);
     }
   };
 
@@ -103,9 +118,13 @@ export const ExpensesView: React.FC = () => {
         if (res.data.length > 0 && !formData.category) {
           setFormData((prev) => ({ ...prev, category: res.data[0] }));
         }
+      } else {
+        // Item 22: empty category dropdown must not look like "no categories".
+        setPageError(res.message || 'Expense categories could not be loaded.');
       }
     } catch (err) {
       console.error('Error fetching categories:', err);
+      setPageError('Expense categories could not be loaded. Please refresh.');
     }
   };
 
@@ -522,6 +541,23 @@ export const ExpensesView: React.FC = () => {
             </tbody>
           </table>
         </div>
+      </div>
+
+      {/* Item 16 pagination: X of Y (Y = backend total when sent, else
+          loaded count, '+' while a full page suggests more) + Load More. */}
+      <div className="flex items-center justify-between gap-3 px-1">
+        <span className="text-xs text-stone-500">
+          Showing <strong className="text-stone-800">{expenses.length}</strong> of{' '}
+          <strong className="text-stone-800">
+            {totalCount !== null ? totalCount : hasMore ? `${expenses.length}+` : expenses.length}
+          </strong> expenses loaded
+        </span>
+        {hasMore && (
+          <button type="button" onClick={() => fetchExpenses(true)} disabled={isLoadingMore} className="inline-flex items-center space-x-1.5 px-4 py-2 bg-amber-700 hover:bg-amber-800 disabled:opacity-50 text-white rounded-lg text-xs font-bold shadow-xs transition-colors">
+            <RefreshCw className={`w-3.5 h-3.5 ${isLoadingMore ? 'animate-spin' : ''}`} />
+            <span>{isLoadingMore ? 'Loading...' : 'Load More'}</span>
+          </button>
+        )}
       </div>
 
       {/* ================= MODAL: RECORD EXPENSE ================= */}

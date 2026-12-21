@@ -39,6 +39,14 @@ export const Inventory: React.FC<InventoryProps> = ({ onNavigate }) => {
   const [summary, setSummary] = useState<InventorySummary | null>(null);
   const [products, setProducts] = useState<Product[]>([]);
   const [transactions, setTransactions] = useState<InventoryTransaction[]>([]);
+  // Item 16 pagination for both tabs (tolerant total/hasMore, dedupe
+  // on append so a backend ignoring offset cannot duplicate rows).
+  const PAGE_SIZE = 100;
+  const [prodTotal, setProdTotal] = useState<number | null>(null);
+  const [prodHasMore, setProdHasMore] = useState(false);
+  const [transTotal, setTransTotal] = useState<number | null>(null);
+  const [transHasMore, setTransHasMore] = useState(false);
+  const [isLoadingMore, setIsLoadingMore] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
 
   // Filters for Tab 1 (Valuation)
@@ -78,27 +86,58 @@ export const Inventory: React.FC<InventoryProps> = ({ onNavigate }) => {
     }
   };
 
-  const fetchProducts = async () => {
-    const res = await apiRequest<Product[]>('/api/products?limit=250');
-    if (res.success && res.data) {
-      setProducts(res.data);
-      setSourceError('products', null);
-    } else {
-      setSourceError('products', res.message || 'Failed to load products.');
+  const fetchProducts = async (append = false) => {
+    if (append) setIsLoadingMore(true);
+    try {
+      const res = await apiRequest<Product[]>(
+        `/api/products?limit=${PAGE_SIZE}&offset=${append ? products.length : 0}`
+      );
+      if (res.success && res.data) {
+        const merged = append
+          ? [...products, ...res.data.filter((r) => !products.some((x) => x.id === r.id))]
+          : res.data;
+        setProducts(merged);
+        const total = res.total !== undefined && res.total !== null ? Number(res.total) : null;
+        setProdTotal(total);
+        // Backend honours limit/offset and sends `total`; the
+        // no-total fallback stays for tolerance (a full page back
+        // with no total suggests there may be more).
+        setProdHasMore(
+          total !== null
+            ? merged.length < total
+            : res.data.length === PAGE_SIZE && merged.length > (append ? products.length : 0)
+        );
+        setSourceError('products', null);
+      } else {
+        setSourceError('products', res.message || 'Failed to load products.');
+      }
+    } finally {
+      setIsLoadingMore(false);
     }
   };
 
-  const fetchTransactions = async () => {
-    let url = '/api/inventory/transactions?limit=100';
-    if (transTypeFilter !== 'all') {
-      url += `&transaction_type=${transTypeFilter}`;
-    }
-    const res = await apiRequest<InventoryTransaction[]>(url);
-    if (res.success && res.data) {
-      setTransactions(res.data);
-      setSourceError('transactions', null);
-    } else {
-      setSourceError('transactions', res.message || 'Failed to load stock movements.');
+  const fetchTransactions = async (append = false) => {
+    if (append) setIsLoadingMore(true);
+    try {
+      let url = `/api/inventory/transactions?limit=${PAGE_SIZE}&offset=${append ? transactions.length : 0}`;
+      if (transTypeFilter !== 'all') {
+        url += `&transaction_type=${transTypeFilter}`;
+      }
+      const res = await apiRequest<InventoryTransaction[]>(url);
+      if (res.success && res.data) {
+        const merged = append
+          ? [...transactions, ...res.data.filter((r) => !transactions.some((x) => x.id === r.id))]
+          : res.data;
+        setTransactions(merged);
+        const total = res.total !== undefined && res.total !== null ? Number(res.total) : null;
+        setTransTotal(total);
+        setTransHasMore(total !== null ? merged.length < total : res.data.length >= PAGE_SIZE && merged.length > (append ? transactions.length : 0));
+        setSourceError('transactions', null);
+      } else {
+        setSourceError('transactions', res.message || 'Failed to load stock movements.');
+      }
+    } finally {
+      setIsLoadingMore(false);
     }
   };
 
@@ -555,6 +594,21 @@ export const Inventory: React.FC<InventoryProps> = ({ onNavigate }) => {
               </table>
             </div>
           </div>
+          {/* Item 16 pagination footer (valuation products) */}
+          <div className="flex items-center justify-between gap-3 px-1">
+            <span className="text-xs text-stone-500">
+              Showing <strong className="text-stone-800">{filteredProducts.length}</strong> of{' '}
+              <strong className="text-stone-800">
+                {prodTotal !== null ? prodTotal : prodHasMore ? `${products.length}+` : products.length}
+              </strong>{' '}products loaded
+            </span>
+            {prodHasMore && (
+              <button type="button" onClick={() => fetchProducts(true)} disabled={isLoadingMore} className="inline-flex items-center space-x-1.5 px-4 py-2 bg-amber-700 hover:bg-amber-800 disabled:opacity-50 text-white rounded-lg text-xs font-bold shadow-xs transition-colors">
+                <RefreshCw className={`w-3.5 h-3.5 ${isLoadingMore ? 'animate-spin' : ''}`} />
+                <span>{isLoadingMore ? 'Loading...' : 'Load More'}</span>
+              </button>
+            )}
+          </div>
         </div>
       )}
 
@@ -581,7 +635,10 @@ export const Inventory: React.FC<InventoryProps> = ({ onNavigate }) => {
             </div>
 
             <span className="text-xs text-stone-500">
-              Showing last <strong className="text-stone-800">{transactions.length}</strong> recorded movements
+              Showing <strong className="text-stone-800">{transactions.length}</strong> of{' '}
+              <strong className="text-stone-800">
+                {transTotal !== null ? transTotal : transHasMore ? `${transactions.length}+` : transactions.length}
+              </strong>{' '}recorded movements
             </span>
           </div>
 
@@ -654,6 +711,14 @@ export const Inventory: React.FC<InventoryProps> = ({ onNavigate }) => {
               </table>
             </div>
           </div>
+          {transHasMore && (
+            <div className="flex justify-end px-1">
+              <button type="button" onClick={() => fetchTransactions(true)} disabled={isLoadingMore} className="inline-flex items-center space-x-1.5 px-4 py-2 bg-amber-700 hover:bg-amber-800 disabled:opacity-50 text-white rounded-lg text-xs font-bold shadow-xs transition-colors">
+                <RefreshCw className={`w-3.5 h-3.5 ${isLoadingMore ? 'animate-spin' : ''}`} />
+                <span>{isLoadingMore ? 'Loading...' : 'Load More'}</span>
+              </button>
+            </div>
+          )}
         </div>
       )}
 

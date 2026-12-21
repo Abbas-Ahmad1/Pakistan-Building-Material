@@ -174,9 +174,9 @@ export const BarcodeGeneratorView: React.FC = () => {
   });
 
   return (
-    <div className="flex-1 p-3 sm:p-6 lg:p-8 bg-stone-50 overflow-y-auto space-y-6">
+    <div className="flex-1 p-3 sm:p-6 lg:p-8 bg-stone-50 overflow-y-auto space-y-6 print:p-0 print:bg-white print:overflow-visible print:space-y-0">
       {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 print:hidden">
         <div>
           <h1 className="text-xl lg:text-2xl font-black text-stone-900 tracking-tight flex items-center space-x-2">
             <Barcode className="w-6 h-6 text-amber-600" />
@@ -221,9 +221,9 @@ export const BarcodeGeneratorView: React.FC = () => {
         </div>
       )}
 
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 print:block">
         {/* Left Column: Product Selector & Queue (1 Col) */}
-        <div className="space-y-4">
+        <div className="space-y-4 print:hidden">
           {/* Tag Configuration */}
           <div className="bg-white p-4 rounded-xl border border-stone-200 shadow-xs space-y-3">
             <h3 className="text-xs font-bold text-stone-700 uppercase tracking-wider flex items-center space-x-2">
@@ -450,8 +450,8 @@ export const BarcodeGeneratorView: React.FC = () => {
         </div>
 
         {/* Right Column: Live Printable Sheet Preview (2 Cols) */}
-        <div className="lg:col-span-2 bg-stone-200/70 p-6 rounded-xl border border-stone-300 flex flex-col items-center">
-          <div className="mb-4 text-xs font-bold text-stone-600 uppercase tracking-wider flex items-center space-x-2">
+        <div className="lg:col-span-2 bg-stone-200/70 p-6 rounded-xl border border-stone-300 flex flex-col items-center print:bg-white print:p-0 print:border-none print:rounded-none">
+          <div className="mb-4 text-xs font-bold text-stone-600 uppercase tracking-wider flex items-center space-x-2 print:hidden">
             <Tag className="w-4 h-4 text-amber-600" />
             <span>Interactive Label Sheet Preview (Print-Ready)</span>
           </div>
@@ -459,7 +459,8 @@ export const BarcodeGeneratorView: React.FC = () => {
           {/* Printable Container */}
           <div
             id="barcode-print-sheet"
-            className={`bg-white shadow-xl p-6 rounded border border-stone-300 w-full min-h-[600px] overflow-y-auto ${
+            data-print-area="barcode-labels"
+            className={`bg-white shadow-xl p-6 rounded border border-stone-300 w-full min-h-[600px] overflow-y-auto print:shadow-none print:p-0 print:rounded-none print:border-none print:min-h-0 print:overflow-visible ${
               labelType === 'shelf'
                 ? 'grid grid-cols-1 sm:grid-cols-2 gap-4'
                 : labelType === 'compact'
@@ -480,7 +481,7 @@ export const BarcodeGeneratorView: React.FC = () => {
                   return (
                     <div
                       key={idx}
-                      className="border border-stone-400 p-2.5 rounded bg-white flex flex-col justify-between text-center text-stone-900 h-28"
+                      className="border border-stone-400 p-2.5 rounded bg-white flex flex-col justify-between text-center text-stone-900 h-28 print:break-inside-avoid"
                     >
                       {showStoreName && (
                         <div className="text-[9px] font-black uppercase tracking-wider text-stone-500 truncate">
@@ -507,7 +508,7 @@ export const BarcodeGeneratorView: React.FC = () => {
                 return (
                   <div
                     key={idx}
-                    className="border-2 border-stone-800 p-3 rounded bg-white flex flex-col justify-between text-stone-900 shadow-xs h-36"
+                    className="border-2 border-stone-800 p-3 rounded bg-white flex flex-col justify-between text-stone-900 shadow-xs h-36 print:shadow-none print:break-inside-avoid"
                   >
                     <div className="flex justify-between items-start border-b border-stone-200 pb-1">
                       <div>

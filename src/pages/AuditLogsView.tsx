@@ -14,30 +14,40 @@ import { apiRequest } from '../services/api';
 
 export const AuditLogsView: React.FC = () => {
   const [logs, setLogs] = useState<any[]>([]);
-  const [total, setTotal] = useState(0);
+  // Item 16 pagination (tolerant total/hasMore, dedupe on append).
+  const PAGE_SIZE = 100;
+  const [totalCount, setTotalCount] = useState<number | null>(null);
+  const [hasMore, setHasMore] = useState(false);
+  const [isLoadingMore, setIsLoadingMore] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [search, setSearch] = useState('');
   const [selectedModule, setSelectedModule] = useState('all');
 
-  const fetchLogs = async () => {
-    setIsLoading(true);
+  const fetchLogs = async (append = false) => {
+    if (append) setIsLoadingMore(true); else setIsLoading(true);
     try {
-      let url = `/api/audit-logs?search=${encodeURIComponent(search)}`;
+      let url = `/api/audit-logs?search=${encodeURIComponent(search)}&limit=${PAGE_SIZE}&offset=${append ? logs.length : 0}`;
       if (selectedModule !== 'all') url += `&module=${encodeURIComponent(selectedModule)}`;
       const res = await apiRequest<any[]>(url);
       if (res.success && res.data) {
-        setLogs(res.data);
-        if (res.total !== undefined) setTotal(res.total);
+        const merged = append
+          ? [...logs, ...res.data.filter((r: any) => !logs.some((x: any) => x.id === r.id))]
+          : res.data;
+        setLogs(merged);
+        const total = res.total !== undefined && res.total !== null ? Number(res.total) : null;
+        setTotalCount(total);
+        setHasMore(total !== null ? merged.length < total : res.data.length >= PAGE_SIZE && merged.length > (append ? logs.length : 0));
         setLoadError(null);
       } else {
         setLoadError(res.message || 'Failed to load audit logs.');
       }
     } catch (err) {
       console.error('Error fetching audit logs:', err);
-      setLoadError('Failed to load audit logs. Please try again.');
+      setLoadError(append ? 'Could not load more audit logs. Loaded rows are unchanged.' : 'Failed to load audit logs. Please try again.');
     } finally {
       setIsLoading(false);
+      setIsLoadingMore(false);
     }
   };
 
@@ -66,7 +76,7 @@ export const AuditLogsView: React.FC = () => {
 
         <button
           type="button"
-          onClick={fetchLogs}
+          onClick={() => fetchLogs()}
           className="inline-flex items-center space-x-1.5 px-3.5 py-2 bg-stone-200 hover:bg-stone-300 text-stone-800 rounded-lg text-xs font-bold transition-colors"
         >
           <RefreshCw className="w-3.5 h-3.5" />
@@ -116,7 +126,7 @@ export const AuditLogsView: React.FC = () => {
           </span>
           <button
             type="button"
-            onClick={fetchLogs}
+            onClick={() => fetchLogs()}
             disabled={isLoading}
             className="inline-flex items-center space-x-1 px-3 py-1.5 bg-red-700 hover:bg-red-800 disabled:opacity-50 text-white rounded-lg font-bold shrink-0"
           >
@@ -203,6 +213,23 @@ export const AuditLogsView: React.FC = () => {
             </tbody>
           </table>
         </div>
+      </div>
+
+      {/* Item 16 pagination: X of Y (Y = backend total when sent, else
+          loaded count, '+' while a full page suggests more) + Load More. */}
+      <div className="flex items-center justify-between gap-3 px-1">
+        <span className="text-xs text-stone-500">
+          Showing <strong className="text-stone-800">{logs.length}</strong> of{' '}
+          <strong className="text-stone-800">
+            {totalCount !== null ? totalCount : hasMore ? `${logs.length}+` : logs.length}
+          </strong> audit records loaded
+        </span>
+        {hasMore && (
+          <button type="button" onClick={() => fetchLogs(true)} disabled={isLoadingMore} className="inline-flex items-center space-x-1.5 px-4 py-2 bg-amber-700 hover:bg-amber-800 disabled:opacity-50 text-white rounded-lg text-xs font-bold shadow-xs transition-colors">
+            <RefreshCw className={`w-3.5 h-3.5 ${isLoadingMore ? 'animate-spin' : ''}`} />
+            <span>{isLoadingMore ? 'Loading...' : 'Load More'}</span>
+          </button>
+        )}
       </div>
     </div>
   );

@@ -5,47 +5,29 @@ namespace App\Controllers;
 
 use App\Core\Auth;
 use App\Core\Database;
+use App\Core\Idempotency;
+use App\Core\Policy;
 use App\Core\Request;
 use App\Core\Response;
 use PDO;
 
 class ExpensesController
 {
-    /**
-     * Idempotency-Key header (migration 016: expenses.idempotency_key
-     * VARCHAR(128) NULL UNIQUE). A body idempotency_key is also accepted
-     * for parity with purchase payments; header/body mismatch is 422.
-     * Returns the key or null; invalid keys abort with 422.
-     */
-    private static function idempotencyKey(Request $request): ?string
-    {
-        $headerKey = $request->header('idempotency-key');
-        $bodyKey = $request->body('idempotency_key');
-        if ($headerKey !== null && $bodyKey !== null
-            && (!is_string($bodyKey) || trim($headerKey) !== trim($bodyKey))) {
-            Response::error('Idempotency-Key header and idempotency_key field do not match.', 422);
-        }
-        $key = $headerKey ?? $bodyKey;
-        if ($key === null) {
-            return null;
-        }
-        if (!is_string($key) || trim($key) === '' || strlen(trim($key)) > 128) {
-            Response::error('Idempotency-Key must be text of at most 128 characters.', 422);
-        }
-        return trim($key);
-    }
 
     /** Replay response for an already-recorded expense key. */
-    private static function replayExpense(PDO $pdo, string $key, array $session): bool
+    private static function replayExpense(PDO $pdo, string $key, array $session, ?string $requestHash = null): bool
     {
         $stmt = $pdo->prepare(
-            'SELECT id, title, amount, branch_id, recorded_by
+            'SELECT id, title, amount, branch_id, recorded_by, idempotency_request_hash
              FROM expenses WHERE idempotency_key = ? LIMIT 1'
         );
         $stmt->execute([$key]);
         $existing = $stmt->fetch(PDO::FETCH_ASSOC);
         if (!$existing) {
             return false;
+        }
+        if ($requestHash !== null) {
+            Idempotency::assertHashMatches($existing['idempotency_request_hash'] ?? null, $requestHash);
         }
         if ((int)($existing['recorded_by'] ?? 0) !== (int)$session['userId']) {
             Response::error('Idempotency-Key was already used for another expense.', 409);
@@ -72,6 +54,8 @@ class ExpensesController
         $category = $request->query('category');
         $dateFrom = $request->query('date_from');
         $dateTo = $request->query('date_to');
+        $limit = max(1, min(1000, (int)($request->query('limit', 100))));
+        $offset = max(0, (int)($request->query('offset', 0)));
 
         $pdo = Database::getConnection();
 
@@ -84,49 +68,55 @@ class ExpensesController
             FROM expenses e
             LEFT JOIN users u ON e.recorded_by = u.id
             LEFT JOIN branches b ON e.branch_id = b.id
-            WHERE 1=1
         ";
 
+        // One WHERE for list AND summary KPI (major 14).
+        $where = " WHERE 1=1";
         $bindings = [];
 
         // Branch scope: cashier only own branch; ADMIN all or ?branch_id=
         // filter (branch_id=unknown shows legacy NULL-branch rows).
         $branchFilter = $request->query('branch_id');
         if (!$isAdmin) {
-            $query .= " AND e.branch_id = :branch_scope";
+            $where .= " AND e.branch_id = :branch_scope";
             $bindings[':branch_scope'] = (int)$session['branchId'];
         } elseif ($branchFilter === 'unknown') {
-            $query .= " AND e.branch_id IS NULL";
+            $where .= " AND e.branch_id IS NULL";
         } elseif ($branchFilter !== null && $branchFilter !== '' && $branchFilter !== 'all') {
-            $query .= " AND e.branch_id = :branch_scope";
+            $where .= " AND e.branch_id = :branch_scope";
             $bindings[':branch_scope'] = (int)$branchFilter;
         }
 
         if ($search !== '') {
-            $query .= " AND (e.title LIKE :search_1 OR e.description LIKE :search_2)";
+            $where .= " AND (e.title LIKE :search_1 OR e.description LIKE :search_2)";
             $bindings[':search_1'] = "%{$search}%";
             $bindings[':search_2'] = "%{$search}%";
         }
 
         if ($category && $category !== 'all') {
-            $query .= " AND e.category = :category";
+            $where .= " AND e.category = :category";
             $bindings[':category'] = $category;
         }
 
         if ($dateFrom) {
-            $query .= " AND DATE(e.expense_date) >= :d_from";
+            $where .= " AND DATE(e.expense_date) >= :d_from";
             $bindings[':d_from'] = $dateFrom;
         }
 
         if ($dateTo) {
-            $query .= " AND DATE(e.expense_date) <= :d_to";
+            $where .= " AND DATE(e.expense_date) <= :d_to";
             $bindings[':d_to'] = $dateTo;
         }
 
-        $query .= " ORDER BY e.expense_date DESC, e.id DESC LIMIT 100";
+        $query .= $where . " ORDER BY e.expense_date DESC, e.id DESC LIMIT :limit OFFSET :offset";
 
         $stmt = $pdo->prepare($query);
-        $stmt->execute($bindings);
+        foreach ($bindings as $k => $v) {
+            $stmt->bindValue($k, $v);
+        }
+        $stmt->bindValue(':limit', $limit, PDO::PARAM_INT);
+        $stmt->bindValue(':offset', $offset, PDO::PARAM_INT);
+        $stmt->execute();
         $expenses = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
         foreach ($expenses as &$e) {
@@ -135,25 +125,25 @@ class ExpensesController
             $e['branch_id'] = $e['branch_id'] !== null ? (int)$e['branch_id'] : null;
         }
 
-        // Summary calculation, same branch scope as the list.
-        $sumQuery = "SELECT COALESCE(SUM(amount), 0) as total_expenses, COUNT(*) as count FROM expenses e WHERE 1=1";
-        $sumBindings = [];
-        if (!$isAdmin) {
-            $sumQuery .= " AND e.branch_id = :branch_scope";
-            $sumBindings[':branch_scope'] = (int)$session['branchId'];
-        } elseif ($branchFilter === 'unknown') {
-            $sumQuery .= " AND e.branch_id IS NULL";
-        } elseif ($branchFilter !== null && $branchFilter !== '' && $branchFilter !== 'all') {
-            $sumQuery .= " AND e.branch_id = :branch_scope";
-            $sumBindings[':branch_scope'] = (int)$branchFilter;
-        }
-        $sumStmt = $pdo->prepare($sumQuery);
-        $sumStmt->execute($sumBindings);
+        // Summary KPI for the SAME filtered set as the list (major 14):
+        // search/category/date/branch filters all apply.
+        $sumStmt = $pdo->prepare(
+            "SELECT COALESCE(SUM(e.amount), 0) as total_expenses, COUNT(*) as count
+             FROM expenses e" . $where
+        );
+        $sumStmt->execute($bindings);
         $summary = $sumStmt->fetch(PDO::FETCH_ASSOC);
         $summary['total_expenses'] = (float)$summary['total_expenses'];
         $summary['count'] = (int)$summary['count'];
 
-        Response::success($expenses, '', 200, ['summary' => $summary]);
+        // `total` = filtered count (same WHERE as summary) for the
+        // frontend X-of-Y / Load More pagination UI.
+        Response::success($expenses, '', 200, [
+            'summary' => $summary,
+            'total' => $summary['count'],
+            'limit' => $limit,
+            'offset' => $offset,
+        ]);
     }
 
     /**
@@ -231,10 +221,16 @@ class ExpensesController
     {
         $session = Auth::requireAuth($request);
         $isAdmin = ($session['role'] ?? '') === 'ADMIN';
-        $idempotencyKey = self::idempotencyKey($request);
+        $idempotencyKey = Idempotency::parseKey($request);
+        $idempotencyHash = $idempotencyKey !== null
+            ? Idempotency::requestHash(
+                ['scope' => 'expense', 'user_id' => (int)$session['userId'], 'branch_id' => (int)$session['branchId']],
+                $request->body()
+            )
+            : null;
         $pdo = Database::getConnection();
         if ($idempotencyKey !== null) {
-            self::replayExpense($pdo, $idempotencyKey, $session);
+            self::replayExpense($pdo, $idempotencyKey, $session, $idempotencyHash);
         }
 
         $title = trim((string)$request->body('title', ''));
@@ -250,6 +246,10 @@ class ExpensesController
         if ($paymentMethod === null) {
             Response::error('Payment method must be Cash, Card, Bank Transfer, EasyPaisa/JazzCash, or Cheque.', 422);
             return;
+        }
+        // Cashier cash expense cap Rs. 5,000 (owner decision, major 1).
+        if ($paymentMethod === 'Cash') {
+            Policy::assertCashierCashExpense($session, $amount);
         }
 
         // Expense date: today by default; must be a real date, never
@@ -332,10 +332,10 @@ class ExpensesController
             }
 
             $stmt = $pdo->prepare("
-                INSERT INTO expenses (title, category, amount, expense_date, payment_method, description, recorded_by, branch_id, idempotency_key)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO expenses (title, category, amount, expense_date, payment_method, description, recorded_by, branch_id, idempotency_key, idempotency_request_hash)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ");
-            $stmt->execute([$title, $category, $amount, $expenseDate, $paymentMethod, $description, $session['userId'], $branchId, $idempotencyKey]);
+            $stmt->execute([$title, $category, $amount, $expenseDate, $paymentMethod, $description, $session['userId'], $branchId, $idempotencyKey, $idempotencyKey !== null ? $idempotencyHash : null]);
             $id = (int)$pdo->lastInsertId();
 
             if ($shiftId !== null) {
@@ -367,7 +367,7 @@ class ExpensesController
             // return the winner's expense instead of an error/duplicate.
             if ($idempotencyKey !== null
                 && ((string)$e->getCode() === '23000' || str_contains($e->getMessage(), '1062'))) {
-                self::replayExpense($pdo, $idempotencyKey, $session);
+                self::replayExpense($pdo, $idempotencyKey, $session, $idempotencyHash);
             }
             throw $e;
         } catch (\Throwable $e) {

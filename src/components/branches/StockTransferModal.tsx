@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { X, ArrowRight, Plus, Trash2, AlertCircle, CheckCircle2, RefreshCw, Boxes, ArrowLeftRight } from 'lucide-react';
 import { Branch, ProductBranchStockMatrix } from '../../types';
 import { apiRequest } from '../../services/api';
@@ -30,6 +30,8 @@ export const StockTransferModal: React.FC<StockTransferModalProps> = ({
   const [notes, setNotes] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  // Stable Idempotency-Key for one transfer attempt (retry-safe).
+  const transferIdempotencyRef = useRef<{ signature: string; key: string } | null>(null);
 
   const getSourceBranchStock = (productId: number, branchId: number): number => {
     const product = stockMatrix.find((p) => p.id === productId);
@@ -96,20 +98,30 @@ export const StockTransferModal: React.FC<StockTransferModalProps> = ({
     setIsSubmitting(true);
 
     try {
+      const transferPayload = {
+        from_branch_id: fromBranchId,
+        to_branch_id: toBranchId,
+        notes: notes.trim(),
+        items: rows.map((r) => ({
+          product_id: r.productId,
+          quantity: r.quantity,
+        })),
+      };
+      const transferSignature = JSON.stringify(transferPayload);
+      if (!transferIdempotencyRef.current || transferIdempotencyRef.current.signature !== transferSignature) {
+        transferIdempotencyRef.current = {
+          signature: transferSignature,
+          key: `branch-transfer-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
+        };
+      }
       const res = await apiRequest('/api/branches/transfers', {
         method: 'POST',
-        body: JSON.stringify({
-          from_branch_id: fromBranchId,
-          to_branch_id: toBranchId,
-          notes: notes.trim(),
-          items: rows.map((r) => ({
-            product_id: r.productId,
-            quantity: r.quantity,
-          })),
-        }),
+        headers: { 'Idempotency-Key': transferIdempotencyRef.current.key },
+        body: JSON.stringify(transferPayload),
       });
 
       if (res.success) {
+        transferIdempotencyRef.current = null;
         // Parent refreshes branch stock matrix + transfer history.
         onTransferSuccess();
         onClose();

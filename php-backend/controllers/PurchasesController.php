@@ -5,6 +5,7 @@ namespace App\Controllers;
 
 use App\Core\Auth;
 use App\Core\Database;
+use App\Core\Idempotency;
 use App\Core\InvoiceHelper;
 use App\Core\InventoryBatchHelper;
 use App\Core\Request;
@@ -15,29 +16,6 @@ use PDO;
 
 class PurchasesController
 {
-    /**
-     * Idempotency-Key header (migration 016: purchases.idempotency_key
-     * and purchase_returns.idempotency_key VARCHAR(128) NULL UNIQUE).
-     * A body idempotency_key is also accepted, as in recordPayment;
-     * header/body mismatch is 422. Invalid keys abort with 422.
-     */
-    private static function idempotencyKey(Request $request): ?string
-    {
-        $headerKey = $request->header('idempotency-key');
-        $bodyKey = $request->body('idempotency_key');
-        if ($headerKey !== null && $bodyKey !== null
-            && (!is_string($bodyKey) || trim($headerKey) !== trim($bodyKey))) {
-            Response::error('Idempotency-Key header and idempotency_key field do not match.', 422);
-        }
-        $key = $headerKey ?? $bodyKey;
-        if ($key === null) {
-            return null;
-        }
-        if (!is_string($key) || trim($key) === '' || strlen(trim($key)) > 128) {
-            Response::error('Idempotency-Key must be text of at most 128 characters.', 422);
-        }
-        return trim($key);
-    }
 
     private static function isDuplicateKeyError(\PDOException $e): bool
     {
@@ -46,17 +24,20 @@ class PurchasesController
     }
 
     /** Replay response for an already-created purchase key. */
-    private static function replayPurchase(PDO $pdo, string $key): bool
+    private static function replayPurchase(PDO $pdo, string $key, ?string $requestHash = null): bool
     {
         $stmt = $pdo->prepare(
             'SELECT id, purchase_number, grand_total, paid_amount, due_amount,
-                    payment_status, branch_id
+                    payment_status, branch_id, idempotency_request_hash
              FROM purchases WHERE idempotency_key = ? LIMIT 1'
         );
         $stmt->execute([$key]);
         $existing = $stmt->fetch(PDO::FETCH_ASSOC);
         if (!$existing) {
             return false;
+        }
+        if ($requestHash !== null) {
+            Idempotency::assertHashMatches($existing['idempotency_request_hash'] ?? null, $requestHash);
         }
         Response::success([
             'purchase_id' => (int)$existing['id'],
@@ -75,12 +56,13 @@ class PurchasesController
     }
 
     /** Replay response for an already-recorded purchase-return key. */
-    private static function replayPurchaseReturn(PDO $pdo, string $key, int $purchaseId): bool
+    private static function replayPurchaseReturn(PDO $pdo, string $key, int $purchaseId, ?string $requestHash = null): bool
     {
         $stmt = $pdo->prepare(
             'SELECT pr.id, pr.return_number, pr.purchase_id, p.purchase_number,
                     pr.supplier_id, pr.branch_id, pr.total_amount,
                     pr.credit_applied_amount, pr.advance_amount,
+                    pr.idempotency_request_hash,
                     s.payable_balance
              FROM purchase_returns pr
              LEFT JOIN purchases p ON p.id = pr.purchase_id
@@ -91,6 +73,9 @@ class PurchasesController
         $existing = $stmt->fetch(PDO::FETCH_ASSOC);
         if (!$existing) {
             return false;
+        }
+        if ($requestHash !== null) {
+            Idempotency::assertHashMatches($existing['idempotency_request_hash'] ?? null, $requestHash);
         }
         if ((int)$existing['purchase_id'] !== $purchaseId) {
             Response::error('Idempotency-Key was already used for a return on another purchase bill.', 409);
@@ -141,8 +126,8 @@ class PurchasesController
         $paymentStatus = $request->query('payment_status');
         $dateFrom = $request->query('date_from');
         $dateTo = $request->query('date_to');
-        $limit = (int)($request->query('limit', 100));
-        $offset = (int)($request->query('offset', 0));
+        $limit = max(1, min(1000, (int)($request->query('limit', 100))));
+        $offset = max(0, (int)($request->query('offset', 0)));
 
         $pdo = Database::getConnection();
 
@@ -173,39 +158,40 @@ class PurchasesController
             LEFT JOIN suppliers s ON p.supplier_id = s.id
             LEFT JOIN branches b ON b.id = p.branch_id
             LEFT JOIN users u ON p.created_by = u.id
-            WHERE 1=1
         ";
 
+        // One WHERE for list AND pagination total.
+        $where = " WHERE 1=1";
         $bindings = [];
 
         if ($search !== '') {
-            $query .= " AND (p.purchase_number LIKE :search_1 OR s.company LIKE :search_2 OR p.notes LIKE :search_3)";
+            $where .= " AND (p.purchase_number LIKE :search_1 OR s.company LIKE :search_2 OR p.notes LIKE :search_3)";
             $bindings[':search_1'] = "%{$search}%";
             $bindings[':search_2'] = "%{$search}%";
             $bindings[':search_3'] = "%{$search}%";
         }
 
         if ($supplierId && $supplierId !== 'all') {
-            $query .= " AND p.supplier_id = :sup_id";
+            $where .= " AND p.supplier_id = :sup_id";
             $bindings[':sup_id'] = (int)$supplierId;
         }
 
         if ($paymentStatus && $paymentStatus !== 'all') {
-            $query .= " AND p.payment_status = :p_status";
+            $where .= " AND p.payment_status = :p_status";
             $bindings[':p_status'] = $paymentStatus;
         }
 
         if ($dateFrom) {
-            $query .= " AND DATE(p.purchase_date) >= :date_from";
+            $where .= " AND DATE(p.purchase_date) >= :date_from";
             $bindings[':date_from'] = $dateFrom;
         }
 
         if ($dateTo) {
-            $query .= " AND DATE(p.purchase_date) <= :date_to";
+            $where .= " AND DATE(p.purchase_date) <= :date_to";
             $bindings[':date_to'] = $dateTo;
         }
 
-        $query .= " ORDER BY p.purchase_date DESC, p.id DESC LIMIT :limit OFFSET :offset";
+        $query .= $where . " ORDER BY p.purchase_date DESC, p.id DESC LIMIT :limit OFFSET :offset";
 
         $stmt = $pdo->prepare($query);
         foreach ($bindings as $k => $v) {
@@ -241,7 +227,19 @@ class PurchasesController
         ");
         $summary = $sumStmt->fetch(PDO::FETCH_ASSOC);
 
-        Response::success($purchases, '', 200, ['summary' => $summary]);
+        $countStmt = $pdo->prepare(
+            "SELECT COUNT(*) FROM purchases p
+             LEFT JOIN suppliers s ON p.supplier_id = s.id" . $where
+        );
+        $countStmt->execute($bindings);
+        $total = (int)$countStmt->fetchColumn();
+
+        Response::success($purchases, '', 200, [
+            'summary' => $summary,
+            'total' => $total,
+            'limit' => $limit,
+            'offset' => $offset,
+        ]);
     }
 
     /**
@@ -341,9 +339,15 @@ class PurchasesController
     {
         $session = Auth::requireAuth($request);
         Auth::requireAdmin($session);
-        $idempotencyKey = self::idempotencyKey($request);
+        $idempotencyKey = Idempotency::parseKey($request);
+        $idempotencyHash = $idempotencyKey !== null
+            ? Idempotency::requestHash(
+                ['scope' => 'purchase', 'user_id' => (int)$session['userId'], 'branch_id' => (int)$session['branchId']],
+                $request->body()
+            )
+            : null;
         if ($idempotencyKey !== null) {
-            self::replayPurchase(Database::getConnection(), $idempotencyKey);
+            self::replayPurchase(Database::getConnection(), $idempotencyKey, $idempotencyHash);
         }
 
         $supplierId = (int)$request->body('supplier_id', 0);
@@ -447,14 +451,15 @@ class PurchasesController
                 INSERT INTO purchases (
                     purchase_number, supplier_id, branch_id, purchase_date, subtotal, tax_amount,
                     discount_amount, grand_total, paid_amount, due_amount, payment_status,
-                    notes, created_by, idempotency_key
-                ) VALUES (?, ?, ?, NOW(), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    notes, created_by, idempotency_key, idempotency_request_hash
+                ) VALUES (?, ?, ?, NOW(), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ");
 
             $insPO->execute([
                 $poNumber, $supplierId, $branchId, $subtotal, $taxAmount, $discountAmount,
                 $grandTotal, $paidAmount, $dueAmount, $paymentStatus, $notes ?: null,
-                $session['userId'], $idempotencyKey
+                $session['userId'], $idempotencyKey,
+                $idempotencyKey !== null ? $idempotencyHash : null
             ]);
             $purchaseId = (int)$pdo->lastInsertId();
 
@@ -621,7 +626,7 @@ class PurchasesController
             // Lost a concurrent double-submit race on the unique key:
             // return the winner's purchase instead of duplicating stock.
             if ($idempotencyKey !== null && self::isDuplicateKeyError($e)) {
-                self::replayPurchase($pdo, $idempotencyKey);
+                self::replayPurchase($pdo, $idempotencyKey, $idempotencyHash);
             }
             error_log("Failed to record purchase order: " . $e->getMessage());
             Response::error('Unable to process purchase order. Please verify items and try again.', 400);
@@ -832,9 +837,15 @@ class PurchasesController
             Response::error('Invalid purchase ID.', 422);
             return;
         }
-        $idempotencyKey = self::idempotencyKey($request);
+        $idempotencyKey = Idempotency::parseKey($request);
+        $idempotencyHash = $idempotencyKey !== null
+            ? Idempotency::requestHash(
+                ['scope' => 'purchase_return', 'purchase_id' => $purchaseId, 'user_id' => (int)$session['userId']],
+                $request->body()
+            )
+            : null;
         if ($idempotencyKey !== null) {
-            self::replayPurchaseReturn(Database::getConnection(), $idempotencyKey, $purchaseId);
+            self::replayPurchaseReturn(Database::getConnection(), $idempotencyKey, $purchaseId, $idempotencyHash);
         }
         $reason = SupplierPaymentService::optionalText($request->body('reason'), 1000);
         if ($reason === false || $reason === null) {
@@ -1152,14 +1163,15 @@ class PurchasesController
                 'INSERT INTO purchase_returns (
                     return_number, purchase_id, supplier_id, branch_id, total_amount,
                     credit_applied_amount, advance_amount, reason, status, created_by,
-                    idempotency_key
-                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, \'COMPLETED\', ?, ?)'
+                    idempotency_key, idempotency_request_hash
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, \'COMPLETED\', ?, ?, ?)'
             )->execute([
                 $returnNumber, $purchaseId, $supplierId, $branchId,
                 SupplierPaymentService::centsToDecimal($totalCents),
                 SupplierPaymentService::centsToDecimal($creditAppliedCents),
                 SupplierPaymentService::centsToDecimal($advanceCents),
                 $reason, $userId, $idempotencyKey,
+                $idempotencyKey !== null ? $idempotencyHash : null,
             ]);
             $returnId = (int)$pdo->lastInsertId();
 
@@ -1319,7 +1331,7 @@ class PurchasesController
         } catch (\PDOException $e) {
             Database::rollBack();
             if ($idempotencyKey !== null && self::isDuplicateKeyError($e)) {
-                self::replayPurchaseReturn($pdo, $idempotencyKey, $purchaseId);
+                self::replayPurchaseReturn($pdo, $idempotencyKey, $purchaseId, $idempotencyHash);
             }
             error_log('Failed to record purchase return: ' . $e->getMessage());
             Response::error('Unable to record purchase return. Please check details and try again.', 500);

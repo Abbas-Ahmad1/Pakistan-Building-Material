@@ -56,7 +56,18 @@ export const MultiBranchView: React.FC = () => {
   const [transfers, setTransfers] = useState<StockTransfer[]>([]);
   const [analytics, setAnalytics] = useState<BranchComparisonRow[]>([]);
   const [analyticsError, setAnalyticsError] = useState<string | null>(null);
-  const [loadError, setLoadError] = useState<string | null>(null);
+  // Item 22: per-source load errors — a failed matrix/transfers/branch
+  // request must show a banner + Retry, never an empty table that looks
+  // like "no stock / no transfers".
+  const [loadErrors, setLoadErrors] = useState<Record<string, string>>({});
+  const setSourceError = (source: string, message: string | null) =>
+    setLoadErrors((prev) => {
+      const next = { ...prev };
+      if (message) next[source] = message;
+      else delete next[source];
+      return next;
+    });
+  const loadError = Object.values(loadErrors).join(' ') || null;
   const [isLoading, setIsLoading] = useState(true);
 
   // Search & Filters for Matrix (the stock matrix has no brand field, so
@@ -88,6 +99,7 @@ export const MultiBranchView: React.FC = () => {
         }[];
       }>('/api/branches/matrix/stock');
       if (res.success && res.data) {
+        setSourceError('matrix', null);
         const matrixBranchList = res.data.branches || [];
         setMatrixBranches(matrixBranchList);
         setStockMatrix(
@@ -117,11 +129,12 @@ export const MultiBranchView: React.FC = () => {
             };
           })
         );
-      } else if (!res.success) {
-        setLoadError(res.message || 'Failed to load branch stock matrix.');
+      } else {
+        setSourceError('matrix', res.message || 'Failed to load branch stock matrix.');
       }
     } catch (e) {
       console.error('Error fetching stock matrix:', e);
+      setSourceError('matrix', 'Failed to load branch stock matrix. Please try again.');
     }
   };
 
@@ -131,11 +144,13 @@ export const MultiBranchView: React.FC = () => {
       const res = await apiRequest<StockTransfer[]>('/api/branches/transfers');
       if (res.success && res.data) {
         setTransfers(res.data);
-      } else if (!res.success) {
-        setLoadError(res.message || 'Failed to load stock transfers.');
+        setSourceError('transfers', null);
+      } else {
+        setSourceError('transfers', res.message || 'Failed to load stock transfers.');
       }
     } catch (e) {
       console.error('Error fetching transfers:', e);
+      setSourceError('transfers', 'Failed to load stock transfers. Please try again.');
     }
   };
 
@@ -158,18 +173,19 @@ export const MultiBranchView: React.FC = () => {
             total_returns: Number(row.total_returns || 0),
           }))
         );
-      } else if (!res.success) {
+      } else {
         setAnalytics([]);
         setAnalyticsError(res.message || 'Branch analytics could not be loaded.');
       }
     } catch (e) {
       console.error('Error fetching analytics:', e);
+      setAnalytics([]);
+      setAnalyticsError('Branch analytics could not be loaded. Please try again.');
     }
   };
 
   const loadAll = async () => {
     setIsLoading(true);
-    setLoadError(null);
     await Promise.all([
       refreshBranches(),
       fetchStockMatrix(),
@@ -235,7 +251,12 @@ export const MultiBranchView: React.FC = () => {
                 value={user?.branch_id || currentBranch?.id || 1}
                 onChange={async (e) => {
                   const bId = Number(e.target.value);
-                  await switchBranch(bId);
+                  const ok = await switchBranch(bId);
+                  if (!ok) {
+                    setSourceError('switch', 'Could not switch branch. You are still on the previous branch — please try again.');
+                    return;
+                  }
+                  setSourceError('switch', null);
                   loadAll();
                 }}
                 className="bg-transparent font-bold text-stone-900 focus:outline-none cursor-pointer"
@@ -339,9 +360,15 @@ export const MultiBranchView: React.FC = () => {
       {/* Main Content Area */}
       <div className="flex-1 overflow-y-auto p-6">
         {loadError && (
-          <div className="mb-4 p-3 bg-rose-50 border border-rose-200 rounded-xl text-xs font-semibold text-rose-800 flex items-center space-x-2">
-            <AlertTriangle className="w-4 h-4 shrink-0" />
-            <span>{loadError}</span>
+          <div role="alert" className="mb-4 p-3 bg-rose-50 border border-rose-200 rounded-xl text-xs font-semibold text-rose-800 flex items-center justify-between gap-3">
+            <span className="flex items-center space-x-2">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span>{loadError} Data below may be missing or out of date.</span>
+            </span>
+            <button type="button" onClick={loadAll} disabled={isLoading} className="inline-flex items-center space-x-1 px-3 py-1.5 bg-rose-700 hover:bg-rose-800 disabled:opacity-50 text-white rounded-lg font-bold shrink-0">
+              <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
+              <span>Retry</span>
+            </button>
           </div>
         )}
         {/* ================= TAB 1: STOCK MATRIX ================= */}
@@ -787,7 +814,12 @@ export const MultiBranchView: React.FC = () => {
                     <button
                       type="button"
                       onClick={async () => {
-                        await switchBranch(b.id);
+                        const ok = await switchBranch(b.id);
+                        if (!ok) {
+                          setSourceError('switch', 'Could not switch branch. You are still on the previous branch — please try again.');
+                          return;
+                        }
+                        setSourceError('switch', null);
                         loadAll();
                       }}
                       className={`px-3 py-1.5 rounded text-xs font-bold transition-colors ${

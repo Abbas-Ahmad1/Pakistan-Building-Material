@@ -40,6 +40,11 @@ import { BarcodeSvg } from '../components/common/BarcodeSvg';
 import { useAuth } from '../context/AuthContext';
 import { useSettings } from '../context/SettingsContext';
 
+// Cashier limits (UI hints + guards; server remains the authority):
+// a cashier's order discount is capped at 5% of the cart subtotal and
+// wholesale pricing is ADMIN-only. Keep in sync with the backend cap.
+export const CASHIER_DISCOUNT_CAP_PERCENT = 5;
+
 // Customer mobile is the unique khata identity (Abbas, 2026-12-20).
 // Canonical form 03xxxxxxxxx; +92 / 0092 / spaces / dashes of the same
 // number must match the same customer, never create a duplicate.
@@ -152,6 +157,10 @@ export const PosTerminal: React.FC = () => {
   const [isMobileCartOpen, setIsMobileCartOpen] = useState(false);
   const [customerMobile, setCustomerMobile] = useState('');
   const [customerNameInput, setCustomerNameInput] = useState('');
+  // The typed new-customer name belongs to ONE mobile number. If the
+  // number is changed to a different (also new) number, the old name
+  // must not carry over and create that account under the wrong name.
+  const [customerNameForMobile, setCustomerNameForMobile] = useState<string | null>(null);
   const [newCustomerForm, setNewCustomerForm] = useState({
     name: '',
     phone: '',
@@ -317,6 +326,7 @@ export const PosTerminal: React.FC = () => {
     setPaidAmountTouched(false);
     setCustomerMobile('');
     setCustomerNameInput('');
+    setCustomerNameForMobile(null);
     setCreditOverrideReason('');
     setQuotePriceError(null);
     setIsMobileCartOpen(false);
@@ -445,6 +455,18 @@ export const PosTerminal: React.FC = () => {
   }, [customers, canonicalMobile]);
   const isNewMobileCustomer = !!canonicalMobile && !matchedCustomer;
 
+  useEffect(() => {
+    if (customerNameForMobile && canonicalMobile !== customerNameForMobile) {
+      setCustomerNameInput('');
+      setCustomerNameForMobile(null);
+    }
+  }, [canonicalMobile, customerNameForMobile]);
+
+  // Name that may be sent for a new account: only the one typed for
+  // exactly this mobile number.
+  const effectiveNewCustomerName =
+    canonicalMobile && customerNameForMobile === canonicalMobile ? customerNameInput.trim() : '';
+
   // Displayed customer = the mobile-matched khata only. With no
   // number entered, a new number, or walk-in chosen there is NO
   // selected customer, so no other customer's due can show. Clearing
@@ -544,6 +566,8 @@ export const PosTerminal: React.FC = () => {
 
   // Toggle Price Tier (Retail vs Wholesale)
   const togglePriceTier = (productId: number) => {
+    // Wholesale pricing is ADMIN-only; cashiers bill at retail.
+    if (!isAdmin) return;
     setCart((prev) =>
       prev.map((item) => {
         if (item.product.id === productId) {
@@ -583,6 +607,14 @@ export const PosTerminal: React.FC = () => {
   const grandTotal = useMemo(() => {
     return Math.max(0, Math.round((cartSubtotal - (Number(orderDiscount) || 0) + effectiveLoadingFee) * 100) / 100);
   }, [cartSubtotal, orderDiscount, effectiveLoadingFee]);
+
+  // Cashier discount cap: 5% of subtotal (ADMIN uncapped). Shown as a
+  // hint under the discount input and enforced before checkout /
+  // estimate so the cashier is not surprised by a server rejection.
+  const cashierDiscountCap = Math.floor(cartSubtotal * CASHIER_DISCOUNT_CAP_PERCENT) / 100;
+  const discountOverCashierCap =
+    !isAdmin && (Number(orderDiscount) || 0) > cashierDiscountCap + 0.005;
+  const cashierCapError = `Cashier discount limit is ${CASHIER_DISCOUNT_CAP_PERCENT}% (max Rs. ${cashierDiscountCap.toLocaleString()} on this bill). Zyada discount ADMIN se karwayein.`;
 
   // Merge duplicate product+tier lines (audit item 3) before sending:
   // addToCart already merges on add, this is the safety net so the
@@ -856,6 +888,7 @@ export const PosTerminal: React.FC = () => {
         setSelectedCustomerId(res.data.id);
         setCustomerMobile(canonical);
         setCustomerNameInput(newCustomerForm.name.trim());
+        setCustomerNameForMobile(canonical);
         setShowAddCustomerModal(false);
         setNewCustomerForm({ name: '', phone: '', address: '', credit_limit: '' });
       } else {
@@ -889,8 +922,13 @@ export const PosTerminal: React.FC = () => {
       return;
     }
 
-    if (isNewMobileCustomer && !customerNameInput.trim()) {
+    if (isNewMobileCustomer && !effectiveNewCustomerName) {
       setErrorMsg('New number: customer name is required to create the account.');
+      return;
+    }
+
+    if (discountOverCashierCap) {
+      setErrorMsg(cashierCapError);
       return;
     }
 
@@ -930,7 +968,7 @@ export const PosTerminal: React.FC = () => {
         branch_id: activeBranchId,
         customer_id: matchedCustomer?.id,
         customer_phone: canonicalMobile,
-        customer_name: matchedCustomer ? matchedCustomer.name : customerNameInput.trim(),
+        customer_name: matchedCustomer ? matchedCustomer.name : effectiveNewCustomerName,
         shift_id: activeShift?.id,
         delivery_status: deliveryStatus,
         items: lines.map((item) => {
@@ -1008,7 +1046,7 @@ export const PosTerminal: React.FC = () => {
             id: res.data.sale_id,
             invoice_number: res.data.invoice_number,
             customer_id: res.data.customer_id || matchedCustomer?.id || 0,
-            customer_name: res.data.customer_name || matchedCustomer?.name || customerNameInput.trim(),
+            customer_name: res.data.customer_name || matchedCustomer?.name || effectiveNewCustomerName,
             customer_phone: res.data.customer_phone || canonicalMobile || undefined,
             sale_date: new Date().toISOString(),
             subtotal: Math.max(
@@ -1056,6 +1094,7 @@ export const PosTerminal: React.FC = () => {
         setPaidAmountTouched(false);
         setCustomerMobile('');
         setCustomerNameInput('');
+        setCustomerNameForMobile(null);
         setCreditOverrideReason('');
         setOrderDiscount(0);
         setLoadingFee(0);
@@ -1098,6 +1137,11 @@ export const PosTerminal: React.FC = () => {
       return;
     }
 
+    if (discountOverCashierCap) {
+      setErrorMsg(cashierCapError);
+      return;
+    }
+
     if (customerMobile.trim() !== '' && !canonicalMobile) {
       setErrorMsg('Mobile number durust likhein, maslan 03001234567, ya khaali chhor dein.');
       return;
@@ -1109,7 +1153,7 @@ export const PosTerminal: React.FC = () => {
       const activeBranchId = user?.branch_id || currentBranch?.id || 1;
       const customerName = matchedCustomer
         ? matchedCustomer.name
-        : customerNameInput.trim() || 'Walk-in / Project Estimate';
+        : effectiveNewCustomerName || 'Walk-in / Project Estimate';
       const lines = mergedCartLines();
       const payload = {
         branch_id: activeBranchId,
@@ -1169,6 +1213,7 @@ export const PosTerminal: React.FC = () => {
         setPaidAmountTouched(false);
         setCustomerMobile('');
         setCustomerNameInput('');
+        setCustomerNameForMobile(null);
         setCreditOverrideReason('');
         setOrderDiscount(0);
         setLoadingFee(0);
@@ -1298,7 +1343,10 @@ export const PosTerminal: React.FC = () => {
             autoComplete="name"
             placeholder="Customer ka naam *"
             value={customerNameInput}
-            onChange={(e) => setCustomerNameInput(e.target.value)}
+            onChange={(e) => {
+              setCustomerNameInput(e.target.value);
+              setCustomerNameForMobile(canonicalMobile);
+            }}
             className="w-full px-3 py-2.5 bg-white border border-stone-300 rounded-lg text-sm font-bold tracking-wide text-stone-900 placeholder-stone-400 focus:outline-none focus:border-amber-600 focus:ring-2 focus:ring-amber-600/20"
           />
         </div>
@@ -1831,6 +1879,7 @@ export const PosTerminal: React.FC = () => {
                               if (cust.is_walk_in) {
                                 setCustomerMobile('');
                                 setCustomerNameInput('');
+                                setCustomerNameForMobile(null);
                               } else {
                                 setCustomerMobile(cust.phone || '');
                                 setCustomerNameInput(cust.name || '');
@@ -2075,16 +2124,20 @@ export const PosTerminal: React.FC = () => {
                       <div className="flex items-center space-x-2">
                         <button
                           type="button"
+                          disabled={!isAdmin}
                           onClick={() => togglePriceTier(item.product.id)}
-                          className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase transition-colors ${
+                          className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase transition-colors disabled:opacity-60 disabled:cursor-not-allowed ${
                             item.priceTier === 'wholesale'
                               ? 'bg-amber-100 text-amber-800 border border-amber-200'
                               : 'bg-stone-100 text-stone-700 hover:bg-stone-200'
                           }`}
-                          title="Toggle Retail / Wholesale Price"
+                          title={isAdmin ? 'Toggle Retail / Wholesale Price' : 'Wholesale price sirf ADMIN laga sakta hai'}
                         >
                           {item.priceTier === 'wholesale' ? 'Wholesale' : 'Retail'}
                         </button>
+                        {!isAdmin && (
+                          <span className="text-[9px] text-stone-400">Wholesale: ADMIN only</span>
+                        )}
                         <span className="text-[10px] text-stone-500">
                           @ Rs. {item.unitPrice.toLocaleString()}
                         </span>
@@ -2132,12 +2185,18 @@ export const PosTerminal: React.FC = () => {
                 <input
                   type="number"
                   min="0"
+                  max={isAdmin ? undefined : cashierDiscountCap}
                   placeholder="0"
                   value={orderDiscount || ''}
                   onChange={(e) => setOrderDiscount(Math.max(0, Number(e.target.value)))}
-                  className="w-28 text-right px-2.5 py-1 text-xs font-bold border border-stone-300 rounded-lg focus:ring-1 focus:ring-amber-500 bg-white"
+                  className={`w-28 text-right px-2.5 py-1 text-xs font-bold border rounded-lg focus:ring-1 focus:ring-amber-500 bg-white ${discountOverCashierCap ? 'border-rose-400 text-rose-700' : 'border-stone-300'}`}
                 />
               </div>
+              {!isAdmin && (
+                <p className={`text-[10px] text-right ${discountOverCashierCap ? 'text-rose-700 font-bold' : 'text-stone-400'}`}>
+                  Cashier discount limit: max {CASHIER_DISCOUNT_CAP_PERCENT}% (Rs. {cashierDiscountCap.toLocaleString()}). Zyada discount ADMIN se karwayein.
+                </p>
+              )}
 
               <div className="flex items-center justify-between">
                 <span className="flex items-center space-x-1">
@@ -2477,6 +2536,7 @@ export const PosTerminal: React.FC = () => {
                                 if (cust.is_walk_in) {
                                   setCustomerMobile('');
                                   setCustomerNameInput('');
+                                  setCustomerNameForMobile(null);
                                 } else {
                                   setCustomerMobile(cust.phone || '');
                                   setCustomerNameInput(cust.name || '');
@@ -2617,8 +2677,10 @@ export const PosTerminal: React.FC = () => {
                         <div className="flex items-center justify-between text-xs pt-1 border-t border-stone-100">
                           <button
                             type="button"
+                            disabled={!isAdmin}
+                            title={isAdmin ? 'Toggle Retail / Wholesale Price' : 'Wholesale price sirf ADMIN laga sakta hai'}
                             onClick={() => togglePriceTier(item.product.id)}
-                            className="text-[10px] font-bold px-2 py-0.5 rounded bg-stone-100 text-stone-700"
+                            className="text-[10px] font-bold px-2 py-0.5 rounded bg-stone-100 text-stone-700 disabled:opacity-60 disabled:cursor-not-allowed"
                           >
                             {item.priceTier === 'wholesale' ? 'Wholesale' : 'Retail'} @ Rs. {item.unitPrice.toLocaleString()}
                           </button>
@@ -2644,11 +2706,17 @@ export const PosTerminal: React.FC = () => {
                     <input
                       type="number"
                       min="0"
+                      max={isAdmin ? undefined : cashierDiscountCap}
                       value={orderDiscount || ''}
                       onChange={(e) => setOrderDiscount(Math.max(0, Number(e.target.value)))}
-                      className="w-24 text-right px-2 py-0.5 border rounded bg-white text-xs font-bold"
+                      className={`w-24 text-right px-2 py-0.5 border rounded bg-white text-xs font-bold ${discountOverCashierCap ? 'border-rose-400 text-rose-700' : ''}`}
                     />
                   </div>
+                  {!isAdmin && (
+                    <p className={`text-[10px] text-right ${discountOverCashierCap ? 'text-rose-700 font-bold' : 'text-stone-400'}`}>
+                      Cashier discount limit: max {CASHIER_DISCOUNT_CAP_PERCENT}% (Rs. {cashierDiscountCap.toLocaleString()}). Zyada discount ADMIN se karwayein.
+                    </p>
+                  )}
                   <div className="flex items-center justify-between">
                     <span className="flex items-center space-x-1">
                       <span>Loading / Unloading Fee:</span>

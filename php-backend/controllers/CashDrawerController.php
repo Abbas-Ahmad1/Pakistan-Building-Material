@@ -5,6 +5,8 @@ namespace App\Controllers;
 
 use App\Core\Auth;
 use App\Core\Database;
+use App\Core\Idempotency;
+use App\Core\Policy;
 use App\Core\Request;
 use App\Core\Response;
 use PDO;
@@ -278,8 +280,27 @@ class CashDrawerController
             Response::error('A reason or description for the petty cash expense is required.', 400);
             return;
         }
+        // Drawer petty cash is a cash expense: cashier cap Rs. 5,000
+        // (owner decision, major 1), same as the expenses screen.
+        $amount = round($amount, 2);
+        Policy::assertCashierCashExpense($session, $amount);
 
         $pdo = Database::getConnection();
+
+        // Idempotency (major 12): retried petty cash must not pay out twice.
+        $idempotencyKey = Idempotency::parseKey($request);
+        $idempotencyHash = $idempotencyKey !== null
+            ? Idempotency::requestHash(
+                ['scope' => 'drawer_expense', 'user_id' => (int)$session['userId']],
+                $request->body()
+            )
+            : null;
+        if ($idempotencyKey !== null) {
+            $record = Idempotency::findRecord($pdo, 'drawer_expense', $idempotencyKey, $idempotencyHash);
+            if ($record !== null) {
+                Idempotency::replayRecord($record, 'Petty cash expense already recorded. Returning the original expense.');
+            }
+        }
 
         if ($shiftId <= 0) {
             // Own OPEN shift only. The old fallback also matched any other
@@ -311,6 +332,9 @@ class CashDrawerController
         Database::beginTransaction();
 
         try {
+            $idempotencyRecordId = $idempotencyKey !== null
+                ? Idempotency::claim($pdo, 'drawer_expense', $idempotencyKey, $idempotencyHash, (int)$session['userId'])
+                : null;
             // Lock and verify ownership inside the transaction so the
             // shift cannot be closed/swapped between check and insert.
             // Another cashier's shift, another branch's shift (non-admin)
@@ -362,15 +386,26 @@ class CashDrawerController
                 $request->getClientIp()
             );
 
-            Database::commit();
-
-            Response::success([
+            $expensePayload = [
                 'expense_id' => $expenseId,
                 'shift_id'   => $shiftId,
                 'amount'     => $amount,
-            ], 'Petty cash expense recorded successfully', 201);
+            ];
+            if ($idempotencyRecordId !== null) {
+                Idempotency::complete($pdo, $idempotencyRecordId, 'drawer_expense', $expenseId, $expensePayload);
+            }
+            Database::commit();
+
+            $expensePayload['idempotent_replay'] = false;
+            Response::success($expensePayload, 'Petty cash expense recorded successfully', 201);
         } catch (\Throwable $e) {
             Database::rollBack();
+            if ($idempotencyKey !== null && Idempotency::isUniqueViolation($e)) {
+                $record = Idempotency::findRecord($pdo, 'drawer_expense', $idempotencyKey, $idempotencyHash);
+                if ($record !== null) {
+                    Idempotency::replayRecord($record, 'Petty cash expense already recorded. Returning the original expense.');
+                }
+            }
             error_log("Failed to record drawer expense: " . $e->getMessage());
             Response::error('Unable to record drawer expense. Please try again.', 400);
         }

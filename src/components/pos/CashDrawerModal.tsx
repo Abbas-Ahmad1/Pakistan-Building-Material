@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Wallet,
   DollarSign,
@@ -50,6 +50,10 @@ export const CashDrawerModal: React.FC<CashDrawerModalProps> = ({
   const [expenseNote, setExpenseNote] = useState<string>('');
   const [expensePaidTo, setExpensePaidTo] = useState<string>('');
   const [isLoggingExpense, setIsLoggingExpense] = useState(false);
+  // Stable Idempotency-Key for one drawer-expense attempt: retrying
+  // the same payload reuses the key (backend replays the original
+  // expense); editing the payload starts a new attempt.
+  const expenseIdempotencyRef = useRef<{ signature: string; key: string } | null>(null);
 
   // Close Shift Form State
   const [actualCashCount, setActualCashCount] = useState<string>('');
@@ -185,19 +189,29 @@ export const CashDrawerModal: React.FC<CashDrawerModalProps> = ({
     setIsLoggingExpense(true);
 
     try {
+      const expensePayload = {
+        shift_id: activeShift.id,
+        category: expenseCategory,
+        amount: amt,
+        note: expenseNote.trim(),
+        paid_to: expensePaidTo.trim(),
+      };
+      const expenseSignature = JSON.stringify(expensePayload);
+      if (!expenseIdempotencyRef.current || expenseIdempotencyRef.current.signature !== expenseSignature) {
+        expenseIdempotencyRef.current = {
+          signature: expenseSignature,
+          key: `drawer-expense-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
+        };
+      }
       // Backend expense() returns flat { expense_id, shift_id, amount }.
       const res = await apiRequest<{ expense_id: number; shift_id: number; amount: number }>('/api/cash-drawer/expense', {
         method: 'POST',
-        body: JSON.stringify({
-          shift_id: activeShift.id,
-          category: expenseCategory,
-          amount: amt,
-          note: expenseNote.trim(),
-          paid_to: expensePaidTo.trim(),
-        }),
+        headers: { 'Idempotency-Key': expenseIdempotencyRef.current.key },
+        body: JSON.stringify(expensePayload),
       });
 
       if (res.success) {
+        expenseIdempotencyRef.current = null;
         setSuccessMsg(res.message || 'Petty cash deduction logged successfully.');
         setExpenseAmount('');
         setExpenseNote('');

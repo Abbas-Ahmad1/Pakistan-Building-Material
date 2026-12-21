@@ -46,6 +46,14 @@ export const SalesRegister: React.FC = () => {
 
   const [isLoading, setIsLoading] = useState(true);
   const [pageError, setPageError] = useState<string | null>(null);
+  // Item 16 pagination (tolerant): backend may send `total`; until then
+  // hasMore = a full page came back, and appends dedupe by id so a
+  // backend ignoring offset cannot duplicate rows.
+  const PAGE_SIZE = 100;
+  const [totalCount, setTotalCount] = useState<number | null>(null);
+  const [hasMore, setHasMore] = useState(false);
+  const [isLoadingMore, setIsLoadingMore] = useState(false);
+
   const [search, setSearch] = useState('');
   const [paymentStatus, setPaymentStatus] = useState<string>('ALL');
   const [paymentMethod, setPaymentMethod] = useState<string>('ALL');
@@ -60,10 +68,10 @@ export const SalesRegister: React.FC = () => {
   const [showLookupModal, setShowLookupModal] = useState(false);
   const [lookupInitialTab, setLookupInitialTab] = useState<'details' | 'payment' | 'delivery' | 'returns' | 'history'>('details');
 
-  const fetchSales = async () => {
-    setIsLoading(true);
+  const fetchSales = async (append = false) => {
+    if (append) setIsLoadingMore(true); else setIsLoading(true);
     try {
-      let url = `/api/sales?search=${encodeURIComponent(search)}`;
+      let url = `/api/sales?search=${encodeURIComponent(search)}&limit=${PAGE_SIZE}&offset=${append ? sales.length : 0}`;
       if (paymentStatus !== 'ALL') url += `&payment_status=${paymentStatus}`;
       if (paymentMethod !== 'ALL') url += `&payment_method=${encodeURIComponent(paymentMethod)}`;
       if (saleStatus !== 'ALL') url += `&status=${saleStatus}`;
@@ -71,7 +79,15 @@ export const SalesRegister: React.FC = () => {
       const res = await apiRequest<Sale[]>(url);
 
       if (res.success && Array.isArray(res.data)) {
-        setSales(res.data);
+        const merged = append
+          ? [...sales, ...res.data.filter((r) => !sales.some((s) => s.id === r.id))]
+          : res.data;
+        setSales(merged);
+        // Only an explicit pagination total counts as Y: summary
+        // total_invoices is unfiltered and would misstate search results.
+        const total = res.total !== undefined && res.total !== null ? Number(res.total) : null;
+        setTotalCount(total);
+        setHasMore(total !== null ? merged.length < total : res.data.length >= PAGE_SIZE && merged.length > (append ? sales.length : 0));
         // GET /api/sales summary: { total_invoices, total_sales, total_paid,
         // total_due, total_returned, total_profit } (may be numeric strings).
         if (res.summary) {
@@ -88,9 +104,10 @@ export const SalesRegister: React.FC = () => {
       }
     } catch (err) {
       console.error('Error fetching sales register:', err);
-      setPageError('Failed to load sales register.');
+      setPageError(append ? 'Could not load more invoices. Loaded rows are unchanged.' : 'Failed to load sales register.');
     } finally {
       setIsLoading(false);
+      setIsLoadingMore(false);
     }
   };
 
@@ -154,7 +171,7 @@ export const SalesRegister: React.FC = () => {
 
           <button
             type="button"
-            onClick={fetchSales}
+            onClick={() => fetchSales()}
             className="inline-flex items-center space-x-1.5 px-3 py-2 bg-white border border-stone-200 rounded-lg text-xs font-semibold text-stone-700 hover:bg-stone-100 shadow-xs transition-colors"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
@@ -410,17 +427,19 @@ export const SalesRegister: React.FC = () => {
                         className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold ${
                           sale.delivery_status === 'DELIVERED' || !sale.delivery_status
                             ? 'bg-emerald-100 text-emerald-800'
-                            : sale.delivery_status === 'PARTIAL'
+                            : sale.delivery_status === 'PARTIAL_DELIVERY' || sale.delivery_status === 'PARTIAL'
                             ? 'bg-amber-100 text-amber-900 border border-amber-300'
                             : 'bg-rose-100 text-rose-800'
                         }`}
                       >
                         <Truck className="w-2.5 h-2.5 mr-1" />
-                        {sale.delivery_status === 'PARTIAL'
-                          ? 'Partial'
-                          : sale.delivery_status === 'PENDING'
-                          ? 'Pending'
-                          : 'Delivered'}
+                        {sale.delivery_status === 'PARTIAL_DELIVERY' || sale.delivery_status === 'PARTIAL'
+                          ? 'Partial Delivery'
+                          : sale.delivery_status === 'PENDING_DELIVERY' || sale.delivery_status === 'PENDING'
+                          ? 'Pending Delivery'
+                          : sale.delivery_status === 'DELIVERED' || !sale.delivery_status
+                          ? 'Delivered'
+                          : sale.delivery_status}
                       </span>
                     </td>
 
@@ -476,6 +495,23 @@ export const SalesRegister: React.FC = () => {
             </tbody>
           </table>
         </div>
+      </div>
+
+      {/* Item 16 pagination: X of Y (Y = backend total when sent, else
+          loaded count, '+' while a full page suggests more) + Load More. */}
+      <div className="flex items-center justify-between gap-3 px-1">
+        <span className="text-xs text-stone-500">
+          Showing <strong className="text-stone-800">{sales.length}</strong> of{' '}
+          <strong className="text-stone-800">
+            {totalCount !== null ? totalCount : hasMore ? `${sales.length}+` : sales.length}
+          </strong> invoices loaded
+        </span>
+        {hasMore && (
+          <button type="button" onClick={() => fetchSales(true)} disabled={isLoadingMore} className="inline-flex items-center space-x-1.5 px-4 py-2 bg-amber-700 hover:bg-amber-800 disabled:opacity-50 text-white rounded-lg text-xs font-bold shadow-xs transition-colors">
+            <RefreshCw className={`w-3.5 h-3.5 ${isLoadingMore ? 'animate-spin' : ''}`} />
+            <span>{isLoadingMore ? 'Loading...' : 'Load More'}</span>
+          </button>
+        )}
       </div>
 
       {/* Invoice Print & Preview Modal */}

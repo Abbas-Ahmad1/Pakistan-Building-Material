@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Product, ProductPriceHistory, InventoryBatch } from '../../types';
+import { Product, ProductPriceHistory, InventoryBatch, InventoryTransaction } from '../../types';
 import { apiRequest } from '../../services/api';
 import { useSettings } from '../../context/SettingsContext';
 import { useAuth } from '../../context/AuthContext';
@@ -22,6 +22,7 @@ import {
   Boxes,
   Calculator,
   RefreshCw,
+  AlertCircle,
 } from 'lucide-react';
 
 interface ProductDetailModalProps {
@@ -44,8 +45,15 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
   const isAdmin = user?.role === 'ADMIN';
 
   const [activeTab, setActiveTab] = useState<'overview' | 'price_history' | 'batches' | 'movements'>('overview');
-  const [product, setProduct] = useState<(Product & { transactions?: any[] }) | null>(null);
+  const [product, setProduct] = useState<Product | null>(null);
+  // Stock movements come from GET /api/inventory/transactions?product_id=
+  // (ADMIN only) — the product detail payload has no transactions field,
+  // so the tab previously always showed "no movements".
+  const [movements, setMovements] = useState<InventoryTransaction[]>([]);
+  const [isLoadingMovements, setIsLoadingMovements] = useState(false);
+  const [movementsError, setMovementsError] = useState<string | null>(null);
   const [priceHistory, setPriceHistory] = useState<ProductPriceHistory[]>([]);
+  const [priceHistoryError, setPriceHistoryError] = useState<string | null>(null);
   const [batches, setBatches] = useState<InventoryBatch[]>([]);
   const [isLoading, setIsLoading] = useState(false);
   const [isLoadingHistory, setIsLoadingHistory] = useState(false);
@@ -56,7 +64,7 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
     if (productId && isOpen) {
       setIsLoading(true);
       setLoadError(null);
-      apiRequest<Product & { transactions?: any[] }>(`/api/products/${productId}`).then((res) => {
+      apiRequest<Product>(`/api/products/${productId}`).then((res) => {
         if (res.success && res.data) {
           setProduct(res.data);
         } else {
@@ -67,19 +75,54 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
     } else {
       setProduct(null);
       setPriceHistory([]);
+      setPriceHistoryError(null);
       setBatches([]);
+      setMovements([]);
+      setMovementsError(null);
       setActiveTab('overview');
     }
   }, [productId, isOpen]);
 
-  useEffect(() => {
-    if (productId && isOpen && activeTab === 'price_history') {
-      setIsLoadingHistory(true);
-      apiRequest<ProductPriceHistory[]>(`/api/products/${productId}/price-history`).then((res) => {
+  const loadPriceHistory = () => {
+    if (!productId) return;
+    setIsLoadingHistory(true);
+    setPriceHistoryError(null);
+    apiRequest<ProductPriceHistory[]>(`/api/products/${productId}/price-history`)
+      .then((res) => {
         if (res.success && res.data) {
           setPriceHistory(res.data);
+        } else {
+          // A failed load must not look like "no price changes".
+          setPriceHistoryError(res.message || 'Price history could not be loaded.');
         }
-        setIsLoadingHistory(false);
+      })
+      .catch(() => setPriceHistoryError('Price history could not be loaded. Please try again.'))
+      .finally(() => setIsLoadingHistory(false));
+  };
+
+  useEffect(() => {
+    if (productId && isOpen && activeTab === 'price_history') {
+      loadPriceHistory();
+    } else if (productId && isOpen && activeTab === 'movements') {
+      setIsLoadingMovements(true);
+      setMovementsError(null);
+      apiRequest<InventoryTransaction[]>(
+        `/api/inventory/transactions?product_id=${productId}&limit=100`
+      ).then((res) => {
+        if (res.success && res.data) {
+          setMovements(
+            res.data.map((t) => ({
+              ...t,
+              quantity: Number(t.quantity || 0),
+              stock_before: Number(t.stock_before || 0),
+              stock_after: Number(t.stock_after || 0),
+            }))
+          );
+        } else {
+          setMovements([]);
+          setMovementsError(res.message || 'Stock movements could not be loaded.');
+        }
+        setIsLoadingMovements(false);
       });
     } else if (productId && isOpen && activeTab === 'batches') {
       setIsLoadingBatches(true);
@@ -386,10 +429,37 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
                 </h3>
               </div>
 
+              {priceHistoryError && !isLoadingHistory && (
+                <div
+                  className="p-3.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold flex items-center justify-between gap-3"
+                  role="alert"
+                >
+                  <span className="flex items-center space-x-2">
+                    <AlertCircle className="w-4 h-4 shrink-0" />
+                    <span>{priceHistoryError}</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={loadPriceHistory}
+                    className="shrink-0 px-3 py-1.5 bg-rose-700 hover:bg-rose-800 text-white rounded-lg text-xs font-bold"
+                  >
+                    Retry
+                  </button>
+                </div>
+              )}
+
               {isLoadingHistory ? (
                 <div className="py-12 text-center text-xs text-stone-500 flex flex-col items-center justify-center space-y-2">
                   <RefreshCw className="w-5 h-5 animate-spin text-amber-700" />
                   <span>Fetching price history...</span>
+                </div>
+              ) : priceHistory.length === 0 && priceHistoryError ? (
+                <div className="p-8 bg-rose-50/50 rounded-xl border border-rose-200 text-xs text-stone-500 text-center">
+                  <AlertCircle className="w-6 h-6 text-rose-300 mx-auto mb-2" />
+                  <p className="font-semibold text-rose-700">Price history failed to load</p>
+                  <p className="text-stone-400 mt-0.5 text-[11px]">
+                    This does not mean there are no price changes — use Retry above.
+                  </p>
                 </div>
               ) : priceHistory.length === 0 ? (
                 <div className="p-8 bg-stone-50 rounded-xl border border-stone-200 text-xs text-stone-500 text-center">
@@ -575,9 +645,18 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
                 </h3>
               </div>
 
-              {(!product.transactions || product.transactions.length === 0) ? (
+              {isLoadingMovements ? (
+                <div className="py-12 text-center text-xs text-stone-500 flex flex-col items-center justify-center space-y-2">
+                  <RefreshCw className="w-5 h-5 animate-spin text-amber-700" />
+                  <span>Loading stock movements...</span>
+                </div>
+              ) : movementsError ? (
+                <div className="p-4 bg-rose-50 rounded-xl border border-rose-200 text-xs text-rose-800 text-center">
+                  {movementsError}
+                </div>
+              ) : movements.length === 0 ? (
                 <div className="p-4 bg-stone-50 rounded-xl border border-stone-200 text-xs text-stone-500 text-center">
-                  No stock movements recorded yet.
+                  No stock movements recorded yet for this product.
                 </div>
               ) : (
                 <div className="border border-stone-200 rounded-xl overflow-hidden shadow-xs">
@@ -588,12 +667,13 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
                         <th className="py-2.5 px-3 font-semibold">Qty</th>
                         <th className="py-2.5 px-3 font-semibold">Before</th>
                         <th className="py-2.5 px-3 font-semibold">After</th>
+                        <th className="py-2.5 px-3 font-semibold">Branch</th>
                         <th className="py-2.5 px-3 font-semibold">Notes</th>
                         <th className="py-2.5 px-3 font-semibold">Date</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-stone-100">
-                      {product.transactions.map((t) => {
+                      {movements.map((t) => {
                         const isPositive = t.quantity > 0;
                         return (
                           <tr key={t.id} className="hover:bg-stone-50">
@@ -614,6 +694,9 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
                             <td className="py-2.5 px-3 font-mono text-stone-500">{t.stock_before}</td>
                             <td className="py-2.5 px-3 font-mono font-bold text-stone-900">
                               {t.stock_after}
+                            </td>
+                            <td className="py-2.5 px-3 text-stone-600 text-[11px]">
+                              {t.branch_name || '—'}
                             </td>
                             <td className="py-2.5 px-3 text-stone-600 text-[11px]">
                               {t.notes || '—'}

@@ -243,7 +243,7 @@ export const BusinessReportsView: React.FC = () => {
   };
 
   return (
-    <div className="flex-1 p-3 sm:p-6 lg:p-8 bg-stone-50 overflow-y-auto space-y-6">
+    <div data-print-area="business-report" className="flex-1 p-3 sm:p-6 lg:p-8 bg-stone-50 overflow-y-auto space-y-6 print:p-0 print:bg-white print:overflow-visible">
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
@@ -255,7 +255,7 @@ export const BusinessReportsView: React.FC = () => {
           </p>
         </div>
 
-        <div className="flex items-center space-x-2">
+        <div className="flex items-center space-x-2 print:hidden">
           <button
             type="button"
             onClick={() => window.print()}
@@ -268,7 +268,7 @@ export const BusinessReportsView: React.FC = () => {
       </div>
 
       {/* Tabs */}
-      <div className="flex border-b border-stone-200 bg-white rounded-t-xl px-4 pt-3 space-x-4 text-xs font-bold">
+      <div className="flex border-b border-stone-200 bg-white rounded-t-xl px-4 pt-3 space-x-4 text-xs font-bold print:hidden">
         <button
           type="button"
           onClick={() => setActiveTab('summary')}

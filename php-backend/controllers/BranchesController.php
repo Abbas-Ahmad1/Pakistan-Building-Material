@@ -5,6 +5,7 @@ namespace App\Controllers;
 
 use App\Core\Auth;
 use App\Core\Database;
+use App\Core\Idempotency;
 use App\Core\Request;
 use App\Core\Response;
 use PDO;
@@ -114,6 +115,10 @@ class BranchesController
             Response::error('Status must be ACTIVE or INACTIVE.', 422);
             return;
         }
+        if ($isMain && $status !== 'ACTIVE') {
+            Response::error('Main branch must be ACTIVE.', 422);
+            return;
+        }
 
         $pdo = Database::getConnection();
 
@@ -214,8 +219,70 @@ class BranchesController
             return;
         }
 
+        if ($isMain && $status !== 'ACTIVE') {
+            Response::error('Main branch must be ACTIVE.', 422);
+            return;
+        }
+
         Database::beginTransaction();
         try {
+            // Deactivate guards (major 10), checked on locked rows so
+            // a concurrent update cannot slip past: deactivating a
+            // branch locks out every user assigned to it (login and
+            // session checks require an ACTIVE branch), so the main
+            // branch, the last ACTIVE branch, and a branch with
+            // active users can never be deactivated.
+            $lockStmt = $pdo->prepare(
+                "SELECT id, is_main, status FROM branches WHERE id = ? FOR UPDATE"
+            );
+            $lockStmt->execute([$id]);
+            $locked = $lockStmt->fetch(PDO::FETCH_ASSOC);
+            if (!$locked) {
+                Database::rollBack();
+                Response::error('Branch not found.', 404);
+                return;
+            }
+            if ((int)$locked['is_main'] === 1 && !$isMain) {
+                $otherMain = $pdo->prepare(
+                    "SELECT COUNT(*) FROM branches WHERE is_main = 1 AND id != ?"
+                );
+                $otherMain->execute([$id]);
+                if ((int)$otherMain->fetchColumn() === 0) {
+                    Database::rollBack();
+                    Response::error('This is the main branch. Make another branch main first, then change this one.', 422);
+                    return;
+                }
+            }
+            if ($status === 'INACTIVE' && $locked['status'] === 'ACTIVE') {
+                if ((int)$locked['is_main'] === 1) {
+                    Database::rollBack();
+                    Response::error('Main branch deactivate nahi ho sakti. Pehle kisi aur branch ko main banayein. (The main branch cannot be deactivated.)', 422);
+                    return;
+                }
+                $activeCount = (int)$pdo->query(
+                    "SELECT COUNT(*) FROM branches WHERE status = 'ACTIVE'"
+                )->fetchColumn();
+                if ($activeCount <= 1) {
+                    Database::rollBack();
+                    Response::error('Ye aakhri ACTIVE branch hai; deactivate karne se sab ke login band ho jayenge. (The last active branch cannot be deactivated.)', 422);
+                    return;
+                }
+                $userStmt = $pdo->prepare(
+                    "SELECT COUNT(*) FROM users WHERE branch_id = ? AND status = 'active'"
+                );
+                $userStmt->execute([$id]);
+                $activeUsers = (int)$userStmt->fetchColumn();
+                if ($activeUsers > 0) {
+                    Database::rollBack();
+                    Response::error(
+                        "Is branch par {$activeUsers} active user(s) hain; deactivate karne se un ke login band ho jayenge. "
+                        . 'Pehle users ko doosri branch par move ya deactivate karein. '
+                        . '(Branch has active users; move or deactivate them first.)',
+                        422
+                    );
+                    return;
+                }
+            }
             // Exactly one main branch: clear any previous main in the
             // same transaction as this update.
             if ($isMain) {
@@ -249,11 +316,6 @@ class BranchesController
         Auth::requireAdmin($session);
         $id = (int)($params['id'] ?? 0);
 
-        if ($id === 1) {
-            Response::error('Main Branch cannot be deleted.', 400);
-            return;
-        }
-
         $pdo = Database::getConnection();
 
         // Batch 2 audit item 34: the whole delete is one transaction.
@@ -262,11 +324,17 @@ class BranchesController
         // left a partial delete: stock rows gone, branch still present.
         Database::beginTransaction();
         try {
-            $branchStmt = $pdo->prepare("SELECT id FROM branches WHERE id = ? FOR UPDATE");
+            $branchStmt = $pdo->prepare("SELECT id, is_main FROM branches WHERE id = ? FOR UPDATE");
             $branchStmt->execute([$id]);
-            if (!$branchStmt->fetch(PDO::FETCH_ASSOC)) {
+            $branchRow = $branchStmt->fetch(PDO::FETCH_ASSOC);
+            if (!$branchRow) {
                 Database::rollBack();
                 Response::error('Branch not found.', 404);
+                return;
+            }
+            if ((int)$branchRow['is_main'] === 1) {
+                Database::rollBack();
+                Response::error('Main branch cannot be deleted. Make another branch main first.', 422);
                 return;
             }
 
@@ -372,11 +440,13 @@ class BranchesController
                 b.name,
                 b.code,
                 COUNT(s.id) as total_invoices,
-                COALESCE(SUM(s.grand_total), 0) as total_revenue,
+                COALESCE(SUM(s.grand_total), 0) as gross_revenue,
+                COALESCE(SUM(s.returned_amount), 0) as total_returns,
+                COALESCE(SUM(COALESCE(s.net_total, s.grand_total)), 0) as total_revenue,
+                COALESCE(SUM(COALESCE(s.net_total, s.grand_total)), 0) as net_revenue,
                 COALESCE(SUM(s.gross_profit), 0) as total_gross_profit,
                 COALESCE(SUM(s.paid_amount), 0) as total_cash_collected,
-                COALESCE(SUM(s.due_amount), 0) as total_credit_due,
-                COALESCE(SUM(s.returned_amount), 0) as total_returns
+                COALESCE(SUM(s.due_amount), 0) as total_credit_due
             FROM branches b
             LEFT JOIN sales s ON b.id = s.branch_id AND DATE(s.sale_date) >= :d_from AND DATE(s.sale_date) <= :d_to AND s.status = 'COMPLETED'
             WHERE b.status = 'ACTIVE'
@@ -386,6 +456,17 @@ class BranchesController
 
         $stmt->execute([':d_from' => $dateFrom, ':d_to' => $dateTo]);
         $data = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        // total_revenue/net_revenue are NET of returns (major 4):
+        // net_total already subtracts returned goods, gross_profit
+        // and paid_amount are likewise reduced by each return.
+        // gross_revenue and total_returns stay visible for context.
+        foreach ($data as &$row) {
+            foreach (['gross_revenue', 'total_returns', 'total_revenue', 'net_revenue',
+                      'total_gross_profit', 'total_cash_collected', 'total_credit_due'] as $field) {
+                $row[$field] = round((float)$row[$field], 2);
+            }
+            $row['total_invoices'] = (int)$row['total_invoices'];
+        }
 
         Response::success($data);
     }
@@ -429,10 +510,28 @@ class BranchesController
         }
 
         $pdo = Database::getConnection();
+        // Idempotency (major 12): a retried transfer must not move
+        // the same stock twice.
+        $idempotencyKey = Idempotency::parseKey($request);
+        $idempotencyHash = $idempotencyKey !== null
+            ? Idempotency::requestHash(
+                ['scope' => 'branch_transfer', 'user_id' => (int)$session['userId']],
+                $request->body()
+            )
+            : null;
+        if ($idempotencyKey !== null) {
+            $record = Idempotency::findRecord($pdo, 'branch_transfer', $idempotencyKey, $idempotencyHash);
+            if ($record !== null) {
+                Idempotency::replayRecord($record, 'Stock transfer already recorded. Returning the original transfer.');
+            }
+        }
         Database::beginTransaction();
         try {
+            $idempotencyRecordId = $idempotencyKey !== null
+                ? Idempotency::claim($pdo, 'branch_transfer', $idempotencyKey, $idempotencyHash, (int)$session['userId'])
+                : null;
             foreach ([$fromBranchId, $toBranchId] as $bid) {
-                $bStmt = $pdo->prepare("SELECT status FROM branches WHERE id = ? FOR SHARE");
+                $bStmt = $pdo->prepare("SELECT status FROM branches WHERE id = ? FOR UPDATE");
                 $bStmt->execute([$bid]);
                 if ($bStmt->fetchColumn() !== 'ACTIVE') {
                     throw new \Exception('TRANSFER_422: Both branches must exist and be ACTIVE.');
@@ -584,13 +683,24 @@ class BranchesController
                 "Transferred stock from Branch #{$fromBranchId} to Branch #{$toBranchId} (Transfer #{$transferNumber})",
                 $request->getClientIp()
             );
-            Database::commit();
-            Response::success([
+            $transferPayload = [
                 'transfer_id'     => $transferId,
                 'transfer_number' => $transferNumber,
-            ], "Stock transfer #{$transferNumber} completed successfully!");
+            ];
+            if ($idempotencyRecordId !== null) {
+                Idempotency::complete($pdo, $idempotencyRecordId, 'stock_transfer', $transferId, $transferPayload);
+            }
+            Database::commit();
+            $transferPayload['idempotent_replay'] = false;
+            Response::success($transferPayload, "Stock transfer #{$transferNumber} completed successfully!");
         } catch (\Throwable $e) {
             Database::rollBack();
+            if ($idempotencyKey !== null && Idempotency::isUniqueViolation($e)) {
+                $record = Idempotency::findRecord($pdo, 'branch_transfer', $idempotencyKey, $idempotencyHash);
+                if ($record !== null) {
+                    Idempotency::replayRecord($record, 'Stock transfer already recorded. Returning the original transfer.');
+                }
+            }
             $msg = $e->getMessage();
             if (str_starts_with($msg, 'TRANSFER_422: ')) {
                 Response::error(substr($msg, strlen('TRANSFER_422: ')), 422);

@@ -13,6 +13,11 @@ export const Login: React.FC<LoginProps> = ({ onBackToWebsite }) => {
   const { settings } = useSettings();
 
   const [setupRequired, setSetupRequired] = useState<boolean | null>(null);
+  // Item 18: a failed setup-status check must not silently fall through
+  // to the login form (on a fresh install that hides the one-time admin
+  // setup; on a down server it looks like a wrong-password problem).
+  const [setupStatusError, setSetupStatusError] = useState<string | null>(null);
+  const [isCheckingSetup, setIsCheckingSetup] = useState(true);
   const [name, setName] = useState('');
   const [username, setUsername] = useState('');
   const [email, setEmail] = useState('');
@@ -22,10 +27,28 @@ export const Login: React.FC<LoginProps> = ({ onBackToWebsite }) => {
   const [feedback, setFeedback] = useState<{ type: 'error' | 'success'; text: string } | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
-  useEffect(() => {
-    apiRequest<{ setup_required: boolean }>('/api/auth/setup-status').then((res) => {
-      setSetupRequired(!!res.data?.setup_required);
+  const checkSetupStatus = async () => {
+    setIsCheckingSetup(true);
+    setSetupStatusError(null);
+    const res = await apiRequest<{ setup_required: boolean }>('/api/auth/setup-status', {
+      skipAuth: true,
     });
+    setIsCheckingSetup(false);
+    if (res.success && res.data && typeof res.data.setup_required === 'boolean') {
+      setSetupRequired(res.data.setup_required);
+    } else {
+      setSetupRequired(null);
+      setSetupStatusError(
+        res.http_status === 0 || !res.http_status
+          ? 'Unable to connect to the server. Please check your connection and try again.'
+          : res.message || 'Could not check whether initial setup is required. Please try again.'
+      );
+    }
+  };
+
+  useEffect(() => {
+    checkSetupStatus();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -141,7 +164,27 @@ export const Login: React.FC<LoginProps> = ({ onBackToWebsite }) => {
             </div>
           )}
 
-          {setupRequired === null ? (
+          {setupStatusError ? (
+            <div role="alert" className="py-4 text-center space-y-3">
+              <AlertCircle className="w-8 h-8 text-red-600 mx-auto" />
+              <p className="text-xs font-semibold text-red-900 leading-relaxed">
+                {setupStatusError}
+              </p>
+              <p className="text-[11px] text-stone-500">
+                Sign-in is paused until the server answers — this does not mean your
+                username or password is wrong.
+              </p>
+              <button
+                type="button"
+                onClick={checkSetupStatus}
+                disabled={isCheckingSetup}
+                className="inline-flex items-center space-x-1.5 px-4 py-2 bg-amber-700 hover:bg-amber-800 disabled:opacity-50 text-white rounded-lg text-xs font-bold shadow-xs transition-colors"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isCheckingSetup ? 'animate-spin' : ''}`} />
+                <span>{isCheckingSetup ? 'Checking...' : 'Retry'}</span>
+              </button>
+            </div>
+          ) : setupRequired === null ? (
             <div className="flex items-center justify-center py-6 text-stone-500">
               <RefreshCw className="w-4 h-4 animate-spin mr-2" />
               <span className="text-xs font-medium">Checking setup status...</span>

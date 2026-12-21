@@ -37,24 +37,34 @@ export const PriceHistoryModal: React.FC<PriceHistoryModalProps> = ({
   const [history, setHistory] = useState<ProductPriceHistory[]>([]);
   const [product, setProduct] = useState<Product | null>(null);
   const [isLoading, setIsLoading] = useState(false);
+  // Load failure must not look like "no price changes recorded".
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   const fetchHistory = async () => {
     if (!productId) return;
     setIsLoading(true);
+    setLoadError(null);
     try {
       const [histRes, prodRes] = await Promise.all([
         apiRequest<ProductPriceHistory[]>(`/api/products/${productId}/price-history`),
         apiRequest<Product>(`/api/products/${productId}`),
       ]);
 
+      const failures: string[] = [];
       if (histRes.success && histRes.data) {
         setHistory(histRes.data);
+      } else {
+        failures.push(histRes.message || 'Price history could not be loaded.');
       }
       if (prodRes.success && prodRes.data) {
         setProduct(prodRes.data);
+      } else {
+        failures.push(prodRes.message || 'Current product prices could not be loaded.');
       }
+      if (failures.length) setLoadError(failures.join(' '));
     } catch (err) {
       console.error('Error fetching price history:', err);
+      setLoadError('Price history could not be loaded. Please try again.');
     } finally {
       setIsLoading(false);
     }
@@ -66,6 +76,7 @@ export const PriceHistoryModal: React.FC<PriceHistoryModalProps> = ({
     } else {
       setHistory([]);
       setProduct(null);
+      setLoadError(null);
     }
   }, [isOpen, productId]);
 
@@ -115,6 +126,25 @@ export const PriceHistoryModal: React.FC<PriceHistoryModalProps> = ({
             </button>
           </div>
         </div>
+
+        {loadError && !isLoading && (
+          <div
+            className="mx-6 mt-4 p-3.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold flex items-center justify-between gap-3"
+            role="alert"
+          >
+            <span className="flex items-center space-x-2">
+              <AlertCircle className="w-4 h-4 shrink-0" />
+              <span>{loadError}</span>
+            </span>
+            <button
+              type="button"
+              onClick={fetchHistory}
+              className="shrink-0 px-3 py-1.5 bg-rose-700 hover:bg-rose-800 text-white rounded-lg text-xs font-bold"
+            >
+              Retry
+            </button>
+          </div>
+        )}
 
         {/* Top Summary Cards */}
         <div className="p-6 pb-2 grid grid-cols-2 sm:grid-cols-4 gap-3 bg-stone-50/30">
@@ -185,6 +215,14 @@ export const PriceHistoryModal: React.FC<PriceHistoryModalProps> = ({
             <div className="py-16 text-center text-xs text-stone-500 flex flex-col items-center justify-center space-y-2">
               <RefreshCw className="w-6 h-6 animate-spin text-amber-700" />
               <span>Loading price history trail...</span>
+            </div>
+          ) : history.length === 0 && loadError ? (
+            <div className="py-16 text-center text-xs text-stone-400 flex flex-col items-center justify-center">
+              <AlertCircle className="w-8 h-8 text-rose-300 mb-2" />
+              <p className="font-semibold text-rose-700">Price history failed to load</p>
+              <p className="text-[11px] text-stone-400 mt-0.5">
+                This does not mean there are no price changes — use Retry above.
+              </p>
             </div>
           ) : history.length === 0 ? (
             <div className="py-16 text-center text-xs text-stone-400 flex flex-col items-center justify-center">

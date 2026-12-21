@@ -94,6 +94,10 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
   const [isProcessingDelivery, setIsProcessingDelivery] = useState(false);
   // Stable Idempotency-Key for one sales-return attempt (retry-safe).
   const returnIdempotencyRef = useRef<{ signature: string; key: string } | null>(null);
+  // Same, for one sale-delivery attempt: a retry after a network
+  // failure reuses the key (backend replays), an edited payload is a
+  // new attempt with a new key.
+  const deliveryIdempotencyRef = useRef<{ signature: string; key: string } | null>(null);
 
   // Delivery metrics
   const totalPurchasedQty = (currentSale?.items || []).reduce((acc, it) => acc + Number(it.quantity || 0), 0);
@@ -120,6 +124,13 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
   const [returnMap, setReturnMap] = useState<Record<number, { returnQty: number; reason: string }>>({});
   const [returnNotes, setReturnNotes] = useState('');
   const [refundAction, setRefundAction] = useState<'AUTO' | 'CASH_REFUND' | 'LEDGER_ADJUSTMENT'>('AUTO');
+  // Bank/card/wallet refund reference: backend requires
+  // external_refund_reference whenever part of the excess refund
+  // leaves outside the drawer (bill was paid externally).
+  const [externalRefundReference, setExternalRefundReference] = useState('');
+  // Return-specific error shown next to the Confirm button (the
+  // modal-top banner is out of view on the returns tab).
+  const [returnError, setReturnError] = useState<string | null>(null);
   const [isProcessingReturn, setIsProcessingReturn] = useState(false);
   const [latestReturnSlip, setLatestReturnSlip] = useState<{
     returnNumber: string;
@@ -153,6 +164,8 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
         setPayAmount(sale.due_amount > 0 ? String(sale.due_amount) : '');
         // Reset return selections
         setReturnMap({});
+        setExternalRefundReference('');
+        setReturnError(null);
         setShowVoidModal(false);
         // Default to payment tab if invoice is unpaid; a VOID sale has no
         // payment/return actions, so it always opens on details.
@@ -274,19 +287,29 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
         return;
       }
 
+      const deliveryPayload = {
+        items,
+        notes: deliveryNotes || 'Stock balance delivered / handed over to customer',
+      };
+      const deliverySignature = JSON.stringify({ sale: currentSale.id, ...deliveryPayload });
+      if (!deliveryIdempotencyRef.current || deliveryIdempotencyRef.current.signature !== deliverySignature) {
+        deliveryIdempotencyRef.current = {
+          signature: deliverySignature,
+          key: `sale-delivery-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
+        };
+      }
       const res = await apiRequest<{
         sale_id: number;
         delivery_status: string;
         remaining_total: number;
       }>(`/api/sales/${currentSale.id}/delivery`, {
         method: 'POST',
-        body: JSON.stringify({
-          items,
-          notes: deliveryNotes || 'Stock balance delivered / handed over to customer',
-        }),
+        headers: { 'Idempotency-Key': deliveryIdempotencyRef.current.key },
+        body: JSON.stringify(deliveryPayload),
       });
 
       if (res.success && res.data) {
+        deliveryIdempotencyRef.current = null;
         // Response is a flat summary; reload the full invoice.
         const refreshed = await handleLookup(currentSale.invoice_number);
         setSuccessMessage(res.message || 'Delivery quantities updated successfully! Remaining count refreshed.');
@@ -365,9 +388,34 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
       return;
     }
 
+    // External refund gate (mirrors backend major 8): if this bill
+    // was paid by bank/card/wallet and money beyond the due balance
+    // is being refunded (not credited to khata), the reference is
+    // mandatory — ask before submitting instead of failing with 422.
+    const excessRefund = Math.max(
+      0,
+      Math.round((returnSummary.totalRefund - currentSale.due_amount) * 100) / 100
+    );
+    const saleMethod = String(currentSale.payment_method || '').trim();
+    const paidExternally =
+      saleMethod !== '' &&
+      !['cash', 'credit', 'store credit'].includes(saleMethod.toLowerCase());
+    const externalRef = externalRefundReference.trim();
+    if (paidExternally && excessRefund > 0 && refundAction !== 'LEDGER_ADJUSTMENT' && !externalRef) {
+      setReturnError(
+        `This bill was paid by ${currentSale.payment_method}, so Rs. ${excessRefund.toLocaleString()} will be refunded externally (bank/card). Enter the external refund reference (transaction id) below — it is required.`
+      );
+      return;
+    }
+    if (externalRef.length > 100) {
+      setReturnError('External refund reference must be 100 characters or less.');
+      return;
+    }
+
     setIsProcessingReturn(true);
     setErrorMessage(null);
     setSuccessMessage(null);
+    setReturnError(null);
 
     try {
       // Backend returns() expects items[].quantity, refund_type
@@ -386,7 +434,7 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
           ? Math.max(0, Math.round((returnSummary.totalRefund - currentSale.due_amount) * 100) / 100)
           : 0;
 
-      const returnSignature = JSON.stringify({ sale: currentSale.id, items: returnSummary.itemsToReturn, refundType, cashRefundAmount, reason: returnNotes });
+      const returnSignature = JSON.stringify({ sale: currentSale.id, items: returnSummary.itemsToReturn, refundType, cashRefundAmount, reason: returnNotes, externalRefundReference: externalRef });
       if (!returnIdempotencyRef.current || returnIdempotencyRef.current.signature !== returnSignature) {
         returnIdempotencyRef.current = { signature: returnSignature, key: `sales-return-${Date.now()}-${Math.random().toString(36).slice(2, 10)}` };
       }
@@ -407,12 +455,15 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
           })),
           refund_type: refundType,
           cash_refund_amount: cashRefundAmount,
+          ...(externalRef ? { external_refund_reference: externalRef } : {}),
           reason: returnNotes || 'Item return processed at POS terminal',
         }),
       });
 
       if (res.success && res.data) {
         returnIdempotencyRef.current = null;
+        setExternalRefundReference('');
+        setReturnError(null);
         setLatestReturnSlip({
           returnNumber: res.data.return_number,
           totalRefund: Number(res.data.total_refund_amount || 0),
@@ -430,10 +481,21 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
           onInvoiceUpdated(refreshed);
         }
       } else {
-        setErrorMessage(res.message || 'Failed to process item return.');
+        // Backend 422 (e.g. external refund reference required for a
+        // bank/card bill, possibly a mixed-payment bill this screen
+        // cannot see) must be unmissable and actionable: show it
+        // beside the Confirm button, not only at the modal top.
+        const message =
+          res.http_status === 422
+            ? `Server rejected this return (422): ${res.message || 'Please check the return details and try again.'}`
+            : res.message || 'Failed to process item return.';
+        setReturnError(message);
+        setErrorMessage(message);
       }
     } catch (err: any) {
-      setErrorMessage(err.message || 'Error communicating with database.');
+      const message = err.message || 'Error communicating with database.';
+      setReturnError(message);
+      setErrorMessage(message);
     } finally {
       setIsProcessingReturn(false);
     }
@@ -1415,8 +1477,12 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                           {returnSummary.totalRefund > currentSale.due_amount && (
                             <span className="block mt-1 text-emerald-700 font-bold">
                               The excess refund of Rs.{' '}
-                              {(returnSummary.totalRefund - currentSale.due_amount).toLocaleString()} will be refunded in
-                              Cash to the customer.
+                              {(returnSummary.totalRefund - currentSale.due_amount).toLocaleString()} will be refunded{' '}
+                              {['cash', 'credit', 'store credit'].includes(
+                                String(currentSale.payment_method || '').trim().toLowerCase()
+                              )
+                                ? 'in Cash to the customer.'
+                                : `externally, because this bill was paid by ${currentSale.payment_method} — an external refund reference is required below.`}
                             </span>
                           )}
                         </div>
@@ -1427,7 +1493,11 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                           <strong className="text-rose-700 font-black">
                             Rs. {returnSummary.totalRefund.toLocaleString()}
                           </strong>{' '}
-                          in CASH to the customer (or credit to Khata ledger if registered contractor).
+                          {['cash', 'credit', 'store credit'].includes(
+                            String(currentSale.payment_method || '').trim().toLowerCase()
+                          )
+                            ? 'in CASH to the customer (or credit to Khata ledger if registered contractor).'
+                            : `by external refund (${currentSale.payment_method}) — enter the transaction reference below (or credit to Khata ledger instead).`}
                         </div>
                       )}
                     </div>
@@ -1462,6 +1532,49 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                         />
                       </div>
                     </div>
+
+                    {/* External (bank/card/wallet) refund reference:
+                        required by the backend when the excess refund
+                        leaves outside the drawer. Shown whenever an
+                        excess refund is possible (mixed-payment bills
+                        can need it even if the bill method says Cash);
+                        marked required when the bill was paid
+                        externally. */}
+                    {returnSummary.totalRefund > currentSale.due_amount &&
+                      refundAction !== 'LEDGER_ADJUSTMENT' && (
+                        <div>
+                          <label className="block text-[11px] font-bold text-stone-700 mb-1">
+                            External Refund Reference (bank/card transaction id)
+                            {!['cash', 'credit', 'store credit'].includes(
+                              String(currentSale.payment_method || '').trim().toLowerCase()
+                            ) && <span className="text-rose-700"> * required — bill paid by {currentSale.payment_method}</span>}
+                          </label>
+                          <input
+                            type="text"
+                            maxLength={100}
+                            placeholder="e.g. bank transfer / card refund transaction id"
+                            value={externalRefundReference}
+                            onChange={(e) => {
+                              setExternalRefundReference(e.target.value);
+                              setReturnError(null);
+                            }}
+                            className="w-full px-3 py-2 bg-white border border-stone-300 rounded-lg text-xs focus:ring-2 focus:ring-amber-500"
+                          />
+                          <span className="text-[10px] text-stone-400">
+                            Refund the customer through the bank/card first, then enter that transaction reference here.
+                          </span>
+                        </div>
+                      )}
+
+                    {returnError && (
+                      <div
+                        className="p-3 bg-rose-50 border border-rose-300 rounded-lg text-rose-800 text-xs font-semibold flex items-start space-x-2"
+                        role="alert"
+                      >
+                        <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                        <span>{returnError}</span>
+                      </div>
+                    )}
 
                     {/* Submit Return Button */}
                     <div className="pt-2 flex justify-end">

@@ -8,7 +8,9 @@ use App\Core\Database;
 use App\Core\PhoneNumber;
 use App\Core\Request;
 use App\Core\Response;
+use App\Core\Idempotency;
 use App\Core\InvoiceHelper;
+use App\Core\Policy;
 use App\Core\InventoryBatchHelper;
 use App\Core\CustomerPaymentService;
 use PDO;
@@ -121,29 +123,6 @@ class QuotationsController
         return $quote;
     }
 
-    /**
-     * Idempotency-Key header (migration 016:
-     * quotations.idempotency_key VARCHAR(128) NULL UNIQUE), staff
-     * requests only. A body idempotency_key is also accepted;
-     * header/body mismatch is 422.
-     */
-    private static function idempotencyKey(Request $request): ?string
-    {
-        $headerKey = $request->header('idempotency-key');
-        $bodyKey = $request->body('idempotency_key');
-        if ($headerKey !== null && $bodyKey !== null
-            && (!is_string($bodyKey) || trim($headerKey) !== trim($bodyKey))) {
-            Response::error('Idempotency-Key header and idempotency_key field do not match.', 422);
-        }
-        $key = $headerKey ?? $bodyKey;
-        if ($key === null) {
-            return null;
-        }
-        if (!is_string($key) || trim($key) === '' || strlen(trim($key)) > 128) {
-            Response::error('Idempotency-Key must be text of at most 128 characters.', 422);
-        }
-        return trim($key);
-    }
 
     /**
      * Replay response for an already-created quotation key. Staff
@@ -152,17 +131,20 @@ class QuotationsController
      * money-free generic payload as a public inquiry, so this path
      * can never become a price oracle if that ever changes.
      */
-    private static function replayQuotation(PDO $pdo, string $key, ?array $session): bool
+    private static function replayQuotation(PDO $pdo, string $key, ?array $session, ?string $requestHash = null): bool
     {
         $stmt = $pdo->prepare(
             'SELECT id, quotation_number, subtotal, discount_amount, loading_fee,
-                    grand_total, status, branch_id
+                    grand_total, status, branch_id, idempotency_request_hash
              FROM quotations WHERE idempotency_key = ? LIMIT 1'
         );
         $stmt->execute([$key]);
         $existing = $stmt->fetch(PDO::FETCH_ASSOC);
         if (!$existing) {
             return false;
+        }
+        if ($requestHash !== null) {
+            Idempotency::assertHashMatches($existing['idempotency_request_hash'] ?? null, $requestHash);
         }
         if ($session === null) {
             Response::success([
@@ -200,6 +182,10 @@ class QuotationsController
 
         $search = trim((string)$request->query('search', ''));
         $status = $request->query('status');
+        // Pagination (integration): frontend sends limit/offset and
+        // reads the top-level `total` for its X-of-Y / Load More UI.
+        $limit = max(1, min(1000, (int)($request->query('limit', 100))));
+        $offset = max(0, (int)($request->query('offset', 0)));
 
         $pdo = Database::getConnection();
 
@@ -215,35 +201,49 @@ class QuotationsController
             LEFT JOIN customers c ON q.customer_id = c.id
             LEFT JOIN users u ON q.created_by = u.id
             LEFT JOIN branches b ON q.branch_id = b.id
-            WHERE 1=1
         ";
 
+        // One WHERE for list AND total count, so `total` always
+        // describes the same filtered set the page was cut from.
+        $where = " WHERE 1=1";
         $bindings = [];
 
         if ($branchScope !== null) {
             // Cashier scope also hides legacy NULL-branch quotations.
-            $query .= " AND q.branch_id = :branch_id";
+            $where .= " AND q.branch_id = :branch_id";
             $bindings[':branch_id'] = $branchScope;
         }
 
         if ($search !== '') {
-            $query .= " AND (q.quotation_number LIKE :search_1 OR c.name LIKE :search_2 OR c.phone LIKE :search_3)";
+            $where .= " AND (q.quotation_number LIKE :search_1 OR c.name LIKE :search_2 OR c.phone LIKE :search_3)";
             $bindings[':search_1'] = "%{$search}%";
             $bindings[':search_2'] = "%{$search}%";
             $bindings[':search_3'] = "%{$search}%";
         }
 
         if ($status && $status !== 'all') {
-            $query .= " AND q.status = :status";
+            $where .= " AND q.status = :status";
             $bindings[':status'] = $status;
         }
 
         // quotations has no quotation_date column (schema: created_at);
         // ordering by it made the list endpoint 500 on every load.
-        $query .= " ORDER BY q.created_at DESC, q.id DESC LIMIT 100";
+        $query .= $where . " ORDER BY q.created_at DESC, q.id DESC LIMIT :limit OFFSET :offset";
 
         $stmt = $pdo->prepare($query);
-        $stmt->execute($bindings);
+        foreach ($bindings as $k => $v) {
+            $stmt->bindValue($k, $v);
+        }
+        $stmt->bindValue(':limit', $limit, PDO::PARAM_INT);
+        $stmt->bindValue(':offset', $offset, PDO::PARAM_INT);
+        $stmt->execute();
+
+        $countStmt = $pdo->prepare(
+            "SELECT COUNT(*) FROM quotations q
+             LEFT JOIN customers c ON q.customer_id = c.id" . $where
+        );
+        $countStmt->execute($bindings);
+        $total = (int)$countStmt->fetchColumn();
         $quotes = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
         foreach ($quotes as &$q) {
@@ -254,7 +254,11 @@ class QuotationsController
             $q['branch_id'] = $q['branch_id'] !== null ? (int)$q['branch_id'] : null;
         }
 
-        Response::success($quotes);
+        Response::success($quotes, '', 200, [
+            'total' => $total,
+            'limit' => $limit,
+            'offset' => $offset,
+        ]);
     }
 
     /**
@@ -325,11 +329,28 @@ class QuotationsController
     {
         $isPublic = !$request->getBearerToken();
         $session = $isPublic ? null : Auth::requireAuth($request);
-        // Public inquiries never carry a key (nothing to replay safely).
-        $idempotencyKey = $isPublic ? null : self::idempotencyKey($request);
-        if ($idempotencyKey !== null) {
-            self::replayQuotation(Database::getConnection(), $idempotencyKey, $session);
+        // Honeypot (major 2): a filled invisible field means a bot.
+        // Answer with the same generic acknowledgement and store
+        // nothing, so the bot learns nothing.
+        if ($isPublic && trim((string)($request->body('website') ?? $request->body('company_website') ?? '')) !== '') {
+            Response::success([
+                'id' => 0,
+                'quotation_number' => '',
+                'status' => 'DRAFT',
+            ], 'Inquiry recorded successfully', 201);
         }
+        // Public inquiries never carry a key (nothing to replay safely).
+        $idempotencyKey = $isPublic ? null : Idempotency::parseKey($request);
+        $idempotencyHash = $idempotencyKey !== null
+            ? Idempotency::requestHash(
+                ['scope' => 'quotation', 'user_id' => (int)$session['userId']],
+                $request->body()
+            )
+            : null;
+        if ($idempotencyKey !== null) {
+            self::replayQuotation(Database::getConnection(), $idempotencyKey, $session, $idempotencyHash);
+        }
+        $sourceIp = $isPublic ? $request->getClientIp() : null;
 
         $items = $request->body('items', []);
         if (empty($items) || !is_array($items)) {
@@ -372,20 +393,6 @@ class QuotationsController
             if ($branchId <= 0) {
                 Response::error('Online inquiry is temporarily unavailable.', 503);
                 return;
-            }
-            // Rate sanity: cap repeated public inquiries from the same
-            // phone number; the WhatsApp path stays available regardless.
-            if ($customerPhone !== null && $customerPhone !== 'Website Inquiry') {
-                $rateStmt = $pdo->prepare(
-                    "SELECT COUNT(*) FROM quotations
-                     WHERE customer_phone = ? AND created_by IS NULL
-                       AND created_at >= NOW() - INTERVAL 1 HOUR"
-                );
-                $rateStmt->execute([$customerPhone]);
-                if ((int)$rateStmt->fetchColumn() >= 20) {
-                    Response::error('Too many inquiries from this number. Please contact us on WhatsApp.', 429);
-                    return;
-                }
             }
         } else {
             self::assertWriteBranch($session, $request->body('branch_id'));
@@ -483,7 +490,7 @@ class QuotationsController
         // from the products table; staff lines keep their custom price
         // and only fall back to selling_price when unit_price is missing/zero.
         $productStmt = $pdo->prepare(
-            "SELECT id, selling_price, status FROM products WHERE id = ?"
+            "SELECT id, selling_price, wholesale_price, status FROM products WHERE id = ?"
         );
         $lines = [];
         $linesTotal = 0.0;
@@ -505,11 +512,28 @@ class QuotationsController
                 Response::error('One or more quotation items are not available.', 422);
                 return;
             }
+            $tier = strtolower(trim((string)($it['price_tier'] ?? '')));
+            if (!$isPublic && $tier === 'wholesale' && !Policy::isAdmin($session)) {
+                Response::error('Wholesale price sirf ADMIN de sakta hai. (Wholesale pricing is ADMIN-only.)', 403);
+                return;
+            }
             if ($isPublic || !isset($it['unit_price']) || $it['unit_price'] === ''
                 || (float)$it['unit_price'] <= 0) {
-                $price = round((float)$product['selling_price'], 2);
+                // ADMIN wholesale tier without an explicit price uses
+                // the catalog wholesale price; everyone else selling.
+                $price = (!$isPublic && $tier === 'wholesale'
+                    && (float)($product['wholesale_price'] ?? 0) > 0)
+                    ? round((float)$product['wholesale_price'], 2)
+                    : round((float)$product['selling_price'], 2);
             } else {
                 $price = round((float)$it['unit_price'], 2);
+                // Custom quotation price is ADMIN-only (major 1): a
+                // cashier quotes at the catalog selling price.
+                if (!$isPublic && !Policy::isAdmin($session)
+                    && abs($price - round((float)$product['selling_price'], 2)) > 0.01) {
+                    Response::error('Custom price sirf ADMIN de sakta hai. Cashier selling price par quotation banayega. (Custom quotation prices are ADMIN-only.)', 403);
+                    return;
+                }
             }
             if ($price < 0) {
                 Response::error('Quotation item prices cannot be negative.', 422);
@@ -543,24 +567,72 @@ class QuotationsController
             return;
         }
         $grandTotal = max(0.0, round($subtotal + $loadingFee - $discountAmount, 2));
+        if (!$isPublic) {
+            // Cashier quotation discount capped at 5% (major 1).
+            Policy::assertCashierDiscount($session, $subtotal, $discountAmount);
+        }
 
         Database::beginTransaction();
 
+        $publicLocks = [];
         try {
+            if ($isPublic) {
+                // Spam limits by IP AND phone (major 2), checked under
+                // named locks inside the transaction so concurrent
+                // submissions cannot all pass the count check.
+                // Changing the phone number no longer helps: the IP
+                // cap applies regardless, including the placeholder
+                // 'Website Inquiry' phone.
+                foreach (['ip:' . $sourceIp, 'phone:' . (string)$customerPhone] as $lockKey) {
+                    $lockName = 'public_inquiry_' . md5($lockKey);
+                    $lockStmt = $pdo->prepare('SELECT GET_LOCK(?, 10)');
+                    $lockStmt->execute([$lockName]);
+                    if ((int)$lockStmt->fetchColumn() !== 1) {
+                        throw new \RuntimeException('PUBLIC_RATE_BUSY');
+                    }
+                    $publicLocks[] = $lockName;
+                }
+                $limits = [
+                    // [column, value, max per hour, max per day]
+                    ['source_ip', $sourceIp, 10, 30],
+                ];
+                if ($customerPhone !== null && $customerPhone !== 'Website Inquiry') {
+                    $limits[] = ['customer_phone', $customerPhone, 5, 10];
+                }
+                foreach ($limits as [$column, $value, $perHour, $perDay]) {
+                    $rateStmt = $pdo->prepare(
+                        "SELECT
+                            SUM(created_at >= NOW() - INTERVAL 1 HOUR) AS last_hour,
+                            COUNT(*) AS last_day
+                         FROM quotations
+                         WHERE {$column} = ? AND created_by IS NULL
+                           AND created_at >= NOW() - INTERVAL 1 DAY"
+                    );
+                    $rateStmt->execute([$value]);
+                    $counts = $rateStmt->fetch(PDO::FETCH_ASSOC) ?: [];
+                    if ((int)($counts['last_hour'] ?? 0) >= $perHour
+                        || (int)($counts['last_day'] ?? 0) >= $perDay) {
+                        throw new \RuntimeException('PUBLIC_RATE_LIMIT');
+                    }
+                }
+            }
             $quoteNumber = InvoiceHelper::generateQuotationNumber($pdo);
 
             $stmt = $pdo->prepare("
                 INSERT INTO quotations (
                     quotation_number, customer_id, customer_name, customer_phone,
                     project_title, valid_until, subtotal, discount_amount, loading_fee,
-                    grand_total, status, notes, created_by, branch_id, idempotency_key
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    grand_total, status, notes, created_by, branch_id, idempotency_key,
+                    idempotency_request_hash, source_ip
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ");
             $stmt->execute([
                 $quoteNumber, $customerId, $customerName, $customerPhone,
                 $projectTitle, $validUntil, $subtotal, $discountAmount, $loadingFee,
                 $grandTotal, $status, $notes ?: null, $createdBy, $branchId,
-                $idempotencyKey
+                $idempotencyKey,
+                $idempotencyKey !== null ? $idempotencyHash : null,
+                $sourceIp
             ]);
             $quoteId = (int)$pdo->lastInsertId();
 
@@ -578,6 +650,10 @@ class QuotationsController
             }
 
             Database::commit();
+            foreach ($publicLocks as $lockName) {
+                $pdo->prepare('SELECT RELEASE_LOCK(?)')->execute([$lockName]);
+            }
+            $publicLocks = [];
 
             if ($isPublic) {
                 // Generic acknowledgement only: id, quotation number
@@ -605,14 +681,26 @@ class QuotationsController
             ], 'Quotation created successfully', 201);
         } catch (\PDOException $e) {
             Database::rollBack();
+            foreach ($publicLocks as $lockName) {
+                try { $pdo->prepare('SELECT RELEASE_LOCK(?)')->execute([$lockName]); } catch (\Throwable $ignored) {}
+            }
             if ($idempotencyKey !== null
                 && ((string)$e->getCode() === '23000' || str_contains($e->getMessage(), '1062'))) {
-                self::replayQuotation($pdo, $idempotencyKey, $session);
+                self::replayQuotation($pdo, $idempotencyKey, $session, $idempotencyHash);
             }
             error_log('Failed to create quotation: ' . $e->getMessage());
             Response::error('Failed to create quotation. Please try again.', 500);
         } catch (\Throwable $e) {
             Database::rollBack();
+            foreach ($publicLocks as $lockName) {
+                try { $pdo->prepare('SELECT RELEASE_LOCK(?)')->execute([$lockName]); } catch (\Throwable $ignored) {}
+            }
+            if ($e->getMessage() === 'PUBLIC_RATE_LIMIT') {
+                Response::error('Too many inquiries. Please contact us on WhatsApp.', 429);
+            }
+            if ($e->getMessage() === 'PUBLIC_RATE_BUSY') {
+                Response::error('Inquiry is busy, please try again shortly.', 429);
+            }
             error_log('Failed to create quotation: ' . $e->getMessage());
             Response::error('Failed to create quotation. Please try again.', 500);
         }
@@ -699,6 +787,58 @@ class QuotationsController
         $paymentMethod = $knownMethods[$methodKey];
         $creditOverrideReason = trim((string)$request->body('credit_limit_override_reason', ''));
 
+        // Delivery truth (major 5): conversion no longer assumes the
+        // customer picked everything up. Contract:
+        //   delivery_status: DELIVERED | PARTIAL_DELIVERY |
+        //     PENDING_DELIVERY (aliases PARTIAL/PENDING accepted).
+        //     Absent = PENDING_DELIVERY (nothing picked up yet).
+        //   delivery_items: [{quotation_item_id, delivered_quantity}]
+        //     absolute quantity picked up now, per quotation line.
+        // When delivery_items is sent, per-line quantities are the
+        // truth and the stored status is derived from them. Without
+        // it, DELIVERED means all lines fully picked, PENDING means
+        // none, and PARTIAL is rejected (quantities are required to
+        // say what was actually picked).
+        $rawDeliveryStatus = $request->body('delivery_status');
+        $requestedDeliveryStatus = $rawDeliveryStatus === null
+            ? 'PENDING_DELIVERY'
+            : match (strtoupper(trim((string)$rawDeliveryStatus))) {
+                'DELIVERED' => 'DELIVERED',
+                'PARTIAL', 'PARTIAL_DELIVERY' => 'PARTIAL_DELIVERY',
+                'PENDING', 'PENDING_DELIVERY' => 'PENDING_DELIVERY',
+                default => null,
+            };
+        if ($requestedDeliveryStatus === null) {
+            Response::error('Invalid delivery_status. Use DELIVERED, PARTIAL_DELIVERY or PENDING_DELIVERY.', 422);
+            return;
+        }
+        $deliveryItemsRaw = $request->body('delivery_items');
+        $deliveredByQuoteItem = null;
+        if ($deliveryItemsRaw !== null) {
+            if (!is_array($deliveryItemsRaw)) {
+                Response::error('delivery_items must be a list of {quotation_item_id, delivered_quantity}.', 422);
+                return;
+            }
+            $deliveredByQuoteItem = [];
+            foreach ($deliveryItemsRaw as $di) {
+                if (!is_array($di)
+                    || (int)($di['quotation_item_id'] ?? 0) <= 0
+                    || !isset($di['delivered_quantity'])
+                    || !is_numeric($di['delivered_quantity'])
+                    || (float)$di['delivered_quantity'] < 0) {
+                    Response::error('Each delivery_items entry needs quotation_item_id and a non-negative delivered_quantity.', 422);
+                    return;
+                }
+                $qiId = (int)$di['quotation_item_id'];
+                $deliveredByQuoteItem[$qiId] = round(
+                    ($deliveredByQuoteItem[$qiId] ?? 0) + (float)$di['delivered_quantity'], 2
+                );
+            }
+        } elseif ($requestedDeliveryStatus === 'PARTIAL_DELIVERY') {
+            Response::error('Partial delivery ke liye delivery_items mein har item ki delivered_quantity likhein. (PARTIAL_DELIVERY requires delivery_items with per-line delivered quantities.)', 422);
+            return;
+        }
+
         $pdo = Database::getConnection();
 
         Database::beginTransaction();
@@ -777,6 +917,35 @@ class QuotationsController
                 Response::error('Quotation has no items to convert.', 400);
                 return;
             }
+
+            // Per-line delivered/remaining truth for the sale.
+            $deliveredByItemId = [];
+            $totalDeliveredQty = 0.00;
+            $totalRemainingQty = 0.00;
+            $quoteItemIds = array_map(static fn($it) => (int)$it['id'], $items);
+            if ($deliveredByQuoteItem !== null) {
+                foreach (array_keys($deliveredByQuoteItem) as $qiId) {
+                    if (!in_array($qiId, $quoteItemIds, true)) {
+                        throw new \Exception('DELIVERY_422: delivery_items contains an item that does not belong to this quotation.');
+                    }
+                }
+            }
+            foreach ($items as $it) {
+                $qty = (float)$it['quantity'];
+                $deliveredQty = $deliveredByQuoteItem !== null
+                    ? round((float)($deliveredByQuoteItem[(int)$it['id']] ?? 0), 2)
+                    : ($requestedDeliveryStatus === 'DELIVERED' ? $qty : 0.00);
+                if ($deliveredQty > $qty + 0.001) {
+                    throw new \Exception('DELIVERY_422: Delivered quantity cannot exceed the quotation quantity for an item.');
+                }
+                $deliveredQty = max(0.00, min($qty, $deliveredQty));
+                $deliveredByItemId[(int)$it['id']] = $deliveredQty;
+                $totalDeliveredQty += $deliveredQty;
+                $totalRemainingQty += round($qty - $deliveredQty, 2);
+            }
+            $deliveryStatus = $totalRemainingQty <= 0.001
+                ? 'DELIVERED'
+                : ($totalDeliveredQty <= 0.001 ? 'PENDING_DELIVERY' : 'PARTIAL_DELIVERY');
 
             // Check configurable negative stock policy
             $negSettingStmt = $pdo->query("SELECT `value` FROM settings WHERE `key` = 'allow_negative_stock' LIMIT 1");
@@ -973,8 +1142,8 @@ class QuotationsController
                 INSERT INTO sales (
                     invoice_number, customer_id, branch_id, sale_date, subtotal, tax_amount, discount_amount,
                     grand_total, original_grand_total, net_total, returned_amount, cogs_total, gross_profit,
-                    paid_amount, tendered_amount, due_amount, payment_method, payment_status, cashier_id, cashier_name, shift_id, loading_fee
-                ) VALUES (?, ?, ?, NOW(), ?, 0, ?, ?, ?, ?, 0.00, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    paid_amount, tendered_amount, due_amount, payment_method, payment_status, cashier_id, cashier_name, shift_id, loading_fee, delivery_status
+                ) VALUES (?, ?, ?, NOW(), ?, 0, ?, ?, ?, ?, 0.00, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ");
             $insSale->execute([
                 $invoiceNumber,
@@ -995,7 +1164,8 @@ class QuotationsController
                 $session['userId'],
                 $session['name'] ?? null,
                 $shiftId,
-                $loadingFee
+                $loadingFee,
+                $deliveryStatus
             ]);
             $saleId = (int)$pdo->lastInsertId();
 
@@ -1003,7 +1173,7 @@ class QuotationsController
                 INSERT INTO sale_items (
                     sale_id, product_id, quantity, unit_cost, unit_price, discount, line_total, line_profit,
                     returned_quantity, remaining_quantity, delivered_quantity
-                ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, 0.00, 0.00, ?)
+                ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, 0.00, ?, ?)
             ");
 
             $updateGlobalStock = $pdo->prepare("
@@ -1033,8 +1203,22 @@ class QuotationsController
                 $lineTotal = round((float)$it['line_total'], 2);
                 $curStock = (float)$it['current_stock'];
 
-                $insSaleItem->execute([$saleId, $pId, $qty, (float)$it['purchase_price'], $price, $lineTotal, 0, $qty]);
+                $deliveredQty = $deliveredByItemId[(int)$it['id']] ?? 0.00;
+                $remainingQty = round(max(0.00, $qty - $deliveredQty), 2);
+                $insSaleItem->execute([$saleId, $pId, $qty, (float)$it['purchase_price'], $price, $lineTotal, 0, $remainingQty, $deliveredQty]);
                 $saleItemId = (int)$pdo->lastInsertId();
+                if ($totalRemainingQty > 0.001 && $deliveredQty > 0.001) {
+                    $pdo->prepare(
+                        "INSERT INTO sale_delivery_logs (
+                            sale_id, sale_item_id, delivered_quantity, total_delivered_after,
+                            remaining_after, notes, recorded_by
+                         ) VALUES (?, ?, ?, ?, ?, ?, ?)"
+                    )->execute([
+                        $saleId, $saleItemId, $deliveredQty, $deliveredQty, $remainingQty,
+                        'Picked up at quotation conversion (partial delivery)',
+                        (int)$session['userId'],
+                    ]);
+                }
                 $consumption = InventoryBatchHelper::consumeStockForSale(
                     $pdo, $pId, $branchId, $qty, $saleId, $saleItemId, 'retail'
                 );
@@ -1179,6 +1363,9 @@ class QuotationsController
                 'payment_status' => $paymentStatus,
                 'advance_applied' => $advanceApplied,
                 'advance_remaining' => $advanceRemaining,
+                'delivery_status' => $deliveryStatus,
+                'delivered_quantity' => round($totalDeliveredQty, 2),
+                'remaining_quantity' => round($totalRemainingQty, 2),
             ], "Quotation converted to Invoice {$invoiceNumber} successfully!", 201);
         } catch (\Throwable $e) {
             Database::rollBack();
@@ -1191,6 +1378,10 @@ class QuotationsController
             }
             if (str_contains($msg, 'CREDIT_OVERRIDE_FORBIDDEN:')) {
                 Response::error(trim(str_replace('CREDIT_OVERRIDE_FORBIDDEN:', '', $msg)), 403);
+                return;
+            }
+            if (str_contains($msg, 'DELIVERY_422:')) {
+                Response::error(trim(str_replace('DELIVERY_422:', '', $msg)), 422);
                 return;
             }
             if (str_contains($msg, 'Paid amount cannot exceed')) {
@@ -1213,8 +1404,42 @@ class QuotationsController
         $id = (int)($params['id'] ?? 0);
 
         $pdo = Database::getConnection();
-        $pdo->prepare("DELETE FROM quotation_items WHERE quotation_id = ?")->execute([$id]);
-        $pdo->prepare("DELETE FROM quotations WHERE id = ?")->execute([$id]);
+        Database::beginTransaction();
+        try {
+            $stmt = $pdo->prepare(
+                'SELECT quotation_number, status FROM quotations WHERE id = ? FOR UPDATE'
+            );
+            $stmt->execute([$id]);
+            $quote = $stmt->fetch(PDO::FETCH_ASSOC);
+            if (!$quote) {
+                Database::rollBack();
+                Response::error('Quotation not found.', 404);
+                return;
+            }
+            // A converted quotation is the paper trail of a real sale
+            // (major 11): it can never be deleted.
+            if ($quote['status'] === 'CONVERTED') {
+                Database::rollBack();
+                Response::error('Converted quotation delete nahi ho sakti; ye sale ka record hai. (A converted quotation cannot be deleted.)', 409);
+                return;
+            }
+            $pdo->prepare("DELETE FROM quotation_items WHERE quotation_id = ?")->execute([$id]);
+            $pdo->prepare("DELETE FROM quotations WHERE id = ?")->execute([$id]);
+            $pdo->prepare(
+                'INSERT INTO audit_logs (user_id, action, module, record_id, details, ip_address)
+                 VALUES (?, ?, ?, ?, ?, ?)'
+            )->execute([
+                (int)$session['userId'], 'DELETE_QUOTATION', 'Quotations', $id,
+                "Deleted quotation {$quote['quotation_number']} (status {$quote['status']})",
+                substr($request->getClientIp(), 0, 45),
+            ]);
+            Database::commit();
+        } catch (\Throwable $e) {
+            Database::rollBack();
+            error_log('Failed to delete quotation: ' . $e->getMessage());
+            Response::error('Unable to delete quotation. Please try again.', 500);
+            return;
+        }
 
         Response::success(null, 'Quotation deleted successfully');
     }

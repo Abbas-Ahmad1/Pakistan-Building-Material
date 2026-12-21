@@ -39,10 +39,24 @@ export const SettingsProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [settings, setSettings] = useState<StoreSettings>(defaultSettings);
   const [isLoading, setIsLoading] = useState<boolean>(true);
 
+  // Item 17: logged out, GET /api/settings (skipAuth, so no stale token
+  // can 401 it) returns only the safe public identity subset
+  // (store_name/owner/address/phones/email). Loading it here means the
+  // Login screen and storefront show the real store name instead of the
+  // neutral 'Store' placeholder. Logged in, the same endpoint returns
+  // the full (role-scoped) settings. Only whitelisted public keys are
+  // merged when logged out, so no staff-only value can leak into the
+  // logged-out state even if the payload shape changes.
+  const PUBLIC_KEYS = ['store_name', 'owner_name', 'address', 'phone', 'phone_primary', 'phone_secondary', 'email'];
   const refreshSettings = async () => {
-    const res = await apiRequest('/api/settings');
+    const res = user
+      ? await apiRequest('/api/settings')
+      : await apiRequest('/api/settings', { skipAuth: true });
     if (res.success && res.data) {
-      const data: any = { ...res.data };
+      const raw: any = { ...res.data };
+      const data: any = user
+        ? raw
+        : Object.fromEntries(PUBLIC_KEYS.filter((k) => raw[k]).map((k) => [k, raw[k]]));
       for (const key of ['tax_rate', 'default_discount', 'low_stock_threshold', 'zakat_rate', 'silver_rate_per_gram']) {
         if (data[key] !== undefined) data[key] = Number(data[key]) || 0;
       }
@@ -51,18 +65,12 @@ export const SettingsProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     setIsLoading(false);
   };
 
-  // Settings endpoint needs auth, so (re)load after login/session restore
-  // and whenever the signed-in user changes.
+  // (Re)load on login/logout/user change: full settings for the new
+  // user, public identity when logged out (previous user's staff
+  // settings are dropped first either way).
   useEffect(() => {
-    if (user) {
-      // Fresh user: drop any previous user's settings before reloading.
-      setSettings(defaultSettings);
-      refreshSettings();
-    } else {
-      // Logged out: clear shop settings so the next user starts clean.
-      setSettings(defaultSettings);
-      setIsLoading(false);
-    }
+    setSettings(defaultSettings);
+    refreshSettings();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [user?.id]);
 

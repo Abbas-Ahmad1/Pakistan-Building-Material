@@ -253,9 +253,23 @@ class SuppliersController
             return;
         }
 
-        $pdo->prepare("DELETE FROM suppliers WHERE id = ?")->execute([$id]);
-
-        Auth::logAudit($session['userId'], 'DELETE_SUPPLIER', 'Suppliers', $id, "Deleted supplier ID: {$id}", $request->getClientIp());
+        Database::beginTransaction();
+        try {
+            $pdo->prepare("DELETE FROM suppliers WHERE id = ?")->execute([$id]);
+            $pdo->prepare(
+                'INSERT INTO audit_logs (user_id, action, module, record_id, details, ip_address)
+                 VALUES (?, ?, ?, ?, ?, ?)'
+            )->execute([
+                (int)$session['userId'], 'DELETE_SUPPLIER', 'Suppliers', $id,
+                "Deleted supplier ID: {$id}", substr($request->getClientIp(), 0, 45),
+            ]);
+            Database::commit();
+        } catch (\Throwable $e) {
+            Database::rollBack();
+            error_log('Failed to delete supplier: ' . $e->getMessage());
+            Response::error('Unable to delete supplier. Please try again.', 500);
+            return;
+        }
 
         Response::success(null, 'Supplier deleted successfully');
     }
