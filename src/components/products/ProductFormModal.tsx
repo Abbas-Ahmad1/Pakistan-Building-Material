@@ -323,7 +323,7 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
                     <button
                       type="button"
                       onClick={handleGenerateSKU}
-                      className="text-[10px] text-amber-700 hover:text-amber-900 flex items-center space-x-1 font-semibold"
+                      className="text-[11px] text-amber-700 hover:text-amber-900 flex items-center space-x-1 font-semibold"
                     >
                       <Wand2 className="w-3 h-3" />
                       <span>Auto-Generate</span>
@@ -346,7 +346,7 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
                   <button
                     type="button"
                     onClick={handleGenerateBarcode}
-                    className="text-[10px] text-amber-700 hover:text-amber-900 flex items-center space-x-1 font-semibold"
+                    className="text-[11px] text-amber-700 hover:text-amber-900 flex items-center space-x-1 font-semibold"
                   >
                     <Barcode className="w-3 h-3" />
                     <span>Generate</span>
@@ -488,7 +488,7 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
                           }}
                           className={`px-2 py-0.5 rounded text-[11px] font-medium border transition-colors ${
                             isSelected
-                              ? 'bg-amber-600 text-white border-amber-600'
+                              ? 'bg-amber-700 text-white border-amber-600'
                               : 'bg-white text-stone-700 border-stone-300 hover:bg-stone-50 hover:border-amber-400'
                           }`}
                         >
@@ -509,7 +509,7 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
                 <span>2. Dynamic Pricing Strategy & Stock Thresholds</span>
               </h3>
               {isEditing && productToEdit?.previous_cost && productToEdit.previous_cost > 0 && (
-                <span className="text-[10px] text-stone-500 font-mono">
+                <span className="text-[11px] text-stone-500 font-mono">
                   Prev Cost: {settings.currency} {productToEdit.previous_cost}
                   {productToEdit.cost_change_percent !== undefined && productToEdit.cost_change_percent !== 0 && (
                     <span
@@ -748,13 +748,13 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
                   }`}
                 />
                 {isEditing && (
-                  <span className="text-[10px] text-stone-400 mt-0.5 block">
+                  <span className="text-[11px] text-stone-400 mt-0.5 block">
                     Use &ldquo;Adjust Stock&rdquo; to modify physical inventory.
                   </span>
                 )}
                 {!isEditing && branches.length > 0 && (
                   <div className="mt-2 space-y-1.5">
-                    <span className="text-[10px] text-stone-500 block">
+                    <span className="text-[11px] text-stone-500 block">
                       Opening stock per branch (register se har branch ka maal alag):
                     </span>
                     {branches.map((b) => (
@@ -865,7 +865,7 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
                       <span>Remove</span>
                     </button>
                   )}
-                  <span className="text-[10px] text-stone-400">JPG/PNG/WEBP/GIF, max 5MB</span>
+                  <span className="text-[11px] text-stone-400">JPG/PNG/WEBP/GIF, max 5MB</span>
                 </div>
                 {photoError && (
                   <p className="text-[11px] font-semibold text-rose-700 mt-1">{photoError}</p>

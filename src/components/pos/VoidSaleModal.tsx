@@ -250,7 +250,7 @@ export const VoidSaleModal: React.FC<VoidSaleModalProps> = ({ sale, onClose, onV
             type="button"
             onClick={onClose}
             disabled={isSubmitting}
-            className="p-1 rounded-lg text-rose-200 hover:text-white hover:bg-rose-700 disabled:opacity-50 transition-colors"
+            className="p-2 rounded-lg text-rose-200 hover:text-white hover:bg-rose-700 disabled:opacity-50 transition-colors"
           >
             <X className="w-5 h-5" />
           </button>
@@ -289,7 +289,7 @@ export const VoidSaleModal: React.FC<VoidSaleModalProps> = ({ sale, onClose, onV
                   <div key={row.label} className="px-3.5 py-2.5 flex items-center justify-between gap-3">
                     <div>
                       <div className="text-xs font-bold text-stone-800">{row.label}</div>
-                      <div className="text-[10px] text-stone-500">{row.hint}</div>
+                      <div className="text-[11px] text-stone-500">{row.hint}</div>
                     </div>
                     <div className="text-sm font-black text-stone-900 whitespace-nowrap">
                       {row.amount === null ? (
@@ -345,7 +345,7 @@ export const VoidSaleModal: React.FC<VoidSaleModalProps> = ({ sale, onClose, onV
               className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs focus:outline-none focus:ring-2 focus:ring-rose-500"
             />
             {reasonMissing && (
-              <p className="text-[10px] text-stone-500 mt-1">A reason is required to void a sale.</p>
+              <p className="text-[11px] text-stone-500 mt-1">A reason is required to void a sale.</p>
             )}
           </div>
 
@@ -388,7 +388,7 @@ export const VoidSaleModal: React.FC<VoidSaleModalProps> = ({ sale, onClose, onV
               className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs focus:outline-none focus:ring-2 focus:ring-rose-500"
             />
             {refundReferenceMandatory && (
-              <p className="text-[10px] text-stone-500 mt-1">
+              <p className="text-[11px] text-stone-500 mt-1">
                 Required because part of this refund is non-cash
                 {externalRefund !== null ? ` (Rs. ${externalRefund.toLocaleString()})` : ''}.
               </p>

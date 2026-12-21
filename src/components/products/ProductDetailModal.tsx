@@ -245,7 +245,7 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
               {/* Top Overview Cards */}
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                 <div className="p-3.5 rounded-xl bg-stone-50 border border-stone-200">
-                  <span className="text-[10px] uppercase font-bold text-stone-500 tracking-wider">Current Stock</span>
+                  <span className="text-[11px] uppercase font-bold text-stone-500 tracking-wider">Current Stock</span>
                   <div className="flex items-baseline space-x-1.5 mt-1">
                     <span
                       className={`text-xl font-bold font-mono ${
@@ -261,7 +261,7 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
                     <span className="text-xs text-stone-500 font-medium">{product.unit}</span>
                   </div>
                   <span
-                    className={`inline-block mt-1 text-[9px] font-bold px-1.5 py-0.5 rounded ${
+                    className={`inline-block mt-1 text-[11px] font-bold px-1.5 py-0.5 rounded ${
                       isOutOfStock
                         ? 'bg-red-100 text-red-800'
                         : isLowStock
@@ -274,28 +274,28 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
                 </div>
 
                 <div className="p-3.5 rounded-xl bg-stone-50 border border-stone-200">
-                  <span className="text-[10px] uppercase font-bold text-stone-500 tracking-wider">Retail Price</span>
+                  <span className="text-[11px] uppercase font-bold text-stone-500 tracking-wider">Retail Price</span>
                   <div className="text-xl font-bold font-mono text-stone-900 mt-1">
                     {formatCurrency(product.selling_price)}
                   </div>
-                  <span className="text-[10px] text-stone-400 mt-1 block">Per {product.unit}</span>
+                  <span className="text-[11px] text-stone-400 mt-1 block">Per {product.unit}</span>
                 </div>
 
                 <div className="p-3.5 rounded-xl bg-stone-50 border border-stone-200">
-                  <span className="text-[10px] uppercase font-bold text-stone-500 tracking-wider">Wholesale Price</span>
+                  <span className="text-[11px] uppercase font-bold text-stone-500 tracking-wider">Wholesale Price</span>
                   <div className="text-xl font-bold font-mono text-stone-900 mt-1">
                     {formatCurrency(product.wholesale_price || product.selling_price)}
                   </div>
-                  <span className="text-[10px] text-stone-400 mt-1 block">Trade / Contractors</span>
+                  <span className="text-[11px] text-stone-400 mt-1 block">Trade / Contractors</span>
                 </div>
 
                 {isAdmin && (
                   <div className="p-3.5 rounded-xl bg-stone-50 border border-stone-200">
-                    <span className="text-[10px] uppercase font-bold text-stone-500 tracking-wider">Gross Margin</span>
+                    <span className="text-[11px] uppercase font-bold text-stone-500 tracking-wider">Gross Margin</span>
                     <div className="text-xl font-bold font-mono text-emerald-700 mt-1">
                       +{grossMargin}%
                     </div>
-                    <span className="text-[10px] text-stone-500 mt-1 block">
+                    <span className="text-[11px] text-stone-500 mt-1 block">
                       Cost: {formatCurrency(product.purchase_price)}
                     </span>
                   </div>
@@ -310,7 +310,7 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
                       <Calculator className="w-4 h-4 text-amber-700" />
                       <span>Dynamic Pricing Rules & Cost Tracking</span>
                     </h3>
-                    <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded bg-amber-100 text-amber-900">
+                    <span className="text-[11px] font-mono font-bold px-2 py-0.5 rounded bg-amber-100 text-amber-900">
                       MODE: {product.pricing_mode || 'FIXED'}
                     </span>
                   </div>
@@ -330,7 +330,7 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
                       </span>
                       {product.cost_change_percent !== undefined && product.cost_change_percent !== 0 && (
                         <span
-                          className={`ml-1 text-[10px] font-bold font-mono ${
+                          className={`ml-1 text-[11px] font-bold font-mono ${
                             product.cost_change_percent > 0 ? 'text-red-700' : 'text-emerald-700'
                           }`}
                         >
@@ -354,7 +354,7 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
                     <div>
                       <span className="text-stone-500 block text-[11px]">Auto-Price Update</span>
                       <span
-                        className={`inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                        className={`inline-flex items-center px-1.5 py-0.5 rounded text-[11px] font-bold ${
                           product.auto_price_update
                             ? 'bg-emerald-100 text-emerald-800'
                             : 'bg-stone-100 text-stone-600'
@@ -400,7 +400,7 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
                   <div>
                     <span className="text-stone-400 block text-[11px]">Status</span>
                     <span
-                      className={`inline-block px-2 py-0.5 rounded text-[10px] font-bold ${
+                      className={`inline-block px-2 py-0.5 rounded text-[11px] font-bold ${
                         product.status === 'active'
                           ? 'bg-emerald-100 text-emerald-800'
                           : 'bg-stone-200 text-stone-700'
@@ -473,7 +473,7 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
                 <div className="border border-stone-200 rounded-xl overflow-hidden shadow-xs">
                   <table className="w-full text-left text-xs border-collapse">
                     <thead>
-                      <tr className="border-b border-stone-200 text-stone-500 uppercase tracking-wider text-[10px] bg-stone-50">
+                      <tr className="border-b border-stone-200 text-stone-500 uppercase tracking-wider text-[11px] bg-stone-50">
                         <th className="py-2.5 px-3 font-semibold">Date & Time</th>
                         <th className="py-2.5 px-3 font-semibold">Purchase Cost</th>
                         <th className="py-2.5 px-3 font-semibold">Selling Price</th>
@@ -491,14 +491,14 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
                               <div className="font-semibold text-stone-800 text-[11px]">
                                 {new Date(h.created_at).toLocaleDateString()}
                               </div>
-                              <span className="text-[10px] text-stone-400">
+                              <span className="text-[11px] text-stone-400">
                                 {new Date(h.created_at).toLocaleTimeString([], {
                                   hour: '2-digit',
                                   minute: '2-digit',
                                 })}
                               </span>
                               {h.purchase_number && (
-                                <span className="block text-[9px] font-mono text-amber-800 font-bold">
+                                <span className="block text-[11px] font-mono text-amber-800 font-bold">
                                   PO: {h.purchase_number}
                                 </span>
                               )}
@@ -515,7 +515,7 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
                               </div>
                               {Math.abs(costDiff) > 0.001 && (
                                 <span
-                                  className={`text-[10px] font-mono font-bold mt-0.5 inline-block ${
+                                  className={`text-[11px] font-mono font-bold mt-0.5 inline-block ${
                                     costDiff > 0 ? 'text-red-700' : 'text-emerald-700'
                                   }`}
                                 >
@@ -536,8 +536,8 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
                               </div>
                               {Math.abs(priceDiff) > 0.001 && (
                                 <span
-                                  className={`text-[10px] font-mono font-bold mt-0.5 inline-block ${
-                                    priceDiff > 0 ? 'text-blue-700' : 'text-stone-600'
+                                  className={`text-[11px] font-mono font-bold mt-0.5 inline-block ${
+                                    priceDiff > 0 ? 'text-amber-800' : 'text-stone-600'
                                   }`}
                                 >
                                   {priceDiff > 0 ? '+' : ''}
@@ -586,7 +586,7 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
                 <div className="border border-stone-200 rounded-xl overflow-hidden shadow-xs">
                   <table className="w-full text-left text-xs border-collapse">
                     <thead>
-                      <tr className="border-b border-stone-200 text-stone-500 uppercase tracking-wider text-[10px] bg-stone-50">
+                      <tr className="border-b border-stone-200 text-stone-500 uppercase tracking-wider text-[11px] bg-stone-50">
                         <th className="py-2.5 px-3 font-semibold">Batch #</th>
                         <th className="py-2.5 px-3 font-semibold">Received Date</th>
                         <th className="py-2.5 px-3 font-semibold">Initial Qty</th>
@@ -619,7 +619,7 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
                           </td>
                           <td className="py-2.5 px-3">
                             <span
-                              className={`inline-block px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                              className={`inline-block px-1.5 py-0.5 rounded text-[11px] font-bold ${
                                 b.status === 'ACTIVE'
                                   ? 'bg-emerald-100 text-emerald-800'
                                   : 'bg-stone-100 text-stone-600'
@@ -662,7 +662,7 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
                 <div className="border border-stone-200 rounded-xl overflow-hidden shadow-xs">
                   <table className="w-full text-left text-xs border-collapse">
                     <thead>
-                      <tr className="border-b border-stone-200 text-stone-500 uppercase tracking-wider text-[10px] bg-stone-50">
+                      <tr className="border-b border-stone-200 text-stone-500 uppercase tracking-wider text-[11px] bg-stone-50">
                         <th className="py-2.5 px-3 font-semibold">Type</th>
                         <th className="py-2.5 px-3 font-semibold">Qty</th>
                         <th className="py-2.5 px-3 font-semibold">Before</th>
@@ -679,7 +679,7 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
                           <tr key={t.id} className="hover:bg-stone-50">
                             <td className="py-2.5 px-3 font-semibold text-[11px]">
                               <span
-                                className={`inline-flex items-center space-x-1 px-2 py-0.5 rounded text-[10px] font-bold ${
+                                className={`inline-flex items-center space-x-1 px-2 py-0.5 rounded text-[11px] font-bold ${
                                   isPositive
                                     ? 'bg-emerald-50 text-emerald-800'
                                     : 'bg-rose-50 text-rose-800'

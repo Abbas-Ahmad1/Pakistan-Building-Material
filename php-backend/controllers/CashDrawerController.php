@@ -25,6 +25,19 @@ class CashDrawerController
         return (($session['role'] ?? '') === 'ADMIN');
     }
 
+    /** Real branch identity for shift slips (never a hard-coded code). */
+    private static function branchMeta(PDO $pdo, int $branchId): array
+    {
+        $stmt = $pdo->prepare("SELECT name, code FROM branches WHERE id = ?");
+        $stmt->execute([$branchId]);
+        $b = $stmt->fetch(PDO::FETCH_ASSOC) ?: [];
+        return [
+            'branch_id' => $branchId,
+            'branch_name' => $b['name'] ?? null,
+            'branch_code' => $b['code'] ?? null,
+        ];
+    }
+
     /** Parse a client branch_id: null = absent, -1 = 'all'/invalid. */
     private static function requestedBranchId(mixed $value): ?int
     {
@@ -78,9 +91,11 @@ class CashDrawerController
         $pdo = Database::getConnection();
 
         $stmt = $pdo->prepare("
-            SELECT * FROM cash_drawer_shifts
-            WHERE status = 'OPEN' AND branch_id = ? AND cashier_id = ?
-            ORDER BY opened_at DESC, id DESC
+            SELECT cds.*, b.name AS branch_name, b.code AS branch_code
+            FROM cash_drawer_shifts cds
+            LEFT JOIN branches b ON b.id = cds.branch_id
+            WHERE cds.status = 'OPEN' AND cds.branch_id = ? AND cds.cashier_id = ?
+            ORDER BY cds.opened_at DESC, cds.id DESC
             LIMIT 1
         ");
         $stmt->execute([$branchId, $cashierId]);
@@ -90,9 +105,11 @@ class CashDrawerController
             // Check if there's any other open shift for this branch (e.g. for admin oversight)
             if ($session['role'] === 'ADMIN') {
                 $anyStmt = $pdo->prepare("
-                    SELECT * FROM cash_drawer_shifts
-                    WHERE status = 'OPEN' AND branch_id = ?
-                    ORDER BY opened_at DESC, id DESC LIMIT 1
+                    SELECT cds.*, b.name AS branch_name, b.code AS branch_code
+                    FROM cash_drawer_shifts cds
+                    LEFT JOIN branches b ON b.id = cds.branch_id
+                    WHERE cds.status = 'OPEN' AND cds.branch_id = ?
+                    ORDER BY cds.opened_at DESC, cds.id DESC LIMIT 1
                 ");
                 $anyStmt->execute([$branchId]);
                 $shift = $anyStmt->fetch(PDO::FETCH_ASSOC);
@@ -130,6 +147,9 @@ class CashDrawerController
             'shift'   => [
                 'id'                     => $shiftId,
                 'shift_code'             => $shift['shift_code'],
+                'branch_id'              => (int)$shift['branch_id'],
+                'branch_name'            => $shift['branch_name'] ?? null,
+                'branch_code'            => $shift['branch_code'] ?? null,
                 'cashier_name'           => $shift['cashier_name'],
                 'opened_at'              => $shift['opened_at'],
                 'opening_balance'        => $openingFloat,
@@ -250,12 +270,12 @@ class CashDrawerController
             return;
         }
 
-        Response::success([
+        Response::success(array_merge(self::branchMeta($pdo, $branchId), [
             'shift_id'        => $shiftId,
             'shift_code'      => $shiftCode,
             'opening_balance' => $openingFloat,
             'opening_notes'   => $openingNotes,
-        ], "Shift {$shiftCode} opened successfully!");
+        ]), "Shift {$shiftCode} opened successfully!");
     }
 
     /**
@@ -509,7 +529,9 @@ class CashDrawerController
 
             Database::commit();
 
-            Response::success([
+            Response::success(array_merge(
+                self::branchMeta($pdo, (int)$shift['branch_id']),
+                [
                 'shift_id'              => $shiftId,
                 'shift_code'            => $shift['shift_code'],
                 'opening_balance'       => $opening,
@@ -526,7 +548,8 @@ class CashDrawerController
                 'expected_closing_cash' => $expectedCash,
                 'actual_closing_cash'   => $actualClosingCash,
                 'cash_difference'       => $difference,
-            ], "Shift {$shift['shift_code']} closed successfully. Z-Report generated!");
+                ]
+            ), "Shift {$shift['shift_code']} closed successfully. Z-Report generated!");
         } catch (\Throwable $e) {
             Database::rollBack();
             error_log("Failed to close cash drawer: " . $e->getMessage());
@@ -750,6 +773,7 @@ class CashDrawerController
             SELECT 
                 cds.*,
                 b.name as branch_name,
+                b.code as branch_code,
                 u.name as cashier_name
             FROM cash_drawer_shifts cds
             LEFT JOIN branches b ON cds.branch_id = b.id
@@ -798,7 +822,7 @@ class CashDrawerController
         $id = (int)($params['id'] ?? 0);
         $pdo = Database::getConnection();
         $stmt = $pdo->prepare("
-            SELECT cds.*, b.name as branch_name, u.name as cashier_name
+            SELECT cds.*, b.name as branch_name, b.code as branch_code, u.name as cashier_name
             FROM cash_drawer_shifts cds
             LEFT JOIN branches b ON cds.branch_id = b.id
             LEFT JOIN users u ON cds.cashier_id = u.id

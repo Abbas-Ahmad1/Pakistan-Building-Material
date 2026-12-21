@@ -55,6 +55,14 @@ export const QuotationsView: React.FC = () => {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [pageError, setPageError] = useState<string | null>(null);
+  // In-app toast for action results (e.g. conversion) instead of a
+  // blocking browser alert dialog.
+  const [toast, setToast] = useState<{ kind: 'success' | 'error'; message: string } | null>(null);
+  useEffect(() => {
+    if (!toast) return;
+    const t = setTimeout(() => setToast(null), 6000);
+    return () => clearTimeout(t);
+  }, [toast]);
 
   const [selectedCustomerId, setSelectedCustomerId] = useState<string>('');
   const [customerName, setCustomerName] = useState('');
@@ -538,6 +546,9 @@ export const QuotationsView: React.FC = () => {
   };
 
   const handleOpenConvert = async (q: any) => {
+    // Expired estimates must be re-quoted at current rates, and a
+    // converted one is already a sale: neither can convert (again).
+    if (q.status === 'EXPIRED' || q.status === 'CONVERTED') return;
     setConvertingQuotation(q);
     setConvertPaidAmount(q.grand_total);
     setConvertDeliveryStatus('PENDING_DELIVERY');
@@ -624,7 +635,10 @@ export const QuotationsView: React.FC = () => {
       });
 
       if (res.success) {
-        alert(res.message || 'Quotation successfully converted to Sale Invoice!');
+        setToast({
+          kind: 'success',
+          message: res.message || 'Quotation successfully converted to Sale Invoice!',
+        });
         setConvertingQuotation(null);
         fetchQuotations();
       } else {
@@ -687,7 +701,7 @@ export const QuotationsView: React.FC = () => {
         <button
           type="button"
           onClick={() => setShowCreateModal(true)}
-          className="inline-flex items-center space-x-1.5 px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-xs font-bold shadow-xs transition-colors"
+          className="inline-flex items-center space-x-1.5 px-4 py-2 bg-amber-700 hover:bg-amber-800 text-white rounded-lg text-xs font-bold shadow-xs transition-colors"
         >
           <Plus className="w-4 h-4" />
           <span>New Quotation / Kaccha Bill</span>
@@ -717,12 +731,13 @@ export const QuotationsView: React.FC = () => {
 
         <div className="flex items-center space-x-2 w-full sm:w-auto">
           <select
+            aria-label="Filter quotations by status"
             value={selectedStatus}
             onChange={(e) => setSelectedStatus(e.target.value)}
             className="px-3 py-2 bg-stone-50 border border-stone-200 rounded-lg text-xs font-bold focus:ring-1 focus:ring-amber-500"
           >
             <option value="all">All Statuses</option>
-            <option value="DRAFT">Draft</option>
+            <option value="DRAFT">Inquiry / Draft (Website)</option>
             <option value="SENT">Pending / Sent</option>
             <option value="ACCEPTED">Accepted</option>
             <option value="CONVERTED">Converted to Sale</option>
@@ -734,6 +749,7 @@ export const QuotationsView: React.FC = () => {
             onClick={() => fetchQuotations()}
             className="p-2 bg-stone-100 hover:bg-stone-200 text-stone-700 rounded-lg text-xs"
             title="Refresh"
+            aria-label="Refresh quotations"
           >
             <RefreshCw className="w-4 h-4" />
           </button>
@@ -745,7 +761,7 @@ export const QuotationsView: React.FC = () => {
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse text-xs">
             <thead>
-              <tr className="bg-stone-50 text-stone-600 font-bold uppercase border-b border-stone-200 text-[10px] tracking-wider">
+              <tr className="bg-stone-50 text-stone-600 font-bold uppercase border-b border-stone-200 text-[11px] tracking-wider">
                 <th className="py-3 px-4">Estimate #</th>
                 <th className="py-3 px-4">Contractor / Customer</th>
                 <th className="py-3 px-4">Project Title</th>
@@ -781,7 +797,7 @@ export const QuotationsView: React.FC = () => {
                     <td className="py-3 px-4">
                       <div className="font-bold text-stone-900">{q.customer_name}</div>
                       {q.customer_phone && (
-                        <div className="text-[10px] text-stone-500 font-mono">{q.customer_phone}</div>
+                        <div className="text-[11px] text-stone-500 font-mono">{q.customer_phone}</div>
                       )}
                     </td>
 
@@ -807,16 +823,16 @@ export const QuotationsView: React.FC = () => {
 
                     <td className="py-3 px-4 text-center">
                       <span
-                        className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                        className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-bold ${
                           q.status === 'CONVERTED'
                             ? 'bg-emerald-100 text-emerald-800'
                             : q.status === 'EXPIRED'
                             ? 'bg-rose-100 text-rose-800'
                             : q.status === 'ACCEPTED'
-                            ? 'bg-teal-100 text-teal-800'
+                            ? 'bg-emerald-100 text-emerald-800'
                             : q.status === 'DRAFT'
                             ? 'bg-stone-200 text-stone-700'
-                            : 'bg-blue-100 text-blue-800'
+                            : 'bg-amber-100 text-amber-900'
                         }`}
                       >
                         {q.status === 'CONVERTED'
@@ -826,7 +842,7 @@ export const QuotationsView: React.FC = () => {
                           : q.status === 'ACCEPTED'
                           ? 'Accepted'
                           : q.status === 'DRAFT'
-                          ? 'Draft'
+                          ? 'Inquiry / Draft'
                           : 'Active / Sent'}
                       </span>
                       {q.status !== 'CONVERTED' && (
@@ -835,9 +851,9 @@ export const QuotationsView: React.FC = () => {
                           value={q.status}
                           disabled={statusUpdatingId === q.id}
                           onChange={(e) => handleStatusChange(q, e.target.value)}
-                          className="mt-1 block mx-auto px-1.5 py-1 bg-white border border-stone-300 rounded text-[10px] font-semibold disabled:opacity-50"
+                          className="mt-1 block mx-auto px-1.5 py-1 bg-white border border-stone-300 rounded text-[11px] font-semibold disabled:opacity-50"
                         >
-                          <option value="DRAFT">Draft</option>
+                          <option value="DRAFT">Inquiry / Draft</option>
                           <option value="SENT">Sent</option>
                           <option value="ACCEPTED">Accepted</option>
                           <option value="EXPIRED">Expired</option>
@@ -850,8 +866,9 @@ export const QuotationsView: React.FC = () => {
                         <button
                           type="button"
                           onClick={() => handleOpenView(q.id)}
-                          className="p-1.5 text-stone-600 hover:text-stone-900 hover:bg-stone-200 rounded transition-colors"
+                          className="p-2 text-stone-600 hover:text-stone-900 hover:bg-stone-200 rounded transition-colors"
                           title="View Details"
+                          aria-label={`View quotation ${q.quotation_number}`}
                         >
                           <Eye className="w-4 h-4" />
                         </button>
@@ -859,13 +876,14 @@ export const QuotationsView: React.FC = () => {
                         <button
                           type="button"
                           onClick={() => handleDirectPrint(q.id)}
-                          className="p-1.5 text-amber-700 hover:text-amber-900 hover:bg-amber-100 rounded transition-colors"
+                          className="p-2 text-amber-700 hover:text-amber-900 hover:bg-amber-100 rounded transition-colors"
                           title="Print Estimate Slip"
+                          aria-label={`Print quotation ${q.quotation_number}`}
                         >
                           <Printer className="w-4 h-4" />
                         </button>
 
-                        {q.status !== 'CONVERTED' && (
+                        {q.status !== 'CONVERTED' && q.status !== 'EXPIRED' && (
                           <button
                             type="button"
                             onClick={() => handleOpenConvert(q)}
@@ -880,8 +898,9 @@ export const QuotationsView: React.FC = () => {
                         <button
                           type="button"
                           onClick={() => handleDelete(q.id)}
-                          className="p-1.5 text-stone-400 hover:text-rose-600 hover:bg-rose-50 rounded transition-colors"
+                          className="p-2 text-stone-400 hover:text-rose-600 hover:bg-rose-50 rounded transition-colors"
                           title="Delete"
+                          aria-label={`Delete quotation ${q.quotation_number}`}
                         >
                           <Trash2 className="w-4 h-4" />
                         </button>
@@ -925,7 +944,8 @@ export const QuotationsView: React.FC = () => {
               <button
                 type="button"
                 onClick={() => setShowCreateModal(false)}
-                className="text-stone-400 hover:text-white"
+                className="text-stone-400 hover:text-white p-2"
+                aria-label="Close create quotation"
               >
                 <X className="w-5 h-5" />
               </button>
@@ -1040,7 +1060,7 @@ export const QuotationsView: React.FC = () => {
                         >
                           <div>
                             <span className="font-bold text-stone-900">{p.name}</span>
-                            <span className="text-[10px] text-stone-400 ml-2 font-mono">
+                            <span className="text-[11px] text-stone-400 ml-2 font-mono">
                               SKU: {p.sku} • {p.brand}
                             </span>
                           </div>
@@ -1048,7 +1068,7 @@ export const QuotationsView: React.FC = () => {
                             <span className="font-bold text-amber-800">
                               Rs. {Number(p.selling_price).toLocaleString()}
                             </span>
-                            <span className="text-[10px] text-stone-500 block">
+                            <span className="text-[11px] text-stone-500 block">
                               Stock: {p.current_stock} {p.unit}
                             </span>
                           </div>
@@ -1062,7 +1082,7 @@ export const QuotationsView: React.FC = () => {
                 <div className="border border-stone-200 rounded-lg overflow-hidden">
                   <table className="w-full text-left border-collapse text-xs">
                     <thead>
-                      <tr className="bg-stone-100 text-stone-600 font-bold uppercase text-[10px]">
+                      <tr className="bg-stone-100 text-stone-600 font-bold uppercase text-[11px]">
                         <th className="py-2 px-3">Item Description</th>
                         <th className="py-2 px-3 text-center w-28">Quantity</th>
                         <th className="py-2 px-3 text-right w-32">Quotation Rate (Rs.)</th>
@@ -1122,7 +1142,9 @@ export const QuotationsView: React.FC = () => {
                               <button
                                 type="button"
                                 onClick={() => handleRemoveItem(idx)}
-                                className="text-stone-400 hover:text-rose-600"
+                                className="text-stone-400 hover:text-rose-600 p-2"
+                                aria-label={`Remove ${item.product_name} from quotation`}
+                                title="Remove item"
                               >
                                 <Trash2 className="w-4 h-4" />
                               </button>
@@ -1189,7 +1211,7 @@ export const QuotationsView: React.FC = () => {
                 <button
                   type="submit"
                   disabled={isSubmitting}
-                  className="px-5 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-xs font-bold transition-colors"
+                  className="px-5 py-2 bg-amber-700 hover:bg-amber-800 text-white rounded-lg text-xs font-bold transition-colors"
                 >
                   {isSubmitting ? 'Creating...' : 'Save & Generate Estimate'}
                 </button>
@@ -1211,7 +1233,7 @@ export const QuotationsView: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => handlePrintQuotation(viewingQuotation)}
-                  className="inline-flex items-center space-x-1 px-3 py-1 bg-amber-600 hover:bg-amber-700 text-white rounded text-xs font-bold shadow-xs cursor-pointer"
+                  className="inline-flex items-center space-x-1 px-3 py-1 bg-amber-700 hover:bg-amber-800 text-white rounded text-xs font-bold shadow-xs cursor-pointer"
                 >
                   <Printer className="w-3.5 h-3.5" />
                   <span>Print Slip</span>
@@ -1219,7 +1241,8 @@ export const QuotationsView: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => setViewingQuotation(null)}
-                  className="text-stone-400 hover:text-white cursor-pointer"
+                  className="text-stone-400 hover:text-white cursor-pointer p-2"
+                  aria-label="Close quotation details"
                 >
                   <X className="w-5 h-5" />
                 </button>
@@ -1244,7 +1267,7 @@ export const QuotationsView: React.FC = () => {
               {/* Meta */}
               <div className="grid grid-cols-2 gap-4 pb-4 border-b border-stone-200">
                 <div>
-                  <span className="text-[10px] text-stone-500 uppercase font-bold block">
+                  <span className="text-[11px] text-stone-500 uppercase font-bold block">
                     Client / Contractor
                   </span>
                   <div className="font-bold text-stone-900 text-sm">{viewingQuotation.customer_name}</div>
@@ -1257,7 +1280,7 @@ export const QuotationsView: React.FC = () => {
                 </div>
 
                 <div className="text-right">
-                  <span className="text-[10px] text-stone-500 uppercase font-bold block">
+                  <span className="text-[11px] text-stone-500 uppercase font-bold block">
                     Quotation Reference
                   </span>
                   <div className="font-bold text-amber-800 font-mono text-sm">
@@ -1275,7 +1298,7 @@ export const QuotationsView: React.FC = () => {
               {/* Items */}
               <table className="w-full text-left border-collapse text-xs">
                 <thead>
-                  <tr className="border-b-2 border-stone-300 font-bold uppercase text-[10px]">
+                  <tr className="border-b-2 border-stone-300 font-bold uppercase text-[11px]">
                     <th className="py-2">Item</th>
                     <th className="py-2 text-center">Qty</th>
                     <th className="py-2 text-right">Rate</th>
@@ -1287,7 +1310,7 @@ export const QuotationsView: React.FC = () => {
                     <tr key={idx}>
                       <td className="py-2">
                         <div className="font-bold text-stone-900">{it.product_name}</div>
-                        <span className="text-[10px] text-stone-400">{it.sku}</span>
+                        <span className="text-[11px] text-stone-400">{it.sku}</span>
                       </td>
                       <td className="py-2 text-center font-bold">
                         {it.quantity} {it.unit}
@@ -1329,7 +1352,7 @@ export const QuotationsView: React.FC = () => {
               )}
 
               {/* Signature lines */}
-              <div className="grid grid-cols-2 gap-8 pt-8 text-center text-[10px] text-stone-500">
+              <div className="grid grid-cols-2 gap-8 pt-8 text-center text-[11px] text-stone-500">
                 <div className="border-t border-stone-300 pt-2">Client / Contractor Acceptance</div>
                 <div className="border-t border-stone-300 pt-2">For {settings.store_name}</div>
               </div>
@@ -1350,7 +1373,8 @@ export const QuotationsView: React.FC = () => {
               <button
                 type="button"
                 onClick={() => setConvertingQuotation(null)}
-                className="text-stone-400 hover:text-white"
+                className="text-stone-400 hover:text-white p-2"
+                aria-label="Close convert to sale"
               >
                 <X className="w-5 h-5" />
               </button>
@@ -1395,7 +1419,7 @@ export const QuotationsView: React.FC = () => {
                   onChange={(e) => setConvertPaidAmount(Number(e.target.value))}
                   className="w-full px-3 py-2 border border-stone-300 rounded-lg font-bold text-emerald-700 text-sm"
                 />
-                <span className="text-[10px] text-stone-400">
+                <span className="text-[11px] text-stone-400">
                   Remaining Rs. {Math.max(0, convertingQuotation.grand_total - convertPaidAmount).toLocaleString()} will be charged to contractor's Khata (Credit).
                 </span>
               </div>
@@ -1425,7 +1449,7 @@ export const QuotationsView: React.FC = () => {
                       }`}
                     >
                       <span className="block font-bold">{opt.label}</span>
-                      <span className="block text-[10px] text-stone-500">{opt.hint}</span>
+                      <span className="block text-[11px] text-stone-500">{opt.hint}</span>
                     </button>
                   ))}
                 </div>
@@ -1443,12 +1467,12 @@ export const QuotationsView: React.FC = () => {
                         <div key={it.id} className="flex items-center justify-between gap-3 p-2.5">
                           <div className="min-w-0">
                             <div className="font-bold text-stone-800 truncate">{it.product_name || 'Item'}</div>
-                            <div className="text-[10px] text-stone-500">
+                            <div className="text-[11px] text-stone-500">
                               Quoted: {Number(it.quantity)} {it.unit || ''}
                             </div>
                           </div>
                           <label className="flex items-center space-x-1.5 shrink-0">
-                            <span className="text-[10px] font-bold text-stone-500">Delivered</span>
+                            <span className="text-[11px] font-bold text-stone-500">Delivered</span>
                             <input
                               type="number"
                               min="0"
@@ -1464,7 +1488,7 @@ export const QuotationsView: React.FC = () => {
                               }
                               className="w-20 px-2 py-1.5 border border-stone-300 rounded-lg font-bold text-stone-800 text-right"
                             />
-                            <span className="text-[10px] text-stone-500">{it.unit || ''}</span>
+                            <span className="text-[11px] text-stone-500">{it.unit || ''}</span>
                           </label>
                         </div>
                       ))
@@ -1472,7 +1496,7 @@ export const QuotationsView: React.FC = () => {
                   </div>
                 )}
                 {convertDeliveryStatus !== 'PARTIAL_DELIVERY' && convertItemsError && (
-                  <p className="mt-1.5 text-[10px] text-stone-400">{convertItemsError}</p>
+                  <p className="mt-1.5 text-[11px] text-stone-400">{convertItemsError}</p>
                 )}
               </div>
 
@@ -1502,6 +1526,32 @@ export const QuotationsView: React.FC = () => {
               </div>
             </div>
           </div>
+        </div>
+      )}
+      {/* In-app toast (conversion result etc.) */}
+      {toast && (
+        <div
+          role={toast.kind === 'error' ? 'alert' : 'status'}
+          className={`fixed bottom-5 right-5 z-[60] max-w-sm rounded-xl border p-3.5 shadow-xl flex items-start space-x-2.5 text-xs font-semibold ${
+            toast.kind === 'success'
+              ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
+              : 'bg-rose-50 border-rose-300 text-rose-900'
+          }`}
+        >
+          {toast.kind === 'success' ? (
+            <CheckCircle className="w-5 h-5 text-emerald-600 shrink-0" />
+          ) : (
+            <AlertCircle className="w-5 h-5 text-rose-600 shrink-0" />
+          )}
+          <span className="flex-1">{toast.message}</span>
+          <button
+            type="button"
+            onClick={() => setToast(null)}
+            className="p-2 -m-1 text-stone-500 hover:text-stone-900 rounded"
+            aria-label="Dismiss notification"
+          >
+            <X className="w-4 h-4" />
+          </button>
         </div>
       )}
     </div>

@@ -231,7 +231,7 @@ export const MultiBranchView: React.FC = () => {
               <div>
                 <h1 className="text-lg font-black text-stone-900 tracking-tight flex items-center space-x-2">
                   <span>Multi-Branch & Cashier Shift Tracking</span>
-                  <span className="px-2 py-0.5 bg-amber-100 text-amber-800 text-[10px] font-bold rounded uppercase tracking-wider">
+                  <span className="px-2 py-0.5 bg-amber-100 text-amber-800 text-[11px] font-bold rounded uppercase tracking-wider">
                     {branches.length} Stores Online
                   </span>
                 </h1>
@@ -377,7 +377,7 @@ export const MultiBranchView: React.FC = () => {
             {/* Example Banner matching user prompt */}
             <div className="bg-gradient-to-r from-amber-900 to-stone-900 text-white p-4 rounded-xl shadow-xs flex flex-col md:flex-row md:items-center justify-between gap-3">
               <div className="space-y-1">
-                <span className="px-2 py-0.5 bg-amber-500/30 text-amber-300 text-[10px] font-bold rounded uppercase tracking-wide">
+                <span className="px-2 py-0.5 bg-amber-500/30 text-amber-300 text-[11px] font-bold rounded uppercase tracking-wide">
                   Live Multi-Store Inventory Matrix
                 </span>
                 <h3 className="text-sm font-bold">
@@ -392,7 +392,7 @@ export const MultiBranchView: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => setShowTransferModal(true)}
-                  className="px-3.5 py-1.5 bg-amber-600 hover:bg-amber-500 text-white rounded-lg text-xs font-bold shadow-xs transition-colors"
+                  className="px-3.5 py-1.5 bg-amber-700 hover:bg-amber-800 text-white rounded-lg text-xs font-bold shadow-xs transition-colors"
                 >
                   Move Stock Between Stores →
                 </button>
@@ -454,7 +454,7 @@ export const MultiBranchView: React.FC = () => {
                         <th key={branch.id} className="py-3 px-3 text-center border-l border-stone-800">
                           <div className="flex flex-col items-center">
                             <span>{branch.name}</span>
-                            <span className="text-[9px] font-normal text-amber-400 font-mono">
+                            <span className="text-[11px] font-normal text-amber-400 font-mono">
                               ({branch.code}){isTruthyFlag(branch.is_main) ? ' ★' : ''}
                             </span>
                           </div>
@@ -475,16 +475,16 @@ export const MultiBranchView: React.FC = () => {
                         <tr key={item.id} className="hover:bg-amber-50/30 transition-colors">
                           <td className="py-3 px-4">
                             <div className="font-bold text-stone-900">{item.name}</div>
-                            <div className="text-[10px] text-stone-500 font-mono">
+                            <div className="text-[11px] text-stone-500 font-mono">
                               SKU: {item.sku} | Unit: {item.unit}
                             </div>
                           </td>
                           <td className="py-3 px-3">
                             <span className="font-semibold text-stone-800">{item.category_name || 'General'}</span>
-                            <div className="text-[10px] text-stone-500">Rs. {Number(item.selling_price || 0).toLocaleString()} / {item.unit}</div>
+                            <div className="text-[11px] text-stone-500">Rs. {Number(item.selling_price || 0).toLocaleString()} / {item.unit}</div>
                           </td>
                           <td className="py-3 px-3 text-center bg-stone-50/60 font-mono font-black text-sm text-stone-900">
-                            {item.total_stock} <span className="text-[10px] font-normal text-stone-500">{item.unit}</span>
+                            {item.total_stock} <span className="text-[11px] font-normal text-stone-500">{item.unit}</span>
                           </td>
                           {matrixColumns.map((branch) => {
                             const bStock = item.branches?.find((b) => b.branch_id === branch.id);
@@ -513,7 +513,7 @@ export const MultiBranchView: React.FC = () => {
                             <button
                               type="button"
                               onClick={() => setShowTransferModal(true)}
-                              className="px-2.5 py-1 bg-stone-100 hover:bg-amber-600 hover:text-white text-stone-700 rounded font-bold text-xs transition-colors border border-stone-300 shadow-2xs"
+                              className="px-2.5 py-1 bg-stone-100 hover:bg-amber-800 hover:text-white text-stone-700 rounded font-bold text-xs transition-colors border border-stone-300 shadow-2xs"
                               title={`Transfer ${item.name} between stores`}
                             >
                               Transfer
@@ -552,7 +552,7 @@ export const MultiBranchView: React.FC = () => {
 
             <div className="bg-white rounded-xl border border-stone-200 shadow-xs overflow-hidden">
               <table className="w-full text-left text-xs">
-                <thead className="bg-stone-100 text-stone-700 uppercase font-bold text-[10px] border-b border-stone-200">
+                <thead className="bg-stone-100 text-stone-700 uppercase font-bold text-[11px] border-b border-stone-200">
                   <tr>
                     <th className="py-3 px-4">Transfer #</th>
                     <th className="py-3 px-3">Date</th>
@@ -582,11 +582,11 @@ export const MultiBranchView: React.FC = () => {
                         </td>
                         <td className="py-3 px-3">
                           <span className="font-semibold text-stone-900">{t.from_branch_name}</span>
-                          <span className="text-[10px] text-stone-500 ml-1">({branches.find((b) => b.id === t.from_branch_id)?.code || `#${t.from_branch_id}`})</span>
+                          <span className="text-[11px] text-stone-500 ml-1">({branches.find((b) => b.id === t.from_branch_id)?.code || `#${t.from_branch_id}`})</span>
                         </td>
                         <td className="py-3 px-3">
                           <span className="font-semibold text-stone-900">{t.to_branch_name}</span>
-                          <span className="text-[10px] text-stone-500 ml-1">({branches.find((b) => b.id === t.to_branch_id)?.code || `#${t.to_branch_id}`})</span>
+                          <span className="text-[11px] text-stone-500 ml-1">({branches.find((b) => b.id === t.to_branch_id)?.code || `#${t.to_branch_id}`})</span>
                         </td>
                         <td className="py-3 px-3 text-center font-bold text-stone-800">
                           {t.items_count || 1} item(s)
@@ -595,7 +595,7 @@ export const MultiBranchView: React.FC = () => {
                           {Number((t as any).total_units ?? t.total_quantity ?? 0)} units
                         </td>
                         <td className="py-3 px-3 text-center">
-                          <span className="px-2 py-0.5 rounded text-[10px] font-bold uppercase bg-emerald-100 text-emerald-800">
+                          <span className="px-2 py-0.5 rounded text-[11px] font-bold uppercase bg-emerald-100 text-emerald-800">
                             {t.status}
                           </span>
                         </td>
@@ -644,30 +644,30 @@ export const MultiBranchView: React.FC = () => {
                           <div className="flex items-center justify-between border-b border-stone-100 pb-3">
                             <div>
                               <h4 className="font-black text-sm text-stone-900">{bp.name}</h4>
-                              <span className="text-[10px] font-mono text-stone-500 uppercase font-bold">
+                              <span className="text-[11px] font-mono text-stone-500 uppercase font-bold">
                                 Code: {bp.code} {isMain ? '• Central Store' : ''}
                               </span>
                             </div>
                             <span
-                              className={`w-2.5 h-2.5 rounded-full ${isMain ? 'bg-amber-600' : 'bg-emerald-500'}`}
+                              className={`w-2.5 h-2.5 rounded-full ${isMain ? 'bg-amber-700' : 'bg-emerald-500'}`}
                             />
                           </div>
 
                           <div className="grid grid-cols-2 gap-2 text-xs">
                             <div className="bg-stone-50 p-2 rounded-lg">
-                              <span className="text-[10px] text-stone-500 font-bold uppercase">Revenue (MTD)</span>
+                              <span className="text-[11px] text-stone-500 font-bold uppercase">Revenue (MTD)</span>
                               <div className="font-black text-stone-900 text-sm">
                                 Rs. {bp.total_revenue.toLocaleString()}
                               </div>
-                              <span className="text-[10px] text-stone-500">{bp.total_invoices} invoices</span>
+                              <span className="text-[11px] text-stone-500">{bp.total_invoices} invoices</span>
                             </div>
 
                             <div className="bg-emerald-50 p-2 rounded-lg">
-                              <span className="text-[10px] text-emerald-700 font-bold uppercase">Cash Collected</span>
+                              <span className="text-[11px] text-emerald-700 font-bold uppercase">Cash Collected</span>
                               <div className="font-black text-emerald-900 text-sm">
                                 Rs. {bp.total_cash_collected.toLocaleString()}
                               </div>
-                              <span className="text-[10px] text-emerald-600">Paid amount (MTD)</span>
+                              <span className="text-[11px] text-emerald-600">Paid amount (MTD)</span>
                             </div>
                           </div>
 
@@ -692,7 +692,7 @@ export const MultiBranchView: React.FC = () => {
 
                   <div className="bg-white rounded-xl border border-stone-200 shadow-xs overflow-hidden mt-6">
                     <table className="w-full text-left text-xs">
-                      <thead className="bg-stone-900 text-white uppercase font-bold text-[10px]">
+                      <thead className="bg-stone-900 text-white uppercase font-bold text-[11px]">
                         <tr>
                           <th className="py-3 px-4">Branch</th>
                           <th className="py-3 px-3 text-center">Invoices</th>
@@ -708,7 +708,7 @@ export const MultiBranchView: React.FC = () => {
                           <tr key={bp.id} className="hover:bg-stone-50">
                             <td className="py-3 px-4 font-bold text-stone-900">
                               {bp.name}{' '}
-                              <span className="text-[10px] text-stone-500 font-mono">({bp.code})</span>
+                              <span className="text-[11px] text-stone-500 font-mono">({bp.code})</span>
                             </td>
                             <td className="py-3 px-3 text-center font-bold font-mono">{bp.total_invoices}</td>
                             <td className="py-3 px-3 text-right font-mono font-bold text-stone-800">
@@ -775,13 +775,13 @@ export const MultiBranchView: React.FC = () => {
                         </div>
                         <div>
                           <h4 className="font-bold text-sm text-stone-900">{b.name}</h4>
-                          <span className="font-mono text-[10px] font-bold text-stone-500">
+                          <span className="font-mono text-[11px] font-bold text-stone-500">
                             Code: {b.code}
                           </span>
                         </div>
                       </div>
                       {isTruthyFlag(b.is_main) && (
-                        <span className="px-2 py-0.5 bg-amber-100 text-amber-900 text-[10px] font-black rounded uppercase">
+                        <span className="px-2 py-0.5 bg-amber-100 text-amber-900 text-[11px] font-black rounded uppercase">
                           Central Hub
                         </span>
                       )}
@@ -837,7 +837,7 @@ export const MultiBranchView: React.FC = () => {
                         setEditingBranch(b);
                         setShowBranchModal(true);
                       }}
-                      className="p-1.5 text-stone-400 hover:text-stone-800 rounded transition-colors"
+                      className="p-2 text-stone-400 hover:text-stone-800 rounded transition-colors"
                       title="Edit Branch Information"
                     >
                       <Edit2 className="w-4 h-4" />

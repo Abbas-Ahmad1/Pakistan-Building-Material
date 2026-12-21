@@ -163,7 +163,7 @@ export const SalesRegister: React.FC = () => {
               setSelectedSaleForLookup(null);
               setShowLookupModal(true);
             }}
-            className="inline-flex items-center space-x-1.5 px-3 py-2 bg-amber-600 hover:bg-amber-700 rounded-lg text-xs font-bold text-white shadow-xs transition-colors"
+            className="inline-flex items-center space-x-1.5 px-3 py-2 bg-amber-700 hover:bg-amber-800 rounded-lg text-xs font-bold text-white shadow-xs transition-colors"
           >
             <ScanLine className="w-3.5 h-3.5" />
             <span>Scan Invoice / Returns</span>
@@ -203,7 +203,7 @@ export const SalesRegister: React.FC = () => {
         <div className="p-4 bg-white rounded-xl border border-stone-200 shadow-xs">
           <div className="flex items-center justify-between">
             <span className="text-xs font-bold text-stone-500 uppercase tracking-wider">Total Sales Revenue</span>
-            <TrendingUp className="w-4 h-4 text-blue-600" />
+            <TrendingUp className="w-4 h-4 text-stone-600" />
           </div>
           <div className="mt-2 text-2xl font-black text-stone-900">
             Rs. {(Number(summary.total_revenue) || 0).toLocaleString()}
@@ -292,7 +292,7 @@ export const SalesRegister: React.FC = () => {
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse text-xs">
             <thead>
-              <tr className="bg-stone-50 text-stone-600 font-bold uppercase border-b border-stone-200 text-[10px] tracking-wider">
+              <tr className="bg-stone-50 text-stone-600 font-bold uppercase border-b border-stone-200 text-[11px] tracking-wider">
                 <th className="py-3 px-4">Invoice #</th>
                 <th className="py-3 px-4">Date & Time</th>
                 <th className="py-3 px-4">Customer</th>
@@ -335,14 +335,14 @@ export const SalesRegister: React.FC = () => {
                           {sale.invoice_number}
                         </span>
                         {sale.status === 'VOID' && (
-                          <span className="inline-flex items-center px-1.5 py-0.5 rounded-full text-[9px] font-black bg-rose-700 text-white">
+                          <span className="inline-flex items-center px-1.5 py-0.5 rounded-full text-[11px] font-black bg-rose-700 text-white">
                             <Ban className="w-2.5 h-2.5 mr-0.5" />
                             VOID
                           </span>
                         )}
                       </div>
                       {sale.status === 'VOID' && sale.void_reason && (
-                        <div className="text-[10px] font-sans font-medium text-rose-700 mt-0.5 max-w-[180px] truncate" title={sale.void_reason}>
+                        <div className="text-[11px] font-sans font-medium text-rose-700 mt-0.5 max-w-[180px] truncate" title={sale.void_reason}>
                           {sale.void_reason}
                         </div>
                       )}
@@ -361,7 +361,7 @@ export const SalesRegister: React.FC = () => {
                     <td className="py-3 px-4">
                       <div className="font-semibold text-stone-900">{sale.customer_name}</div>
                       {sale.customer_phone && (
-                        <div className="text-[10px] text-stone-500">{sale.customer_phone}</div>
+                        <div className="text-[11px] text-stone-500">{sale.customer_phone}</div>
                       )}
                     </td>
 
@@ -374,7 +374,7 @@ export const SalesRegister: React.FC = () => {
                         Rs. {(Number(sale.net_total ?? sale.grand_total) || 0).toLocaleString()}
                       </div>
                       {(Number(sale.returned_amount) || 0) > 0 && (
-                        <div className="text-[10px] text-rose-600 font-medium">
+                        <div className="text-[11px] text-rose-600 font-medium">
                           (Ret: -Rs. {(Number(sale.returned_amount) || 0).toLocaleString()})
                         </div>
                       )}
@@ -402,13 +402,13 @@ export const SalesRegister: React.FC = () => {
 
                     <td className="py-3 px-4 text-center">
                       {sale.status === 'VOID' ? (
-                        <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-black bg-rose-700 text-white">
+                        <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-black bg-rose-700 text-white">
                           <Ban className="w-2.5 h-2.5 mr-1" />
                           VOID
                         </span>
                       ) : (
                       <span
-                        className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                        className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-bold ${
                           sale.payment_status === 'PAID'
                             ? 'bg-emerald-100 text-emerald-800'
                             : sale.payment_status === 'PARTIAL'
@@ -424,7 +424,7 @@ export const SalesRegister: React.FC = () => {
 
                     <td className="py-3 px-4 text-center">
                       <span
-                        className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                        className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-bold ${
                           sale.delivery_status === 'DELIVERED' || !sale.delivery_status
                             ? 'bg-emerald-100 text-emerald-800'
                             : sale.delivery_status === 'PARTIAL_DELIVERY' || sale.delivery_status === 'PARTIAL'
@@ -453,11 +453,11 @@ export const SalesRegister: React.FC = () => {
                             setLookupInitialTab('delivery');
                             setShowLookupModal(true);
                           }}
-                          className="p-1.5 bg-amber-50 hover:bg-amber-100 disabled:opacity-40 disabled:cursor-not-allowed text-amber-900 border border-amber-300 rounded-lg transition-colors inline-flex items-center space-x-1"
+                          className="p-2 bg-amber-50 hover:bg-amber-100 disabled:opacity-40 disabled:cursor-not-allowed text-amber-900 border border-amber-300 rounded-lg transition-colors inline-flex items-center space-x-1"
                           title={sale.status === 'VOID' ? 'Disabled: this sale is VOID' : 'Record partial pickup / delivery'}
                         >
                           <Truck className="w-3.5 h-3.5 text-amber-700" />
-                          <span className="text-[10px] font-bold">Delivery</span>
+                          <span className="text-[11px] font-bold">Delivery</span>
                         </button>
 
                         <button
@@ -467,7 +467,7 @@ export const SalesRegister: React.FC = () => {
                             setLookupInitialTab('details');
                             setShowLookupModal(true);
                           }}
-                          className="p-1.5 bg-stone-100 hover:bg-stone-200 text-stone-700 rounded-lg transition-colors inline-flex items-center space-x-1"
+                          className="p-2 bg-stone-100 hover:bg-stone-200 text-stone-700 rounded-lg transition-colors inline-flex items-center space-x-1"
                           title={
                             sale.status === 'VOID'
                               ? 'View void invoice details'
@@ -475,17 +475,17 @@ export const SalesRegister: React.FC = () => {
                           }
                         >
                           <RotateCcw className="w-3.5 h-3.5" />
-                          <span className="text-[10px] font-bold">Manage</span>
+                          <span className="text-[11px] font-bold">Manage</span>
                         </button>
 
                         <button
                           type="button"
                           onClick={() => openInvoiceReceipt(sale.id)}
-                          className="p-1.5 bg-stone-100 hover:bg-stone-200 text-stone-700 hover:text-stone-900 rounded-lg transition-colors inline-flex items-center space-x-1"
+                          className="p-2 bg-stone-100 hover:bg-stone-200 text-stone-700 hover:text-stone-900 rounded-lg transition-colors inline-flex items-center space-x-1"
                           title="View & Print Bill"
                         >
                           <Printer className="w-3.5 h-3.5" />
-                          <span className="text-[10px] font-bold">Print</span>
+                          <span className="text-[11px] font-bold">Print</span>
                         </button>
                       </div>
                     </td>

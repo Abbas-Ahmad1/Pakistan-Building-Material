@@ -299,7 +299,7 @@ export const Products: React.FC<ProductsProps> = ({ onNavigate }) => {
               <span>In Stock</span>
             </span>
             <span className="flex items-center space-x-1">
-              <span className="w-2 h-2 rounded-full bg-amber-500" />
+              <span className="w-2 h-2 rounded-full bg-amber-700" />
               <span>Low Stock</span>
             </span>
             <span className="flex items-center space-x-1">
@@ -322,7 +322,7 @@ export const Products: React.FC<ProductsProps> = ({ onNavigate }) => {
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs border-collapse">
               <thead>
-                <tr className="border-b border-stone-200 text-stone-500 uppercase tracking-wider text-[10px] bg-stone-50/50">
+                <tr className="border-b border-stone-200 text-stone-500 uppercase tracking-wider text-[11px] bg-stone-50/50">
                   <th className="py-3 px-4 font-semibold">SKU & Product</th>
                   <th className="py-3 px-4 font-semibold">Category & Brand</th>
                   <th className="py-3 px-4 font-semibold">Unit</th>
@@ -374,7 +374,7 @@ export const Products: React.FC<ProductsProps> = ({ onNavigate }) => {
                             >
                               {p.name}
                             </button>
-                            <div className="flex items-center space-x-2 text-[10px] text-stone-500 font-mono mt-0.5">
+                            <div className="flex items-center space-x-2 text-[11px] text-stone-500 font-mono mt-0.5">
                               <span className="font-bold text-stone-700">{p.sku}</span>
                               {p.barcode && <span>• {p.barcode}</span>}
                             </div>
@@ -410,7 +410,7 @@ export const Products: React.FC<ProductsProps> = ({ onNavigate }) => {
                             {p.current_stock}
                           </span>
                           <span
-                            className={`inline-block px-1.5 py-0.5 rounded text-[9px] font-bold ${
+                            className={`inline-block px-1.5 py-0.5 rounded text-[11px] font-bold ${
                               isOutOfStock
                                 ? 'bg-red-100 text-red-800'
                                 : isLowStock
@@ -421,7 +421,7 @@ export const Products: React.FC<ProductsProps> = ({ onNavigate }) => {
                             {isOutOfStock ? 'OUT' : isLowStock ? 'LOW' : 'OK'}
                           </span>
                         </div>
-                        <span className="text-[10px] text-stone-400 block mt-0.5">
+                        <span className="text-[11px] text-stone-400 block mt-0.5">
                           Min: {p.minimum_stock}
                         </span>
                       </td>
@@ -444,7 +444,7 @@ export const Products: React.FC<ProductsProps> = ({ onNavigate }) => {
                           </div>
                           {p.cost_change_percent !== undefined && p.cost_change_percent !== 0 && (
                             <span
-                              className={`inline-flex items-center text-[9px] font-mono font-bold px-1 rounded mt-0.5 ${
+                              className={`inline-flex items-center text-[11px] font-mono font-bold px-1 rounded mt-0.5 ${
                                 p.cost_change_percent > 0
                                   ? 'bg-red-50 text-red-700'
                                   : 'bg-emerald-50 text-emerald-700'
@@ -466,10 +466,10 @@ export const Products: React.FC<ProductsProps> = ({ onNavigate }) => {
                       {/* Margin % & Strategy (Admin) */}
                       {isAdmin && (
                         <td className="py-3 px-4 text-center">
-                          <span className="text-[10px] font-bold font-mono text-emerald-700 bg-emerald-50 px-1.5 py-0.5 rounded">
+                          <span className="text-[11px] font-bold font-mono text-emerald-700 bg-emerald-50 px-1.5 py-0.5 rounded">
                             +{margin}%
                           </span>
-                          <span className="text-[9px] text-stone-400 uppercase font-mono block mt-0.5">
+                          <span className="text-[11px] text-stone-400 uppercase font-mono block mt-0.5">
                             {p.pricing_mode === 'MARKUP'
                               ? `+${p.markup_percentage || 0}% MKP`
                               : p.pricing_mode === 'MARGIN'
@@ -489,7 +489,7 @@ export const Products: React.FC<ProductsProps> = ({ onNavigate }) => {
                               setIsDetailOpen(true);
                             }}
                             title="View Full Details"
-                            className="p-1.5 text-stone-500 hover:text-stone-900 hover:bg-stone-100 rounded transition-colors"
+                            className="p-2 text-stone-500 hover:text-stone-900 hover:bg-stone-100 rounded transition-colors"
                           >
                             <Eye className="w-3.5 h-3.5" />
                           </button>
@@ -503,7 +503,7 @@ export const Products: React.FC<ProductsProps> = ({ onNavigate }) => {
                                   setIsPriceHistoryOpen(true);
                                 }}
                                 title="Price & Cost History Trail"
-                                className="p-1.5 text-amber-800 hover:text-amber-950 hover:bg-amber-100/70 rounded transition-colors"
+                                className="p-2 text-amber-800 hover:text-amber-950 hover:bg-amber-100/70 rounded transition-colors"
                               >
                                 <History className="w-3.5 h-3.5" />
                               </button>
@@ -515,7 +515,7 @@ export const Products: React.FC<ProductsProps> = ({ onNavigate }) => {
                                   setIsAdjustOpen(true);
                                 }}
                                 title="Adjust Stock"
-                                className="p-1.5 text-stone-600 hover:text-stone-900 hover:bg-stone-100 rounded transition-colors"
+                                className="p-2 text-stone-600 hover:text-stone-900 hover:bg-stone-100 rounded transition-colors"
                               >
                                 <Boxes className="w-3.5 h-3.5" />
                               </button>
@@ -527,7 +527,7 @@ export const Products: React.FC<ProductsProps> = ({ onNavigate }) => {
                                   setIsFormOpen(true);
                                 }}
                                 title="Edit Product"
-                                className="p-1.5 text-blue-600 hover:text-blue-800 hover:bg-blue-50 rounded transition-colors"
+                                className="p-2 text-stone-600 hover:text-stone-800 hover:bg-stone-50 rounded transition-colors"
                               >
                                 <Edit2 className="w-3.5 h-3.5" />
                               </button>
@@ -536,7 +536,7 @@ export const Products: React.FC<ProductsProps> = ({ onNavigate }) => {
                                 type="button"
                                 onClick={() => handleDelete(p)}
                                 title="Delete or Discontinue"
-                                className="p-1.5 text-red-500 hover:text-red-700 hover:bg-red-50 rounded transition-colors"
+                                className="p-2 text-red-500 hover:text-red-700 hover:bg-red-50 rounded transition-colors"
                               >
                                 <Trash2 className="w-3.5 h-3.5" />
                               </button>

@@ -51,7 +51,8 @@ export interface Subcategory {
 }
 
 export interface InventorySummary {
-  total_items: number;
+  total_products: number;
+  total_items?: number;
   total_units: number;
   total_cost_value: number;
   total_retail_value: number;
@@ -237,6 +238,12 @@ export interface DailyBranchReportRow {
   // Stage F opening balances: informational, excluded from net movement.
   opening_cash: number;
   opening_bank: number;
+  void_count?: number;
+  void_amount?: number;
+  void_cash_refund?: number;
+  sales_return_count?: number;
+  sales_return_amount?: number;
+  sales_return_cash_refund?: number;
   net_cash_movement: number;
 }
 
@@ -318,6 +325,7 @@ export interface StoreSettings {
   phone: string;
   phone_primary?: string;
   phone_secondary?: string;
+  whatsapp?: string;
   email: string;
   currency: string;
   invoice_prefix: string;

@@ -212,7 +212,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const currentBranch = branches.find((b) => b.id === user?.branch_id) || (user?.branch_id ? {
     id: user.branch_id,
     name: user.branch_name || 'Current Branch',
-    code: user.branch_code || 'BR-01',
+    code: user.branch_code || '',
     is_main: user.branch_id === 1,
     status: 'ACTIVE',
   } as Branch : null);

@@ -103,7 +103,7 @@ export const BranchFormModal: React.FC<BranchFormModalProps> = ({ branch, onClos
           <button
             type="button"
             onClick={onClose}
-            className="p-1 rounded-lg text-stone-400 hover:text-white hover:bg-stone-800 transition-colors"
+            className="p-2 rounded-lg text-stone-400 hover:text-white hover:bg-stone-800 transition-colors"
           >
             <X className="w-5 h-5" />
           </button>

@@ -103,14 +103,28 @@ export const AuditLogsView: React.FC = () => {
             onChange={(e) => setSelectedModule(e.target.value)}
             className="px-3 py-2 bg-stone-50 border border-stone-200 rounded-lg text-xs font-semibold focus:outline-none focus:ring-1 focus:ring-amber-500"
           >
+            {/* Values are the exact `module` strings the backend writes
+                (Auth::logAudit / direct audit_logs inserts); the API
+                filters with al.module = :module, so any other value
+                (e.g. the old "Database") can never match a row. */}
             <option value="all">All Modules</option>
             <option value="Sales">Sales & Invoicing</option>
-            <option value="Expenses">Expenses</option>
-            <option value="Inventory">Inventory & Products</option>
-            <option value="Purchases">Purchases & Suppliers</option>
             <option value="Customers">Customer Khata</option>
+            <option value="Purchases">Purchases</option>
+            <option value="Suppliers">Suppliers</option>
+            <option value="Products">Products</option>
+            <option value="Inventory">Inventory / Stock Adjustment</option>
+            <option value="Categories">Categories</option>
+            <option value="Expenses">Expenses</option>
+            <option value="CashDrawer">Cash Drawer / Shifts</option>
+            <option value="Branches">Branches & Transfers</option>
+            <option value="Quotations">Quotations</option>
+            <option value="OpeningBalances">Opening Balances</option>
             <option value="Zakat">Zakat Assessments</option>
-            <option value="Database">System & DB</option>
+            <option value="Users">Users</option>
+            <option value="Auth">Login & Security</option>
+            <option value="Settings">Settings</option>
+            <option value="System">System & Migrations</option>
           </select>
         </div>
       </div>
@@ -141,7 +155,7 @@ export const AuditLogsView: React.FC = () => {
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse text-xs">
             <thead>
-              <tr className="bg-stone-50 text-stone-600 font-bold uppercase border-b border-stone-200 text-[10px] tracking-wider">
+              <tr className="bg-stone-50 text-stone-600 font-bold uppercase border-b border-stone-200 text-[11px] tracking-wider">
                 <th className="py-3 px-4">Timestamp</th>
                 <th className="py-3 px-4">Staff User</th>
                 <th className="py-3 px-4">Module</th>
@@ -181,14 +195,16 @@ export const AuditLogsView: React.FC = () => {
                     </td>
 
                     <td className="py-3 px-4">
-                      <div className="font-bold text-stone-900">{log.user_name || 'System'}</div>
+                      <div className="font-bold text-stone-900">
+                        {log.user_name || log.username || '—'}
+                      </div>
                       {log.username && (
-                        <span className="text-[10px] text-stone-400">@{log.username}</span>
+                        <span className="text-[11px] text-stone-400">@{log.username}</span>
                       )}
                     </td>
 
                     <td className="py-3 px-4">
-                      <span className="inline-flex items-center px-2 py-0.5 rounded text-[10px] font-bold bg-stone-100 text-stone-700">
+                      <span className="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-bold bg-stone-100 text-stone-700">
                         {log.module}
                       </span>
                     </td>
@@ -202,7 +218,7 @@ export const AuditLogsView: React.FC = () => {
                     <td className="py-3 px-4 text-stone-700">
                       <div>{log.details}</div>
                       {log.record_id && (
-                        <span className="text-[10px] text-stone-400 font-mono">
+                        <span className="text-[11px] text-stone-400 font-mono">
                           Record ID: #{log.record_id}
                         </span>
                       )}

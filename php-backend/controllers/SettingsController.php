@@ -187,6 +187,14 @@ class SettingsController
                     Response::error("Setting {$key} is too long (max {$rule} characters). Settings were not saved.", 422);
                     return;
                 }
+                if ($key === 'invoice_prefix' && $strVal !== ''
+                    && !preg_match('/^[A-Za-z0-9][A-Za-z0-9-]{0,19}$/', $strVal)) {
+                    Response::error(
+                        'Setting invoice_prefix may contain only letters, numbers and dashes (max 20 characters), e.g. INV-. Settings were not saved.',
+                        422
+                    );
+                    return;
+                }
                 if ($type === 'email' && $strVal !== '' && !filter_var($strVal, FILTER_VALIDATE_EMAIL)) {
                     Response::error('Setting email must be a valid email address. Settings were not saved.', 422);
                     return;

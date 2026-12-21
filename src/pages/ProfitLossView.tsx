@@ -164,7 +164,7 @@ export const ProfitLossView: React.FC = () => {
               onClick={() => setRange(b.id)}
               className={`px-3 py-1.5 text-xs font-bold rounded-lg transition-colors ${
                 range === b.id
-                  ? 'bg-amber-600 text-white shadow-xs'
+                  ? 'bg-amber-700 text-white shadow-xs'
                   : 'bg-stone-100 hover:bg-stone-200 text-stone-700'
               }`}
             >
@@ -205,7 +205,7 @@ export const ProfitLossView: React.FC = () => {
         <div className="p-4 bg-white rounded-xl border border-stone-200 shadow-xs">
           <div className="flex items-center justify-between text-xs font-bold text-stone-500 uppercase tracking-wider">
             <span>Net Sales Revenue</span>
-            <Receipt className="w-4 h-4 text-blue-600" />
+            <Receipt className="w-4 h-4 text-stone-600" />
           </div>
           <div className="mt-2 text-2xl font-black text-stone-900">
             Rs. {Number(summary.total_revenue).toLocaleString()}
@@ -317,7 +317,7 @@ export const ProfitLossView: React.FC = () => {
             </div>
             <div className="flex justify-between items-center font-black text-stone-900 pl-4 pt-1 bg-stone-50 p-2 rounded">
               <span>Net Sales Revenue</span>
-              <span className="text-blue-700">Rs. {Number(summary.total_revenue).toLocaleString()}</span>
+              <span className="text-amber-800">Rs. {Number(summary.total_revenue).toLocaleString()}</span>
             </div>
           </div>
 
@@ -356,7 +356,7 @@ export const ProfitLossView: React.FC = () => {
                     <div key={i} className="flex justify-between items-center py-0.5">
                       <span>• {exp.category}</span>
                       <div className="space-x-3 text-right">
-                        <span className="text-stone-400 text-[10px]">{pctOfSales}% of sales</span>
+                        <span className="text-stone-400 text-[11px]">{pctOfSales}% of sales</span>
                         <span className="font-semibold text-stone-800">
                           Rs. {catTotal.toLocaleString()}
                         </span>
@@ -391,7 +391,7 @@ export const ProfitLossView: React.FC = () => {
 
           <div className="grid grid-cols-2 gap-4 pt-2 text-xs">
             <div className="p-3 bg-stone-100 rounded-lg">
-              <span className="block text-stone-500 text-[10px] uppercase font-bold">
+              <span className="block text-stone-500 text-[11px] uppercase font-bold">
                 Sales Returns in Period
               </span>
               <span className="text-sm font-black text-rose-700">
@@ -400,7 +400,7 @@ export const ProfitLossView: React.FC = () => {
             </div>
 
             <div className="p-3 bg-stone-100 rounded-lg">
-              <span className="block text-stone-500 text-[10px] uppercase font-bold">
+              <span className="block text-stone-500 text-[11px] uppercase font-bold">
                 Discounts Allowed in Period
               </span>
               <span className="text-sm font-black text-amber-700">

@@ -268,7 +268,7 @@ export const Login: React.FC<LoginProps> = ({ onBackToWebsite }) => {
                   </button>
                 </div>
                 {setupRequired && (
-                  <p className="mt-1 text-[10px] text-stone-500">Minimum 8 characters. Choose a strong password only you know.</p>
+                  <p className="mt-1 text-[11px] text-stone-500">Minimum 8 characters. Choose a strong password only you know.</p>
                 )}
               </div>
 

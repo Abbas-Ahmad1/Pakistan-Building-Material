@@ -548,7 +548,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack }) => {
                     className={`rounded-xl border p-5 flex flex-col justify-between ${
                       isAdmin
                         ? 'border-amber-200 bg-amber-50/20 shadow-xs'
-                        : 'border-blue-200 bg-blue-50/20 shadow-xs'
+                        : 'border-stone-200 bg-stone-50/20 shadow-xs'
                     }`}
                   >
                     <div className="space-y-4">
@@ -557,7 +557,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack }) => {
                         <div className="flex items-center space-x-2.5">
                           <div
                             className={`w-9 h-9 rounded-xl flex items-center justify-center font-bold ${
-                              isAdmin ? 'bg-amber-100 text-amber-900' : 'bg-blue-100 text-blue-900'
+                              isAdmin ? 'bg-amber-100 text-amber-900' : 'bg-stone-100 text-stone-900'
                             }`}
                           >
                             {isAdmin ? <ShieldCheck className="w-5 h-5" /> : <UserIcon className="w-5 h-5" />}
@@ -565,8 +565,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack }) => {
                           <div>
                             <div className="text-xs font-bold text-stone-900">{u.name}</div>
                             <span
-                              className={`inline-block text-[9px] font-extrabold uppercase px-1.5 py-0.5 rounded tracking-wide ${
-                                isAdmin ? 'bg-amber-100 text-amber-900' : 'bg-blue-100 text-blue-900'
+                              className={`inline-block text-[11px] font-extrabold uppercase px-1.5 py-0.5 rounded tracking-wide ${
+                                isAdmin ? 'bg-amber-100 text-amber-900' : 'bg-stone-100 text-stone-900'
                               }`}
                             >
                               {u.role === 'ADMIN' ? 'Owner / Full Admin' : 'Cashier / POS Terminal'}
@@ -706,7 +706,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack }) => {
                         className={`w-full flex items-center justify-center space-x-1.5 py-2 px-3 rounded-lg text-xs font-bold transition-all disabled:opacity-50 text-white shadow-xs ${
                           isAdmin
                             ? 'bg-amber-800 hover:bg-amber-900 focus:ring-2 focus:ring-amber-700'
-                            : 'bg-blue-700 hover:bg-blue-800 focus:ring-2 focus:ring-blue-600'
+                            : 'bg-stone-700 hover:bg-stone-800 focus:ring-2 focus:ring-stone-600'
                         }`}
                       >
                         <Save className="w-3.5 h-3.5" />

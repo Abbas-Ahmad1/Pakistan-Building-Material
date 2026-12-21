@@ -12,6 +12,7 @@ use App\Core\Request;
 use App\Core\Response;
 use App\Core\SupplierPaymentException;
 use App\Core\SupplierPaymentService;
+use App\Core\SearchHelper;
 use PDO;
 
 class PurchasesController
@@ -165,10 +166,10 @@ class PurchasesController
         $bindings = [];
 
         if ($search !== '') {
-            $where .= " AND (p.purchase_number LIKE :search_1 OR s.company LIKE :search_2 OR p.notes LIKE :search_3)";
-            $bindings[':search_1'] = "%{$search}%";
-            $bindings[':search_2'] = "%{$search}%";
-            $bindings[':search_3'] = "%{$search}%";
+            $where .= ' AND (' . SearchHelper::clause('p.purchase_number', ':search_1') . ' OR ' . SearchHelper::clause('s.company', ':search_2') . ' OR ' . SearchHelper::clause('p.notes', ':search_3') . ')';
+            $bindings[':search_1'] = SearchHelper::contains($search);
+            $bindings[':search_2'] = SearchHelper::contains($search);
+            $bindings[':search_3'] = SearchHelper::contains($search);
         }
 
         if ($supplierId && $supplierId !== 'all') {

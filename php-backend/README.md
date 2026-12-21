@@ -24,6 +24,10 @@ php-backend/
 │   ├── ReportsController.php        # P&L financial analysis, bestsellers, dead-stock
 │   ├── ZakatController.php          # Shariah wealth & nisab calculation
 │   ├── AuditLogsController.php      # System activity audit logs
+│   ├── DashboardController.php      # Dashboard summary figures
+│   ├── OpeningBalancesController.php    # Opening cash/bank balances
+│   ├── OpeningPayablesController.php    # Supplier opening payables
+│   ├── OpeningReceivablesController.php # Customer opening udhaar
 │   ├── SettingsController.php       # Store settings & receipt preferences
 │   ├── UploadController.php         # Product image upload handler
 │   └── UsersController.php          # User accounts management
@@ -34,19 +38,32 @@ php-backend/
 │   ├── Request.php         # Input parsing, headers & token extractor
 │   ├── Response.php        # Standard JSON API responses
 │   ├── Router.php          # URL routing & dynamic parameters
-│   └── Auth.php            # Security & session authentication
-├── uploads/                # Permanent storage for uploaded product images
-├── .htaccess               # Apache URL rewrite rules & security headers
-├── database.sql            # MySQL 8+ table definitions & foreign keys
+│   ├── Auth.php            # Security & session authentication
+│   ├── Migrator.php        # Schema migration runner (CLI / ADMIN API)
+│   ├── PhoneNumber.php     # Mobile normalisation (03/+92 = one customer)
+│   ├── InvoiceHelper.php   # Invoice numbering helpers
+│   ├── InventoryBatchHelper.php     # Batch allocation helpers
+│   ├── CustomerPaymentService.php   # Khata payment allocation/reversal
+│   ├── CustomerPaymentException.php
+│   ├── SupplierPaymentService.php   # Supplier payment allocation/reversal
+│   └── SupplierPaymentException.php
+├── migrations/             # Numbered schema migrations (001-020 pre-applied on fresh install)
+├── uploads/                # Product images; .htaccess serves jpg/png/webp/gif only, scripts denied
+├── .htaccess               # Apache 2.4/LiteSpeed rewrite rules & security headers
+├── .env.example            # Copy to .env (never commit .env); CORS_ORIGINS stays commented for single-domain
+├── database.sql            # MySQL 8+ table definitions & foreign keys (FRESH INSTALL ONLY: drops all tables)
 ├── seed.sql                # CLEAN fresh-start seed (roles, 1 branch, categories, walk-in, neutral settings; NO users/demo data)
 ├── seed-demo.sql           # DEMO/TEST data only - never import into a client database
-├── scripts/backup.php      # CLI-only timestamped mysqldump backup
+├── scripts/backup.php      # CLI-only mysqldump backup + SHA-256 sidecar; --verify checks a dump
+├── migrate_schema.php      # CLI migration runner/status (web access blocked; ADMIN API fallback exists)
 ├── migrate.php             # One-time SQLite to MySQL script (CLI only, never deploy web-accessible)
 └── index.php               # Single entry point for all API requests
 ```
 
 ## Setup Instructions
-1. Import `database.sql` into your MySQL 8+ database.
+1. Import `database.sql` into a new, empty MySQL 8+ database. It drops
+   and recreates every table — never re-import it over a live database
+   (use migrations for updates, backups for restores).
 2. Import `seed.sql` (clean fresh-start seed). For disposable test databases only, additionally import `seed-demo.sql` for demo products/customers.
 3. Verify the fresh install: `cd php-backend && php migrate_schema.php --status` — migrations 001–020 are pre-applied by `database.sql`/`seed.sql` and should show as applied with 0 pending.
 4. Configure database credentials in `.env` (see `.env.example`); with
@@ -55,4 +72,11 @@ php-backend/
    form. There are no default credentials; setup disables itself once any
    user exists. Create cashier accounts afterwards from Users Management.
 6. If migrating from SQLite (CLI only; never expose migrate.php on the web), run `php migrate.php` via command line.
-7. See `DEPLOYMENT_CPANEL.md` in the project root for full deployment details.
+7. Backups: `php scripts/backup.php` writes a timestamped dump plus a
+   `.sql.sha256` checksum sidecar outside the web root (default
+   `~/backups`, 14-day prune). Check a dump before restoring with
+   `php scripts/backup.php --verify <dump>.sql`. Dumps are plain SQL,
+   not encrypted — keep off-server copies in encrypted storage.
+8. See `DEPLOYMENT_CPANEL.md` in the project root for full deployment
+   details (frontend build there is Bun: `bun install
+   --frozen-lockfile && bun run build`, which type-checks first).

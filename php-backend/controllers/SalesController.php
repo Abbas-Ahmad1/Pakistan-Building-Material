@@ -14,6 +14,7 @@ use App\Core\InvoiceHelper;
 use App\Core\Policy;
 use App\Core\InventoryBatchHelper;
 use App\Core\PhoneNumber;
+use App\Core\SearchHelper;
 use PDO;
 
 class SalesController
@@ -93,10 +94,10 @@ class SalesController
         $bindings = [];
 
         if ($search !== '') {
-            $where .= " AND (s.invoice_number LIKE :search_1 OR c.name LIKE :search_2 OR c.phone LIKE :search_3)";
-            $bindings[':search_1'] = "%{$search}%";
-            $bindings[':search_2'] = "%{$search}%";
-            $bindings[':search_3'] = "%{$search}%";
+            $where .= ' AND (' . SearchHelper::clause('s.invoice_number', ':search_1') . ' OR ' . SearchHelper::clause('c.name', ':search_2') . ' OR ' . SearchHelper::clause('c.phone', ':search_3') . ')';
+            $bindings[':search_1'] = SearchHelper::contains($search);
+            $bindings[':search_2'] = SearchHelper::contains($search);
+            $bindings[':search_3'] = SearchHelper::contains($search);
         }
 
         if ($paymentStatus && $paymentStatus !== 'all') {
@@ -261,6 +262,12 @@ class SalesController
         if (!$isAdmin) {
             $sale['cogs_total'] = 0.00;
             $sale['gross_profit'] = 0.00;
+            // Customer email/address are ADMIN-only (name + phone
+            // stay for khata); invoice view must not leak address.
+            $sale['customer_address'] = null;
+            if (array_key_exists('customer_email', $sale)) {
+                $sale['customer_email'] = null;
+            }
         }
         foreach (['subtotal','tax_amount','discount_amount','grand_total','paid_amount','tendered_amount','change_amount','due_amount','loading_fee','customer_current_balance','void_checkout_refund','void_cash_refund','void_advance_restored','void_due_cancelled'] as $moneyField) {
             $sale[$moneyField] = (float)($sale[$moneyField] ?? 0);

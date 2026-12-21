@@ -1,4 +1,7 @@
 node_modules/
+# bun.lock is the only lockfile; an npm install creates this locally --
+# never commit it (see DEPLOYMENT_CPANEL.md step 2).
+package-lock.json
 build/
 dist/
 coverage/
@@ -16,4 +19,5 @@ coverage/
 # Database backups (never commit)
 backups/
 *.sql.bak
+*.sql.sha256
 php-backend/backups/

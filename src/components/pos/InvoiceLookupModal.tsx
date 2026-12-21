@@ -536,7 +536,7 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
           {/* Header */}
           <div className="bg-stone-900 text-white px-5 py-3.5 flex items-center justify-between shrink-0">
             <div className="flex items-center space-x-3">
-              <div className="p-1.5 bg-amber-600/20 text-amber-400 rounded-lg border border-amber-500/30">
+              <div className="p-2 bg-amber-600/20 text-amber-400 rounded-lg border border-amber-500/30">
                 <BarcodeSvg value={currentSale ? currentSale.invoice_number : 'SCAN-POS'} width={60} height={20} showText={false} />
               </div>
               <div>
@@ -552,7 +552,7 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
             <button
               type="button"
               onClick={onClose}
-              className="p-1 rounded-lg text-stone-400 hover:text-white hover:bg-stone-800 transition-colors"
+              className="p-2 rounded-lg text-stone-400 hover:text-white hover:bg-stone-800 transition-colors"
             >
               <X className="w-5 h-5" />
             </button>
@@ -581,7 +581,7 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
               <button
                 type="submit"
                 disabled={isLoading || !searchInput.trim()}
-                className="px-4 py-2.5 bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white rounded-lg text-xs md:text-sm font-bold flex items-center space-x-1.5 shadow-xs transition-colors shrink-0"
+                className="px-4 py-2.5 bg-amber-700 hover:bg-amber-800 disabled:opacity-50 text-white rounded-lg text-xs md:text-sm font-bold flex items-center space-x-1.5 shadow-xs transition-colors shrink-0"
               >
                 {isLoading ? (
                   <span>Searching...</span>
@@ -621,7 +621,7 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                     {/* Barcode & QR Box */}
                     <div className="bg-stone-50 p-2 rounded-lg border border-stone-200 flex flex-col items-center">
                       <BarcodeSvg value={currentSale.invoice_number} width={130} height={36} showText={false} />
-                      <span className="text-[10px] font-mono font-bold text-stone-800 mt-0.5">
+                      <span className="text-[11px] font-mono font-bold text-stone-800 mt-0.5">
                         {currentSale.invoice_number}
                       </span>
                     </div>
@@ -690,35 +690,35 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                   {/* Financial Stats Cards */}
                   <div className="flex items-center space-x-2 bg-stone-50 p-2 rounded-lg border border-stone-200">
                     <div className="px-3 py-1 text-center">
-                      <div className="text-[10px] uppercase font-bold text-stone-500">
+                      <div className="text-[11px] uppercase font-bold text-stone-500">
                         {(currentSale.returned_amount || 0) > 0 ? 'Net Total' : 'Total Bill'}
                       </div>
                       <div className="text-sm font-black text-stone-900">
                         Rs. {(currentSale.net_total || currentSale.grand_total)?.toLocaleString()}
                       </div>
                       {(currentSale.returned_amount || 0) > 0 && (
-                        <div className="text-[9px] text-rose-600 font-semibold">
+                        <div className="text-[11px] text-rose-600 font-semibold">
                           Ret: -Rs. {currentSale.returned_amount?.toLocaleString()}
                         </div>
                       )}
                     </div>
                     <div className="w-px h-8 bg-stone-300" />
                     <div className="px-3 py-1 text-center">
-                      <div className="text-[10px] uppercase font-bold text-stone-500">Paid</div>
+                      <div className="text-[11px] uppercase font-bold text-stone-500">Paid</div>
                       <div className="text-sm font-black text-emerald-700">
                         Rs. {currentSale.paid_amount?.toLocaleString()}
                       </div>
                     </div>
                     <div className="w-px h-8 bg-stone-300" />
                     <div className="px-3 py-1 text-center">
-                      <div className="text-[10px] uppercase font-bold text-stone-500">Pending Due</div>
+                      <div className="text-[11px] uppercase font-bold text-stone-500">Pending Due</div>
                       <div className={`text-sm font-black ${currentSale.due_amount > 0 ? 'text-rose-700' : 'text-stone-400'}`}>
                         Rs. {currentSale.due_amount?.toLocaleString()}
                       </div>
                     </div>
                     <div className="w-px h-8 bg-stone-300" />
                     <div className="px-3 py-1 text-center">
-                      <div className="text-[10px] uppercase font-bold text-stone-500">Delivery Status</div>
+                      <div className="text-[11px] uppercase font-bold text-stone-500">Delivery Status</div>
                       <div className={`text-xs font-black ${totalRemainingDelivery > 0 ? 'text-amber-700' : 'text-emerald-700'}`}>
                         {totalRemainingDelivery > 0 ? `Pending (${totalRemainingDelivery} units)` : 'Fully Delivered'}
                       </div>
@@ -753,7 +753,7 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                     onClick={() => setActiveTab('details')}
                     className={`px-3.5 py-1.5 rounded-lg text-xs font-bold flex items-center space-x-1.5 transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
                       activeTab === 'details'
-                        ? 'bg-amber-600 text-white shadow-xs'
+                        ? 'bg-amber-700 text-white shadow-xs'
                         : 'bg-stone-100 text-stone-700 hover:bg-stone-200'
                     }`}
                   >
@@ -768,7 +768,7 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                     onClick={() => setActiveTab('delivery')}
                     className={`px-3.5 py-1.5 rounded-lg text-xs font-bold flex items-center space-x-1.5 transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
                       activeTab === 'delivery'
-                        ? 'bg-amber-600 text-white shadow-xs'
+                        ? 'bg-amber-700 text-white shadow-xs'
                         : 'bg-stone-100 text-stone-700 hover:bg-stone-200'
                     }`}
                   >
@@ -776,11 +776,11 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                     <span>
                       Delivery / Pickup
                       {totalRemainingDelivery > 0 ? (
-                        <span className="ml-1 px-1.5 py-0.2 bg-amber-500 text-white rounded-full text-[10px]">
+                        <span className="ml-1 px-1.5 py-0.2 bg-amber-700 text-white rounded-full text-[11px]">
                           {totalRemainingDelivery} Pending
                         </span>
                       ) : (
-                        <span className="ml-1 px-1.5 py-0.2 bg-emerald-600 text-white rounded-full text-[10px]">
+                        <span className="ml-1 px-1.5 py-0.2 bg-emerald-600 text-white rounded-full text-[11px]">
                           Complete
                         </span>
                       )}
@@ -794,7 +794,7 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                     onClick={() => setActiveTab('payment')}
                     className={`px-3.5 py-1.5 rounded-lg text-xs font-bold flex items-center space-x-1.5 transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
                       activeTab === 'payment'
-                        ? 'bg-amber-600 text-white shadow-xs'
+                        ? 'bg-amber-700 text-white shadow-xs'
                         : 'bg-stone-100 text-stone-700 hover:bg-stone-200'
                     }`}
                   >
@@ -802,7 +802,7 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                     <span>
                       Quick Payment{' '}
                       {currentSale.due_amount > 0 && (
-                        <span className="ml-1 px-1.5 py-0.2 bg-rose-600 text-white rounded-full text-[10px]">
+                        <span className="ml-1 px-1.5 py-0.2 bg-rose-600 text-white rounded-full text-[11px]">
                           Pending
                         </span>
                       )}
@@ -816,7 +816,7 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                     onClick={() => setActiveTab('returns')}
                     className={`px-3.5 py-1.5 rounded-lg text-xs font-bold flex items-center space-x-1.5 transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
                       activeTab === 'returns'
-                        ? 'bg-amber-600 text-white shadow-xs'
+                        ? 'bg-amber-700 text-white shadow-xs'
                         : 'bg-stone-100 text-stone-700 hover:bg-stone-200'
                     }`}
                   >
@@ -830,7 +830,7 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                       onClick={() => setActiveTab('history')}
                       className={`px-3.5 py-1.5 rounded-lg text-xs font-bold flex items-center space-x-1.5 transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
                         activeTab === 'history'
-                          ? 'bg-amber-600 text-white shadow-xs'
+                          ? 'bg-amber-700 text-white shadow-xs'
                           : 'bg-stone-100 text-stone-700 hover:bg-stone-200'
                       }`}
                     >
@@ -912,7 +912,7 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                             <tr key={idx} className="hover:bg-stone-50">
                               <td className="py-2.5 px-3">
                                 <div className="font-bold text-stone-900">{item.product_name}</div>
-                                <div className="text-[10px] text-stone-500">SKU: {item.sku || 'N/A'}</div>
+                                <div className="text-[11px] text-stone-500">SKU: {item.sku || 'N/A'}</div>
                               </td>
                               <td className="py-2.5 px-2 text-center text-stone-800">
                                 Rs. {item.unit_price?.toLocaleString()}
@@ -934,7 +934,7 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                               </td>
                               <td className="py-2.5 px-2 text-center">
                                 {returned > 0 ? (
-                                  <span className="px-2 py-0.5 bg-rose-100 text-rose-800 font-bold rounded-full text-[10px]">
+                                  <span className="px-2 py-0.5 bg-rose-100 text-rose-800 font-bold rounded-full text-[11px]">
                                     -{returned} returned
                                   </span>
                                 ) : (
@@ -961,7 +961,7 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                         disabled={isVoidSale}
                         title={isVoidSale ? 'Disabled: this sale is VOID' : undefined}
                         onClick={() => setActiveTab('delivery')}
-                        className="px-4 py-2 bg-amber-600 hover:bg-amber-700 disabled:opacity-40 disabled:cursor-not-allowed text-white rounded-lg text-xs font-bold flex items-center space-x-1.5 shadow-xs transition-colors"
+                        className="px-4 py-2 bg-amber-700 hover:bg-amber-800 disabled:opacity-40 disabled:cursor-not-allowed text-white rounded-lg text-xs font-bold flex items-center space-x-1.5 shadow-xs transition-colors"
                       >
                         <Truck className="w-4 h-4" />
                         <span>Manage Stock Pickups / Handover</span>
@@ -1052,7 +1052,7 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                                 onClick={() => setPaymentMethod(method)}
                                 className={`py-2 px-3 rounded-lg border text-xs font-bold transition-all ${
                                   paymentMethod === method
-                                    ? 'bg-amber-600 border-amber-600 text-white shadow-xs'
+                                    ? 'bg-amber-700 border-amber-600 text-white shadow-xs'
                                     : 'bg-white border-stone-200 text-stone-700 hover:bg-stone-50'
                                 }`}
                               >
@@ -1127,17 +1127,17 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                   {/* Summary Metric Strip */}
                   <div className="grid grid-cols-3 gap-3">
                     <div className="p-3 bg-stone-50 border border-stone-200 rounded-lg text-center">
-                      <span className="text-[10px] uppercase font-bold text-stone-500 block">Total Purchased (Paid)</span>
+                      <span className="text-[11px] uppercase font-bold text-stone-500 block">Total Purchased (Paid)</span>
                       <span className="text-xl font-black text-stone-900">{totalPurchasedQty} units</span>
                     </div>
                     <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-center">
-                      <span className="text-[10px] uppercase font-bold text-emerald-700 block">Total Picked Up</span>
+                      <span className="text-[11px] uppercase font-bold text-emerald-700 block">Total Picked Up</span>
                       <span className="text-xl font-black text-emerald-800">{totalDeliveredQty} units</span>
                     </div>
                     <div className={`p-3 rounded-lg text-center border ${
                       totalRemainingDelivery > 0 ? 'bg-amber-50 border-amber-300 text-amber-950' : 'bg-stone-50 border-stone-200 text-stone-600'
                     }`}>
-                      <span className="text-[10px] uppercase font-bold text-amber-800 block">Remaining Stock Balance</span>
+                      <span className="text-[11px] uppercase font-bold text-amber-800 block">Remaining Stock Balance</span>
                       <span className="text-xl font-black text-amber-900">{totalRemainingDelivery} units</span>
                     </div>
                   </div>
@@ -1166,7 +1166,7 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                             <tr key={item.id} className="hover:bg-stone-50/80">
                               <td className="py-3 px-3">
                                 <div className="font-bold text-stone-900 text-sm">{item.product_name}</div>
-                                <div className="text-[10px] text-stone-500 flex items-center space-x-2 mt-0.5">
+                                <div className="text-[11px] text-stone-500 flex items-center space-x-2 mt-0.5">
                                   <span>SKU: {item.sku || 'N/A'}</span>
                                   <span>•</span>
                                   <span>Unit: {item.unit || 'Piece'}</span>
@@ -1204,7 +1204,7 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                                         [item.id!]: purchased,
                                       }));
                                     }}
-                                    className="px-2 py-1 bg-stone-100 hover:bg-stone-200 text-[10px] font-bold text-stone-700 rounded border border-stone-200 whitespace-nowrap"
+                                    className="px-2 py-1 bg-stone-100 hover:bg-stone-200 text-[11px] font-bold text-stone-700 rounded border border-stone-200 whitespace-nowrap"
                                   >
                                     All ({purchased})
                                   </button>
@@ -1223,12 +1223,12 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
 
                               <td className="py-3 px-3 text-center">
                                 {currentRemaining === 0 ? (
-                                  <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800">
+                                  <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-bold bg-emerald-100 text-emerald-800">
                                     <CheckCircle2 className="w-3 h-3 mr-1" />
                                     Fully Delivered
                                   </span>
                                 ) : (
-                                  <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-900">
+                                  <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 text-amber-900">
                                     <Truck className="w-3 h-3 mr-1" />
                                     Partial ({currentRemaining} Left)
                                   </span>
@@ -1270,7 +1270,7 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                         type="button"
                         disabled={isProcessingDelivery}
                         onClick={handleUpdateDelivery}
-                        className="px-6 py-2.5 bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white rounded-lg text-xs font-bold shadow-md flex items-center space-x-2 transition-colors"
+                        className="px-6 py-2.5 bg-amber-700 hover:bg-amber-800 disabled:opacity-50 text-white rounded-lg text-xs font-bold shadow-md flex items-center space-x-2 transition-colors"
                       >
                         {isProcessingDelivery ? (
                           <span>Updating Delivery...</span>
@@ -1298,12 +1298,12 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                               <div className="font-semibold text-stone-900">
                                 {log.product_name}: <span className="text-emerald-700 font-bold">+{log.delivered_quantity} units delivered</span>
                               </div>
-                              <div className="text-[10px] text-stone-500 mt-0.5">
+                              <div className="text-[11px] text-stone-500 mt-0.5">
                                 {log.notes && <span className="italic mr-2">"{log.notes}"</span>}
                                 <span>Remaining balance after pickup: <strong>{log.remaining_after} units</strong></span>
                               </div>
                             </div>
-                            <div className="text-right text-[10px] text-stone-500">
+                            <div className="text-right text-[11px] text-stone-500">
                               <div>{new Date(log.created_at).toLocaleString('en-PK')}</div>
                               {log.delivered_by_name && <div>By: {log.delivered_by_name}</div>}
                             </div>
@@ -1360,7 +1360,7 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                             >
                               <td className="py-2.5 px-3">
                                 <div className="font-bold text-stone-900">{item.product_name}</div>
-                                <div className="text-[10px] text-stone-500">SKU: {item.sku || 'N/A'}</div>
+                                <div className="text-[11px] text-stone-500">SKU: {item.sku || 'N/A'}</div>
                               </td>
                               <td className="py-2.5 px-3 text-center text-stone-800">
                                 Rs. {item.unit_price?.toLocaleString()}
@@ -1423,7 +1423,7 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                                         handleItemReturnChange(item.id!, maxReturnable, maxReturnable)
                                       }
                                       title="Return All Available"
-                                      className="px-1.5 py-1 text-[10px] bg-stone-100 hover:bg-stone-200 text-stone-700 rounded border border-stone-300 font-semibold"
+                                      className="px-1.5 py-1 text-[11px] bg-stone-100 hover:bg-stone-200 text-stone-700 rounded border border-stone-300 font-semibold"
                                     >
                                       All
                                     </button>
@@ -1560,7 +1560,7 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                             }}
                             className="w-full px-3 py-2 bg-white border border-stone-300 rounded-lg text-xs focus:ring-2 focus:ring-amber-500"
                           />
-                          <span className="text-[10px] text-stone-400">
+                          <span className="text-[11px] text-stone-400">
                             Refund the customer through the bank/card first, then enter that transaction reference here.
                           </span>
                         </div>
@@ -1619,7 +1619,7 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                             <span className="font-mono font-black text-sm text-stone-900">
                               {ret.return_number}
                             </span>
-                            <span className="px-2 py-0.5 bg-stone-200 text-stone-700 text-[10px] font-bold rounded">
+                            <span className="px-2 py-0.5 bg-stone-200 text-stone-700 text-[11px] font-bold rounded">
                               {ret.refund_type}
                             </span>
                           </div>
@@ -1637,7 +1637,7 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                           <div className="text-base font-black text-rose-700">
                             Rs. {ret.total_refund_amount?.toLocaleString()}
                           </div>
-                          <div className="text-[10px] text-stone-500">
+                          <div className="text-[11px] text-stone-500">
                             Cash: Rs. {ret.cash_refund_amount?.toLocaleString()} | Ledger:{' '}
                             Rs. {ret.ledger_credit_amount?.toLocaleString()}
                           </div>

@@ -1049,7 +1049,7 @@ _Store Contact: ${storePhone}_`;
                 type="button"
                 onClick={() => setPrintFormat('thermal')}
                 className={`px-3 py-1 rounded-md font-medium transition-colors ${
-                  printFormat === 'thermal' ? 'bg-amber-600 text-white' : 'text-stone-300 hover:text-white'
+                  printFormat === 'thermal' ? 'bg-amber-700 text-white' : 'text-stone-300 hover:text-white'
                 }`}
               >
                 <span className="sm:hidden">Thermal</span>
@@ -1059,7 +1059,7 @@ _Store Contact: ${storePhone}_`;
                 type="button"
                 onClick={() => setPrintFormat('a4')}
                 className={`px-3 py-1 rounded-md font-medium transition-colors ${
-                  printFormat === 'a4' ? 'bg-amber-600 text-white' : 'text-stone-300 hover:text-white'
+                  printFormat === 'a4' ? 'bg-amber-700 text-white' : 'text-stone-300 hover:text-white'
                 }`}
               >
                 <span className="sm:hidden">A4</span>
@@ -1103,7 +1103,7 @@ _Store Contact: ${storePhone}_`;
             <button
               type="button"
               onClick={onClose}
-              className="p-1 rounded-lg text-stone-400 hover:text-white hover:bg-stone-800 transition-colors cursor-pointer"
+              className="p-2 rounded-lg text-stone-400 hover:text-white hover:bg-stone-800 transition-colors cursor-pointer"
             >
               <X className="w-5 h-5" />
             </button>

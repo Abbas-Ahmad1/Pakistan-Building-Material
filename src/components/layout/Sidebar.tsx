@@ -110,7 +110,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         <div className="p-4 border-b border-stone-800 space-y-3">
           <div className="flex items-center justify-between">
             <div className="flex items-center space-x-3">
-              <div className="w-9 h-9 rounded-lg bg-amber-600 flex items-center justify-center text-white font-bold shadow-sm shrink-0">
+              <div className="w-9 h-9 rounded-lg bg-amber-700 flex items-center justify-center text-white font-bold shadow-sm shrink-0">
                 HS
               </div>
               <div className="flex flex-col min-w-0">
@@ -129,7 +129,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 <button
                   type="button"
                   onClick={onTogglePin}
-                  className={`p-1.5 rounded-lg text-xs transition-colors hidden lg:flex items-center justify-center ${
+                  className={`p-2 rounded-lg text-xs transition-colors hidden lg:flex items-center justify-center ${
                     isPinned
                       ? 'text-amber-400 bg-stone-800'
                       : 'text-stone-400 hover:text-stone-200 hover:bg-stone-800'
@@ -142,7 +142,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               <button
                 type="button"
                 onClick={onClose}
-                className="p-1.5 rounded-lg text-stone-400 hover:text-white hover:bg-stone-800 transition-colors"
+                className="p-2 rounded-lg text-stone-400 hover:text-white hover:bg-stone-800 transition-colors"
                 title="Hide / Close Sidebar (Esc)"
                 aria-label="Hide Sidebar"
               >
@@ -168,10 +168,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
         {/* Navigation List */}
         <nav className="flex-1 overflow-y-auto px-3 py-3 space-y-1 scrollbar-thin scrollbar-thumb-stone-700">
-          <div className="px-3 pb-2 text-[10px] font-semibold text-stone-400 uppercase tracking-wider flex items-center justify-between">
+          <div className="px-3 pb-2 text-[11px] font-semibold text-stone-400 uppercase tracking-wider flex items-center justify-between">
             <span>{isAdmin ? 'Store Operations' : 'Cashier Terminal'}</span>
             {!isPinned && (
-              <span className="text-[9px] text-stone-500 font-normal">Auto-hides on click</span>
+              <span className="text-[11px] text-stone-500 font-normal">Auto-hides on click</span>
             )}
           </div>
 
@@ -190,7 +190,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 }}
                 className={`w-full flex items-center justify-between px-3 py-2.5 rounded-lg text-xs font-medium transition-colors ${
                   isActive
-                    ? 'bg-amber-600 text-white font-semibold shadow-xs'
+                    ? 'bg-amber-700 text-white font-semibold shadow-xs'
                     : 'text-stone-300 hover:bg-stone-800 hover:text-white'
                 }`}
               >
@@ -199,7 +199,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   <span>{item.label}</span>
                 </div>
                 {item.badge && (
-                  <span className="text-[9px] uppercase px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30">
+                  <span className="text-[11px] uppercase px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30">
                     {item.badge}
                   </span>
                 )}
@@ -220,7 +220,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               <span>Hide Sidebar</span>
             </button>
           </div>
-          <span className="text-amber-500 font-mono text-[10px]">v1.0-RC</span>
+          <span className="text-amber-500 font-mono text-[11px]">v1.0-RC</span>
         </div>
       </aside>
     </>

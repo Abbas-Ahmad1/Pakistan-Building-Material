@@ -14,6 +14,7 @@ const defaultSettings: StoreSettings = {
   phone: '',
   phone_primary: '',
   phone_secondary: '',
+  whatsapp: '',
   email: '',
   currency: 'Rs.',
   invoice_prefix: 'INV-',
@@ -41,13 +42,13 @@ export const SettingsProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   // Item 17: logged out, GET /api/settings (skipAuth, so no stale token
   // can 401 it) returns only the safe public identity subset
-  // (store_name/owner/address/phones/email). Loading it here means the
+  // (store_name/owner/address/phones/email/whatsapp). Loading it here means the
   // Login screen and storefront show the real store name instead of the
   // neutral 'Store' placeholder. Logged in, the same endpoint returns
   // the full (role-scoped) settings. Only whitelisted public keys are
   // merged when logged out, so no staff-only value can leak into the
   // logged-out state even if the payload shape changes.
-  const PUBLIC_KEYS = ['store_name', 'owner_name', 'address', 'phone', 'phone_primary', 'phone_secondary', 'email'];
+  const PUBLIC_KEYS = ['store_name', 'owner_name', 'address', 'phone', 'phone_primary', 'phone_secondary', 'email', 'whatsapp'];
   const refreshSettings = async () => {
     const res = user
       ? await apiRequest('/api/settings')

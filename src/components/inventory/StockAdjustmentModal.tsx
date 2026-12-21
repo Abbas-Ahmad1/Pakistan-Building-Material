@@ -220,7 +220,7 @@ export const StockAdjustmentModal: React.FC<StockAdjustmentModalProps> = ({
               }`}
             >
               <div className="text-center">
-                <span className="text-[10px] uppercase font-bold text-stone-500 block">Current</span>
+                <span className="text-[11px] uppercase font-bold text-stone-500 block">Current</span>
                 <span className="font-mono font-bold">{currentStock}</span>
               </div>
 
@@ -231,7 +231,7 @@ export const StockAdjustmentModal: React.FC<StockAdjustmentModalProps> = ({
               <ArrowRight className="w-4 h-4 text-stone-400" />
 
               <div className="text-center">
-                <span className="text-[10px] uppercase font-bold text-stone-500 block">New Level</span>
+                <span className="text-[11px] uppercase font-bold text-stone-500 block">New Level</span>
                 <span
                   className={`font-mono font-bold ${
                     isInvalidOut ? 'text-red-700' : 'text-emerald-800'

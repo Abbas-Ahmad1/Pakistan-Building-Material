@@ -190,7 +190,7 @@ const ProductPicture: React.FC<{ product: PublicProduct }> = ({ product }) => {
     <div className={`relative flex h-full w-full items-center justify-center bg-gradient-to-br ${classes}`}>
       <div className="absolute inset-0 opacity-15 bg-[radial-gradient(#f59e0b_1px,transparent_1px)] [background-size:14px_14px]" />
       <Icon className="relative h-20 w-20 text-amber-400/90 transition-transform duration-500 group-hover:scale-110" strokeWidth={1.1} />
-      <span className="absolute bottom-3 left-0 right-0 text-center text-[10px] font-bold uppercase tracking-[0.2em] text-amber-200/70">
+      <span className="absolute bottom-3 left-0 right-0 text-center text-[11px] font-bold uppercase tracking-[0.2em] text-amber-200/70">
         {product.category_name || 'Building Materials'}
       </span>
     </div>
@@ -202,11 +202,11 @@ const ProductPicture: React.FC<{ product: PublicProduct }> = ({ product }) => {
 // department filters by these category names/ids, never by the card id.
 const DEPARTMENTS = [
   { id: 'paints', label: 'Paints & Finishes', icon: Paintbrush, color: 'text-rose-600 bg-rose-50 border-rose-200', categories: ['Paints & Wall Finishes'] },
-  { id: 'sanitary', label: 'Sanitary Ware', icon: Sparkles, color: 'text-blue-600 bg-blue-50 border-blue-200', categories: ['Sanitary Ware & Ceramics'] },
+  { id: 'sanitary', label: 'Sanitary Ware', icon: Sparkles, color: 'text-stone-700 bg-stone-100 border-stone-300', categories: ['Sanitary Ware & Ceramics'] },
   { id: 'pipes', label: 'Pipes & Fittings', icon: Layers, color: 'text-emerald-600 bg-emerald-50 border-emerald-200', categories: ['Pipes & Fittings'] },
   { id: 'faucets', label: 'Faucets & Mixers', icon: Wrench, color: 'text-amber-600 bg-amber-50 border-amber-200', categories: ['Bath & Kitchen Fittings'] },
   { id: 'hardware', label: 'Hardware & Tools', icon: Building2, color: 'text-stone-600 bg-stone-100 border-stone-300', categories: ['Hardware & Tools'] },
-  { id: 'building', label: 'Building Materials', icon: Store, color: 'text-purple-600 bg-purple-50 border-purple-200', categories: ['Cement & Aggregates', 'Water Storage & Pumps'] },
+  { id: 'building', label: 'Building Materials', icon: Store, color: 'text-amber-800 bg-amber-50 border-amber-300', categories: ['Cement & Aggregates', 'Water Storage & Pumps'] },
 ];
 
 export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
@@ -231,14 +231,14 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
   const [customerPhone, setCustomerPhone] = useState<string>('');
   const [customerNotes, setCustomerNotes] = useState<string>('');
   const [isSubmittingInquiry, setIsSubmittingInquiry] = useState<boolean>(false);
-  const [inquirySuccessInfo, setInquirySuccessInfo] = useState<{ quotationNumber: string } | null>(null);
+  const [inquirySuccessInfo, setInquirySuccessInfo] = useState<{ quotationNumber: string; whatsappOpened: boolean } | null>(null);
   const [inquiryError, setInquiryError] = useState<string | null>(null);
   // WhatsApp link of the last inquiry attempt, shown as a manual fallback
   // only if the browser blocked the automatic WhatsApp window.
   const [inquiryWhatsAppUrl, setInquiryWhatsAppUrl] = useState<string | null>(null);
   // Safe public store identity (audit item 15): fetched without auth from
   // GET /api/settings, which returns only store_name / owner_name /
-  // address / phone(s) / email to logged-out visitors.
+  // address / phone(s) / email / whatsapp to logged-out visitors.
   const [publicSettings, setPublicSettings] = useState<Record<string, string> | null>(null);
   // Item 22: a failed catalog request must not look like an empty shop.
   const [catalogError, setCatalogError] = useState<string | null>(null);
@@ -285,13 +285,13 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
       }
       if (failures.length > 0) {
         setCatalogError(
-          `Sorry — ${failures.join(' and ')}. This does not mean the store has no stock; please retry, or contact us on WhatsApp.`
+          `Sorry — ${failures.join(' and ')}. This does not mean the store has no stock; please retry, or contact the shop directly.`
         );
       }
     } catch (err) {
       console.error('Failed to load public catalog:', err);
       setCatalogError(
-        'Sorry — the product catalog could not be loaded. This does not mean the store has no stock; please retry, or contact us on WhatsApp.'
+        'Sorry — the product catalog could not be loaded. This does not mean the store has no stock; please retry, or contact the shop directly.'
       );
     } finally {
       setIsLoading(false);
@@ -390,14 +390,29 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
     ),
   };
 
-  // Phone numbers configuration
-  const primaryPhone = store.phone_primary || store.phone || '+92 300 5936652';
-  const secondaryPhone = store.phone_secondary || '+92 300 1801818';
+  // Store identity comes ONLY from public settings — no hard-coded
+  // proprietor name or phone fallbacks. A stale/wrong number shown to
+  // customers is worse than showing nothing until settings are filled.
+  const ownerName = (store.owner_name || '').trim();
+  const storeAddress = (store.address || '').trim();
+  const storeEmail = (store.email || '').trim();
+  const primaryPhone = (store.phone_primary || store.phone || '').trim();
+  const secondaryPhoneRaw = (store.phone_secondary || '').trim();
+  const secondaryPhone =
+    secondaryPhoneRaw && secondaryPhoneRaw !== primaryPhone ? secondaryPhoneRaw : '';
+  // Dedicated WhatsApp setting wins; otherwise the primary phone is
+  // the shop's WhatsApp (the floating button uses this number).
+  const whatsappPhone = String((store as any).whatsapp || '').trim() || primaryPhone;
 
   const cleanPhone = (num: string) => normalizeWhatsAppNumber(num);
 
-  const waNumber1 = cleanPhone(primaryPhone);
+  const waNumber1 = cleanPhone(whatsappPhone);
   const waNumber2 = cleanPhone(secondaryPhone);
+  const hasWhatsApp = waNumber1 !== '';
+  const ownerInitials = ownerName
+    ? ownerName.split(/\s+/).slice(0, 2).map((w) => w[0]).join('').toUpperCase()
+    : '';
+  const waGreetingName = ownerName ? ` ${ownerName} Sahib` : '';
 
   // Generate WhatsApp inquiry link and save quotation to backend
   const sendWhatsAppInquiry = async () => {
@@ -409,7 +424,8 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
     // Open the WhatsApp tab NOW, inside the click gesture: opening it
     // after the await below is popup-blocked by many browsers, which
     // would make any "opened in WhatsApp" message untrue (item 16).
-    const waWindow = window.open('', '_blank');
+    // No configured WhatsApp number: save-only, no tab.
+    const waWindow = hasWhatsApp ? window.open('', '_blank') : null;
 
     let createdQuotationNumber = '';
     let savedInStoreSystem = false;
@@ -456,8 +472,8 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
       message += `*Estimate Ref:* #${createdQuotationNumber}\n`;
     }
     message += `*Store:* ${store.store_name}\n`;
-    message += `*Proprietor:* ${store.owner_name || 'Imtayaz Ali'}\n`;
-    message += `*Location:* ${store.address}\n`;
+    if (ownerName) message += `*Proprietor:* ${ownerName}\n`;
+    if (storeAddress) message += `*Location:* ${storeAddress}\n`;
     message += `----------------------------------------\n`;
 
     if (customerName.trim()) {
@@ -485,15 +501,17 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
     message += `----------------------------------------\n`;
     message += `Please share the price and confirm availability and delivery schedule. Thank you!`;
 
-    const whatsAppUrl = `https://wa.me/${waNumber1}?text=${encodeURIComponent(message)}`;
+    const whatsAppUrl = hasWhatsApp
+      ? `https://wa.me/${waNumber1}?text=${encodeURIComponent(message)}`
+      : '';
     let whatsAppOpened = false;
-    if (waWindow && !waWindow.closed) {
+    if (hasWhatsApp && waWindow && !waWindow.closed) {
       waWindow.location.href = whatsAppUrl;
       whatsAppOpened = true;
-    } else {
+    } else if (hasWhatsApp) {
       whatsAppOpened = !!window.open(whatsAppUrl, '_blank');
     }
-    if (!whatsAppOpened) {
+    if (hasWhatsApp && !whatsAppOpened) {
       // Browser blocked the window: give a tappable link instead of
       // claiming WhatsApp opened.
       setInquiryWhatsAppUrl(whatsAppUrl);
@@ -503,20 +521,23 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
     // server confirmed the save; otherwise an amber not-saved notice
     // with the WhatsApp fallback stated plainly.
     if (savedInStoreSystem) {
-      setInquirySuccessInfo({ quotationNumber: createdQuotationNumber });
+      setInquirySuccessInfo({ quotationNumber: createdQuotationNumber, whatsappOpened });
     } else {
       setInquiryError(
         (saveFailureMessage ? `${saveFailureMessage} ` : '') +
           'Your inquiry could NOT be saved in the store system.' +
           (whatsAppOpened
             ? ' It has been opened in WhatsApp instead — please press Send there so the shop receives it.'
-            : ' Please use the WhatsApp link below to send it to the shop.')
+            : hasWhatsApp
+            ? ' Please use the WhatsApp link below to send it to the shop.'
+            : ' Please try again, or contact the shop directly.')
       );
     }
   };
 
   const sendSingleItemInquiry = (product: PublicProduct) => {
-    const text = `Assalam o Alaikum! I am interested in: *${product.name}*${product.brand ? ` (${product.brand})` : ''}. Please share price and availability.`;
+    if (!hasWhatsApp) return;
+    const text = `Assalam o Alaikum${waGreetingName}! I am interested in: *${product.name}*${product.brand ? ` (${product.brand})` : ''}. Please share price and availability.`;
     window.open(`https://wa.me/${waNumber1}?text=${encodeURIComponent(text)}`, '_blank');
   };
 
@@ -526,34 +547,44 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
       <div className="bg-stone-900 text-stone-200 text-xs py-2 px-4 border-b border-stone-800">
         <div className="max-w-7xl mx-auto flex flex-col sm:flex-row justify-between items-center gap-2">
           <div className="flex items-center space-x-2 text-stone-300">
-            <span className="font-semibold text-amber-400">🇵🇰 Pakistan Building Materials & Paint Store</span>
-            <span className="text-stone-600 hidden md:inline">•</span>
-            <span className="hidden md:inline text-stone-400">
-              Proprietor: <strong className="text-stone-200">{store.owner_name || 'Imtayaz Ali'}</strong>
-            </span>
+            <span className="font-semibold text-amber-400">🇵🇰 {store.store_name}</span>
+            {ownerName && (
+              <>
+                <span className="text-stone-600 hidden md:inline">•</span>
+                <span className="hidden md:inline text-stone-400">
+                  Proprietor: <strong className="text-stone-200">{ownerName}</strong>
+                </span>
+              </>
+            )}
             <span className="text-stone-600 hidden lg:inline">•</span>
             <span className="hidden lg:inline text-stone-400">Wholesale & Retail Authorized Dealer</span>
           </div>
 
           <div className="flex items-center space-x-3">
-            <div className="flex items-center space-x-2 text-stone-300">
-              <a
-                href={`tel:${primaryPhone.replace(/\s+/g, '')}`}
-                className="flex items-center space-x-1 hover:text-amber-400 transition-colors font-semibold"
-                title="Call Primary Phone"
-              >
-                <Phone className="w-3.5 h-3.5 text-amber-500" />
-                <span>{primaryPhone}</span>
-              </a>
-              <span className="text-stone-600">/</span>
-              <a
-                href={`tel:${secondaryPhone.replace(/\s+/g, '')}`}
-                className="hover:text-amber-400 transition-colors text-stone-300 font-medium"
-                title="Call Secondary Phone"
-              >
-                <span>{secondaryPhone}</span>
-              </a>
-            </div>
+            {(primaryPhone || secondaryPhone) && (
+              <div className="flex items-center space-x-2 text-stone-300">
+                {primaryPhone && (
+                  <a
+                    href={`tel:${primaryPhone.replace(/\s+/g, '')}`}
+                    className="flex items-center space-x-1 hover:text-amber-400 transition-colors font-semibold"
+                    title="Call Primary Phone"
+                  >
+                    <Phone className="w-3.5 h-3.5 text-amber-500" />
+                    <span>{primaryPhone}</span>
+                  </a>
+                )}
+                {primaryPhone && secondaryPhone && <span className="text-stone-600">/</span>}
+                {secondaryPhone && (
+                  <a
+                    href={`tel:${secondaryPhone.replace(/\s+/g, '')}`}
+                    className="hover:text-amber-400 transition-colors text-stone-300 font-medium"
+                    title="Call Secondary Phone"
+                  >
+                    <span>{secondaryPhone}</span>
+                  </a>
+                )}
+              </div>
+            )}
 
             <div className="h-3 w-px bg-stone-700 hidden sm:block" />
 
@@ -562,7 +593,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
               <button
                 type="button"
                 onClick={onGoToDashboard}
-                className="flex items-center space-x-1.5 px-3 py-1 bg-amber-600 hover:bg-amber-500 text-white rounded font-medium transition-colors shadow-xs"
+                className="flex items-center space-x-1.5 px-3 py-1 bg-amber-700 hover:bg-amber-800 text-white rounded font-medium transition-colors shadow-xs"
               >
                 <span>POS & Store Management</span>
                 <ArrowRight className="w-3.5 h-3.5" />
@@ -595,7 +626,12 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                   {store.store_name}
                 </h1>
                 <p className="text-xs text-stone-600 font-medium hidden sm:block">
-                  Proprietor: <span className="text-amber-900 font-bold">{store.owner_name || 'Imtayaz Ali'}</span> • Hardware, Sanitary, Pipes & Paints
+                  {ownerName && (
+                    <>
+                      Proprietor: <span className="text-amber-900 font-bold">{ownerName}</span> •{' '}
+                    </>
+                  )}
+                  Hardware, Sanitary, Pipes & Paints
                 </p>
               </div>
             </div>
@@ -615,7 +651,8 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                   <button
                     type="button"
                     onClick={() => setSearchQuery('')}
-                    className="absolute right-3 top-1/2 -translate-y-1/2 text-stone-400 hover:text-stone-600 text-xs"
+                    className="absolute right-1 top-1/2 -translate-y-1/2 text-stone-500 hover:text-stone-700 text-xs font-semibold p-2"
+                    aria-label="Clear search"
                   >
                     Clear
                   </button>
@@ -625,8 +662,9 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
 
             {/* Action Buttons (Cart / WhatsApp) */}
             <div className="flex items-center space-x-3">
+              {hasWhatsApp && (
               <a
-                href={`https://wa.me/${waNumber1}?text=${encodeURIComponent('Assalam o Alaikum Imtayaz Ali Sahib! I want to inquire about building materials, sanitary and paint prices.')}`}
+                href={`https://wa.me/${waNumber1}?text=${encodeURIComponent(`Assalam o Alaikum${waGreetingName}! I want to inquire about building materials, sanitary and paint prices.`)}`}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="flex items-center space-x-2 pl-1.5 pr-3 py-1.5 bg-white hover:bg-emerald-50 border border-stone-300 hover:border-emerald-600 text-stone-900 rounded-full text-xs font-bold transition-colors shadow-xs focus:outline-none focus:ring-2 focus:ring-emerald-600/30"
@@ -638,6 +676,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                 </span>
                 <span className="hidden sm:inline">WhatsApp Order</span>
               </a>
+              )}
 
               {/* Estimate / Inquiry Basket Button */}
               <button
@@ -681,7 +720,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
             <div className="lg:col-span-8 space-y-4">
               <div className="inline-flex items-center space-x-2 px-3 py-1 rounded-full bg-amber-500/20 border border-amber-500/30 text-amber-300 text-xs font-semibold">
                 <Sparkles className="w-3.5 h-3.5" />
-                <span>Wholesale & Retail Construction Depot • Imtayaz Ali</span>
+                <span>Wholesale & Retail Construction Depot{ownerName ? ` • ${ownerName}` : ''}</span>
               </div>
 
               <h2 className="text-3xl sm:text-4xl lg:text-5xl font-black tracking-tight leading-tight text-white">
@@ -703,7 +742,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                   <span>Wholesale Contractor Rates</span>
                 </div>
                 <div className="flex items-center space-x-2 text-xs text-stone-200 bg-white/5 backdrop-blur-xs p-2.5 rounded-lg border border-white/10 col-span-2 sm:col-span-1">
-                  <Truck className="w-4 h-4 text-blue-400 shrink-0" />
+                  <Truck className="w-4 h-4 text-amber-400 shrink-0" />
                   <span>Same-Day Site Loading</span>
                 </div>
               </div>
@@ -712,14 +751,15 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
               <div className="pt-3 flex flex-wrap gap-3">
                 <a
                   href="#catalog"
-                  className="px-5 py-2.5 bg-amber-600 hover:bg-amber-500 text-white rounded-lg text-xs font-bold tracking-wide transition-all shadow-md flex items-center space-x-2"
+                  className="px-5 py-2.5 bg-amber-700 hover:bg-amber-800 text-white rounded-lg text-xs font-bold tracking-wide transition-all shadow-md flex items-center space-x-2"
                 >
                   <span>Explore Product Catalog</span>
                   <ChevronRight className="w-4 h-4" />
                 </a>
 
+                {hasWhatsApp && (
                 <a
-                  href={`https://wa.me/${waNumber1}?text=${encodeURIComponent('Assalam o Alaikum Imtayaz Ali Sahib! We have a construction project and need a bulk quotation for cement, sanitary and paints.')}`}
+                  href={`https://wa.me/${waNumber1}?text=${encodeURIComponent(`Assalam o Alaikum${waGreetingName}! We have a construction project and need a bulk quotation for cement, sanitary and paints.`)}`}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="px-5 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-xs font-bold tracking-wide transition-all shadow-md flex items-center space-x-2"
@@ -727,48 +767,58 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                   <MessageCircle className="w-4 h-4" />
                   <span>Request WhatsApp Estimate</span>
                 </a>
+                )}
               </div>
             </div>
 
             {/* Quick Contact & Shop Card */}
             <div className="lg:col-span-4 bg-white/10 backdrop-blur-md rounded-2xl p-6 border border-white/15 text-stone-100 shadow-xl space-y-4">
               <div className="flex items-center space-x-3 pb-3 border-b border-white/15">
-                <div className="w-10 h-10 rounded-lg bg-amber-500 text-stone-950 flex items-center justify-center font-black text-base">
-                  IA
+                <div className="w-10 h-10 rounded-lg bg-amber-700 text-white flex items-center justify-center font-black text-base">
+                  {ownerInitials || <Store className="w-5 h-5" />}
                 </div>
                 <div>
-                  <h3 className="font-bold text-sm text-white">{store.owner_name || 'Imtayaz Ali'}</h3>
-                  <p className="text-xs text-amber-300 font-medium">Proprietor / Managing Partner</p>
+                  <h3 className="font-bold text-sm text-white">{ownerName || store.store_name}</h3>
+                  <p className="text-xs text-amber-300 font-medium">
+                    {ownerName ? 'Proprietor / Managing Partner' : 'Wholesale & Retail Dealer'}
+                  </p>
                 </div>
               </div>
 
               <div className="space-y-2.5 text-xs text-stone-300">
-                <div className="flex items-start space-x-2.5">
-                  <MapPin className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-                  <div>
-                    <span className="font-semibold text-white block">{store.address}</span>
-                    <span className="text-[11px] text-stone-400">Kumber, Lower Dir (Maidan), KPK</span>
+                {storeAddress && (
+                  <div className="flex items-start space-x-2.5">
+                    <MapPin className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                    <span className="font-semibold text-white">{storeAddress}</span>
                   </div>
-                </div>
-                <div className="flex items-start space-x-2.5">
-                  <Phone className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
-                  <div className="flex flex-col space-y-0.5">
-                    <div className="flex items-center space-x-1.5">
-                      <a href={`tel:${primaryPhone.replace(/\s+/g, '')}`} className="font-bold text-emerald-300 hover:underline">
-                        {primaryPhone}
-                      </a>
-                      <span className="text-[10px] bg-emerald-950/70 text-emerald-300 px-1.5 py-0.2 rounded border border-emerald-700/50">Primary / WhatsApp</span>
-                    </div>
-                    <div className="flex items-center space-x-1.5 text-stone-300">
-                      <a href={`tel:${secondaryPhone.replace(/\s+/g, '')}`} className="hover:underline text-stone-200 font-medium">
-                        {secondaryPhone}
-                      </a>
-                      <span className="text-[10px] text-stone-400">Secondary</span>
+                )}
+                {(primaryPhone || secondaryPhone) && (
+                  <div className="flex items-start space-x-2.5">
+                    <Phone className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                    <div className="flex flex-col space-y-0.5">
+                      {primaryPhone && (
+                        <div className="flex items-center space-x-1.5">
+                          <a href={`tel:${primaryPhone.replace(/\s+/g, '')}`} className="font-bold text-emerald-300 hover:underline">
+                            {primaryPhone}
+                          </a>
+                          <span className="text-[11px] bg-emerald-950/70 text-emerald-300 px-1.5 py-0.2 rounded border border-emerald-700/50">
+                            {hasWhatsApp && whatsappPhone === primaryPhone ? 'Primary / WhatsApp' : 'Primary'}
+                          </span>
+                        </div>
+                      )}
+                      {secondaryPhone && (
+                        <div className="flex items-center space-x-1.5 text-stone-300">
+                          <a href={`tel:${secondaryPhone.replace(/\s+/g, '')}`} className="hover:underline text-stone-200 font-medium">
+                            {secondaryPhone}
+                          </a>
+                          <span className="text-[11px] text-stone-400">Secondary</span>
+                        </div>
+                      )}
                     </div>
                   </div>
-                </div>
+                )}
                 <div className="flex items-center space-x-2.5">
-                  <Clock className="w-4 h-4 text-blue-400 shrink-0" />
+                  <Clock className="w-4 h-4 text-amber-400 shrink-0" />
                   <span>Sat – Thu (Full Week Open): 8:00 AM – 8:30 PM • Friday OFF (Emergency Loading Available)</span>
                 </div>
               </div>
@@ -954,7 +1004,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
             <p className="text-xs text-stone-500">
               {catalogError
                 ? 'Please use Retry above, or contact us on WhatsApp for prices and availability.'
-                : 'Try searching with a broader word or contact Imtayaz Ali on WhatsApp for custom orders.'}
+                : 'Try searching with a broader word, or add items to your inquiry list for a custom order.'}
             </p>
             <button
               type="button"
@@ -980,7 +1030,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                   <div className="relative aspect-[4/3] overflow-hidden bg-stone-100">
                     <ProductPicture product={product} />
                     {product.category_name && (
-                      <span className="absolute left-3 top-3 rounded-full bg-stone-950/70 px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-amber-200 backdrop-blur-xs">
+                      <span className="absolute left-3 top-3 rounded-full bg-stone-950/70 px-2.5 py-1 text-[11px] font-bold uppercase tracking-wider text-amber-200 backdrop-blur-xs">
                         {product.category_name}
                       </span>
                     )}
@@ -991,7 +1041,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                     <h3 className="min-h-[2.5rem] text-sm font-bold leading-snug text-stone-900 transition-colors group-hover:text-amber-900">
                       {product.name}
                     </h3>
-                    <div className="grid grid-cols-2 gap-2">
+                    <div className={`grid gap-2 ${hasWhatsApp ? 'grid-cols-2' : 'grid-cols-1'}`}>
                       <button
                         type="button"
                         onClick={() => addToCart(product)}
@@ -1004,6 +1054,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                         <ShoppingCart className="h-3.5 w-3.5" />
                         <span>{cartItem ? `In List (${cartItem.quantity})` : 'Add to List'}</span>
                       </button>
+                      {hasWhatsApp && (
                       <button
                         type="button"
                         onClick={() => sendSingleItemInquiry(product)}
@@ -1013,6 +1064,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                         <MessageCircle className="h-3.5 w-3.5 text-emerald-600" />
                         <span>WhatsApp</span>
                       </button>
+                      )}
                     </div>
                   </div>
                 </article>
@@ -1037,7 +1089,9 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
             </p>
           </div>
 
+          {(primaryPhone || secondaryPhone) && (
           <div className="flex flex-col sm:flex-row items-center gap-3 shrink-0">
+            {primaryPhone && (
             <a
               href={`tel:${primaryPhone.replace(/\s+/g, '')}`}
               className="w-full sm:w-auto px-5 py-3 bg-white text-stone-900 hover:bg-amber-100 rounded-xl font-black text-xs uppercase tracking-wider shadow-lg transition-all flex items-center justify-center space-x-2"
@@ -1046,15 +1100,19 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
               <Phone className="w-4 h-4 text-emerald-700" />
               <span>Call: {primaryPhone}</span>
             </a>
+            )}
+            {secondaryPhone && (
             <a
               href={`tel:${secondaryPhone.replace(/\s+/g, '')}`}
-              className="w-full sm:w-auto px-5 py-3 bg-amber-800 hover:bg-amber-700 text-white border border-amber-600 rounded-xl font-bold text-xs uppercase tracking-wider shadow-lg transition-all flex items-center justify-center space-x-2"
+              className="w-full sm:w-auto px-5 py-3 bg-amber-700 hover:bg-amber-800 text-white border border-amber-600 rounded-xl font-bold text-xs uppercase tracking-wider shadow-lg transition-all flex items-center justify-center space-x-2"
               title="Call Secondary Phone"
             >
               <Phone className="w-4 h-4 text-amber-300" />
               <span>Call: {secondaryPhone}</span>
             </a>
+            )}
           </div>
+          )}
         </div>
       </section>
 
@@ -1067,17 +1125,18 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
               <MapPin className="w-5 h-5" />
             </div>
             <h4 className="font-bold text-stone-900 text-sm">Store Location</h4>
-            <p className="text-xs font-semibold text-stone-800 leading-relaxed">
-              {store.address}
-            </p>
-            <div className="pt-2 text-[11px] text-stone-500 font-medium">
-              Landmark: Kumber Bazar, Main Road, Lower Dir, Maidan (KPK). Suzuki and Mazda loading facility available directly in front of the shop.
-            </div>
+            {storeAddress ? (
+              <p className="text-xs font-semibold text-stone-800 leading-relaxed">
+                {storeAddress}
+              </p>
+            ) : (
+              <p className="text-xs text-stone-500">Store address will be updated soon.</p>
+            )}
           </div>
 
           {/* Card 2: Business Hours */}
           <div className="bg-white p-6 rounded-2xl border border-stone-200 shadow-xs space-y-3">
-            <div className="w-10 h-10 rounded-xl bg-blue-100 text-blue-900 flex items-center justify-center">
+            <div className="w-10 h-10 rounded-xl bg-stone-200 text-stone-800 flex items-center justify-center">
               <Clock className="w-5 h-5" />
             </div>
             <h4 className="font-bold text-stone-900 text-sm">Working Hours & Schedule</h4>
@@ -1110,45 +1169,67 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
               For price inquiry, billing, and freight booking:
             </p>
             <div className="space-y-2 text-xs">
-              <div className="p-2.5 bg-stone-50 rounded-lg border border-stone-200">
-                <div className="text-[10px] text-stone-500 font-bold uppercase">Primary Contact / WhatsApp</div>
-                <div className="flex items-center justify-between mt-1">
-                  <a href={`tel:${primaryPhone.replace(/\s+/g, '')}`} className="font-bold text-stone-900 hover:text-amber-700">
-                    {primaryPhone}
-                  </a>
-                  <a
-                    href={`https://wa.me/${waNumber1}`}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="text-[11px] font-bold text-emerald-700 hover:underline flex items-center space-x-1"
-                  >
-                    <span>Chat</span>
-                    <ExternalLink className="w-3 h-3" />
-                  </a>
+              {primaryPhone && (
+                <div className="p-2.5 bg-stone-50 rounded-lg border border-stone-200">
+                  <div className="text-[11px] text-stone-500 font-bold uppercase">
+                    {hasWhatsApp && whatsappPhone === primaryPhone ? 'Primary Contact / WhatsApp' : 'Primary Contact'}
+                  </div>
+                  <div className="flex items-center justify-between mt-1">
+                    <a href={`tel:${primaryPhone.replace(/\s+/g, '')}`} className="font-bold text-stone-900 hover:text-amber-700">
+                      {primaryPhone}
+                    </a>
+                    {hasWhatsApp && (
+                      <a
+                        href={`https://wa.me/${waNumber1}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-[11px] font-bold text-emerald-700 hover:underline flex items-center space-x-1 p-2 -m-1"
+                        aria-label="Chat on WhatsApp"
+                      >
+                        <span>Chat</span>
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
+                    )}
+                  </div>
                 </div>
-              </div>
+              )}
 
-              <div className="p-2.5 bg-stone-50 rounded-lg border border-stone-200">
-                <div className="text-[10px] text-stone-500 font-bold uppercase">Secondary Contact</div>
-                <div className="flex items-center justify-between mt-1">
-                  <a href={`tel:${secondaryPhone.replace(/\s+/g, '')}`} className="font-bold text-stone-900 hover:text-amber-700">
-                    {secondaryPhone}
-                  </a>
-                  <a
-                    href={`https://wa.me/${waNumber2}`}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="text-[11px] font-bold text-emerald-700 hover:underline flex items-center space-x-1"
-                  >
-                    <span>Chat</span>
-                    <ExternalLink className="w-3 h-3" />
-                  </a>
+              {secondaryPhone && (
+                <div className="p-2.5 bg-stone-50 rounded-lg border border-stone-200">
+                  <div className="text-[11px] text-stone-500 font-bold uppercase">Secondary Contact</div>
+                  <div className="flex items-center justify-between mt-1">
+                    <a href={`tel:${secondaryPhone.replace(/\s+/g, '')}`} className="font-bold text-stone-900 hover:text-amber-700">
+                      {secondaryPhone}
+                    </a>
+                    {waNumber2 && (
+                      <a
+                        href={`https://wa.me/${waNumber2}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-[11px] font-bold text-emerald-700 hover:underline flex items-center space-x-1 p-2 -m-1"
+                        aria-label="Chat on WhatsApp (secondary number)"
+                      >
+                        <span>Chat</span>
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
+                    )}
+                  </div>
                 </div>
-              </div>
+              )}
 
-              <div className="text-stone-600 pt-1">
-                Owner: <strong>{store.owner_name || 'Imtayaz Ali'}</strong> • Email: <span className="font-mono text-stone-800">{store.email}</span>
-              </div>
+              {!primaryPhone && !secondaryPhone && (
+                <p className="text-stone-500">Contact details will be updated soon.</p>
+              )}
+
+              {(ownerName || storeEmail) && (
+                <div className="text-stone-600 pt-1">
+                  {ownerName && <>Owner: <strong>{ownerName}</strong></>}
+                  {ownerName && storeEmail && ' • '}
+                  {storeEmail && (
+                    <>Email: <span className="font-mono text-stone-800">{storeEmail}</span></>
+                  )}
+                </div>
+              )}
             </div>
           </div>
         </div>
@@ -1171,9 +1252,11 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
               <p className="text-white leading-relaxed">
                 Wholesale &amp; Retail Building Materials, Sanitary, Pipes &amp; Paint Dealer.
               </p>
-              <p className="text-white">
-                Proprietor: <span className="font-bold text-white">{store.owner_name || 'Imtayaz Ali'}</span>
-              </p>
+              {ownerName && (
+                <p className="text-white">
+                  Proprietor: <span className="font-bold text-white">{ownerName}</span>
+                </p>
+              )}
             </div>
 
             {/* Staff access */}
@@ -1183,7 +1266,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                 <button
                   type="button"
                   onClick={onGoToDashboard}
-                  className="inline-flex items-center space-x-1.5 px-4 py-2 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-bold transition-colors"
+                  className="inline-flex items-center space-x-1.5 px-4 py-2 rounded-lg bg-amber-700 hover:bg-amber-800 text-white font-bold transition-colors"
                 >
                   <span>Back to POS / Management</span>
                   <ArrowRight className="w-3.5 h-3.5" />
@@ -1220,8 +1303,10 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
         </div>
       </footer>
 
-      {/* Floating WhatsApp button (bottom-right). z-40 keeps it below the
-          inquiry drawer (z-50) so it never covers drawer controls. */}
+      {/* Floating WhatsApp button (bottom-right), using the configured
+          WhatsApp/primary number only — hidden when none is set.
+          z-40 keeps it below the inquiry drawer (z-50). */}
+      {hasWhatsApp && (
       <a
         href={`https://wa.me/${waNumber1}`}
         target="_blank"
@@ -1238,6 +1323,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
           </span>
         </span>
       </a>
+      )}
 
       {/* 9. SLIDE-OUT INQUIRY & ESTIMATE DRAWER */}
       {isCartOpen && (
@@ -1262,7 +1348,8 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
               <button
                 type="button"
                 onClick={() => setIsCartOpen(false)}
-                className="text-stone-400 hover:text-white p-1"
+                className="text-stone-400 hover:text-white p-2"
+                aria-label="Close inquiry list"
               >
                 <X className="w-5 h-5" />
               </button>
@@ -1275,7 +1362,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                   <ShoppingCart className="w-10 h-10 mx-auto text-stone-300" />
                   <p className="text-xs font-semibold">Your inquiry list is empty</p>
                   <p className="text-[11px] text-stone-500">
-                    Add products from the catalog to prepare a custom WhatsApp estimate.
+                    Add products from the catalog to prepare a custom estimate inquiry.
                   </p>
                 </div>
               ) : (
@@ -1302,7 +1389,8 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                               <button
                                 type="button"
                                 onClick={() => updateQuantity(p.id, -1)}
-                                className="p-1 text-stone-600 hover:text-stone-900"
+                                className="p-2 text-stone-600 hover:text-stone-900"
+                                aria-label={`Decrease quantity of ${p.name}`}
                               >
                                 <Minus className="w-3 h-3" />
                               </button>
@@ -1312,7 +1400,8 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                               <button
                                 type="button"
                                 onClick={() => updateQuantity(p.id, 1)}
-                                className="p-1 text-stone-600 hover:text-stone-900"
+                                className="p-2 text-stone-600 hover:text-stone-900"
+                                aria-label={`Increase quantity of ${p.name}`}
                               >
                                 <Plus className="w-3 h-3" />
                               </button>
@@ -1321,7 +1410,8 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                             <button
                               type="button"
                               onClick={() => removeFromCart(p.id)}
-                              className="p-1 text-stone-400 hover:text-red-600"
+                              className="p-2 text-stone-400 hover:text-red-600"
+                              aria-label={`Remove ${p.name} from inquiry list`}
                             >
                               <Trash2 className="w-4 h-4" />
                             </button>
@@ -1396,7 +1486,9 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                         Your inquiry has been recorded in the store database
                         {inquiryWhatsAppUrl
                           ? '. WhatsApp could not open automatically — use the link below to also send it on WhatsApp.'
-                          : ' and opened in WhatsApp — please press Send there for instant response.'}
+                          : inquirySuccessInfo.whatsappOpened
+                          ? ' and opened in WhatsApp — please press Send there for instant response.'
+                          : '. The shop will review it and contact you.'}
                       </div>
                     </div>
                   </div>
@@ -1420,7 +1512,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                 )}
 
                 <p className="text-xs font-semibold text-stone-600">
-                  Prices will be confirmed by the shop on WhatsApp.
+                  Prices will be confirmed by the shop{hasWhatsApp ? ' on WhatsApp' : ''}.
                 </p>
 
                 <button
@@ -1433,12 +1525,16 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                   <span>
                     {isSubmittingInquiry
                       ? 'Saving Estimate to Store Database...'
-                      : 'Send Estimate to Imtayaz Ali on WhatsApp'}
+                      : hasWhatsApp
+                      ? `Send Estimate${ownerName ? ` to ${ownerName}` : ''} on WhatsApp`
+                      : 'Save Estimate Inquiry'}
                   </span>
                 </button>
 
                 <p className="text-[11px] text-center text-stone-500">
-                  We will save your inquiry in the store system and open WhatsApp with your item list. If saving fails, we will tell you here and WhatsApp will still open.
+                  {hasWhatsApp
+                    ? 'We will save your inquiry in the store system and open WhatsApp with your item list. If saving fails, we will tell you here and WhatsApp will still open.'
+                    : 'We will save your inquiry in the store system for the shop to review. If saving fails, we will tell you here.'}
                 </p>
               </div>
             )}

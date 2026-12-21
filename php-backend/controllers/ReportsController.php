@@ -415,6 +415,13 @@ class ReportsController
      *   branch_id (drawer petty-cash mirrors into expenses, counted once).
      * - void_cash_refund: cash refunded that date voiding sales
      *   (sales.void_cash_refund by voided_at, sale branch).
+     * - void_count / void_amount: sales voided that date (voided_at)
+     *   and their original bill total, so the void column reconciles
+     *   against sales_total; void_cash_refund is the cash subset.
+     * - sales_return_count / sales_return_amount: returns created
+     *   that date and their total refund value (cash + ledger +
+     *   external); sales_return_cash_refund is the cash subset that
+     *   enters net_cash_movement.
      * - net_cash_movement = checkout_cash_received - void_cash_refund
      *   - sales_return_cash_refund + khata_cash_received
      *   - supplier_cash_paid - cash_expenses.
@@ -451,7 +458,9 @@ class ReportsController
 
         $pdo = Database::getConnection();
         $fields = ['sales_count', 'sales_total', 'checkout_cash_received',
-            'void_cash_refund', 'sales_return_cash_refund',
+            'void_count', 'void_amount', 'void_cash_refund',
+            'sales_return_count', 'sales_return_amount',
+            'sales_return_cash_refund',
             'khata_received', 'khata_cash_received', 'supplier_payments_paid',
             'supplier_cash_paid', 'expenses_total', 'cash_expenses',
             'opening_cash', 'opening_bank', 'net_cash_movement'];
@@ -523,16 +532,24 @@ class ReportsController
         // 016), falling back to the original sale's branch for legacy
         // rows where it is NULL.
         foreach ($run("SELECT COALESCE(sr.branch_id, s.branch_id) AS branch_id,
+                              COUNT(*) AS c,
+                              COALESCE(SUM(sr.total_refund_amount),0) AS amt,
                               COALESCE(SUM(sr.cash_refund_amount),0) AS t
                         FROM sales_returns sr JOIN sales s ON sr.sale_id = s.id
                         WHERE DATE(sr.created_at) = ?
                         GROUP BY COALESCE(sr.branch_id, s.branch_id)") as $r) {
+            $add($r['branch_id'], 'sales_return_count', (int)$r['c']);
+            $add($r['branch_id'], 'sales_return_amount', $cents($r['amt']));
             $add($r['branch_id'], 'sales_return_cash_refund', $cents($r['t']));
         }
-        foreach ($run("SELECT branch_id, COALESCE(SUM(void_cash_refund),0) AS t
+        foreach ($run("SELECT branch_id, COUNT(*) AS c,
+                              COALESCE(SUM(COALESCE(original_grand_total, grand_total)),0) AS amt,
+                              COALESCE(SUM(void_cash_refund),0) AS t
                         FROM sales
                         WHERE status = 'VOID' AND voided_at IS NOT NULL
                           AND DATE(voided_at) = ? GROUP BY branch_id") as $r) {
+            $add($r['branch_id'], 'void_count', (int)$r['c']);
+            $add($r['branch_id'], 'void_amount', $cents($r['amt']));
             $add($r['branch_id'], 'void_cash_refund', $cents($r['t']));
         }
         foreach ($run("SELECT branch_id, COALESCE(SUM(amount),0) AS t,
@@ -618,9 +635,11 @@ class ReportsController
                 'branch_name' => $isUnknown ? 'Branch unknown' : ($meta['name'] ?? ('Branch #' . $row['branch_id'])),
                 'branch_code' => $isUnknown ? null : ($meta['code'] ?? null),
                 'sales_count' => (int)$row['sales_count'],
+                'void_count' => (int)$row['void_count'],
+                'sales_return_count' => (int)$row['sales_return_count'],
             ];
             foreach ($fields as $f) {
-                if ($f !== 'sales_count') {
+                if (!in_array($f, ['sales_count', 'void_count', 'sales_return_count'], true)) {
                     $formatted[$f] = $row[$f] / 100;
                 }
             }
@@ -632,9 +651,13 @@ class ReportsController
 
         $totalOut = null;
         if ($isAdmin) {
-            $totalOut = ['sales_count' => (int)$total['sales_count']];
+            $totalOut = [
+                'sales_count' => (int)$total['sales_count'],
+                'void_count' => (int)$total['void_count'],
+                'sales_return_count' => (int)$total['sales_return_count'],
+            ];
             foreach ($fields as $f) {
-                if ($f !== 'sales_count') {
+                if (!in_array($f, ['sales_count', 'void_count', 'sales_return_count'], true)) {
                     $totalOut[$f] = $total[$f] / 100;
                 }
             }

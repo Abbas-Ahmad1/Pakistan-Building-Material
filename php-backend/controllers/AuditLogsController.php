@@ -7,10 +7,33 @@ use App\Core\Auth;
 use App\Core\Database;
 use App\Core\Request;
 use App\Core\Response;
+use App\Core\SearchHelper;
 use PDO;
 
 class AuditLogsController
 {
+    /**
+     * Canonical module values actually written to audit_logs (every
+     * logAudit / direct-insert call site). The filter accepts each
+     * exact value, a comma list for a labelled group (e.g.
+     * module=Inventory,Products or module=Purchases,Suppliers), and
+     * the legacy frontend value Database (= System + the admin/
+     * config modules) so no filter silently returns nothing. A
+     * single real module always matches exactly that module.
+     * The list is also returned as top-level `modules` for the UI.
+     */
+    public const MODULES = [
+        'Auth', 'Branches', 'CashDrawer', 'Categories', 'Customers',
+        'Expenses', 'Inventory', 'OpeningBalances', 'Products',
+        'Purchases', 'Quotations', 'Sales', 'Settings', 'Suppliers',
+        'System', 'Users', 'Zakat',
+    ];
+
+    private const MODULE_ALIASES = [
+        'Database'  => ['System', 'Settings', 'Auth', 'Users', 'Branches'],
+        'System & DB' => ['System', 'Settings', 'Auth', 'Users', 'Branches'],
+    ];
+
     /**
      * GET /api/audit-logs
      */
@@ -44,8 +67,14 @@ class AuditLogsController
         $bindings = [];
 
         if ($module && $module !== 'all') {
-            $where .= " AND al.module = :module";
-            $bindings[':module'] = $module;
+            $modules = self::MODULE_ALIASES[$module]
+                ?? array_values(array_filter(array_map('trim', explode(',', (string)$module))));
+            $placeholders = [];
+            foreach ($modules as $i => $m) {
+                $placeholders[] = ':module_' . $i;
+                $bindings[':module_' . $i] = $m;
+            }
+            $where .= ' AND al.module IN (' . implode(', ', $placeholders) . ')';
         }
 
         if ($action && $action !== 'all') {
@@ -54,10 +83,10 @@ class AuditLogsController
         }
 
         if ($search !== '') {
-            $where .= " AND (al.details LIKE :search_1 OR u.name LIKE :search_2 OR al.action LIKE :search_3)";
-            $bindings[':search_1'] = "%{$search}%";
-            $bindings[':search_2'] = "%{$search}%";
-            $bindings[':search_3'] = "%{$search}%";
+            $where .= ' AND (' . SearchHelper::clause('al.details', ':search_1') . ' OR ' . SearchHelper::clause('u.name', ':search_2') . ' OR ' . SearchHelper::clause('al.action', ':search_3') . ')';
+            $bindings[':search_1'] = SearchHelper::contains($search);
+            $bindings[':search_2'] = SearchHelper::contains($search);
+            $bindings[':search_3'] = SearchHelper::contains($search);
         }
 
         if ($dateFrom) {
@@ -92,6 +121,7 @@ class AuditLogsController
             'total' => $total,
             'limit' => $limit,
             'offset' => $offset,
+            'modules' => self::MODULES,
         ]);
     }
 }

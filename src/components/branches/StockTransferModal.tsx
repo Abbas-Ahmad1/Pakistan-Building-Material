@@ -152,7 +152,7 @@ export const StockTransferModal: React.FC<StockTransferModalProps> = ({
         {/* Header */}
         <div className="bg-stone-900 text-white px-5 py-3.5 flex items-center justify-between shrink-0">
           <div className="flex items-center space-x-2.5">
-            <div className="p-1.5 bg-amber-600 rounded-lg text-white">
+            <div className="p-2 bg-amber-700 rounded-lg text-white">
               <ArrowLeftRight className="w-5 h-5" />
             </div>
             <div>
@@ -165,7 +165,7 @@ export const StockTransferModal: React.FC<StockTransferModalProps> = ({
           <button
             type="button"
             onClick={onClose}
-            className="p-1 rounded-lg text-stone-400 hover:text-white hover:bg-stone-800 transition-colors"
+            className="p-2 rounded-lg text-stone-400 hover:text-white hover:bg-stone-800 transition-colors"
           >
             <X className="w-5 h-5" />
           </button>
@@ -204,7 +204,7 @@ export const StockTransferModal: React.FC<StockTransferModalProps> = ({
                   </option>
                 ))}
               </select>
-              <p className="text-[10px] text-stone-500 mt-1">
+              <p className="text-[11px] text-stone-500 mt-1">
                 Stock will be deducted from this branch.
               </p>
             </div>
@@ -226,7 +226,7 @@ export const StockTransferModal: React.FC<StockTransferModalProps> = ({
                     </option>
                   ))}
               </select>
-              <p className="text-[10px] text-stone-500 mt-1">
+              <p className="text-[11px] text-stone-500 mt-1">
                 Stock will be replenished into this branch.
               </p>
             </div>
@@ -261,7 +261,7 @@ export const StockTransferModal: React.FC<StockTransferModalProps> = ({
 
             <div className="border border-stone-200 rounded-lg overflow-hidden">
               <table className="w-full text-left">
-                <thead className="bg-stone-100 text-stone-700 font-bold text-[10px] uppercase border-b border-stone-200">
+                <thead className="bg-stone-100 text-stone-700 font-bold text-[11px] uppercase border-b border-stone-200">
                   <tr>
                     <th className="py-2 px-3">Product Name</th>
                     <th className="py-2 px-2 text-center w-24">Available in {fromBranch?.code || 'Src'}</th>
@@ -320,7 +320,7 @@ export const StockTransferModal: React.FC<StockTransferModalProps> = ({
                             type="button"
                             onClick={() => handleRemoveRow(index)}
                             disabled={rows.length === 1}
-                            className="p-1 text-stone-400 hover:text-rose-600 disabled:opacity-30 transition-colors"
+                            className="p-2 text-stone-400 hover:text-rose-600 disabled:opacity-30 transition-colors"
                           >
                             <Trash2 className="w-4 h-4" />
                           </button>

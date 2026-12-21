@@ -40,9 +40,9 @@ export const StatCard: React.FC<StatCardProps> = ({
       badge: 'bg-rose-100 text-rose-900',
     },
     info: {
-      border: 'border-sky-200',
-      iconBg: 'bg-sky-50 text-sky-800',
-      badge: 'bg-sky-100 text-sky-900',
+      border: 'border-stone-200',
+      iconBg: 'bg-stone-50 text-stone-800',
+      badge: 'bg-stone-100 text-stone-900',
     },
   };
 
@@ -60,7 +60,7 @@ export const StatCard: React.FC<StatCardProps> = ({
       <div className="mt-3 flex items-baseline justify-between">
         <span className="text-2xl font-bold text-stone-900 tracking-tight">{value}</span>
         {badge && (
-          <span className={`text-[10px] font-semibold px-2 py-0.5 rounded-full ${style.badge}`}>
+          <span className={`text-[11px] font-semibold px-2 py-0.5 rounded-full ${style.badge}`}>
             {badge}
           </span>
         )}

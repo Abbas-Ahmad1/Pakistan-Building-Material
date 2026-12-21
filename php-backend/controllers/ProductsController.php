@@ -7,6 +7,7 @@ use App\Core\Auth;
 use App\Core\Database;
 use App\Core\Request;
 use App\Core\Response;
+use App\Core\SearchHelper;
 use PDO;
 
 class ProductsController
@@ -91,11 +92,11 @@ class ProductsController
         $bindings = [':branch_id' => $branchId];
 
         if ($search !== '') {
-            $where .= " AND (p.name LIKE :search_1 OR p.sku LIKE :search_2 OR p.barcode LIKE :search_3 OR p.brand LIKE :search_4)";
-            $bindings[':search_1'] = "%{$search}%";
-            $bindings[':search_2'] = "%{$search}%";
-            $bindings[':search_3'] = "%{$search}%";
-            $bindings[':search_4'] = "%{$search}%";
+            $where .= ' AND (' . SearchHelper::clause('p.name', ':search_1') . ' OR ' . SearchHelper::clause('p.sku', ':search_2') . ' OR ' . SearchHelper::clause('p.barcode', ':search_3') . ' OR ' . SearchHelper::clause('p.brand', ':search_4') . ')';
+            $bindings[':search_1'] = SearchHelper::contains($search);
+            $bindings[':search_2'] = SearchHelper::contains($search);
+            $bindings[':search_3'] = SearchHelper::contains($search);
+            $bindings[':search_4'] = SearchHelper::contains($search);
         }
 
         if ($categoryId && $categoryId !== 'all') {
@@ -175,6 +176,7 @@ class ProductsController
 
         Response::success($products, '', 200, [
             'total' => $total,
+            'total_products' => $total,
             'limit' => $limit,
             'offset' => $offset,
         ]);
@@ -215,10 +217,10 @@ class ProductsController
         $bindings = [];
 
         if ($search !== '') {
-            $where .= " AND (p.name LIKE :search_1 OR p.sku LIKE :search_2 OR p.brand LIKE :search_3)";
-            $bindings[':search_1'] = "%{$search}%";
-            $bindings[':search_2'] = "%{$search}%";
-            $bindings[':search_3'] = "%{$search}%";
+            $where .= ' AND (' . SearchHelper::clause('p.name', ':search_1') . ' OR ' . SearchHelper::clause('p.sku', ':search_2') . ' OR ' . SearchHelper::clause('p.brand', ':search_3') . ')';
+            $bindings[':search_1'] = SearchHelper::contains($search);
+            $bindings[':search_2'] = SearchHelper::contains($search);
+            $bindings[':search_3'] = SearchHelper::contains($search);
         }
         if ($categoryId && $categoryId !== 'all') {
             $where .= " AND p.category_id = :cat_id";
@@ -292,7 +294,7 @@ class ProductsController
             LEFT JOIN categories c ON p.category_id = c.id
             LEFT JOIN branch_stocks bs ON p.id = bs.product_id AND bs.branch_id = :branch_id
             WHERE p.status = 'active'
-              AND (p.barcode = :exact_term_1 OR p.sku = :exact_term_2 OR p.name LIKE :like_term_1 OR p.sku LIKE :like_term_2)
+              AND (p.barcode = :exact_term_1 OR p.sku = :exact_term_2 OR p.name LIKE :like_term_1 ESCAPE '\\\\' OR p.sku LIKE :like_term_2 ESCAPE '\\\\')
             ORDER BY 
               CASE WHEN p.barcode = :exact_term_3 THEN 0
                    WHEN p.sku = :exact_term_4 THEN 1
@@ -307,8 +309,8 @@ class ProductsController
             ':exact_term_2' => $term,
             ':exact_term_3' => $term,
             ':exact_term_4' => $term,
-            ':like_term_1'  => "%{$term}%",
-            ':like_term_2'  => "%{$term}%"
+            ':like_term_1'  => SearchHelper::contains($term),
+            ':like_term_2'  => SearchHelper::contains($term)
         ]);
         $results = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
@@ -772,6 +774,7 @@ class ProductsController
             SELECT 
                 ph.*,
                 u.name as changed_by_name,
+                u.name as user_name,
                 b.name as branch_name
             FROM product_price_history ph
             LEFT JOIN users u ON ph.user_id = u.id

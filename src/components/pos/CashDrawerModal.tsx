@@ -372,7 +372,7 @@ export const CashDrawerModal: React.FC<CashDrawerModalProps> = ({
               <div className="flex items-center space-x-2">
                 <h3 className="text-base font-bold">Daily Cash Register & Shift Closing</h3>
                 {activeShift && (
-                  <span className="px-2 py-0.5 bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 rounded text-[10px] font-black uppercase">
+                  <span className="px-2 py-0.5 bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 rounded text-[11px] font-black uppercase">
                     🟢 Shift Active
                   </span>
                 )}
@@ -565,16 +565,16 @@ export const CashDrawerModal: React.FC<CashDrawerModalProps> = ({
                         <div className="space-y-0.5">
                           <div className="font-bold text-stone-900 flex items-center space-x-2">
                             <span>{s.shift_code}</span>
-                            <span className="text-[10px] font-normal text-stone-500">({s.cashier_name})</span>
+                            <span className="text-[11px] font-normal text-stone-500">({s.cashier_name})</span>
                           </div>
-                          <div className="text-[10px] text-stone-500">
+                          <div className="text-[11px] text-stone-500">
                             {new Date(s.opened_at).toLocaleDateString()} • Cash Sales: Rs. {formatMoney(s.cash_sales_amount || 0)}
                           </div>
                         </div>
 
                         <div className="flex items-center space-x-3">
                           <div className="text-right">
-                            <span className="text-[10px] text-stone-400 block">Actual Cash</span>
+                            <span className="text-[11px] text-stone-400 block">Actual Cash</span>
                             <span className="font-bold text-stone-900">Rs. {formatMoney(s.actual_closing_cash || s.expected_closing_cash)}</span>
                           </div>
 
@@ -635,31 +635,31 @@ export const CashDrawerModal: React.FC<CashDrawerModalProps> = ({
               {/* Running Formula Metrics Cards */}
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
                 <div className="p-3 bg-stone-50 border border-stone-200 rounded-xl space-y-1">
-                  <span className="text-[10px] font-bold uppercase text-stone-500">Opening Float</span>
+                  <span className="text-[11px] font-bold uppercase text-stone-500">Opening Float</span>
                   <div className="text-sm font-black text-stone-800">Rs. {formatMoney(opening)}</div>
-                  <span className="text-[10px] text-stone-400">Cash in drawer at start</span>
+                  <span className="text-[11px] text-stone-400">Cash in drawer at start</span>
                 </div>
 
                 <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl space-y-1">
-                  <span className="text-[10px] font-bold uppercase text-emerald-700">(+) Cash Sales</span>
+                  <span className="text-[11px] font-bold uppercase text-emerald-700">(+) Cash Sales</span>
                   <div className="text-sm font-black text-emerald-800">Rs. {formatMoney(cashSales)}</div>
-                  <span className="text-[10px] text-emerald-600 font-medium">
+                  <span className="text-[11px] text-emerald-600 font-medium">
                     Total sales Rs. {formatMoney(totalRev)}
                   </span>
                 </div>
 
                 <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl space-y-1">
-                  <span className="text-[10px] font-bold uppercase text-rose-700">(-) Drawer Expenses</span>
+                  <span className="text-[11px] font-bold uppercase text-rose-700">(-) Drawer Expenses</span>
                   <div className="text-sm font-black text-rose-800">Rs. {formatMoney(expensesTotal)}</div>
-                  <span className="text-[10px] text-rose-600 font-medium">
+                  <span className="text-[11px] text-rose-600 font-medium">
                     {expensesList.length} petty payouts
                   </span>
                 </div>
 
                 <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl space-y-1">
-                  <span className="text-[10px] font-bold uppercase text-amber-800">Digital / Credit</span>
+                  <span className="text-[11px] font-bold uppercase text-amber-800">Digital / Credit</span>
                   <div className="text-sm font-black text-amber-900">Rs. {formatMoney(otherSales)}</div>
-                  <span className="text-[10px] text-amber-700">Bank, Card, Khata</span>
+                  <span className="text-[11px] text-amber-700">Bank, Card, Khata</span>
                 </div>
               </div>
 
@@ -696,7 +696,7 @@ export const CashDrawerModal: React.FC<CashDrawerModalProps> = ({
 
                         <div className="text-right">
                           <span className="font-black text-rose-700">-Rs. {formatMoney(e.amount)}</span>
-                          <span className="block text-[10px] text-stone-400">
+                          <span className="block text-[11px] text-stone-400">
                             {new Date(e.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                           </span>
                         </div>
@@ -717,7 +717,7 @@ export const CashDrawerModal: React.FC<CashDrawerModalProps> = ({
                   </p>
                 </div>
                 <div className="text-right">
-                  <span className="text-[10px] uppercase font-bold text-rose-600 block">Available Cash</span>
+                  <span className="text-[11px] uppercase font-bold text-rose-600 block">Available Cash</span>
                   <span className="text-sm font-black text-rose-900">Rs. {formatMoney(expectedCash)}</span>
                 </div>
               </div>
@@ -853,12 +853,12 @@ export const CashDrawerModal: React.FC<CashDrawerModalProps> = ({
                       liveDifference === 0
                         ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
                         : liveDifference > 0
-                        ? 'bg-blue-50 border-blue-300 text-blue-900'
+                        ? 'bg-stone-50 border-stone-300 text-amber-900'
                         : 'bg-rose-50 border-rose-300 text-rose-900'
                     }`}
                   >
                     <div>
-                      <span className="block text-[10px] uppercase tracking-wider font-extrabold">
+                      <span className="block text-[11px] uppercase tracking-wider font-extrabold">
                         Reconciliation Status
                       </span>
                       <span>
@@ -929,7 +929,7 @@ export const CashDrawerModal: React.FC<CashDrawerModalProps> = ({
                         <div className="flex items-center space-x-2">
                           <span className="font-bold text-stone-900">{s.shift_code}</span>
                           <span
-                            className={`px-1.5 py-0.2 rounded text-[10px] font-bold uppercase ${
+                            className={`px-1.5 py-0.2 rounded text-[11px] font-bold uppercase ${
                               s.status === 'OPEN' ? 'bg-emerald-100 text-emerald-800' : 'bg-stone-100 text-stone-700'
                             }`}
                           >
@@ -943,20 +943,20 @@ export const CashDrawerModal: React.FC<CashDrawerModalProps> = ({
 
                       <div className="flex items-center space-x-4">
                         <div className="text-right">
-                          <span className="text-[10px] text-stone-400 block">Cash Sales</span>
+                          <span className="text-[11px] text-stone-400 block">Cash Sales</span>
                           <span className="font-bold text-stone-900">
                             Rs. {formatMoney(s.cash_sales_amount || 0)}
                           </span>
                         </div>
 
                         <div className="text-right">
-                          <span className="text-[10px] text-stone-400 block">Difference</span>
+                          <span className="text-[11px] text-stone-400 block">Difference</span>
                           <span
                             className={`font-black ${
                               Number(s.cash_difference || 0) === 0
                                 ? 'text-stone-700'
                                 : Number(s.cash_difference || 0) > 0
-                                ? 'text-blue-700'
+                                ? 'text-amber-700'
                                 : 'text-rose-700'
                             }`}
                           >

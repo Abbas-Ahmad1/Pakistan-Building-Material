@@ -148,10 +148,10 @@ export const Navbar: React.FC<NavbarProps> = ({
           <div className="flex flex-col text-right">
             <span className="hidden sm:block text-xs font-semibold text-stone-900 whitespace-nowrap">{user?.name}</span>
             <span
-              className={`text-[10px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded-sm inline-block self-end ${
+              className={`text-[11px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded-sm inline-block self-end ${
                 user?.role === 'ADMIN'
                   ? 'bg-amber-100 text-amber-900'
-                  : 'bg-blue-100 text-blue-900'
+                  : 'bg-stone-100 text-stone-900'
               }`}
             >
               {user?.role}

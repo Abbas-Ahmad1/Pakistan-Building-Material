@@ -29,7 +29,7 @@ export const LowStockAlert: React.FC<LowStockAlertProps> = ({
     <div className="bg-white rounded-xl border border-stone-200 p-5 shadow-xs flex flex-col h-full">
       <div className="flex items-center justify-between mb-4">
         <div className="flex items-center space-x-2">
-          <div className="p-1.5 bg-amber-50 rounded-lg text-amber-700">
+          <div className="p-2 bg-amber-50 rounded-lg text-amber-700">
             <AlertTriangle className="w-4 h-4" />
           </div>
           <div>
@@ -62,7 +62,7 @@ export const LowStockAlert: React.FC<LowStockAlertProps> = ({
         <div className="flex-1 overflow-x-auto">
           <table className="w-full text-left text-xs border-collapse">
             <thead>
-              <tr className="border-b border-stone-200 text-stone-500 uppercase tracking-wider text-[10px]">
+              <tr className="border-b border-stone-200 text-stone-500 uppercase tracking-wider text-[11px]">
                 <th className="py-2 px-1 font-semibold">Product</th>
                 <th className="py-2 px-1 font-semibold">Category</th>
                 <th className="py-2 px-1 font-semibold text-right">Available</th>
@@ -77,18 +77,18 @@ export const LowStockAlert: React.FC<LowStockAlertProps> = ({
                   <tr key={item.id} className="hover:bg-stone-50/70 transition-colors">
                     <td className="py-2.5 px-1">
                       <div className="font-semibold text-stone-900">{item.name}</div>
-                      <div className="text-[10px] text-stone-400 font-mono">{item.sku}</div>
+                      <div className="text-[11px] text-stone-400 font-mono">{item.sku}</div>
                     </td>
                     <td className="py-2.5 px-1 text-stone-600">{item.category_name}</td>
                     <td className="py-2.5 px-1 text-right font-mono font-bold text-stone-900">
-                      {item.current_stock} <span className="text-[10px] font-normal text-stone-500">{item.unit}</span>
+                      {item.current_stock} <span className="text-[11px] font-normal text-stone-500">{item.unit}</span>
                     </td>
                     <td className="py-2.5 px-1 text-right font-mono text-stone-500">
                       {item.minimum_stock}
                     </td>
                     <td className="py-2.5 px-1 text-center">
                       <span
-                        className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                        className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-bold ${
                           isOutOfStock
                             ? 'bg-rose-100 text-rose-800'
                             : 'bg-amber-100 text-amber-800'

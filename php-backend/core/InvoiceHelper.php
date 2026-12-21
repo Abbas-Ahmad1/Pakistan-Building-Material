@@ -6,7 +6,13 @@ namespace App\Core;
 use PDO;
 
 /**
- * Sequential document numbers: INV-/PO-/QT-YYYYMMDD-XXXX.
+ * Sequential document numbers: <PREFIX>-YYYYMMDD-XXXX.
+ *
+ * Sale invoices honour the `invoice_prefix` setting (seeded 'INV-',
+ * minor re-audit group B): the sanitized prefix replaces INV, so the
+ * seeded value reproduces INV-YYYYMMDD-XXXX exactly and existing
+ * numbers are unaffected. Purchase (PO) and quotation (QT) numbers
+ * keep their fixed tags — the setting names invoices only.
  *
  * Race safety (Batch 2, audit item 28): the old code did
  * "SELECT ... ORDER BY id DESC LIMIT 1 FOR UPDATE", which locks
@@ -36,7 +42,39 @@ class InvoiceHelper
 {
     public static function generateInvoiceNumber(PDO $pdo): string
     {
-        return self::generate($pdo, 'sales', 'invoice_number', 'INV');
+        return self::generate(
+            $pdo, 'sales', 'invoice_number', self::invoicePrefix($pdo)
+        );
+    }
+
+    /**
+     * Sanitized invoice_prefix setting: alphanumeric + dash, max 20
+     * chars, no leading/trailing/double dashes. Anything empty or
+     * unusable falls back to INV. Changing the prefix mid-day starts
+     * that prefix's sequence at 0001; numbers stay unique and the
+     * per-day named lock still serializes allocation.
+     */
+    public static function invoicePrefix(PDO $pdo): string
+    {
+        $raw = '';
+        try {
+            $stmt = $pdo->prepare(
+                "SELECT `value` FROM settings WHERE `key` = 'invoice_prefix' LIMIT 1"
+            );
+            $stmt->execute();
+            $raw = (string)($stmt->fetchColumn() ?: '');
+        } catch (\Throwable $e) {
+            $raw = ''; // pre-settings database: default prefix
+        }
+        return self::sanitizePrefix($raw);
+    }
+
+    public static function sanitizePrefix(string $raw): string
+    {
+        $clean = preg_replace('/[^A-Za-z0-9-]/', '', trim($raw)) ?? '';
+        $clean = preg_replace('/-{2,}/', '-', $clean) ?? '';
+        $clean = trim(substr($clean, 0, 20), '-');
+        return $clean === '' ? 'INV' : $clean;
     }
 
     public static function generatePurchaseNumber(PDO $pdo): string
@@ -70,9 +108,12 @@ class InvoiceHelper
         // $table/$column are fixed internal identifiers, never input.
         $seqStmt = $pdo->prepare(
             "SELECT COALESCE(MAX(CAST(SUBSTRING({$column}, ?) AS UNSIGNED)), 0)
-             FROM {$table} WHERE {$column} LIKE ?"
+             FROM {$table} WHERE {$column} LIKE ? ESCAPE '\\\\'"
         );
-        $seqStmt->execute([strlen($prefix) + 1, $prefix . '%']);
+        $seqStmt->execute([
+            strlen($prefix) + 1,
+            SearchHelper::escapeTerm($prefix) . '%',
+        ]);
         $nextSeq = (int)$seqStmt->fetchColumn() + 1;
 
         // Defensive: under the lock this cannot collide with a

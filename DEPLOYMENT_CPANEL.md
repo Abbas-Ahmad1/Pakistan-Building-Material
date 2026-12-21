@@ -9,8 +9,9 @@ Production architecture:
   `/api/*` to `php-backend/index.php`).
 - **Database:** MySQL 8+ (or MariaDB 10.5+) on the same hosting account.
 - The legacy Node/SQLite code in `server/` is **not** part of production.
-  `npm run build` builds the frontend only; never upload `server/`,
-  `node_modules/`, `src/`, or any `*.db` file to the hosting account.
+  `bun run build` builds the frontend only (type-check first, then
+  Vite); never upload `server/`, `node_modules/`, `src/`, or any
+  `*.db` file to the hosting account.
 
 > Replace `your-domain.example` with the real domain everywhere below.
 > Do the first deployment in this order: database → backend `.env` →
@@ -41,10 +42,32 @@ extensions, *MySQL Database Wizard*, *File Manager*, *SSL/TLS Status*,
 
 ## 2. Build the frontend (on your own computer)
 
+This repo's only lockfile is **`bun.lock`** — build with Bun so the
+exact locked dependency versions are used:
+
 ```bash
-npm install
-npm run build        # frontend only -> dist/
+bun install --frozen-lockfile
+bun run build        # tsc --noEmit (type-check) && vite build -> dist/
 ```
+
+- If `bun install --frozen-lockfile` fails because `package.json`
+  changed since `bun.lock` was last refreshed (dependencies added or
+  removed), run plain `bun install` once, confirm the build passes,
+  and commit the refreshed `bun.lock` together with `package.json`.
+  After that, `--frozen-lockfile` works again. Never hand-edit
+  `bun.lock`.
+- `bun run build` fails if TypeScript finds a type error — fix the
+  error; do not bypass it by running `vite build` directly, or the
+  deployed bundle is not the type-checked one.
+- npm is only a fallback if Bun is unavailable: `npm install` ignores
+  `bun.lock`, resolves fresh versions that may differ from the locked
+  ones, and creates a `package-lock.json` (git-ignored — do not commit
+  it). Prefer Bun for any build that goes to the client.
+- Some `package.json` dependencies (`express`, `bcryptjs`, and the
+  dev-only `tsx`/`esbuild`/`@types/*`) exist solely for the legacy
+  Node/SQLite preview (`bun run dev:legacy` / `build:legacy`). The
+  production frontend build does not use them; they stay so the legacy
+  preview keeps working, and none of them is uploaded (step 4).
 
 - Single-domain setup (recommended, API on the same domain): build with
   **no** `VITE_API_BASE_URL` set. The app calls `/api/...` on its own
@@ -54,7 +77,7 @@ npm run build        # frontend only -> dist/
   bakes it into the bundle, changing it later needs a rebuild:
 
   ```bash
-  VITE_API_BASE_URL=https://api.your-domain.example npm run build
+  VITE_API_BASE_URL=https://api.your-domain.example bun run build
   ```
 
   (The variable is `VITE_API_BASE_URL`; there is no `VITE_API_URL`.)
@@ -304,31 +327,57 @@ php ~/public_html/php-backend/scripts/backup.php
   at **600**. After each successful backup the script prunes this
   database's dumps older than **14 days** in that directory, so the
   daily cron keeps a rolling 14 days without filling the account.
+- Every dump gets a **SHA-256 checksum sidecar** next to it
+  (`<dump>.sql.sha256`, also 600, pruned together with its dump).
+  The sidecar proves the dump file is intact and unmodified; it is
+  **not encryption** — dumps are plain SQL containing full business
+  data, protected only by the 700/600 permissions and being outside
+  the web root. Keep any off-server copy in encrypted storage.
 - Schedule it: hPanel *Advanced → Cron Jobs* / cPanel *Cron Jobs*,
   daily (e.g. 02:30), command as above (use the full PHP path the panel
   shows, e.g. `/usr/bin/php`, if plain `php` is not found).
-- Copy one dump off-server weekly (the 14-day prune is local
-  rotation, not an archive), and also copy `php-backend/uploads/`
-  (images are not in the dump).
-- Manual equivalent if needed:
+- Copy one dump **and its `.sha256` sidecar** off-server weekly (the
+  14-day prune is local rotation, not an archive), and also copy
+  `php-backend/uploads/` (images are not in the dump).
+- Manual equivalent if needed (note: a hand-made dump has no sidecar
+  until you create one — the `sha256sum` line below):
 
   ```bash
   mysqldump --single-transaction --routines --triggers \
     -h 127.0.0.1 -u DB_USER -p DB_NAME > ~/backups/pos-$(date +%F).sql
+  cd ~/backups && sha256sum pos-$(date +%F).sql > pos-$(date +%F).sql.sha256
   ```
 
-**Restore** (test monthly into a *disposable* database first — never
-learn this during a real incident):
+**Verify + test-restore** (monthly, into a *disposable/scratch*
+database — never learn this during a real incident, and never
+restore straight over live to "test"):
 
-```bash
-mysql -h 127.0.0.1 -u DB_USER -p disposable_db < ~/backups/pos-YYYY-MM-DD.sql
-```
+1. Verify the checksum first (no DB credentials needed; exit code 0
+   means intact, anything else means do not restore that dump):
 
-or phpMyAdmin → select disposable database → Import. Compare table/row
-counts with live. Restoring over the live database is a last resort:
-take a fresh backup of the current state first, put the shop in
-maintenance (nobody selling), restore, then run
-`php migrate_schema.php --status`.
+   ```bash
+   php ~/public_html/php-backend/scripts/backup.php --verify ~/backups/<dump>.sql
+   # equivalent without PHP, from inside the backup directory:
+   cd ~/backups && sha256sum -c <dump>.sql.sha256
+   ```
+
+2. Create a scratch database (hPanel/cPanel MySQL page, e.g.
+   `pos_restore_test`) — it must be empty and disposable.
+3. Restore the verified dump into the scratch database only:
+
+   ```bash
+   mysql -h 127.0.0.1 -u DB_USER -p pos_restore_test < ~/backups/<dump>.sql
+   ```
+
+   or phpMyAdmin → select the scratch database → Import.
+4. Compare table list and row counts (users, sales, customers,
+   products) with live; they should match the dump's date.
+5. Drop the scratch database when done.
+
+Restoring over the live database is a last resort: verify the
+checksum (step 1 above), take a fresh backup of the current state
+first, put the shop in maintenance (nobody selling), restore, then
+run `php migrate_schema.php --status`.
 
 ## 10. First administrator and opening setup
 
@@ -394,9 +443,11 @@ screen shows a one-time **Create Administrator Account** form.
       successfully
 - [ ] Page refresh on an inner route (e.g. `/sales`) does not 404
 - [ ] `php migrate_schema.php --status` → 0 pending (001–020 applied)
-- [ ] Backup script run once by hand; dump exists outside `public_html`
-      (default `~/backups`, permissions 700/600, 14-day prune active);
-      cron scheduled; one restore tested into a disposable database
+- [ ] Backup script run once by hand; dump + `.sql.sha256` sidecar
+      exist outside `public_html` (default `~/backups`, permissions
+      700/600, 14-day prune active); `backup.php --verify <dump>`
+      passes; cron scheduled; one restore tested into a disposable
+      database
 - [ ] `seed-demo.sql` / `migrate.php` / SQL dumps not reachable on server
 
 ## 13. Troubleshooting

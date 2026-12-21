@@ -9,6 +9,7 @@ use App\Core\Request;
 use App\Core\Response;
 use App\Core\SupplierPaymentException;
 use App\Core\SupplierPaymentService;
+use App\Core\SearchHelper;
 use PDO;
 
 class SuppliersController
@@ -48,11 +49,11 @@ class SuppliersController
         $bindings = [];
 
         if ($search !== '') {
-            $query .= " AND (s.name LIKE :search_1 OR s.company LIKE :search_2 OR s.phone LIKE :search_3 OR s.email LIKE :search_4)";
-            $bindings[':search_1'] = "%{$search}%";
-            $bindings[':search_2'] = "%{$search}%";
-            $bindings[':search_3'] = "%{$search}%";
-            $bindings[':search_4'] = "%{$search}%";
+            $query .= ' AND (' . SearchHelper::clause('s.name', ':search_1') . ' OR ' . SearchHelper::clause('s.company', ':search_2') . ' OR ' . SearchHelper::clause('s.phone', ':search_3') . ' OR ' . SearchHelper::clause('s.email', ':search_4') . ')';
+            $bindings[':search_1'] = SearchHelper::contains($search);
+            $bindings[':search_2'] = SearchHelper::contains($search);
+            $bindings[':search_3'] = SearchHelper::contains($search);
+            $bindings[':search_4'] = SearchHelper::contains($search);
         }
 
         if (in_array((string)$request->query('has_payable', ''), ['true', '1'], true)) {

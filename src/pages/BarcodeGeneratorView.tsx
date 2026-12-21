@@ -82,16 +82,9 @@ export const BarcodeGeneratorView: React.FC = () => {
       const errors: string[] = [];
       if (prodRes.success && prodRes.data) {
         setProducts(prodRes.data);
-        // Pre-populate queue with first products for quick preview
-        // (guarded: a catalog with fewer than 3 products must not queue undefined)
-        if (prodRes.data.length > 0 && printQueue.length === 0) {
-          setPrintQueue(
-            prodRes.data.slice(0, 3).map((product, idx) => ({
-              product,
-              count: idx < 2 ? 2 : 1,
-            }))
-          );
-        }
+        // Print queue starts EMPTY: never prefill with the first
+        // products — staff add exactly the labels they want to print,
+        // so nothing is printed by accident.
       } else {
         errors.push(prodRes.message || 'Failed to load products.');
       }
@@ -237,12 +230,12 @@ export const BarcodeGeneratorView: React.FC = () => {
                 onClick={() => setLabelType('shelf')}
                 className={`py-2 px-2 text-center rounded-lg border transition-colors ${
                   labelType === 'shelf'
-                    ? 'bg-amber-600 text-white border-amber-600'
+                    ? 'bg-amber-700 text-white border-amber-600'
                     : 'bg-stone-50 text-stone-700 border-stone-200 hover:bg-stone-100'
                 }`}
               >
                 Shelf Edge
-                <span className="block text-[10px] font-normal opacity-80">60x35 mm</span>
+                <span className="block text-[11px] font-normal opacity-80">60x35 mm</span>
               </button>
 
               <button
@@ -250,12 +243,12 @@ export const BarcodeGeneratorView: React.FC = () => {
                 onClick={() => setLabelType('compact')}
                 className={`py-2 px-2 text-center rounded-lg border transition-colors ${
                   labelType === 'compact'
-                    ? 'bg-amber-600 text-white border-amber-600'
+                    ? 'bg-amber-700 text-white border-amber-600'
                     : 'bg-stone-50 text-stone-700 border-stone-200 hover:bg-stone-100'
                 }`}
               >
                 Item Sticker
-                <span className="block text-[10px] font-normal opacity-80">38x25 mm</span>
+                <span className="block text-[11px] font-normal opacity-80">38x25 mm</span>
               </button>
 
               <button
@@ -263,12 +256,12 @@ export const BarcodeGeneratorView: React.FC = () => {
                 onClick={() => setLabelType('sheet')}
                 className={`py-2 px-2 text-center rounded-lg border transition-colors ${
                   labelType === 'sheet'
-                    ? 'bg-amber-600 text-white border-amber-600'
+                    ? 'bg-amber-700 text-white border-amber-600'
                     : 'bg-stone-50 text-stone-700 border-stone-200 hover:bg-stone-100'
                 }`}
               >
                 A4 Sheet
-                <span className="block text-[10px] font-normal opacity-80">24 per sheet</span>
+                <span className="block text-[11px] font-normal opacity-80">24 per sheet</span>
               </button>
             </div>
 
@@ -324,6 +317,7 @@ export const BarcodeGeneratorView: React.FC = () => {
             <div className="space-y-2">
               <input
                 type="text"
+                aria-label="Search products by name, SKU or barcode"
                 placeholder="Search by name, SKU or barcode..."
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
@@ -331,6 +325,7 @@ export const BarcodeGeneratorView: React.FC = () => {
               />
 
               <select
+                aria-label="Filter products by category"
                 value={selectedCategory}
                 onChange={(e) => setSelectedCategory(e.target.value)}
                 className="w-full px-3 py-1.5 bg-stone-50 border border-stone-300 rounded-lg text-xs font-semibold"
@@ -364,15 +359,16 @@ export const BarcodeGeneratorView: React.FC = () => {
                 >
                   <div className="truncate pr-2">
                     <div className="font-bold text-stone-900 truncate">{prod.name}</div>
-                    <div className="text-[10px] text-stone-400 font-mono">
+                    <div className="text-[11px] text-stone-500 font-mono">
                       {prod.sku} • Rs. {Number(prod.selling_price).toLocaleString()}
                     </div>
                   </div>
                   <button
                     type="button"
                     onClick={() => handleAddToQueue(prod)}
-                    className="p-1 text-amber-700 hover:bg-amber-100 rounded"
+                    className="p-2 text-amber-700 hover:bg-amber-100 rounded"
                     title="Add to Print Queue"
+                    aria-label={`Add ${prod.name} to print queue`}
                   >
                     <Plus className="w-4 h-4" />
                   </button>
@@ -400,8 +396,13 @@ export const BarcodeGeneratorView: React.FC = () => {
 
             <div className="space-y-1.5 max-h-48 overflow-y-auto">
               {printQueue.length === 0 ? (
-                <div className="py-6 text-center text-stone-400 text-xs">
-                  No items in queue. Add products from above.
+                <div className="py-6 px-3 text-center text-stone-500 text-xs space-y-1">
+                  <p className="font-bold text-stone-700">Print queue is empty</p>
+                  <p>
+                    Search the catalog above and tap + on each product you want a label
+                    for, or use "+ Add Filtered" to queue the whole filtered list. Then
+                    set how many copies of each label to print.
+                  </p>
                 </div>
               ) : (
                 printQueue.map((item) => (
@@ -413,7 +414,7 @@ export const BarcodeGeneratorView: React.FC = () => {
                       <span className="font-bold text-stone-900 block truncate">
                         {item.product.name}
                       </span>
-                      <span className="text-[10px] text-stone-500 font-mono">
+                      <span className="text-[11px] text-stone-500 font-mono">
                         {item.product.sku}
                       </span>
                     </div>
@@ -422,7 +423,8 @@ export const BarcodeGeneratorView: React.FC = () => {
                       <button
                         type="button"
                         onClick={() => handleUpdateCount(item.product.id, -1)}
-                        className="px-1.5 py-0.5 border border-stone-300 rounded bg-white text-stone-700 font-bold"
+                        className="min-w-9 min-h-9 px-2 border border-stone-300 rounded bg-white text-stone-700 font-bold"
+                        aria-label={`Print one fewer label for ${item.product.name}`}
                       >
                         -
                       </button>
@@ -430,14 +432,17 @@ export const BarcodeGeneratorView: React.FC = () => {
                       <button
                         type="button"
                         onClick={() => handleUpdateCount(item.product.id, 1)}
-                        className="px-1.5 py-0.5 border border-stone-300 rounded bg-white text-stone-700 font-bold"
+                        className="min-w-9 min-h-9 px-2 border border-stone-300 rounded bg-white text-stone-700 font-bold"
+                        aria-label={`Print one more label for ${item.product.name}`}
                       >
                         +
                       </button>
                       <button
                         type="button"
                         onClick={() => handleRemoveFromQueue(item.product.id)}
-                        className="text-stone-400 hover:text-rose-600 p-1"
+                        className="text-stone-400 hover:text-rose-600 p-2"
+                        aria-label={`Remove ${item.product.name} from print queue`}
+                        title="Remove from queue"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>
@@ -469,9 +474,13 @@ export const BarcodeGeneratorView: React.FC = () => {
             }`}
           >
             {expandedPrintList.length === 0 ? (
-              <div className="col-span-full py-24 text-center text-stone-400">
+              <div className="col-span-full py-24 px-6 text-center text-stone-500 text-sm">
                 <Barcode className="w-12 h-12 mx-auto mb-2 text-stone-300" />
-                Select items from the catalog on the left to preview barcode labels.
+                <p className="font-bold text-stone-700">No labels queued yet</p>
+                <p className="text-xs mt-1">
+                  Add products from the catalog on the left — their barcode labels will
+                  preview here exactly as they will print.
+                </p>
               </div>
             ) : (
               expandedPrintList.map((prod, idx) => {

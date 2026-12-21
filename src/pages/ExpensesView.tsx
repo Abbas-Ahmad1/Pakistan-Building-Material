@@ -274,7 +274,7 @@ export const ExpensesView: React.FC = () => {
             expenseIdempotencyKeyRef.current = newIdempotencyKey('expense');
             setShowAddModal(true);
           }}
-          className="inline-flex items-center space-x-1.5 px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-xs font-bold shadow-xs transition-colors"
+          className="inline-flex items-center space-x-1.5 px-4 py-2 bg-amber-700 hover:bg-amber-800 text-white rounded-lg text-xs font-bold shadow-xs transition-colors"
         >
           <Plus className="w-4 h-4" />
           <span>Record Expense Voucher</span>
@@ -321,7 +321,7 @@ export const ExpensesView: React.FC = () => {
         <div className="p-4 bg-white rounded-xl border border-stone-200 shadow-xs">
           <div className="flex items-center justify-between">
             <span className="text-xs font-bold text-stone-500 uppercase tracking-wider">Listed Total (Filtered)</span>
-            <TrendingDown className="w-4 h-4 text-blue-600" />
+            <TrendingDown className="w-4 h-4 text-stone-600" />
           </div>
           <div className="mt-2 text-2xl font-black text-stone-900">
             Rs. {listedTotal.toLocaleString()}
@@ -349,7 +349,7 @@ export const ExpensesView: React.FC = () => {
               >
                 <span className="font-semibold text-stone-700">{c.category}:</span>
                 <span className="font-black text-stone-900">Rs. {(Number(c.total_amount) || 0).toLocaleString()}</span>
-                <span className="text-[10px] text-stone-400">({c.count})</span>
+                <span className="text-[11px] text-stone-400">({c.count})</span>
               </div>
             ))}
           </div>
@@ -454,7 +454,7 @@ export const ExpensesView: React.FC = () => {
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse text-xs">
             <thead>
-              <tr className="bg-stone-50 text-stone-600 font-bold uppercase border-b border-stone-200 text-[10px] tracking-wider">
+              <tr className="bg-stone-50 text-stone-600 font-bold uppercase border-b border-stone-200 text-[11px] tracking-wider">
                 <th className="py-3 px-4">Date</th>
                 <th className="py-3 px-4">Expense Title & Details</th>
                 <th className="py-3 px-4">Category</th>
@@ -499,7 +499,7 @@ export const ExpensesView: React.FC = () => {
                     </td>
 
                     <td className="py-3 px-4">
-                      <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-50 text-amber-800 border border-amber-200">
+                      <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-bold bg-amber-50 text-amber-800 border border-amber-200">
                         {exp.category}
                       </span>
                     </td>
@@ -528,7 +528,7 @@ export const ExpensesView: React.FC = () => {
                         <button
                           type="button"
                           onClick={() => handleDelete(exp.id)}
-                          className="p-1.5 text-stone-400 hover:text-rose-600 hover:bg-rose-50 rounded transition-colors"
+                          className="p-2 text-stone-400 hover:text-rose-600 hover:bg-rose-50 rounded transition-colors"
                           title="Delete Expense"
                         >
                           <Trash2 className="w-4 h-4" />
@@ -705,7 +705,7 @@ export const ExpensesView: React.FC = () => {
                 <button
                   type="submit"
                   disabled={isSubmitting}
-                  className="px-5 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-xs font-bold transition-colors"
+                  className="px-5 py-2 bg-amber-700 hover:bg-amber-800 text-white rounded-lg text-xs font-bold transition-colors"
                 >
                   {isSubmitting ? 'Recording...' : 'Save Expense Voucher'}
                 </button>

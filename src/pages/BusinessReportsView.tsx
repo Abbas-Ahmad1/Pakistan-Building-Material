@@ -20,7 +20,7 @@ import {
   Building2,
 } from 'lucide-react';
 import { apiRequest } from '../services/api';
-import { Customer, Supplier, Product, DailyBranchReport, DailyBranchReportTotal } from '../types';
+import { Customer, Supplier, Product, DailyBranchReport } from '../types';
 import { useAuth } from '../context/AuthContext';
 import { downloadCsv } from '../utils/csv';
 import { formatMoney, normalizeWhatsAppNumber } from '../utils/format';
@@ -55,10 +55,18 @@ export const BusinessReportsView: React.FC = () => {
   const [dailyError, setDailyError] = useState<string | null>(null);
   const [isLoadingDaily, setIsLoadingDaily] = useState(false);
 
-  const dailyColumns: { label: string; key: keyof DailyBranchReportTotal; money: boolean }[] = [
+  // `key` is a plain string (not keyof DailyBranchReportTotal) so the
+  // refund fields below can be read defensively with ?? 0 even if an
+  // older backend omits them. Net Cash Movement reconciles as:
+  // checkout_cash_received - void_cash_refund - sales_return_cash_refund
+  // + khata_cash_received - supplier_cash_paid - cash_expenses
+  // (ReportsController::daily), so both refund columns must be shown.
+  const dailyColumns: { label: string; key: string; money: boolean }[] = [
     { label: 'Sales (Count)', key: 'sales_count', money: false },
     { label: 'Sales Total', key: 'sales_total', money: true },
     { label: 'Checkout Cash Received', key: 'checkout_cash_received', money: true },
+    { label: 'Void Cash Refund (−)', key: 'void_cash_refund', money: true },
+    { label: 'Sales Return Cash Refund (−)', key: 'sales_return_cash_refund', money: true },
     { label: 'Khata Received', key: 'khata_received', money: true },
     { label: 'Khata Cash Received', key: 'khata_cash_received', money: true },
     { label: 'Supplier Payments Paid', key: 'supplier_payments_paid', money: true },
@@ -336,7 +344,7 @@ export const BusinessReportsView: React.FC = () => {
           <TrendingUp className="w-4 h-4" />
           <span>Cost Shift & Margin Alerts</span>
           {priceAlerts.length > 0 && (
-            <span className="ml-1 px-1.5 py-0.2 bg-amber-100 text-amber-800 rounded-full text-[10px] font-bold">
+            <span className="ml-1 px-1.5 py-0.2 bg-amber-100 text-amber-800 rounded-full text-[11px] font-bold">
               {priceAlerts.length}
             </span>
           )}
@@ -378,7 +386,7 @@ export const BusinessReportsView: React.FC = () => {
                   <span className="text-xs font-bold text-stone-500 uppercase tracking-wider">
                     Total Retail Valuation
                   </span>
-                  <div className="mt-2 text-2xl font-black text-blue-700">
+                  <div className="mt-2 text-2xl font-black text-amber-700">
                     Rs. {formatMoney(summaryData.valuation?.total_retail_value)}
                   </div>
                   <span className="text-[11px] text-emerald-600 font-bold">
@@ -452,7 +460,9 @@ export const BusinessReportsView: React.FC = () => {
                     </h3>
                     <span className="text-[11px] text-stone-500">
                       Sales, khata recovery, supplier payments, expenses and net cash movement per
-                      branch for the selected date. Cashier accounts see only their own branch.
+                      branch for the selected date. Net cash = checkout cash − void refunds −
+                      sales-return refunds + khata cash − supplier cash paid − cash expenses.
+                      Cashier accounts see only their own branch.
                     </span>
                   </div>
                   <div className="flex items-center space-x-2 text-xs">
@@ -504,7 +514,7 @@ export const BusinessReportsView: React.FC = () => {
                 <div className="overflow-x-auto">
                   <table className="w-full text-left border-collapse text-xs">
                     <thead>
-                      <tr className="bg-stone-100 text-stone-600 font-bold uppercase border-b border-stone-200 text-[10px] tracking-wider">
+                      <tr className="bg-stone-100 text-stone-600 font-bold uppercase border-b border-stone-200 text-[11px] tracking-wider">
                         <th className="py-2.5 px-4 whitespace-nowrap">Branch</th>
                         {dailyColumns.map((col) => (
                           <th key={col.key} className="py-2.5 px-4 text-right whitespace-nowrap">
@@ -543,13 +553,18 @@ export const BusinessReportsView: React.FC = () => {
                                 key={col.key}
                                 className={`py-2.5 px-4 text-right whitespace-nowrap font-mono ${
                                   col.key === 'net_cash_movement'
-                                    ? (Number(row[col.key]) || 0) < 0
+                                    ? (Number((row as any)[col.key] ?? 0) || 0) < 0
                                       ? 'font-black text-rose-700'
                                       : 'font-black text-emerald-700'
-                                    : 'text-stone-700'
+                                    : col.key === 'void_cash_refund' ||
+                                        col.key === 'sales_return_cash_refund'
+                                      ? 'text-rose-700'
+                                      : 'text-stone-700'
                                 }`}
                               >
-                                {col.money ? fmtRs(row[col.key]) : Number(row[col.key]) || 0}
+                                {col.money
+                                  ? fmtRs((row as any)[col.key] ?? 0)
+                                  : Number((row as any)[col.key] ?? 0) || 0}
                               </td>
                             ))}
                           </tr>
@@ -565,15 +580,18 @@ export const BusinessReportsView: React.FC = () => {
                               key={col.key}
                               className={`py-2.5 px-4 text-right whitespace-nowrap font-mono ${
                                 col.key === 'net_cash_movement'
-                                  ? (Number(dailyReport.total?.[col.key]) || 0) < 0
+                                  ? (Number((dailyReport.total as any)?.[col.key] ?? 0) || 0) < 0
                                     ? 'text-rose-700'
                                     : 'text-emerald-700'
-                                  : ''
+                                  : col.key === 'void_cash_refund' ||
+                                      col.key === 'sales_return_cash_refund'
+                                    ? 'text-rose-700'
+                                    : ''
                               }`}
                             >
                               {col.money
-                                ? fmtRs(dailyReport.total?.[col.key])
-                                : Number(dailyReport.total?.[col.key]) || 0}
+                                ? fmtRs((dailyReport.total as any)?.[col.key] ?? 0)
+                                : Number((dailyReport.total as any)?.[col.key] ?? 0) || 0}
                             </td>
                           ))}
                         </tr>
@@ -603,15 +621,15 @@ export const BusinessReportsView: React.FC = () => {
                   <div className="text-xl font-black text-stone-900 mt-1">
                     Rs. {formatMoney(summaryData.valuation?.total_cost_value)}
                   </div>
-                  <span className="text-[10px] text-stone-400">Actual money invested in stock</span>
+                  <span className="text-[11px] text-stone-400">Actual money invested in stock</span>
                 </div>
 
                 <div className="p-4 bg-stone-50 border border-stone-200 rounded-lg">
                   <span className="text-[11px] uppercase font-bold text-stone-500">Total Retail Value</span>
-                  <div className="text-xl font-black text-blue-700 mt-1">
+                  <div className="text-xl font-black text-amber-700 mt-1">
                     Rs. {formatMoney(summaryData.valuation?.total_retail_value)}
                   </div>
-                  <span className="text-[10px] text-stone-400">Expected counter sales realization</span>
+                  <span className="text-[11px] text-stone-400">Expected counter sales realization</span>
                 </div>
 
                 <div className="p-4 bg-emerald-50 border border-emerald-200 rounded-lg">
@@ -619,7 +637,7 @@ export const BusinessReportsView: React.FC = () => {
                   <div className="text-xl font-black text-emerald-800 mt-1">
                     Rs. {formatMoney(summaryData.valuation?.potential_profit)}
                   </div>
-                  <span className="text-[10px] text-emerald-600">Unrealized retail gross profit</span>
+                  <span className="text-[11px] text-emerald-600">Unrealized retail gross profit</span>
                 </div>
               </div>
 
@@ -672,7 +690,7 @@ export const BusinessReportsView: React.FC = () => {
               <div className="overflow-x-auto">
                 <table className="w-full text-left border-collapse text-xs">
                   <thead>
-                    <tr className="bg-stone-100 text-stone-600 font-bold uppercase border-b border-stone-200 text-[10px]">
+                    <tr className="bg-stone-100 text-stone-600 font-bold uppercase border-b border-stone-200 text-[11px]">
                       <th className="py-2.5 px-4">Contractor / Customer</th>
                       <th className="py-2.5 px-4">Phone</th>
                       <th className="py-2.5 px-4">Site Address</th>
@@ -710,7 +728,7 @@ export const BusinessReportsView: React.FC = () => {
                                 )}`}
                                 target="_blank"
                                 rel="noreferrer"
-                                className="inline-flex items-center space-x-1 px-2 py-1 bg-emerald-100 hover:bg-emerald-200 text-emerald-800 rounded font-semibold text-[10px]"
+                                className="inline-flex items-center space-x-1 px-2 py-1 bg-emerald-100 hover:bg-emerald-200 text-emerald-800 rounded font-semibold text-[11px]"
                               >
                                 <MessageCircle className="w-3 h-3" />
                                 <span>WhatsApp Reminder</span>
@@ -752,7 +770,7 @@ export const BusinessReportsView: React.FC = () => {
               <div className="overflow-x-auto">
                 <table className="w-full text-left border-collapse text-xs">
                   <thead>
-                    <tr className="bg-stone-100 text-stone-600 font-bold uppercase border-b border-stone-200 text-[10px]">
+                    <tr className="bg-stone-100 text-stone-600 font-bold uppercase border-b border-stone-200 text-[11px]">
                       <th className="py-2.5 px-4">Company / Factory</th>
                       <th className="py-2.5 px-4">Contact Representative</th>
                       <th className="py-2.5 px-4">Phone</th>
@@ -799,7 +817,7 @@ export const BusinessReportsView: React.FC = () => {
                 <div>
                   <h3 className="font-bold text-xs text-stone-800 flex items-center space-x-1.5">
                     <span>Products with Significant Cost Shift (≥ {alertThreshold}%)</span>
-                    <span className="px-2 py-0.5 bg-amber-100 text-amber-900 rounded text-[10px] font-bold">
+                    <span className="px-2 py-0.5 bg-amber-100 text-amber-900 rounded text-[11px] font-bold">
                       {priceAlerts.length} Flagged
                     </span>
                   </h3>
@@ -848,7 +866,7 @@ export const BusinessReportsView: React.FC = () => {
                 <div className="overflow-x-auto">
                   <table className="w-full text-left border-collapse text-xs">
                     <thead>
-                      <tr className="bg-stone-100 text-stone-600 font-bold uppercase border-b border-stone-200 text-[10px]">
+                      <tr className="bg-stone-100 text-stone-600 font-bold uppercase border-b border-stone-200 text-[11px]">
                         <th className="py-2.5 px-4">Product / SKU</th>
                         <th className="py-2.5 px-4">Category</th>
                         <th className="py-2.5 px-4 text-right">Previous Cost</th>
@@ -877,7 +895,7 @@ export const BusinessReportsView: React.FC = () => {
                             <tr key={p.id} className="hover:bg-stone-50">
                               <td className="py-2.5 px-4">
                                 <span className="font-bold text-stone-900 block">{p.name}</span>
-                                <span className="font-mono text-[10px] text-stone-500">SKU: {p.sku}</span>
+                                <span className="font-mono text-[11px] text-stone-500">SKU: {p.sku}</span>
                               </td>
                               <td className="py-2.5 px-4 text-stone-600">{p.category_name}</td>
                               <td className="py-2.5 px-4 text-right font-mono text-stone-600">
@@ -888,7 +906,7 @@ export const BusinessReportsView: React.FC = () => {
                               </td>
                               <td className="py-2.5 px-4 text-center">
                                 <span
-                                  className={`inline-flex items-center space-x-1 px-2 py-0.5 rounded text-[10px] font-mono font-bold ${
+                                  className={`inline-flex items-center space-x-1 px-2 py-0.5 rounded text-[11px] font-mono font-bold ${
                                     isUp
                                       ? 'bg-rose-100 text-rose-800'
                                       : 'bg-emerald-100 text-emerald-800'
@@ -910,7 +928,7 @@ export const BusinessReportsView: React.FC = () => {
                               </td>
                               <td className="py-2.5 px-4 text-center">
                                 <span
-                                  className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold ${
+                                  className={`px-2 py-0.5 rounded text-[11px] font-mono font-bold ${
                                     isMarginTight
                                       ? 'bg-red-100 text-red-800'
                                       : 'bg-stone-100 text-stone-800'
@@ -921,13 +939,13 @@ export const BusinessReportsView: React.FC = () => {
                               </td>
                               <td className="py-2.5 px-4 text-center">
                                 <div className="inline-flex items-center space-x-1">
-                                  <span className="px-1.5 py-0.5 bg-stone-100 text-stone-700 rounded text-[10px] font-semibold">
+                                  <span className="px-1.5 py-0.5 bg-stone-100 text-stone-700 rounded text-[11px] font-semibold">
                                     {p.pricing_mode || 'FIXED'}
                                   </span>
                                   {p.auto_price_update ? (
                                     <span
                                       title="Auto-Price enabled"
-                                      className="px-1 py-0.5 bg-amber-100 text-amber-800 rounded text-[9px] font-bold"
+                                      className="px-1 py-0.5 bg-amber-100 text-amber-800 rounded text-[11px] font-bold"
                                     >
                                       ⚡ Auto
                                     </span>

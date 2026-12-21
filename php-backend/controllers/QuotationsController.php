@@ -13,6 +13,7 @@ use App\Core\InvoiceHelper;
 use App\Core\Policy;
 use App\Core\InventoryBatchHelper;
 use App\Core\CustomerPaymentService;
+use App\Core\SearchHelper;
 use PDO;
 
 class QuotationsController
@@ -215,10 +216,10 @@ class QuotationsController
         }
 
         if ($search !== '') {
-            $where .= " AND (q.quotation_number LIKE :search_1 OR c.name LIKE :search_2 OR c.phone LIKE :search_3)";
-            $bindings[':search_1'] = "%{$search}%";
-            $bindings[':search_2'] = "%{$search}%";
-            $bindings[':search_3'] = "%{$search}%";
+            $where .= ' AND (' . SearchHelper::clause('q.quotation_number', ':search_1') . ' OR ' . SearchHelper::clause('c.name', ':search_2') . ' OR ' . SearchHelper::clause('c.phone', ':search_3') . ')';
+            $bindings[':search_1'] = SearchHelper::contains($search);
+            $bindings[':search_2'] = SearchHelper::contains($search);
+            $bindings[':search_3'] = SearchHelper::contains($search);
         }
 
         if ($status && $status !== 'all') {
@@ -285,6 +286,10 @@ class QuotationsController
         if (!$quote || self::hiddenFromCashier($session, $quote)) {
             Response::error('Quotation not found.', 404);
             return;
+        }
+        if (!self::isAdmin($session)) {
+            // Customer address is ADMIN-only (name + phone stay).
+            $quote['customer_address'] = null;
         }
         $quote['branch_id'] = $quote['branch_id'] !== null ? (int)$quote['branch_id'] : null;
         $quote = self::presentQuote($quote);

@@ -10,12 +10,17 @@ use App\Core\Database;
 use App\Core\PhoneNumber;
 use App\Core\Request;
 use App\Core\Response;
+use App\Core\SearchHelper;
 use PDO;
 
 class CustomersController
 {
-    // Stage 1 cashier branch security. The customer DIRECTORY (name,
-    // phone, email, address) stays shared so POS can find any customer,
+    // Stage 1 cashier branch security. The customer directory name +
+    // phone stays shared so POS can find any customer for khata, but
+    // email/address are ADMIN-only (minor re-audit group B): a cashier
+    // receives them as null in list/detail/invoices, cannot search by
+    // them, and cannot change them on update (preserved server-side,
+    // so resubmitting the masked null never wipes them),
     // but money is branch-scoped for a non-admin: outstanding_balance,
     // total_purchases and total_paid are derived from the session
     // branch only (branch invoice dues + branch opening-receivable
@@ -36,6 +41,16 @@ class CustomersController
     private static function isAdmin(array $session): bool
     {
         return (($session['role'] ?? '') === 'ADMIN');
+    }
+
+    /** Null email/address for a non-admin (name + phone stay for khata). */
+    private static function maskContact(array $customer, array $session): array
+    {
+        if (!self::isAdmin($session)) {
+            $customer['email'] = null;
+            $customer['address'] = null;
+        }
+        return $customer;
     }
 
     /** Parse a client branch_id: null = absent, -1 = 'all'/invalid. */
@@ -179,11 +194,19 @@ class CustomersController
         $bindings = [];
 
         if ($search !== '') {
-            $query .= " AND (c.name LIKE :search_1 OR c.phone LIKE :search_2 OR c.email LIKE :search_3 OR c.address LIKE :search_4)";
-            $bindings[':search_1'] = "%{$search}%";
-            $bindings[':search_2'] = "%{$search}%";
-            $bindings[':search_3'] = "%{$search}%";
-            $bindings[':search_4'] = "%{$search}%";
+            // Cashiers search name/phone only: matching on masked
+            // email/address would leak them through the match itself.
+            $query .= ' AND (' . SearchHelper::clause('c.name', ':search_1')
+                . ' OR ' . SearchHelper::clause('c.phone', ':search_2');
+            $bindings[':search_1'] = SearchHelper::contains($search);
+            $bindings[':search_2'] = SearchHelper::contains($search);
+            if (self::isAdmin($session)) {
+                $query .= ' OR ' . SearchHelper::clause('c.email', ':search_3')
+                    . ' OR ' . SearchHelper::clause('c.address', ':search_4');
+                $bindings[':search_3'] = SearchHelper::contains($search);
+                $bindings[':search_4'] = SearchHelper::contains($search);
+            }
+            $query .= ')';
         }
 
         if ($branchScope === null) {
@@ -233,6 +256,7 @@ class CustomersController
         }
 
         foreach ($customers as &$c) {
+            $c = self::maskContact($c, $session);
             unset($c['phone_canonical']); // migration 017 internal column
             $c['id'] = (int)$c['id'];
             $c['credit_limit'] = (float)$c['credit_limit'];
@@ -295,6 +319,7 @@ class CustomersController
             return;
         }
 
+        $customer = self::maskContact($customer, $session);
         unset($customer['phone_canonical']); // migration 017 internal column
         $customer['id'] = (int)$customer['id'];
         $customer['credit_limit'] = (float)$customer['credit_limit'];
@@ -466,8 +491,14 @@ class CustomersController
 
         $name = trim((string)$request->body('name', $cust['name']));
         $phone = trim((string)$request->body('phone', (string)$cust['phone'])) ?: null;
-        $email = trim((string)$request->body('email', (string)$cust['email'])) ?: null;
-        $address = trim((string)$request->body('address', (string)$cust['address'])) ?: null;
+        // Email/address are ADMIN-only fields: a cashier's masked
+        // (null) resubmit must preserve, never wipe or change them.
+        $email = self::isAdmin($session)
+            ? (trim((string)$request->body('email', (string)$cust['email'])) ?: null)
+            : $cust['email'];
+        $address = self::isAdmin($session)
+            ? (trim((string)$request->body('address', (string)$cust['address'])) ?: null)
+            : $cust['address'];
         $creditLimit = (float)$request->body('credit_limit', $cust['credit_limit']);
         if ($creditLimit < 0) {
             Response::error('Credit limit cannot be negative.', 422);
@@ -1079,8 +1110,8 @@ class CustomersController
         $filterSql = $scopeSql;
         $filterBindings = $scopeBindings;
         if ($search !== '') {
-            $filterSql .= ' AND s.invoice_number LIKE ?';
-            $filterBindings[] = '%' . $search . '%';
+            $filterSql .= ' AND ' . SearchHelper::clause('s.invoice_number', '?');
+            $filterBindings[] = SearchHelper::contains($search);
         }
         if ($status !== '' && $status !== 'ALL') {
             $filterSql .= ' AND s.status = ?';
@@ -1140,8 +1171,8 @@ class CustomersController
                 'id' => (int)$customer['id'],
                 'name' => (string)$customer['name'],
                 'phone' => $customer['phone'],
-                'email' => $customer['email'],
-                'address' => $customer['address'],
+                'email' => self::isAdmin($session) ? $customer['email'] : null,
+                'address' => self::isAdmin($session) ? $customer['address'] : null,
                 'is_walk_in' => (int)$customer['is_walk_in'],
                 'total_purchases' => $totalPurchases,
                 'total_paid' => $totalPaid,

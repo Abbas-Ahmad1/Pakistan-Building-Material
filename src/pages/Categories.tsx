@@ -232,7 +232,7 @@ export const Categories: React.FC<CategoriesProps> = ({ onBack }) => {
                 <div>
                   <div className="flex items-center space-x-2">
                     <h3 className="font-bold text-stone-900 text-sm">{cat.name}</h3>
-                    <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-amber-50 text-amber-800 border border-amber-200">
+                    <span className="px-2 py-0.5 rounded text-[11px] font-mono font-bold bg-amber-50 text-amber-800 border border-amber-200">
                       {cat.code}
                     </span>
                   </div>
@@ -245,7 +245,7 @@ export const Categories: React.FC<CategoriesProps> = ({ onBack }) => {
                   <button
                     type="button"
                     onClick={() => handleOpenCatModal(cat)}
-                    className="p-1.5 text-stone-400 hover:text-stone-800 hover:bg-stone-100 rounded transition-colors"
+                    className="p-2 text-stone-400 hover:text-stone-800 hover:bg-stone-100 rounded transition-colors"
                     title="Edit Category"
                   >
                     <Edit2 className="w-3.5 h-3.5" />
@@ -253,7 +253,7 @@ export const Categories: React.FC<CategoriesProps> = ({ onBack }) => {
                   <button
                     type="button"
                     onClick={() => handleDeleteCategory(cat)}
-                    className="p-1.5 text-red-400 hover:text-red-700 hover:bg-red-50 rounded transition-colors"
+                    className="p-2 text-red-400 hover:text-red-700 hover:bg-red-50 rounded transition-colors"
                     title="Delete Category"
                   >
                     <Trash2 className="w-3.5 h-3.5" />

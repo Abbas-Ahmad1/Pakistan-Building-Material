@@ -1,6 +1,7 @@
 import React from 'react';
 import { Printer, X, CheckCircle, AlertTriangle, Building2, User, Clock, Wallet, DollarSign } from 'lucide-react';
 import { CashDrawerShift } from '../../types';
+import { useAuth } from '../../context/AuthContext';
 
 interface ShiftThermalSlipProps {
   shift: CashDrawerShift;
@@ -9,10 +10,35 @@ interface ShiftThermalSlipProps {
 }
 
 export const ShiftThermalSlip: React.FC<ShiftThermalSlipProps> = ({ shift, settings, onClose }) => {
+  const { user, branches } = useAuth();
+  // Real branch identity only: the shift row (branch_name from the API;
+  // branch_code when the backend sends it), else the matching branch
+  // from /api/branches, else the signed-in session branch when it is
+  // the shift's branch. Never a fabricated code/name. (currentBranch
+  // is deliberately not used: AuthContext synthesizes a fallback code
+  // when the branch list has not loaded.)
+  const apiBranch = branches.find((b) => b.id === shift.branch_id);
+  const sessionBranchMatches =
+    user?.branch_id != null && Number(user.branch_id) === Number(shift.branch_id);
+  const branchCode =
+    shift.branch_code ||
+    apiBranch?.code ||
+    (sessionBranchMatches ? user?.branch_code : undefined) ||
+    '';
+  const branchName =
+    shift.branch_name ||
+    apiBranch?.name ||
+    (sessionBranchMatches ? user?.branch_name : undefined) ||
+    '';
+  const branchDisplay =
+    branchName && branchCode
+      ? `${branchName} (${branchCode})`
+      : branchName || branchCode || '—';
+  const cashierName = shift.cashier_name || shift.cashier_full_name || '—';
   const storeName = settings?.store_name || 'Pakistan Building Materials & paint store';
-  const storeAddress = shift.branch_address || settings?.address || 'Kumber Bazar Lower Dir Maidan';
-  const storePhone = shift.branch_phone || settings?.phone || '';
-  const branchName = shift.branch_name || 'Branch 1 - Main Store';
+  const storeAddress =
+    shift.branch_address || (apiBranch as any)?.address || settings?.address || '';
+  const storePhone = shift.branch_phone || (apiBranch as any)?.phone || settings?.phone || '';
   const currency = settings?.currency || 'Rs.';
 
   const openingBalance = Number(shift.opening_balance || 0);
@@ -78,27 +104,27 @@ export const ShiftThermalSlip: React.FC<ShiftThermalSlipProps> = ({ shift, setti
             {/* Header / Store Info */}
             <div className="text-center pb-3 border-b border-dashed border-stone-400 space-y-1">
               <h2 className="font-black text-sm uppercase tracking-wider text-stone-900">{storeName}</h2>
-              <p className="text-[10px] text-stone-600 font-sans font-medium">{branchName}</p>
-              <p className="text-[9px] text-stone-500 font-sans">{storeAddress}</p>
-              <p className="text-[9px] text-stone-500 font-sans">Tel: {storePhone}</p>
-              <div className="inline-block mt-1 px-2 py-0.5 bg-stone-900 text-white rounded text-[10px] font-black uppercase tracking-widest">
+              <p className="text-[11px] text-stone-600 font-sans font-medium">{branchDisplay}</p>
+              <p className="text-[11px] text-stone-500 font-sans">{storeAddress}</p>
+              <p className="text-[11px] text-stone-500 font-sans">Tel: {storePhone}</p>
+              <div className="inline-block mt-1 px-2 py-0.5 bg-stone-900 text-white rounded text-[11px] font-black uppercase tracking-widest">
                 SHIFT CLOSING REPORT (Z-REPORT)
               </div>
             </div>
 
             {/* Shift & Cashier Meta */}
-            <div className="py-2.5 border-b border-dashed border-stone-400 space-y-1 text-[10px]">
+            <div className="py-2.5 border-b border-dashed border-stone-400 space-y-1 text-[11px]">
               <div className="flex justify-between">
                 <span className="text-stone-500">Shift Code:</span>
                 <span className="font-bold text-stone-900">{shift.shift_code}</span>
               </div>
               <div className="flex justify-between">
                 <span className="text-stone-500">Cashier:</span>
-                <span className="font-bold text-stone-900">{shift.cashier_name}</span>
+                <span className="font-bold text-stone-900">{cashierName}</span>
               </div>
               <div className="flex justify-between">
                 <span className="text-stone-500">Branch:</span>
-                <span className="font-bold text-stone-900">{shift.branch_code || 'BR-01'}</span>
+                <span className="font-bold text-stone-900">{branchDisplay}</span>
               </div>
               <div className="flex justify-between">
                 <span className="text-stone-500">Opened At:</span>
@@ -122,7 +148,7 @@ export const ShiftThermalSlip: React.FC<ShiftThermalSlipProps> = ({ shift, setti
 
             {/* Financial Reconciliation Breakdown */}
             <div className="py-3 border-b border-dashed border-stone-400 space-y-1.5">
-              <div className="text-[10px] uppercase font-bold text-stone-500 tracking-wider pb-0.5">
+              <div className="text-[11px] uppercase font-bold text-stone-500 tracking-wider pb-0.5">
                 CASH REGISTER BREAKDOWN
               </div>
 
@@ -150,7 +176,7 @@ export const ShiftThermalSlip: React.FC<ShiftThermalSlipProps> = ({ shift, setti
 
               {/* Drawer Petty Expenses Itemized List */}
               {expenses.length > 0 && (
-                <div className="pl-2 pr-1 py-1 bg-stone-50 rounded border border-stone-200 text-[9px] space-y-1 my-1">
+                <div className="pl-2 pr-1 py-1 bg-stone-50 rounded border border-stone-200 text-[11px] space-y-1 my-1">
                   <span className="block font-bold text-stone-600 uppercase text-[8px]">
                     Petty Deductions Detail:
                   </span>
@@ -181,7 +207,7 @@ export const ShiftThermalSlip: React.FC<ShiftThermalSlipProps> = ({ shift, setti
                   difference === 0
                     ? 'bg-emerald-50 text-emerald-800 border border-emerald-300'
                     : difference > 0
-                    ? 'bg-blue-50 text-blue-800 border border-blue-300'
+                    ? 'bg-stone-50 text-amber-800 border border-stone-300'
                     : 'bg-rose-50 text-rose-800 border border-rose-300'
                 }`}
               >
@@ -196,15 +222,15 @@ export const ShiftThermalSlip: React.FC<ShiftThermalSlipProps> = ({ shift, setti
               </div>
 
               {shift.closing_notes && (
-                <div className="text-[10px] text-stone-600 italic pt-1">
+                <div className="text-[11px] text-stone-600 italic pt-1">
                   <span className="font-bold">Closing Notes:</span> {shift.closing_notes}
                 </div>
               )}
             </div>
 
             {/* Other Non-Cash Sales Summary */}
-            <div className="py-2.5 border-b border-dashed border-stone-400 space-y-1 text-[10px]">
-              <div className="text-[9px] uppercase font-bold text-stone-500 tracking-wider">
+            <div className="py-2.5 border-b border-dashed border-stone-400 space-y-1 text-[11px]">
+              <div className="text-[11px] uppercase font-bold text-stone-500 tracking-wider">
                 OTHER TERMINAL TURNOVER
               </div>
               <div className="flex justify-between text-stone-700">
@@ -218,15 +244,15 @@ export const ShiftThermalSlip: React.FC<ShiftThermalSlipProps> = ({ shift, setti
             </div>
 
             {/* Signatures & Verification */}
-            <div className="pt-6 pb-2 space-y-6 text-[10px]">
+            <div className="pt-6 pb-2 space-y-6 text-[11px]">
               <div className="flex justify-between text-center pt-4">
                 <div className="w-5/12 border-t border-stone-400 pt-1">
                   <span className="block font-bold">Cashier Signature</span>
-                  <span className="text-[9px] text-stone-500">{shift.cashier_name}</span>
+                  <span className="text-[11px] text-stone-500">{cashierName}</span>
                 </div>
                 <div className="w-5/12 border-t border-stone-400 pt-1">
                   <span className="block font-bold">Manager Verification</span>
-                  <span className="text-[9px] text-stone-500">Sign & Stamp</span>
+                  <span className="text-[11px] text-stone-500">Sign & Stamp</span>
                 </div>
               </div>
 

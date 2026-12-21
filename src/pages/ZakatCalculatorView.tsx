@@ -16,6 +16,25 @@ import {
 import { apiRequest } from '../services/api';
 import { formatMoney } from '../utils/format';
 
+// Current Hijri + Gregorian year label, computed from today's date
+// (Intl islamic calendar) instead of a hard-coded year that goes
+// stale. Falls back to the Gregorian year alone if the browser has
+// no islamic calendar support. The field stays editable, since the
+// owner's Zakat date may fall in the previous Hijri year.
+const currentZakatYearLabel = (): string => {
+  const now = new Date();
+  const gregorianYear = now.getFullYear();
+  try {
+    const hijriYear = new Intl.DateTimeFormat('en-u-ca-islamic', { year: 'numeric' })
+      .formatToParts(now)
+      .find((part) => part.type === 'year')?.value;
+    if (hijriYear) return `${hijriYear} AH / ${gregorianYear}`;
+  } catch (_) {
+    // No islamic calendar in this browser — Gregorian only.
+  }
+  return `${gregorianYear}`;
+};
+
 export const ZakatCalculatorView: React.FC = () => {
   const [isLoading, setIsLoading] = useState(true);
   const [isSaving, setIsSaving] = useState(false);
@@ -27,7 +46,7 @@ export const ZakatCalculatorView: React.FC = () => {
   const [historySuccess, setHistorySuccess] = useState<string | null>(null);
 
   // Form State
-  const [fiscalYear, setFiscalYear] = useState('1447 AH / 2026');
+  const [fiscalYear, setFiscalYear] = useState(currentZakatYearLabel);
   // No hard-coded cash/bank figures (audit item 13): these start at 0 and
   // are filled from the backend baseline; the owner can still edit them
   // to the actual drawer/bank position on the Zakat date.
@@ -273,6 +292,7 @@ export const ZakatCalculatorView: React.FC = () => {
                   <input
                     type="text"
                     required
+                    aria-label="Fiscal / Hijri year"
                     value={fiscalYear}
                     onChange={(e) => setFiscalYear(e.target.value)}
                     className="px-2 py-1 bg-stone-50 border border-stone-300 rounded text-xs font-bold text-stone-800 w-36"
@@ -300,7 +320,7 @@ export const ZakatCalculatorView: React.FC = () => {
                       onChange={(e) => setInventoryValue(Number(e.target.value))}
                       className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs font-bold text-stone-900 focus:ring-1 focus:ring-emerald-500"
                     />
-                    <span className="text-[10px] text-stone-400">
+                    <span className="text-[11px] text-stone-400">
                       Auto-loaded from live store catalog at purchase price
                     </span>
                   </div>
@@ -318,7 +338,7 @@ export const ZakatCalculatorView: React.FC = () => {
                       onChange={(e) => setReceivablesValue(Number(e.target.value))}
                       className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs font-bold text-stone-900 focus:ring-1 focus:ring-emerald-500"
                     />
-                    <span className="text-[10px] text-stone-400">
+                    <span className="text-[11px] text-stone-400">
                       Loaded from customer khata balances — edit if some udhaar is not recoverable
                     </span>
                   </div>
@@ -336,7 +356,7 @@ export const ZakatCalculatorView: React.FC = () => {
                       onChange={(e) => setCashBalance(Number(e.target.value))}
                       className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs font-bold text-stone-900 focus:ring-1 focus:ring-emerald-500"
                     />
-                    <span className="text-[10px] text-stone-400">
+                    <span className="text-[11px] text-stone-400">
                       Loaded from store cash records — edit to the actual drawer/safe cash on the Zakat date
                     </span>
                   </div>
@@ -354,7 +374,7 @@ export const ZakatCalculatorView: React.FC = () => {
                       onChange={(e) => setBankBalance(Number(e.target.value))}
                       className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs font-bold text-stone-900 focus:ring-1 focus:ring-emerald-500"
                     />
-                    <span className="text-[10px] text-stone-400">
+                    <span className="text-[11px] text-stone-400">
                       Loaded from store bank records — edit to the actual combined bank balance (Meezan, HBL, etc.)
                     </span>
                   </div>
@@ -386,7 +406,7 @@ export const ZakatCalculatorView: React.FC = () => {
                     onChange={(e) => setLiabilitiesValue(Number(e.target.value))}
                     className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs font-bold text-rose-700 focus:ring-1 focus:ring-emerald-500"
                   />
-                  <span className="text-[10px] text-stone-400">
+                  <span className="text-[11px] text-stone-400">
                     Loaded from supplier payables — edit if needed (cement mills, pipe factories & distributors)
                   </span>
                 </div>
@@ -407,7 +427,7 @@ export const ZakatCalculatorView: React.FC = () => {
                     onChange={(e) => setSilverRatePerGram(Number(e.target.value))}
                     className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs font-bold text-stone-900 focus:ring-1 focus:ring-emerald-500"
                   />
-                  <span className="text-[10px] text-stone-400">
+                  <span className="text-[11px] text-stone-400">
                     Current market silver rate — saved to settings for next time
                   </span>
                 </div>
@@ -418,7 +438,7 @@ export const ZakatCalculatorView: React.FC = () => {
                   <div className="w-full px-3 py-2 bg-stone-100 border border-stone-200 rounded-lg text-xs font-black text-stone-800">
                     Rs. {formatMoney(nisabSilver)}
                   </div>
-                  <span className="text-[10px] text-stone-400">
+                  <span className="text-[11px] text-stone-400">
                     52.5 tolas of silver at the rate above
                   </span>
                 </div>
@@ -492,7 +512,7 @@ export const ZakatCalculatorView: React.FC = () => {
               <div className="overflow-x-auto">
                 <table className="w-full text-left border-collapse text-xs">
                   <thead>
-                    <tr className="bg-stone-100 text-stone-600 font-bold uppercase border-b border-stone-200 text-[10px]">
+                    <tr className="bg-stone-100 text-stone-600 font-bold uppercase border-b border-stone-200 text-[11px]">
                       <th className="py-2.5 px-4">Fiscal Year</th>
                       <th className="py-2.5 px-4 text-right">Net Wealth Pool</th>
                       <th className="py-2.5 px-4 text-center">Rate</th>
@@ -528,8 +548,9 @@ export const ZakatCalculatorView: React.FC = () => {
                             <button
                               type="button"
                               onClick={() => handleDeleteHistory(rec.id)}
-                              className="p-1 text-stone-400 hover:text-rose-600 rounded transition-colors"
+                              className="p-2 text-stone-400 hover:text-rose-600 rounded transition-colors"
                               title="Delete Record"
+                              aria-label={`Delete Zakat record for ${rec.fiscal_year}`}
                             >
                               <Trash2 className="w-3.5 h-3.5" />
                             </button>

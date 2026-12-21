@@ -1,35 +1,51 @@
 # ==============================================================================
-# Security Lockdown for Uploads Directory
+# Security lockdown for the uploads directory (Apache 2.4 / LiteSpeed)
 # ==============================================================================
-# Prevents execution of any PHP, CGI, or shell scripts in this directory.
-# Only legitimate static image files are served.
+# Uploaded product images only. Everything in this directory is denied
+# by default; the single exception is a static image file
+# (jpg/jpeg/png/webp/gif -- the only types UploadController writes and
+# the only types the root/backend .htaccess files pass through).
+# Scripts are therefore never served and never executed from here,
+# even if one is somehow uploaded. SVG is deliberately NOT allowed:
+# it is scriptable XML, not a plain raster image.
+#
+# Apache 2.4 authorization syntax (Require ...). The old Apache 2.2
+# Order/Allow/Deny directives were removed: on a 2.4 host without
+# mod_access_compat they are ignored or cause a 500, silently dropping
+# this protection. LiteSpeed (Hostinger) understands Require as well.
 
 Options -ExecCGI -Indexes
 
-# Disable script handlers
+# Default: deny everything in this directory (.htaccess itself,
+# scripts, stray files, directory listing).
+Require all denied
+
+# Exception: static raster images are public product pictures.
+<FilesMatch "(?i)\.(jpe?g|png|webp|gif)$">
+    Require all granted
+</FilesMatch>
+
+# Explicitly deny script/executable extensions as a second layer, in
+# case the image exception above is ever widened by mistake.
+<FilesMatch "(?i)\.(php\d*|phtml|phps|cgi|pl|py|sh|bash|exe|bat|cmd|dll|bin|jsp|asp|aspx|svg|html?)$">
+    Require all denied
+</FilesMatch>
+
+# Never hand a file in here to a script handler, whatever its name.
+<FilesMatch ".">
+    SetHandler default-handler
+</FilesMatch>
+RemoveHandler .php .phtml .phps .cgi .pl .py .sh
+RemoveType .php .phtml .phps .cgi .pl .py .sh
+
+# Disable the PHP engine for this directory where mod_php is in use
+# (a no-op guard under PHP-FPM/CGI, where SetHandler/Require above and
+# the backend .htaccess rewrites are the protection).
 <IfModule mod_php.c>
     php_flag engine off
 </IfModule>
-<IfModule mod_php7.c>
-    php_flag engine off
-</IfModule>
-<IfModule mod_php8.c>
-    php_flag engine off
-</IfModule>
 
-# Deny execution of script extensions
-<FilesMatch "(?i)\.(php|phtml|php3|php4|php5|php7|php8|phps|cgi|pl|py|sh|bash|exe|bat|cmd|dll|bin|jsp|asp|aspx)$">
-    Order Deny,Allow
-    Deny from all
-</FilesMatch>
-
-# Only permit safe image file extensions
-<FilesMatch "(?i)\.(jpg|jpeg|png|webp|gif|svg|ico)$">
-    Order Allow,Deny
-    Allow from all
-</FilesMatch>
-
-# Enforce no-sniff headers
 <IfModule mod_headers.c>
     Header set X-Content-Type-Options "nosniff"
+    Header set Content-Security-Policy "default-src 'none'; sandbox"
 </IfModule>

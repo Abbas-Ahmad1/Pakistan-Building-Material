@@ -9,6 +9,7 @@ use App\Core\Idempotency;
 use App\Core\Policy;
 use App\Core\Request;
 use App\Core\Response;
+use App\Core\SearchHelper;
 use PDO;
 
 class ExpensesController
@@ -88,9 +89,9 @@ class ExpensesController
         }
 
         if ($search !== '') {
-            $where .= " AND (e.title LIKE :search_1 OR e.description LIKE :search_2)";
-            $bindings[':search_1'] = "%{$search}%";
-            $bindings[':search_2'] = "%{$search}%";
+            $where .= ' AND (' . SearchHelper::clause('e.title', ':search_1') . ' OR ' . SearchHelper::clause('e.description', ':search_2') . ')';
+            $bindings[':search_1'] = SearchHelper::contains($search);
+            $bindings[':search_2'] = SearchHelper::contains($search);
         }
 
         if ($category && $category !== 'all') {

@@ -113,7 +113,7 @@ export const PriceHistoryModal: React.FC<PriceHistoryModalProps> = ({
               type="button"
               onClick={fetchHistory}
               title="Refresh"
-              className="p-1.5 text-stone-400 hover:text-stone-700 hover:bg-stone-100 rounded-lg transition-colors"
+              className="p-2 text-stone-400 hover:text-stone-700 hover:bg-stone-100 rounded-lg transition-colors"
             >
               <RefreshCw className={`w-4 h-4 ${isLoading ? 'animate-spin' : ''}`} />
             </button>
@@ -149,7 +149,7 @@ export const PriceHistoryModal: React.FC<PriceHistoryModalProps> = ({
         {/* Top Summary Cards */}
         <div className="p-6 pb-2 grid grid-cols-2 sm:grid-cols-4 gap-3 bg-stone-50/30">
           <div className="p-3 bg-white rounded-xl border border-stone-200 shadow-xs">
-            <span className="text-[10px] uppercase font-bold text-stone-500 tracking-wider block">
+            <span className="text-[11px] uppercase font-bold text-stone-500 tracking-wider block">
               Current Cost
             </span>
             <div className="text-lg font-bold font-mono text-stone-900 mt-0.5">
@@ -157,7 +157,7 @@ export const PriceHistoryModal: React.FC<PriceHistoryModalProps> = ({
             </div>
             {product?.cost_change_percent !== undefined && product.cost_change_percent !== 0 && (
               <span
-                className={`inline-flex items-center text-[10px] font-bold font-mono mt-0.5 ${
+                className={`inline-flex items-center text-[11px] font-bold font-mono mt-0.5 ${
                   product.cost_change_percent > 0 ? 'text-red-700' : 'text-emerald-700'
                 }`}
               >
@@ -173,37 +173,37 @@ export const PriceHistoryModal: React.FC<PriceHistoryModalProps> = ({
           </div>
 
           <div className="p-3 bg-white rounded-xl border border-stone-200 shadow-xs">
-            <span className="text-[10px] uppercase font-bold text-stone-500 tracking-wider block">
+            <span className="text-[11px] uppercase font-bold text-stone-500 tracking-wider block">
               Selling Price
             </span>
             <div className="text-lg font-bold font-mono text-stone-900 mt-0.5">
               {formatCurrency(currentPrice)}
             </div>
-            <span className="text-[10px] text-stone-400 block mt-0.5">
+            <span className="text-[11px] text-stone-400 block mt-0.5">
               Per {product?.unit || 'Unit'}
             </span>
           </div>
 
           <div className="p-3 bg-white rounded-xl border border-stone-200 shadow-xs">
-            <span className="text-[10px] uppercase font-bold text-stone-500 tracking-wider block">
+            <span className="text-[11px] uppercase font-bold text-stone-500 tracking-wider block">
               Current Margin
             </span>
             <div className="text-lg font-bold font-mono text-emerald-700 mt-0.5">
               +{currentMargin}%
             </div>
-            <span className="text-[10px] text-stone-500 block mt-0.5">
+            <span className="text-[11px] text-stone-500 block mt-0.5">
               Profit: {formatCurrency(Math.max(0, currentPrice - currentCost))}
             </span>
           </div>
 
           <div className="p-3 bg-white rounded-xl border border-stone-200 shadow-xs">
-            <span className="text-[10px] uppercase font-bold text-stone-500 tracking-wider block">
+            <span className="text-[11px] uppercase font-bold text-stone-500 tracking-wider block">
               Pricing Mode
             </span>
             <div className="text-sm font-bold text-amber-900 mt-1 uppercase">
               {product?.pricing_mode || 'FIXED'}
             </div>
-            <span className="text-[10px] text-stone-500 block mt-0.5">
+            <span className="text-[11px] text-stone-500 block mt-0.5">
               {product?.auto_price_update ? '⚡ Auto-updating' : 'Manual pricing'}
             </span>
           </div>
@@ -236,7 +236,7 @@ export const PriceHistoryModal: React.FC<PriceHistoryModalProps> = ({
             <div className="border border-stone-200 rounded-xl overflow-hidden shadow-xs">
               <table className="w-full text-left text-xs border-collapse">
                 <thead>
-                  <tr className="border-b border-stone-200 text-stone-500 uppercase tracking-wider text-[10px] bg-stone-50">
+                  <tr className="border-b border-stone-200 text-stone-500 uppercase tracking-wider text-[11px] bg-stone-50">
                     <th className="py-3 px-3 font-semibold">Date & Time</th>
                     <th className="py-3 px-3 font-semibold">Purchase Cost</th>
                     <th className="py-3 px-3 font-semibold">Selling Price</th>
@@ -265,7 +265,7 @@ export const PriceHistoryModal: React.FC<PriceHistoryModalProps> = ({
                             </span>
                           </div>
                           {h.purchase_number && (
-                            <span className="inline-flex items-center text-[10px] font-mono text-amber-800 font-bold bg-amber-50 px-1.5 py-0.2 rounded mt-0.5">
+                            <span className="inline-flex items-center text-[11px] font-mono text-amber-800 font-bold bg-amber-50 px-1.5 py-0.2 rounded mt-0.5">
                               PO: {h.purchase_number}
                             </span>
                           )}
@@ -284,7 +284,7 @@ export const PriceHistoryModal: React.FC<PriceHistoryModalProps> = ({
                           </div>
                           {Math.abs(costDiff) > 0.001 && (
                             <span
-                              className={`inline-flex items-center text-[10px] font-mono font-bold mt-0.5 px-1.5 py-0.2 rounded ${
+                              className={`inline-flex items-center text-[11px] font-mono font-bold mt-0.5 px-1.5 py-0.2 rounded ${
                                 costDiff > 0
                                   ? 'bg-red-50 text-red-700'
                                   : 'bg-emerald-50 text-emerald-700'
@@ -309,9 +309,9 @@ export const PriceHistoryModal: React.FC<PriceHistoryModalProps> = ({
                           </div>
                           {Math.abs(priceDiff) > 0.001 && (
                             <span
-                              className={`inline-flex items-center text-[10px] font-mono font-bold mt-0.5 px-1.5 py-0.2 rounded ${
+                              className={`inline-flex items-center text-[11px] font-mono font-bold mt-0.5 px-1.5 py-0.2 rounded ${
                                 priceDiff > 0
-                                  ? 'bg-blue-50 text-blue-700'
+                                  ? 'bg-amber-100 text-amber-900'
                                   : 'bg-stone-100 text-stone-700'
                               }`}
                             >
@@ -327,7 +327,7 @@ export const PriceHistoryModal: React.FC<PriceHistoryModalProps> = ({
                             {h.reason || 'Price adjustment'}
                           </div>
                           {h.pricing_mode && (
-                            <span className="text-[10px] text-stone-400 uppercase font-mono block mt-0.5">
+                            <span className="text-[11px] text-stone-400 uppercase font-mono block mt-0.5">
                               Mode: {h.pricing_mode}
                             </span>
                           )}

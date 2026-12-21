@@ -1395,7 +1395,7 @@ export const PosTerminal: React.FC = () => {
             <button
               type="submit"
               disabled={isScanningInvoice}
-              className="px-3 py-1.5 bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-white rounded-lg text-xs font-bold shrink-0 transition-colors shadow-xs flex items-center space-x-1"
+              className="px-3 py-1.5 bg-amber-700 hover:bg-amber-800 disabled:opacity-50 text-white rounded-lg text-xs font-bold shrink-0 transition-colors shadow-xs flex items-center space-x-1"
             >
               <Search className="w-3.5 h-3.5" />
               <span>{isScanningInvoice ? 'Looking up...' : 'Verify Bill'}</span>
@@ -1418,7 +1418,7 @@ export const PosTerminal: React.FC = () => {
           >
             <Wallet className={`w-3.5 h-3.5 ${activeShift ? 'text-emerald-400' : 'text-amber-400 animate-pulse'}`} />
             <div className="flex flex-col text-left">
-              <span className="text-[9px] uppercase font-bold text-stone-400 leading-tight">
+              <span className="text-[11px] uppercase font-bold text-stone-400 leading-tight">
                 {activeShift ? 'Cash Register' : 'Shift Closed'}
               </span>
               <span className="font-bold text-white text-xs">
@@ -1433,7 +1433,7 @@ export const PosTerminal: React.FC = () => {
           <div className="flex items-center space-x-2 bg-stone-800/90 py-1 px-2.5 rounded-lg border border-stone-700 text-xs shrink-0">
             <Building2 className="w-3.5 h-3.5 text-amber-400 shrink-0" />
             <div className="flex flex-col text-left">
-              <span className="text-[9px] uppercase font-bold text-stone-400 leading-tight">Terminal Branch</span>
+              <span className="text-[11px] uppercase font-bold text-stone-400 leading-tight">Terminal Branch</span>
               {isAdmin ? (
                 <select
                   value={user?.branch_id || currentBranch?.id || 1}
@@ -1467,20 +1467,20 @@ export const PosTerminal: React.FC = () => {
             </div>
             <div className="w-px h-5 bg-stone-700 mx-0.5" />
             <div className="flex flex-col text-left">
-              <span className="text-[9px] uppercase font-bold text-stone-400 leading-tight">Cashier Shift</span>
+              <span className="text-[11px] uppercase font-bold text-stone-400 leading-tight">Cashier Shift</span>
               <span className="font-bold text-white text-xs truncate max-w-[100px]">{user?.name || 'Cashier'}</span>
             </div>
           </div>
 
           {recentInvoices.length > 0 && (
             <div className="hidden xl:flex items-center space-x-1.5 mr-2">
-              <span className="text-[10px] uppercase font-bold text-stone-400">Recent Bills:</span>
+              <span className="text-[11px] uppercase font-bold text-stone-400">Recent Bills:</span>
               {recentInvoices.slice(0, 3).map((rec) => (
                 <button
                   key={rec.id}
                   type="button"
                   onClick={() => handleScanInvoiceBarcode(rec.invoice_number)}
-                  className="px-2 py-0.5 bg-stone-800 hover:bg-stone-700 border border-stone-700 rounded text-[10px] font-mono font-medium text-stone-300 hover:text-white flex items-center space-x-1 transition-colors"
+                  className="px-2 py-0.5 bg-stone-800 hover:bg-stone-700 border border-stone-700 rounded text-[11px] font-mono font-medium text-stone-300 hover:text-white flex items-center space-x-1 transition-colors"
                   title={`Quick verify ${rec.invoice_number}`}
                 >
                   <span>{rec.invoice_number}</span>
@@ -1560,7 +1560,7 @@ export const PosTerminal: React.FC = () => {
             onClick={() => setSelectedCategory('ALL')}
             className={`px-3 py-1.5 rounded-full text-xs font-semibold whitespace-nowrap transition-colors ${
               selectedCategory === 'ALL'
-                ? 'bg-amber-600 text-white shadow-xs'
+                ? 'bg-amber-700 text-white shadow-xs'
                 : 'bg-white border border-stone-200 text-stone-700 hover:bg-stone-100'
             }`}
           >
@@ -1573,7 +1573,7 @@ export const PosTerminal: React.FC = () => {
               onClick={() => setSelectedCategory(cat.id)}
               className={`px-3 py-1.5 rounded-full text-xs font-semibold whitespace-nowrap transition-colors ${
                 selectedCategory === cat.id
-                  ? 'bg-amber-600 text-white shadow-xs'
+                  ? 'bg-amber-700 text-white shadow-xs'
                   : 'bg-white border border-stone-200 text-stone-700 hover:bg-stone-100'
               }`}
             >
@@ -1618,12 +1618,12 @@ export const PosTerminal: React.FC = () => {
                   >
                     {/* Top Tag: Unit & In-Cart Badge */}
                     <div className="flex items-center justify-between w-full mb-1.5">
-                      <span className="text-[10px] font-semibold text-stone-500 uppercase tracking-wider">
+                      <span className="text-[11px] font-semibold text-stone-500 uppercase tracking-wider">
                         {product.unit}
                       </span>
 
                       {inCart && (
-                        <span className="inline-flex items-center px-1.5 py-0.2 bg-amber-600 text-white rounded text-[10px] font-black">
+                        <span className="inline-flex items-center px-1.5 py-0.2 bg-amber-700 text-white rounded text-[11px] font-black">
                           {inCart.quantity} in cart
                         </span>
                       )}
@@ -1634,7 +1634,7 @@ export const PosTerminal: React.FC = () => {
                       <h4 className="text-xs font-bold text-stone-900 leading-snug line-clamp-2">
                         {product.name}
                       </h4>
-                      <p className="text-[10px] text-stone-500 font-medium truncate mt-0.5">
+                      <p className="text-[11px] text-stone-500 font-medium truncate mt-0.5">
                         {product.brand} | {product.sku}
                       </p>
                     </div>
@@ -1646,7 +1646,7 @@ export const PosTerminal: React.FC = () => {
                           Rs. {product.selling_price.toLocaleString()}
                         </div>
                         {product.wholesale_price > 0 && (
-                          <div className="text-[9px] text-stone-500">
+                          <div className="text-[11px] text-stone-500">
                             Ws: Rs. {product.wholesale_price.toLocaleString()}
                           </div>
                         )}
@@ -1654,7 +1654,7 @@ export const PosTerminal: React.FC = () => {
 
                       <div className="text-right">
                         <span
-                          className={`inline-block px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                          className={`inline-block px-1.5 py-0.5 rounded text-[11px] font-bold ${
                             isOutOfStock
                               ? 'bg-rose-100 text-rose-800'
                               : isLowStock
@@ -1682,7 +1682,7 @@ export const PosTerminal: React.FC = () => {
               <ShoppingCart className="w-5 h-5" />
             </div>
             {cart.length > 0 && (
-              <span className="absolute -top-1 -right-1 bg-amber-500 text-stone-950 font-black text-[10px] w-4 h-4 rounded-full flex items-center justify-center shadow-xs">
+              <span className="absolute -top-1 -right-1 bg-amber-700 text-stone-950 font-black text-[11px] w-4 h-4 rounded-full flex items-center justify-center shadow-xs">
                 {cart.length}
               </span>
             )}
@@ -1700,7 +1700,7 @@ export const PosTerminal: React.FC = () => {
         <button
           type="button"
           onClick={() => setIsMobileCartOpen(true)}
-          className="px-4 py-2.5 bg-amber-600 hover:bg-amber-500 active:scale-[0.98] text-white rounded-lg text-xs font-bold shadow-sm flex items-center space-x-2 transition-colors focus:outline-none focus:ring-2 focus:ring-amber-500 focus:ring-offset-2 focus:ring-offset-stone-900"
+          className="px-4 py-2.5 bg-amber-700 hover:bg-amber-800 active:scale-[0.98] text-white rounded-lg text-xs font-bold shadow-sm flex items-center space-x-2 transition-colors focus:outline-none focus:ring-2 focus:ring-amber-500 focus:ring-offset-2 focus:ring-offset-stone-900"
         >
           <span>View Cart & Pay</span>
           <ArrowRight className="w-4 h-4" />
@@ -1729,7 +1729,7 @@ export const PosTerminal: React.FC = () => {
                   <UserCheck className="w-3.5 h-3.5 text-amber-600" />
                   <span>Cashier / Billed By</span>
                 </label>
-                <div className="flex items-center space-x-1.5 text-[10px]">
+                <div className="flex items-center space-x-1.5 text-[11px]">
 
                   <span className="text-stone-400 font-medium">Prints on Bill</span>
                 </div>
@@ -1792,11 +1792,11 @@ export const PosTerminal: React.FC = () => {
                         {selectedCustomer?.name || 'No customer selected'}
                       </span>
                       {selectedCustomer ? (
-                        <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800">
+                        <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 text-amber-800">
                           Khata Account
                         </span>
                       ) : (
-                        <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-stone-200 text-stone-700">
+                        <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-stone-200 text-stone-700">
                           Mobile likhein
                         </span>
                       )}
@@ -1812,7 +1812,7 @@ export const PosTerminal: React.FC = () => {
                 <div className="flex items-center space-x-2 shrink-0 ml-2">
                   {selectedCustomer && !selectedCustomer.is_walk_in && (
                     <div className="text-right">
-                      <div className="text-[9px] uppercase font-bold text-stone-400">Khata Due</div>
+                      <div className="text-[11px] uppercase font-bold text-stone-400">Khata Due</div>
                       <div className="text-xs font-black text-rose-700">
                         Rs. {Number(selectedCustomer.outstanding_balance || 0).toLocaleString()}
                       </div>
@@ -1861,7 +1861,7 @@ export const PosTerminal: React.FC = () => {
                         <button
                           type="button"
                           onClick={() => setShowAddCustomerModal(true)}
-                          className="px-3 py-1 bg-amber-600 text-white rounded text-[11px] font-bold"
+                          className="px-3 py-1 bg-amber-700 text-white rounded text-[11px] font-bold"
                         >
                           Add as New Contractor
                         </button>
@@ -1899,9 +1899,9 @@ export const PosTerminal: React.FC = () => {
                                   {cust.name}
                                 </span>
                                 {cust.is_walk_in ? (
-                                  <span className="text-[10px] text-stone-500 font-semibold">(Walk-in)</span>
+                                  <span className="text-[11px] text-stone-500 font-semibold">(Walk-in)</span>
                                 ) : (
-                                  <span className="text-[10px] text-amber-700 font-bold">(Contractor)</span>
+                                  <span className="text-[11px] text-amber-700 font-bold">(Contractor)</span>
                                 )}
                               </div>
                               <div className="text-[11px] text-stone-500 truncate mt-0.5">
@@ -1911,16 +1911,16 @@ export const PosTerminal: React.FC = () => {
 
                             <div className="text-right shrink-0">
                               {hasDue ? (
-                                <span className="inline-block px-2 py-0.5 rounded-full text-[10px] font-black bg-rose-100 text-rose-800 border border-rose-200">
+                                <span className="inline-block px-2 py-0.5 rounded-full text-[11px] font-black bg-rose-100 text-rose-800 border border-rose-200">
                                   Due: Rs. {cust.outstanding_balance.toLocaleString()}
                                 </span>
                               ) : (
-                                <span className="inline-block px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800">
+                                <span className="inline-block px-2 py-0.5 rounded-full text-[11px] font-bold bg-emerald-100 text-emerald-800">
                                   Clear Khata
                                 </span>
                               )}
                               {cust.credit_limit > 0 && (
-                                <div className="text-[9px] text-stone-400 mt-0.5">
+                                <div className="text-[11px] text-stone-400 mt-0.5">
                                   Limit: Rs. {cust.credit_limit.toLocaleString()}
                                 </div>
                               )}
@@ -1942,21 +1942,21 @@ export const PosTerminal: React.FC = () => {
                     <ShieldAlert className="w-4 h-4 text-amber-700 shrink-0" />
                     <span>Contractor Khata Active Ledger</span>
                   </div>
-                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-200 text-amber-900">
+                  <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-amber-200 text-amber-900">
                     {selectedCustomer.phone || 'Verified'}
                   </span>
                 </div>
 
                 <div className="grid grid-cols-2 gap-2.5 pt-1 border-t border-amber-200/80 text-xs">
                   <div className="bg-white p-2.5 rounded-lg border border-stone-200">
-                    <span className="block text-[10px] uppercase font-bold text-stone-500">Current Due (Khata)</span>
+                    <span className="block text-[11px] uppercase font-bold text-stone-500">Current Due (Khata)</span>
                     <span className="text-sm font-black text-rose-700">
                       Rs. {selectedCustomer.outstanding_balance?.toLocaleString()}
                     </span>
                   </div>
 
                   <div className="bg-white p-2.5 rounded-lg border border-stone-200">
-                    <span className="block text-[10px] uppercase font-bold text-stone-500">Credit Limit</span>
+                    <span className="block text-[11px] uppercase font-bold text-stone-500">Credit Limit</span>
                     <span className="text-xs font-bold text-stone-800">
                       {selectedCustomer.credit_limit > 0
                         ? `Rs. ${selectedCustomer.credit_limit.toLocaleString()}`
@@ -2009,7 +2009,7 @@ export const PosTerminal: React.FC = () => {
                         <h5 className="text-xs font-bold text-stone-900 truncate">
                           {item.product.name}
                         </h5>
-                        <div className="text-[10px] text-stone-500 flex items-center space-x-2 mt-0.5">
+                        <div className="text-[11px] text-stone-500 flex items-center space-x-2 mt-0.5">
                           <span>{item.product.brand}</span>
                           <span>•</span>
                           <span className="font-semibold text-stone-600 uppercase">{item.product.unit}</span>
@@ -2033,7 +2033,7 @@ export const PosTerminal: React.FC = () => {
                       <div className="grid grid-cols-2 gap-2 text-xs">
                         {/* Column 1: Total Purchased (Paid) */}
                         <div>
-                          <label className="block text-[10px] font-bold uppercase text-stone-600 tracking-wider mb-1">
+                          <label className="block text-[11px] font-bold uppercase text-stone-600 tracking-wider mb-1">
                             Total Purchased:
                           </label>
                           <div className="flex items-center space-x-1">
@@ -2063,13 +2063,13 @@ export const PosTerminal: React.FC = () => {
                         {/* Column 2: Delivered / Picked Up */}
                         <div>
                           <div className="flex items-center justify-between mb-1">
-                            <label className="text-[10px] font-bold uppercase text-stone-600 tracking-wider">
+                            <label className="text-[11px] font-bold uppercase text-stone-600 tracking-wider">
                               Delivered / Picked:
                             </label>
                             <button
                               type="button"
                               onClick={() => updateDeliveredQuantity(item.product.id, item.quantity)}
-                              className="text-[9px] font-bold text-amber-700 hover:text-amber-900 underline"
+                              className="text-[11px] font-bold text-amber-700 hover:text-amber-900 underline"
                               title="Set full pickup now"
                             >
                               All
@@ -2088,7 +2088,7 @@ export const PosTerminal: React.FC = () => {
                             <button
                               type="button"
                               onClick={() => updateDeliveredQuantity(item.product.id, 0)}
-                              className="px-2 py-1 text-[10px] font-bold rounded-md bg-stone-200 hover:bg-stone-300 text-stone-700 shadow-2xs"
+                              className="px-2 py-1 text-[11px] font-bold rounded-md bg-stone-200 hover:bg-stone-300 text-stone-700 shadow-2xs"
                               title="Set to 0 (Customer will pick up later)"
                             >
                               0
@@ -2099,18 +2099,18 @@ export const PosTerminal: React.FC = () => {
 
                       {/* Auto-Calculated Remaining Balance Row */}
                       <div className="pt-1.5 border-t border-stone-200/60 flex items-center justify-between text-[11px]">
-                        <span className="text-[10px] font-semibold text-stone-500">Delivery Status:</span>
+                        <span className="text-[11px] font-semibold text-stone-500">Delivery Status:</span>
                         {isFullyDelivered ? (
-                          <span className="inline-flex items-center space-x-1 px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-100 text-emerald-800">
+                          <span className="inline-flex items-center space-x-1 px-2 py-0.5 rounded text-[11px] font-bold bg-emerald-100 text-emerald-800">
                             <Check className="w-3 h-3" />
                             <span>Fully Picked ({delivered} {item.product.unit})</span>
                           </span>
                         ) : isPendingPickup ? (
-                          <span className="inline-flex items-center space-x-1 px-2 py-0.5 rounded text-[10px] font-black bg-rose-100 text-rose-800">
+                          <span className="inline-flex items-center space-x-1 px-2 py-0.5 rounded text-[11px] font-black bg-rose-100 text-rose-800">
                             <span>Pending: {remaining} {item.product.unit} remaining</span>
                           </span>
                         ) : (
-                          <span className="inline-flex items-center space-x-1 px-2 py-0.5 rounded text-[10px] font-black bg-amber-100 text-amber-900 border border-amber-300">
+                          <span className="inline-flex items-center space-x-1 px-2 py-0.5 rounded text-[11px] font-black bg-amber-100 text-amber-900 border border-amber-300">
                             <span>Picked: {delivered} | Balance: {remaining} {item.product.unit}</span>
                           </span>
                         )}
@@ -2126,7 +2126,7 @@ export const PosTerminal: React.FC = () => {
                           type="button"
                           disabled={!isAdmin}
                           onClick={() => togglePriceTier(item.product.id)}
-                          className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase transition-colors disabled:opacity-60 disabled:cursor-not-allowed ${
+                          className={`px-2 py-0.5 rounded text-[11px] font-bold uppercase transition-colors disabled:opacity-60 disabled:cursor-not-allowed ${
                             item.priceTier === 'wholesale'
                               ? 'bg-amber-100 text-amber-800 border border-amber-200'
                               : 'bg-stone-100 text-stone-700 hover:bg-stone-200'
@@ -2136,9 +2136,9 @@ export const PosTerminal: React.FC = () => {
                           {item.priceTier === 'wholesale' ? 'Wholesale' : 'Retail'}
                         </button>
                         {!isAdmin && (
-                          <span className="text-[9px] text-stone-400">Wholesale: ADMIN only</span>
+                          <span className="text-[11px] text-stone-400">Wholesale: ADMIN only</span>
                         )}
-                        <span className="text-[10px] text-stone-500">
+                        <span className="text-[11px] text-stone-500">
                           @ Rs. {item.unitPrice.toLocaleString()}
                         </span>
                       </div>
@@ -2147,7 +2147,7 @@ export const PosTerminal: React.FC = () => {
                         <div className="font-black text-stone-900">
                           Rs. {item.lineTotal.toLocaleString()}
                         </div>
-                        <div className="text-[9px] text-stone-400">
+                        <div className="text-[11px] text-stone-400">
                           Billed on {item.quantity} {item.product.unit}
                         </div>
                       </div>
@@ -2193,7 +2193,7 @@ export const PosTerminal: React.FC = () => {
                 />
               </div>
               {!isAdmin && (
-                <p className={`text-[10px] text-right ${discountOverCashierCap ? 'text-rose-700 font-bold' : 'text-stone-400'}`}>
+                <p className={`text-[11px] text-right ${discountOverCashierCap ? 'text-rose-700 font-bold' : 'text-stone-400'}`}>
                   Cashier discount limit: max {CASHIER_DISCOUNT_CAP_PERCENT}% (Rs. {cashierDiscountCap.toLocaleString()}). Zyada discount ADMIN se karwayein.
                 </p>
               )}
@@ -2201,7 +2201,7 @@ export const PosTerminal: React.FC = () => {
               <div className="flex items-center justify-between">
                 <span className="flex items-center space-x-1">
                   <span>Loading / Unloading Fee:</span>
-                  <span className="text-[10px] text-stone-400 font-normal">
+                  <span className="text-[11px] text-stone-400 font-normal">
                     {isAdmin ? '(Optional)' : '(ADMIN only)'}
                   </span>
                 </span>
@@ -2220,7 +2220,7 @@ export const PosTerminal: React.FC = () => {
                 </div>
               </div>
               {!isAdmin && (
-                <p className="text-[10px] text-stone-400 text-right">
+                <p className="text-[11px] text-stone-400 text-right">
                   Loading fee can only be added by an ADMIN.
                 </p>
               )}
@@ -2259,7 +2259,7 @@ export const PosTerminal: React.FC = () => {
 
             {/* Payment Method Selector */}
             <div>
-              <label className="block text-[10px] uppercase font-bold text-stone-500 tracking-wider mb-1.5">
+              <label className="block text-[11px] uppercase font-bold text-stone-500 tracking-wider mb-1.5">
                 Payment Method
               </label>
               <div className="grid grid-cols-4 gap-1.5">
@@ -2293,7 +2293,7 @@ export const PosTerminal: React.FC = () => {
             {/* Amount Paid & Due / Return Calculation */}
             <div className="grid grid-cols-2 gap-2 text-xs">
               <div>
-                <label className="block text-[10px] uppercase font-bold text-stone-500 mb-1">
+                <label className="block text-[11px] uppercase font-bold text-stone-500 mb-1">
                   Cash Received / Tendered (Rs.)
                 </label>
                 <input
@@ -2307,7 +2307,7 @@ export const PosTerminal: React.FC = () => {
               </div>
 
               <div>
-                <label className="block text-[10px] uppercase font-bold text-stone-500 mb-1">
+                <label className="block text-[11px] uppercase font-bold text-stone-500 mb-1">
                   {changeToReturn > 0 ? 'Change Return' : 'Khata / Due'}
                 </label>
                 {changeToReturn > 0 ? (
@@ -2334,7 +2334,7 @@ export const PosTerminal: React.FC = () => {
             title="Clear Cart"
           >
             <Trash2 className="w-4 h-4 mb-0.5" />
-            <span className="text-[10px] uppercase tracking-wider font-bold">Clear</span>
+            <span className="text-[11px] uppercase tracking-wider font-bold">Clear</span>
           </button>
 
           <button
@@ -2349,7 +2349,7 @@ export const PosTerminal: React.FC = () => {
             ) : (
               <FileText className="w-4 h-4 mb-0.5" />
             )}
-            <span className="text-[10px] uppercase tracking-wider font-bold">Estimate</span>
+            <span className="text-[11px] uppercase tracking-wider font-bold">Estimate</span>
           </button>
 
           <button
@@ -2370,13 +2370,13 @@ export const PosTerminal: React.FC = () => {
                 <div className="text-xs sm:text-sm font-bold tracking-wide leading-tight">
                   {isSubmitting ? 'Processing Bill...' : 'Payment / Confirm Order'}
                 </div>
-                <div className="text-[10px] text-stone-300 font-medium leading-tight mt-0.5">
+                <div className="text-[11px] text-stone-300 font-medium leading-tight mt-0.5">
                   {cart.length} {cart.length === 1 ? 'item' : 'items'} • {paymentMethod}
                 </div>
               </div>
             </div>
 
-            <div className="px-3 py-1.5 bg-amber-500 text-stone-950 rounded-lg font-black text-sm sm:text-base tracking-tight shrink-0 ml-2">
+            <div className="px-3 py-1.5 bg-amber-700 text-stone-950 rounded-lg font-black text-sm sm:text-base tracking-tight shrink-0 ml-2">
               Rs. {grandTotal.toLocaleString()}
             </div>
           </button>
@@ -2396,7 +2396,7 @@ export const PosTerminal: React.FC = () => {
               <button
                 type="button"
                 onClick={() => setIsMobileCartOpen(false)}
-                className="p-1.5 text-stone-400 hover:text-white rounded-lg bg-stone-800 transition-colors"
+                className="p-2 text-stone-400 hover:text-white rounded-lg bg-stone-800 transition-colors"
               >
                 <X className="w-5 h-5" />
               </button>
@@ -2413,7 +2413,7 @@ export const PosTerminal: React.FC = () => {
                       <UserCheck className="w-3.5 h-3.5 text-amber-600" />
                       <span>Cashier / Billed By</span>
                     </label>
-                    <div className="flex items-center space-x-1.5 text-[10px]">
+                    <div className="flex items-center space-x-1.5 text-[11px]">
 
                       <span className="text-stone-400 font-medium">Prints on Bill</span>
                     </div>
@@ -2471,11 +2471,11 @@ export const PosTerminal: React.FC = () => {
                             {selectedCustomer?.name || 'No customer selected'}
                           </span>
                           {selectedCustomer ? (
-                            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800">
+                            <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 text-amber-800">
                               Khata
                             </span>
                           ) : (
-                            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-stone-200 text-stone-700">
+                            <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-stone-200 text-stone-700">
                               Mobile likhein
                             </span>
                           )}
@@ -2560,11 +2560,11 @@ export const PosTerminal: React.FC = () => {
                               </div>
                               <div className="text-right shrink-0">
                                 {cust.outstanding_balance > 0 ? (
-                                  <span className="text-[10px] font-black text-rose-700">
+                                  <span className="text-[11px] font-black text-rose-700">
                                     Rs. {cust.outstanding_balance.toLocaleString()}
                                   </span>
                                 ) : (
-                                  <span className="text-[10px] font-bold text-emerald-700">Clear</span>
+                                  <span className="text-[11px] font-bold text-emerald-700">Clear</span>
                                 )}
                               </div>
                             </button>
@@ -2609,12 +2609,12 @@ export const PosTerminal: React.FC = () => {
                         <div className="flex items-start justify-between">
                           <div className="flex-1 min-w-0 pr-2">
                             <h5 className="text-xs font-bold text-stone-900 truncate">{item.product.name}</h5>
-                            <p className="text-[10px] text-stone-500">{item.product.brand} • {item.product.unit}</p>
+                            <p className="text-[11px] text-stone-500">{item.product.brand} • {item.product.unit}</p>
                           </div>
                           <button
                             type="button"
                             onClick={() => removeFromCart(item.product.id)}
-                            className="text-stone-400 hover:text-rose-600 p-1"
+                            className="text-stone-400 hover:text-rose-600 p-2"
                           >
                             <Trash2 className="w-3.5 h-3.5" />
                           </button>
@@ -2622,7 +2622,7 @@ export const PosTerminal: React.FC = () => {
 
                         <div className="grid grid-cols-2 gap-2 bg-stone-50 p-2 rounded-lg text-xs">
                           <div>
-                            <span className="text-[10px] font-bold text-stone-600 block mb-0.5">Purchased:</span>
+                            <span className="text-[11px] font-bold text-stone-600 block mb-0.5">Purchased:</span>
                             <div className="flex items-center space-x-1">
                               <button
                                 type="button"
@@ -2648,7 +2648,7 @@ export const PosTerminal: React.FC = () => {
                           </div>
 
                           <div>
-                            <span className="text-[10px] font-bold text-stone-600 block mb-0.5">Picked:</span>
+                            <span className="text-[11px] font-bold text-stone-600 block mb-0.5">Picked:</span>
                             <div className="flex items-center space-x-1">
                               <QuantityInput
                                 value={delivered}
@@ -2660,7 +2660,7 @@ export const PosTerminal: React.FC = () => {
                               <button
                                 type="button"
                                 onClick={() => updateDeliveredQuantity(item.product.id, item.quantity)}
-                                className="text-[10px] font-bold text-amber-700 underline"
+                                className="text-[11px] font-bold text-amber-700 underline"
                               >
                                 All
                               </button>
@@ -2670,7 +2670,7 @@ export const PosTerminal: React.FC = () => {
 
                         {renderOverStockWarning(item)}
                         {remaining > 0 && (
-                          <div className="text-[10px] font-black text-amber-800 bg-amber-50 border border-amber-200 rounded px-2 py-1">
+                          <div className="text-[11px] font-black text-amber-800 bg-amber-50 border border-amber-200 rounded px-2 py-1">
                             Picked: {delivered} | Remaining: {remaining} {item.product.unit}
                           </div>
                         )}
@@ -2680,7 +2680,7 @@ export const PosTerminal: React.FC = () => {
                             disabled={!isAdmin}
                             title={isAdmin ? 'Toggle Retail / Wholesale Price' : 'Wholesale price sirf ADMIN laga sakta hai'}
                             onClick={() => togglePriceTier(item.product.id)}
-                            className="text-[10px] font-bold px-2 py-0.5 rounded bg-stone-100 text-stone-700 disabled:opacity-60 disabled:cursor-not-allowed"
+                            className="text-[11px] font-bold px-2 py-0.5 rounded bg-stone-100 text-stone-700 disabled:opacity-60 disabled:cursor-not-allowed"
                           >
                             {item.priceTier === 'wholesale' ? 'Wholesale' : 'Retail'} @ Rs. {item.unitPrice.toLocaleString()}
                           </button>
@@ -2713,19 +2713,19 @@ export const PosTerminal: React.FC = () => {
                     />
                   </div>
                   {!isAdmin && (
-                    <p className={`text-[10px] text-right ${discountOverCashierCap ? 'text-rose-700 font-bold' : 'text-stone-400'}`}>
+                    <p className={`text-[11px] text-right ${discountOverCashierCap ? 'text-rose-700 font-bold' : 'text-stone-400'}`}>
                       Cashier discount limit: max {CASHIER_DISCOUNT_CAP_PERCENT}% (Rs. {cashierDiscountCap.toLocaleString()}). Zyada discount ADMIN se karwayein.
                     </p>
                   )}
                   <div className="flex items-center justify-between">
                     <span className="flex items-center space-x-1">
                       <span>Loading / Unloading Fee:</span>
-                      <span className="text-[10px] text-stone-400 font-normal">
+                      <span className="text-[11px] text-stone-400 font-normal">
                         {isAdmin ? '(Opt)' : '(ADMIN only)'}
                       </span>
                     </span>
                     <div className="relative">
-                      <span className="absolute left-2 top-1/2 -translate-y-1/2 text-stone-400 text-[10px] font-bold">Rs.</span>
+                      <span className="absolute left-2 top-1/2 -translate-y-1/2 text-stone-400 text-[11px] font-bold">Rs.</span>
                       <input
                         type="number"
                         min="0"
@@ -2739,7 +2739,7 @@ export const PosTerminal: React.FC = () => {
                     </div>
                   </div>
                   {!isAdmin && (
-                    <p className="text-[10px] text-stone-400 text-right">
+                    <p className="text-[11px] text-stone-400 text-right">
                       Loading fee can only be added by an ADMIN.
                     </p>
                   )}
@@ -2774,7 +2774,7 @@ export const PosTerminal: React.FC = () => {
                   </div>
                 )}
                 <div>
-                  <label className="block text-[10px] uppercase font-bold text-stone-500 mb-1">
+                  <label className="block text-[11px] uppercase font-bold text-stone-500 mb-1">
                     Payment Method
                   </label>
                   <div className="grid grid-cols-4 gap-1">
@@ -2783,7 +2783,7 @@ export const PosTerminal: React.FC = () => {
                         key={pm}
                         type="button"
                         onClick={() => handlePaymentMethodChange(pm as any)}
-                        className={`py-2 rounded-lg text-[10px] font-bold transition-colors ${
+                        className={`py-2 rounded-lg text-[11px] font-bold transition-colors ${
                           paymentMethod === pm
                             ? 'bg-stone-900 text-white border border-stone-900 shadow-sm'
                             : 'bg-white text-stone-600 border border-stone-200 hover:border-amber-400 hover:text-stone-900'
@@ -2797,7 +2797,7 @@ export const PosTerminal: React.FC = () => {
 
                 <div className="grid grid-cols-2 gap-2 text-xs">
                   <div>
-                    <label className="block text-[10px] font-bold text-stone-500 mb-0.5">Cash Received (Rs.)</label>
+                    <label className="block text-[11px] font-bold text-stone-500 mb-0.5">Cash Received (Rs.)</label>
                     <input
                       type="number"
                       value={paidAmount}
@@ -2806,7 +2806,7 @@ export const PosTerminal: React.FC = () => {
                     />
                   </div>
                   <div>
-                    <label className="block text-[10px] font-bold text-stone-500 mb-0.5">
+                    <label className="block text-[11px] font-bold text-stone-500 mb-0.5">
                       {changeToReturn > 0 ? 'Change' : 'Khata Due'}
                     </label>
                     <div className="py-1.5 px-2 bg-stone-100 font-black rounded-lg text-center">
@@ -2827,7 +2827,7 @@ export const PosTerminal: React.FC = () => {
                 title="Clear Cart"
               >
                 <Trash2 className="w-4 h-4 mb-0.5" />
-                <span className="text-[10px] uppercase tracking-wider font-bold">Clear</span>
+                <span className="text-[11px] uppercase tracking-wider font-bold">Clear</span>
               </button>
 
               <button
@@ -2842,7 +2842,7 @@ export const PosTerminal: React.FC = () => {
                 ) : (
                   <FileText className="w-4 h-4 mb-0.5" />
                 )}
-                <span className="text-[9px] uppercase tracking-wide font-bold">Estimate</span>
+                <span className="text-[11px] uppercase tracking-wide font-bold">Estimate</span>
               </button>
 
               <button
@@ -2863,13 +2863,13 @@ export const PosTerminal: React.FC = () => {
                     <div className="text-[11px] sm:text-sm font-bold tracking-wide leading-tight truncate">
                       {isSubmitting ? 'Processing Bill...' : 'Payment / Confirm Order'}
                     </div>
-                    <div className="text-[10px] text-stone-300 font-medium leading-tight mt-0.5 truncate">
+                    <div className="text-[11px] text-stone-300 font-medium leading-tight mt-0.5 truncate">
                       {cart.length} {cart.length === 1 ? 'item' : 'items'} • {paymentMethod}
                     </div>
                   </div>
                 </div>
 
-                <div className="px-2 py-1.5 bg-amber-500 text-stone-950 rounded-lg font-black text-xs sm:text-base tracking-tight shrink-0 ml-1 whitespace-nowrap">
+                <div className="px-2 py-1.5 bg-amber-700 text-stone-950 rounded-lg font-black text-xs sm:text-base tracking-tight shrink-0 ml-1 whitespace-nowrap">
                   Rs. {grandTotal.toLocaleString()}
                 </div>
               </button>
@@ -2996,7 +2996,7 @@ export const PosTerminal: React.FC = () => {
                 </button>
                 <button
                   type="submit"
-                  className="px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-xs font-semibold"
+                  className="px-4 py-2 bg-amber-700 hover:bg-amber-800 text-white rounded-lg text-xs font-semibold"
                 >
                   Save Customer
                 </button>

@@ -227,7 +227,7 @@ const MainLayout: React.FC = () => {
           <button
             type="button"
             onClick={() => navigate(currentView)}
-            className="px-3 py-1 bg-amber-700 hover:bg-amber-600 text-white rounded font-bold text-xs shadow-xs transition-colors"
+            className="px-3 py-1 bg-amber-700 hover:bg-amber-800 text-white rounded font-bold text-xs shadow-xs transition-colors"
           >
             ← Return to Store POS & Management
           </button>

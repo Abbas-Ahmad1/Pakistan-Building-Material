@@ -281,7 +281,7 @@ export const UsersManagement: React.FC<UsersManagementProps> = ({ onBack }) => {
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs border-collapse">
               <thead>
-                <tr className="border-b border-stone-200 text-stone-500 uppercase tracking-wider text-[10px] bg-stone-50/30">
+                <tr className="border-b border-stone-200 text-stone-500 uppercase tracking-wider text-[11px] bg-stone-50/30">
                   <th className="py-3 px-4 font-semibold">User</th>
                   <th className="py-3 px-4 font-semibold">Username</th>
                   <th className="py-3 px-4 font-semibold">Email</th>
@@ -307,7 +307,7 @@ export const UsersManagement: React.FC<UsersManagementProps> = ({ onBack }) => {
                       <td className="py-3 px-4 font-semibold text-stone-900 flex items-center space-x-2">
                         <div
                           className={`w-7 h-7 rounded-full flex items-center justify-center font-bold text-xs ${
-                            isAdmin ? 'bg-amber-100 text-amber-900' : 'bg-blue-100 text-blue-900'
+                            isAdmin ? 'bg-amber-100 text-amber-900' : 'bg-stone-100 text-stone-900'
                           }`}
                         >
                           {u.name.charAt(0)}
@@ -318,10 +318,10 @@ export const UsersManagement: React.FC<UsersManagementProps> = ({ onBack }) => {
                       <td className="py-3 px-4 text-stone-500">{u.email}</td>
                       <td className="py-3 px-4">
                         <span
-                          className={`inline-flex items-center space-x-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold ${
+                          className={`inline-flex items-center space-x-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold ${
                             isAdmin
                               ? 'bg-amber-100 text-amber-900 border border-amber-200'
-                              : 'bg-blue-100 text-blue-900 border border-blue-200'
+                              : 'bg-stone-100 text-stone-900 border border-stone-200'
                           }`}
                         >
                           {isAdmin ? <ShieldCheck className="w-3 h-3" /> : <UserIcon className="w-3 h-3" />}
@@ -336,7 +336,7 @@ export const UsersManagement: React.FC<UsersManagementProps> = ({ onBack }) => {
                       </td>
                       <td className="py-3 px-4 text-center">
                         <span
-                          className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                          className={`px-2 py-0.5 rounded-full text-[11px] font-bold ${
                             u.status === 'active'
                               ? 'bg-emerald-100 text-emerald-800'
                               : 'bg-stone-200 text-stone-600'
@@ -386,7 +386,7 @@ export const UsersManagement: React.FC<UsersManagementProps> = ({ onBack }) => {
                 <button
                   type="button"
                   onClick={closeEditModal}
-                  className="p-1 text-stone-400 hover:text-stone-700 rounded-lg"
+                  className="p-2 text-stone-400 hover:text-stone-700 rounded-lg"
                 >
                   <X className="w-4 h-4" />
                 </button>
@@ -424,7 +424,7 @@ export const UsersManagement: React.FC<UsersManagementProps> = ({ onBack }) => {
                     title="Username cannot be changed"
                     className="w-full px-3 py-2 border border-stone-200 bg-stone-100 text-stone-500 rounded-lg text-xs font-mono focus:outline-none"
                   />
-                  <p className="text-[10px] text-stone-400 mt-1">Username (login ID) cannot be changed.</p>
+                  <p className="text-[11px] text-stone-400 mt-1">Username (login ID) cannot be changed.</p>
                 </div>
 
                 <div className="grid grid-cols-3 gap-3">
@@ -549,7 +549,7 @@ export const UsersManagement: React.FC<UsersManagementProps> = ({ onBack }) => {
                 <button
                   type="button"
                   onClick={() => setShowCreateModal(false)}
-                  className="p-1 text-stone-400 hover:text-stone-700 rounded-lg"
+                  className="p-2 text-stone-400 hover:text-stone-700 rounded-lg"
                 >
                   <X className="w-4 h-4" />
                 </button>
@@ -686,7 +686,7 @@ export const UsersManagement: React.FC<UsersManagementProps> = ({ onBack }) => {
 
           <div className="bg-white p-5 rounded-xl border border-stone-200 shadow-xs">
             <div className="flex items-center space-x-2 mb-2">
-              <UserIcon className="w-4 h-4 text-blue-700" />
+              <UserIcon className="w-4 h-4 text-stone-700" />
               <h3 className="font-bold text-stone-900 text-sm">CASHIER (Counter Staff)</h3>
             </div>
             <ul className="text-xs text-stone-600 space-y-1.5 list-disc list-inside">

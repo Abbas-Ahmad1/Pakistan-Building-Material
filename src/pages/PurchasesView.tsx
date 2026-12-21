@@ -624,7 +624,7 @@ export const PurchasesView: React.FC = () => {
         <div className="p-4 bg-white rounded-xl border border-stone-200 shadow-xs">
           <div className="flex items-center justify-between">
             <span className="text-xs font-bold text-stone-500 uppercase tracking-wider">Total Stock Value Purchased</span>
-            <TrendingDown className="w-4 h-4 text-blue-600" />
+            <TrendingDown className="w-4 h-4 text-stone-600" />
           </div>
           <div className="mt-2 text-2xl font-black text-stone-900">
             Rs. {(Number(summary.total_inward_value) || 0).toLocaleString()}
@@ -674,7 +674,7 @@ export const PurchasesView: React.FC = () => {
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse text-xs">
             <thead>
-              <tr className="bg-stone-50 text-stone-600 font-bold uppercase border-b border-stone-200 text-[10px] tracking-wider">
+              <tr className="bg-stone-50 text-stone-600 font-bold uppercase border-b border-stone-200 text-[11px] tracking-wider">
                 <th className="py-3 px-4">PO / Bill #</th>
                 <th className="py-3 px-4">Date & Time</th>
                 <th className="py-3 px-4">Supplier / Factory</th>
@@ -718,7 +718,7 @@ export const PurchasesView: React.FC = () => {
 
                     <td className="py-3 px-4">
                       <div className="font-bold text-stone-900">{po.supplier_company || po.supplier_contact || '-'}</div>
-                      <span className="text-[10px] text-stone-500">Contact: {po.supplier_contact || '-'}</span>
+                      <span className="text-[11px] text-stone-500">Contact: {po.supplier_contact || '-'}</span>
                     </td>
 
                     <td className="py-3 px-4 text-center font-medium text-stone-600">
@@ -739,7 +739,7 @@ export const PurchasesView: React.FC = () => {
 
                     <td className="py-3 px-4 text-center">
                       <span
-                        className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                        className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-bold ${
                           po.payment_status === 'PAID'
                             ? 'bg-emerald-100 text-emerald-800'
                             : po.payment_status === 'PARTIAL'
@@ -756,32 +756,32 @@ export const PurchasesView: React.FC = () => {
                         <button
                           type="button"
                           onClick={() => openPurchaseDetails(po.id)}
-                          className="p-1.5 bg-stone-100 hover:bg-stone-200 text-stone-700 rounded-lg transition-colors inline-flex items-center space-x-1"
+                          className="p-2 bg-stone-100 hover:bg-stone-200 text-stone-700 rounded-lg transition-colors inline-flex items-center space-x-1"
                           title="View Bill Details"
                         >
                           <FileText className="w-3.5 h-3.5" />
-                          <span className="text-[10px] font-semibold">Details</span>
+                          <span className="text-[11px] font-semibold">Details</span>
                         </button>
                         {isAdmin && Number(po.due_amount) > 0 && (
                         <button
                           type="button"
                           onClick={() => openPayBill(po)}
-                          className="p-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg transition-colors inline-flex items-center space-x-1"
+                          className="p-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg transition-colors inline-flex items-center space-x-1"
                           title="Record payment against this bill"
                         >
                           <DollarSign className="w-3.5 h-3.5" />
-                          <span className="text-[10px] font-semibold">Pay</span>
+                          <span className="text-[11px] font-semibold">Pay</span>
                         </button>
                         )}
                         {isAdmin && (
                         <button
                           type="button"
                           onClick={() => openReturnModal(po.id)}
-                          className="p-1.5 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200/60 rounded-lg transition-colors inline-flex items-center space-x-1"
+                          className="p-2 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200/60 rounded-lg transition-colors inline-flex items-center space-x-1"
                           title="Return Stock to Supplier"
                         >
                           <RotateCcw className="w-3.5 h-3.5" />
-                          <span className="text-[10px] font-semibold">Return</span>
+                          <span className="text-[11px] font-semibold">Return</span>
                         </button>
                         )}
                       </div>
@@ -866,7 +866,7 @@ export const PurchasesView: React.FC = () => {
                   <button
                     type="button"
                     onClick={addLineItem}
-                    className="px-2.5 py-1 bg-amber-600 hover:bg-amber-700 text-white rounded text-xs font-bold flex items-center space-x-1"
+                    className="px-2.5 py-1 bg-amber-700 hover:bg-amber-800 text-white rounded text-xs font-bold flex items-center space-x-1"
                   >
                     <Plus className="w-3.5 h-3.5" />
                     <span>Add Item</span>
@@ -887,7 +887,7 @@ export const PurchasesView: React.FC = () => {
                       >
                         <div className="grid grid-cols-12 gap-2 items-center">
                           <div className="col-span-12 sm:col-span-5">
-                            <label className="block text-[10px] text-stone-500 mb-0.5">Product</label>
+                            <label className="block text-[11px] text-stone-500 mb-0.5">Product</label>
                             <select
                               value={item.product_id}
                               onChange={(e) => updateLineItem(idx, 'product_id', Number(e.target.value))}
@@ -902,7 +902,7 @@ export const PurchasesView: React.FC = () => {
                           </div>
 
                           <div className="col-span-4 sm:col-span-2">
-                            <label className="block text-[10px] text-stone-500 mb-0.5">
+                            <label className="block text-[11px] text-stone-500 mb-0.5">
                               Qty ({currentProd?.unit || 'Unit'})
                             </label>
                             <input
@@ -917,7 +917,7 @@ export const PurchasesView: React.FC = () => {
                           </div>
 
                           <div className="col-span-4 sm:col-span-2">
-                            <label className="block text-[10px] text-stone-500 mb-0.5">Cost Rate (Rs.)</label>
+                            <label className="block text-[11px] text-stone-500 mb-0.5">Cost Rate (Rs.)</label>
                             <input
                               type="number"
                               inputMode="decimal"
@@ -930,7 +930,7 @@ export const PurchasesView: React.FC = () => {
                           </div>
 
                           <div className="col-span-3 sm:col-span-2 text-right">
-                            <span className="block text-[10px] text-stone-500 mb-0.5">Line Total</span>
+                            <span className="block text-[11px] text-stone-500 mb-0.5">Line Total</span>
                             <span className="font-bold text-stone-900">
                               Rs. {(item.quantity * item.unit_cost).toLocaleString()}
                             </span>
@@ -940,7 +940,7 @@ export const PurchasesView: React.FC = () => {
                             <button
                               type="button"
                               onClick={() => removeLineItem(idx)}
-                              className="p-1 text-stone-400 hover:text-rose-600"
+                              className="p-2 text-stone-400 hover:text-rose-600"
                             >
                               <Trash2 className="w-4 h-4" />
                             </button>
@@ -955,7 +955,7 @@ export const PurchasesView: React.FC = () => {
                             </span>
                             {hasCostShift && (
                               <span
-                                className={`px-1.5 py-0.5 rounded font-mono font-bold text-[10px] ${
+                                className={`px-1.5 py-0.5 rounded font-mono font-bold text-[11px] ${
                                   costShift > 0
                                     ? 'bg-rose-100 text-rose-800'
                                     : 'bg-emerald-100 text-emerald-800'
@@ -965,14 +965,14 @@ export const PurchasesView: React.FC = () => {
                               </span>
                             )}
                             {currentProd?.auto_price_update ? (
-                              <span className="bg-amber-100 text-amber-900 font-bold px-1.5 py-0.5 rounded text-[9px]">
+                              <span className="bg-amber-100 text-amber-900 font-bold px-1.5 py-0.5 rounded text-[11px]">
                                 ⚡ Auto-Price ({currentProd.pricing_mode || 'MARKUP'})
                               </span>
                             ) : null}
                           </div>
 
                           <div className="flex items-center space-x-1.5">
-                            <label className="text-stone-500 text-[10px]">Batch Retail Price (Rs.):</label>
+                            <label className="text-stone-500 text-[11px]">Batch Retail Price (Rs.):</label>
                             <input
                               type="number"
                               min="0"
@@ -983,7 +983,7 @@ export const PurchasesView: React.FC = () => {
                             />
                           </div>
                           <div className="flex items-center space-x-1.5">
-                            <label className="text-stone-500 text-[10px]">Batch Wholesale Price (Rs.):</label>
+                            <label className="text-stone-500 text-[11px]">Batch Wholesale Price (Rs.):</label>
                             <input
                               type="number"
                               min="0"
@@ -994,7 +994,7 @@ export const PurchasesView: React.FC = () => {
                             />
                           </div>
                         </div>
-                        <p className="text-[10px] text-stone-500">
+                        <p className="text-[11px] text-stone-500">
                           Yeh prices sirf is purchase ke batch par lagengi. Purana stock apni purani batch price par hi bikega.
                         </p>
                       </div>
@@ -1029,7 +1029,7 @@ export const PurchasesView: React.FC = () => {
 
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-2">
                   <div>
-                    <label className="block text-[10px] uppercase font-bold text-stone-600 mb-0.5">
+                    <label className="block text-[11px] uppercase font-bold text-stone-600 mb-0.5">
                       Amount Paid Upfront (Rs.)
                     </label>
                     <input
@@ -1045,7 +1045,7 @@ export const PurchasesView: React.FC = () => {
                   </div>
 
                   <div>
-                    <label className="block text-[10px] uppercase font-bold text-stone-600 mb-0.5">
+                    <label className="block text-[11px] uppercase font-bold text-stone-600 mb-0.5">
                       Upfront Payment Method
                     </label>
                     <select
@@ -1061,17 +1061,17 @@ export const PurchasesView: React.FC = () => {
                       <option value="Cheque">Cheque</option>
                     </select>
                     {upfrontPaymentMethod === 'Cash' && Number(paidAmount) > 0 && (
-                      <span className="block text-[10px] text-stone-500 mt-0.5">
+                      <span className="block text-[11px] text-stone-500 mt-0.5">
                         Cash payment needs an open cash shift.
                       </span>
                     )}
                   </div>
 
                   <div>
-                    <span className="block text-[10px] uppercase font-bold text-stone-600 mb-0.5">
+                    <span className="block text-[11px] uppercase font-bold text-stone-600 mb-0.5">
                       Remaining Payable Due
                     </span>
-                    <div className="p-1.5 bg-rose-50 border border-rose-200 rounded font-black text-rose-700">
+                    <div className="p-2 bg-rose-50 border border-rose-200 rounded font-black text-rose-700">
                       Rs. {Math.max(0, modalGrandTotal - (Number(paidAmount) || 0)).toLocaleString()}
                     </div>
                   </div>
@@ -1152,7 +1152,7 @@ export const PurchasesView: React.FC = () => {
                   <option value="Cheque">Cheque</option>
                 </select>
                 {payBillMethod === 'Cash' && (
-                  <span className="block text-[10px] text-stone-500 mt-0.5">Cash payment needs an open cash shift.</span>
+                  <span className="block text-[11px] text-stone-500 mt-0.5">Cash payment needs an open cash shift.</span>
                 )}
               </div>
               <div>
@@ -1210,7 +1210,7 @@ export const PurchasesView: React.FC = () => {
             </div>
 
             <table className="w-full text-left text-xs border border-stone-200">
-              <thead className="bg-stone-100 text-stone-700 font-bold uppercase text-[10px]">
+              <thead className="bg-stone-100 text-stone-700 font-bold uppercase text-[11px]">
                 <tr>
                   <th className="p-2">Item</th>
                   <th className="p-2 text-center">Qty</th>
@@ -1352,7 +1352,7 @@ export const PurchasesView: React.FC = () => {
                         </p>
                       ) : (
                         <table className="w-full text-left text-xs">
-                          <thead className="text-stone-500 font-bold uppercase text-[10px]">
+                          <thead className="text-stone-500 font-bold uppercase text-[11px]">
                             <tr>
                               <th className="p-2">Batch</th>
                               <th className="p-2">Date</th>
@@ -1426,7 +1426,7 @@ export const PurchasesView: React.FC = () => {
 
               {!returnBatches && !isLoadingBatches && (
               <table className="w-full text-left text-xs border border-stone-200">
-                <thead className="bg-stone-100 text-stone-700 font-bold uppercase text-[10px]">
+                <thead className="bg-stone-100 text-stone-700 font-bold uppercase text-[11px]">
                   <tr>
                     <th className="p-2">Item</th>
                     <th className="p-2 text-center">Purchased</th>
@@ -1505,7 +1505,7 @@ export const PurchasesView: React.FC = () => {
                   onChange={(e) => setReturnReason(e.target.value)}
                   className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs"
                 />
-                <span className="text-[10px] text-stone-500">
+                <span className="text-[11px] text-stone-500">
                   Stock branch se deduct hoga aur supplier payable mein credit lagega; zyada credit
                   advance ban jayega.
                 </span>

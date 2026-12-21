@@ -87,7 +87,10 @@ class InventoryController
         $marginPct = ($isAdmin && $retailVal > 0) ? round(($potentialProfit / $retailVal) * 100, 2) : 0.00;
 
         Response::success([
+            'branch_id'          => $branchId,
             'total_products'     => (int)$summary['total_products'],
+            // Alias: inventory KPI card reads total_items.
+            'total_items'        => (int)$summary['total_products'],
             'total_units'        => (float)$summary['total_units'],
             'total_cost_value'   => $costVal,
             'total_retail_value' => $retailVal,
@@ -123,6 +126,7 @@ class InventoryController
                 p.sku,
                 p.unit,
                 u.name as creator_name,
+                u.name as user_name,
                 b.name as branch_name
             FROM inventory_transactions it
             LEFT JOIN products p ON it.product_id = p.id

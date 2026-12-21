@@ -284,7 +284,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ onNavigate }) => {
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs border-collapse">
               <thead>
-                <tr className="border-b border-stone-200 text-stone-500 uppercase tracking-wider text-[10px]">
+                <tr className="border-b border-stone-200 text-stone-500 uppercase tracking-wider text-[11px]">
                   <th className="py-2.5 px-2 font-semibold">Branch</th>
                   <th className="py-2.5 px-2 font-semibold text-right">Today Sales</th>
                   <th className="py-2.5 px-2 font-semibold text-right">Today Expenses</th>
@@ -364,7 +364,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ onNavigate }) => {
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs border-collapse">
               <thead>
-                <tr className="border-b border-stone-200 text-stone-500 uppercase tracking-wider text-[10px]">
+                <tr className="border-b border-stone-200 text-stone-500 uppercase tracking-wider text-[11px]">
                   <th className="py-2.5 px-2 font-semibold">Invoice #</th>
                   <th className="py-2.5 px-2 font-semibold">Customer</th>
                   <th className="py-2.5 px-2 font-semibold">Cashier</th>
@@ -391,7 +391,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ onNavigate }) => {
                     </td>
                     <td className="py-3 px-2 text-center">
                       <span
-                        className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                        className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-bold ${
                           sale.payment_status === 'PAID'
                             ? 'bg-emerald-100 text-emerald-800'
                             : sale.payment_status === 'PARTIAL'

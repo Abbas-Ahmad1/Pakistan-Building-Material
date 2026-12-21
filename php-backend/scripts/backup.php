@@ -6,25 +6,80 @@ declare(strict_types=1);
  *
  * Usage (server shell / cPanel cron, never via web):
  *   php php-backend/scripts/backup.php [output-directory]
+ *   php php-backend/scripts/backup.php --verify <dump.sql> [dump.sql.sha256]
  *
  * Reads DB_HOST/DB_PORT/DB_NAME/DB_USER/DB_PASS from the environment or
- * php-backend/.env, runs mysqldump, and writes a timestamped .sql file.
+ * php-backend/.env, runs mysqldump, and writes a timestamped .sql file
+ * plus a SHA-256 checksum sidecar (<dump>.sql.sha256, in the standard
+ * "<hash>  <basename>" format, so `sha256sum -c` also works on it).
  * The dump contains full business data, so:
  *  - the default directory is OUTSIDE the web root (~/backups when the
  *    backend lives in public_html/php-backend; BACKUP_DIR env or the
  *    argument overrides it),
  *  - a directory inside the web root (public_html, the backend folder
  *    itself, DOCUMENT_ROOT) is refused outright,
- *  - the directory is 0700 and each dump 0600,
- *  - dumps of this database older than 14 days in that directory are
- *    pruned after a successful backup.
- * Never commit a dump to git, copy one off-server weekly, and test
- * restores into a disposable database.
+ *  - the directory is 0700 and each dump and sidecar 0600,
+ *  - dumps of this database (with their sidecars) older than 14 days
+ *    in that directory are pruned after a successful backup.
+ *
+ * --verify recomputes a dump's SHA-256 and compares it with its
+ * sidecar (exit 0 = intact, 1 = missing/mismatched). It needs no
+ * database credentials. Verify before every restore, and test
+ * restores monthly into a disposable/scratch database -- see
+ * DEPLOYMENT_CPANEL.md step 9. A checksum proves the file is the one
+ * that was written; it is NOT encryption. Dumps are plain SQL: keep
+ * the off-server copy in encrypted storage, never commit a dump (or
+ * its sidecar) to git.
  */
 
 if (php_sapi_name() !== 'cli') {
     http_response_code(403);
     echo "Forbidden: backup is CLI only.\n";
+    exit(1);
+}
+
+// --verify / --help run before any .env or database handling: checking
+// a dump's checksum must work on a machine with no DB credentials
+// (e.g. wherever the off-server copy is kept).
+$firstArg = $argv[1] ?? null;
+if ($firstArg === '--help' || $firstArg === '-h') {
+    echo "Usage:\n";
+    echo "  php backup.php [output-directory]          write a backup + .sha256 sidecar\n";
+    echo "  php backup.php --verify <dump.sql> [dump.sql.sha256]\n";
+    echo "                                             check a dump against its checksum\n";
+    exit(0);
+}
+if ($firstArg === '--verify') {
+    $dumpFile = $argv[2] ?? '';
+    $sidecarFile = $argv[3] ?? ($dumpFile !== '' ? $dumpFile . '.sha256' : '');
+    if ($dumpFile === '' || !is_file($dumpFile) || filesize($dumpFile) === 0) {
+        fwrite(STDERR, "Verify FAILED: dump file missing or empty: {$dumpFile}\n");
+        exit(1);
+    }
+    if (!is_file($sidecarFile)) {
+        fwrite(STDERR, "Verify FAILED: checksum sidecar not found: {$sidecarFile}\n");
+        fwrite(STDERR, "A dump without its .sha256 sidecar cannot be proven intact; do not restore it unverified.\n");
+        exit(1);
+    }
+    $sidecar = trim((string)file_get_contents($sidecarFile));
+    $expected = strtolower((string)(preg_split('/\s+/', $sidecar)[0] ?? ''));
+    if (!preg_match('/^[0-9a-f]{64}$/', $expected)) {
+        fwrite(STDERR, "Verify FAILED: sidecar does not contain a SHA-256 hash: {$sidecarFile}\n");
+        exit(1);
+    }
+    $actual = hash_file('sha256', $dumpFile);
+    if ($actual === false || !hash_equals($expected, strtolower($actual))) {
+        fwrite(STDERR, "Verify FAILED: checksum mismatch for {$dumpFile}\n");
+        fwrite(STDERR, "  sidecar: {$expected}\n  actual:  " . ($actual ?: '(unreadable)') . "\n");
+        fwrite(STDERR, "The dump is corrupted or was modified. Do NOT restore it; use another backup.\n");
+        exit(1);
+    }
+    echo "Verify OK: {$dumpFile} matches its SHA-256 sidecar (" . filesize($dumpFile) . " bytes).\n";
+    echo "Next: test-restore into a disposable/scratch database (never straight over live) -- DEPLOYMENT_CPANEL.md step 9.\n";
+    exit(0);
+}
+if ($firstArg !== null && str_starts_with($firstArg, '--')) {
+    fwrite(STDERR, "Unknown option: {$firstArg} (try --help)\n");
     exit(1);
 }
 
@@ -143,21 +198,45 @@ if ($exitCode !== 0 || !is_file($file) || filesize($file) === 0) {
 @chmod($file, 0600);
 echo "Backup written: {$file} (" . filesize($file) . " bytes)\n";
 
+// SHA-256 sidecar in sha256sum format ("<hash>  <basename>"), so both
+// `backup.php --verify <dump>` and `sha256sum -c <dump>.sha256` (run
+// in the backup directory) can prove the dump is intact before a
+// restore. This detects corruption/tampering; it does not encrypt
+// the dump, which stays plain SQL.
+$checksum = hash_file('sha256', $file);
+$sidecar = $file . '.sha256';
+if ($checksum === false
+    || file_put_contents($sidecar, $checksum . '  ' . basename($file) . "\n", LOCK_EX) === false) {
+    // Keep the dump (it may still be usable) but fail loudly so cron
+    // mail/monitoring notices the backup cannot be verified.
+    fwrite(STDERR, "Backup written but checksum sidecar FAILED: {$sidecar}\n");
+    fwrite(STDERR, "Do not treat this backup as verified; check disk space/permissions and re-run.\n");
+    exit(1);
+}
+@chmod($sidecar, 0600);
+echo "Checksum written: {$sidecar} (sha256 {$checksum})\n";
+
 // Prune this database's dumps older than 14 days (only files this
 // script's naming pattern produces; nothing else in the directory).
+// Each pruned dump's checksum sidecar goes with it, and orphaned
+// sidecars of the same pattern older than the cutoff are removed too.
 $cutoff = time() - 14 * 86400;
 $pruned = 0;
 foreach (scandir($realOutDir) ?: [] as $entry) {
-    if (!str_starts_with($entry, $name . '-') || !str_ends_with($entry, '.sql')) {
+    if (!str_starts_with($entry, $name . '-')
+        || !(str_ends_with($entry, '.sql') || str_ends_with($entry, '.sql.sha256'))) {
         continue;
     }
     $oldFile = $realOutDir . '/' . $entry;
-    if ($oldFile === $file || !is_file($oldFile) || is_link($oldFile)) {
+    if ($oldFile === $file || $oldFile === $sidecar || !is_file($oldFile) || is_link($oldFile)) {
         continue;
     }
     $mtime = filemtime($oldFile);
     if ($mtime !== false && $mtime < $cutoff && @unlink($oldFile)) {
-        $pruned++;
+        if (str_ends_with($entry, '.sql')) {
+            $pruned++;
+            @unlink($oldFile . '.sha256');
+        }
     }
 }
 if ($pruned > 0) {

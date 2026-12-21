@@ -283,7 +283,7 @@ export const Inventory: React.FC<InventoryProps> = ({ onNavigate }) => {
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         {isAdmin && (
           <div className="bg-white p-5 rounded-xl border border-stone-200 shadow-xs">
-            <span className="text-[10px] uppercase font-bold text-stone-500 tracking-wider">
+            <span className="text-[11px] uppercase font-bold text-stone-500 tracking-wider">
               Total Inventory (Cost)
             </span>
             <div className="text-xl font-bold font-mono text-stone-900 mt-1">
@@ -296,7 +296,7 @@ export const Inventory: React.FC<InventoryProps> = ({ onNavigate }) => {
         )}
 
         <div className="bg-white p-5 rounded-xl border border-stone-200 shadow-xs">
-          <span className="text-[10px] uppercase font-bold text-stone-500 tracking-wider">
+          <span className="text-[11px] uppercase font-bold text-stone-500 tracking-wider">
             Total Inventory (Retail)
           </span>
           <div className="text-xl font-bold font-mono text-stone-900 mt-1">
@@ -309,7 +309,7 @@ export const Inventory: React.FC<InventoryProps> = ({ onNavigate }) => {
 
         {isAdmin && (
           <div className="bg-white p-5 rounded-xl border border-stone-200 shadow-xs">
-            <span className="text-[10px] uppercase font-bold text-stone-500 tracking-wider">
+            <span className="text-[11px] uppercase font-bold text-stone-500 tracking-wider">
               Potential Gross Profit
             </span>
             <div className="text-xl font-bold font-mono text-emerald-700 mt-1">
@@ -322,14 +322,20 @@ export const Inventory: React.FC<InventoryProps> = ({ onNavigate }) => {
         )}
 
         <div className="bg-white p-5 rounded-xl border border-stone-200 shadow-xs">
-          <span className="text-[10px] uppercase font-bold text-stone-500 tracking-wider">
+          <span className="text-[11px] uppercase font-bold text-stone-500 tracking-wider">
             Physical Units & SKUs
           </span>
           <div className="text-xl font-bold font-mono text-stone-900 mt-1">
             {loadErrors.summary ? '—' : summary?.total_units || 0} <span className="text-xs font-normal text-stone-500">units</span>
           </div>
           <p className="text-[11px] text-stone-500 mt-1">
-            Across {loadErrors.summary ? '—' : summary?.total_items || 0} catalog hardware products
+            Across{' '}
+            {loadErrors.summary
+              ? '—'
+              : Number(
+                  (summary as any)?.total_products ?? summary?.total_items ?? prodTotal ?? 0
+                )}{' '}
+            catalog hardware products
           </p>
         </div>
       </div>
@@ -451,7 +457,7 @@ export const Inventory: React.FC<InventoryProps> = ({ onNavigate }) => {
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs border-collapse">
                 <thead>
-                  <tr className="border-b border-stone-200 text-stone-500 uppercase tracking-wider text-[10px] bg-stone-50/50">
+                  <tr className="border-b border-stone-200 text-stone-500 uppercase tracking-wider text-[11px] bg-stone-50/50">
                     <th className="py-3 px-4 font-semibold">SKU & Item Name</th>
                     <th className="py-3 px-4 font-semibold">Category</th>
                     <th className="py-3 px-4 font-semibold">Current Stock</th>
@@ -502,7 +508,7 @@ export const Inventory: React.FC<InventoryProps> = ({ onNavigate }) => {
                           >
                             {p.name}
                           </button>
-                          <span className="font-mono text-[10px] text-stone-500 block">
+                          <span className="font-mono text-[11px] text-stone-500 block">
                             SKU: {p.sku}
                           </span>
                         </td>
@@ -526,7 +532,7 @@ export const Inventory: React.FC<InventoryProps> = ({ onNavigate }) => {
                         </td>
                         <td className="py-3 px-4">
                           <span
-                            className={`inline-block px-2 py-0.5 rounded text-[10px] font-bold ${
+                            className={`inline-block px-2 py-0.5 rounded text-[11px] font-bold ${
                               isOutOfStock
                                 ? 'bg-red-100 text-red-800'
                                 : isLowStock
@@ -578,7 +584,7 @@ export const Inventory: React.FC<InventoryProps> = ({ onNavigate }) => {
                                     setSelectedProduct(p);
                                     setIsAdjustModalOpen(true);
                                   }}
-                                  className="px-2.5 py-1 bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-900 rounded text-[10px] font-bold flex items-center space-x-1 transition-colors"
+                                  className="px-2.5 py-1 bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-900 rounded text-[11px] font-bold flex items-center space-x-1 transition-colors"
                                 >
                                   <Boxes className="w-3 h-3" />
                                   <span>Adjust</span>
@@ -646,7 +652,7 @@ export const Inventory: React.FC<InventoryProps> = ({ onNavigate }) => {
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs border-collapse">
                 <thead>
-                  <tr className="border-b border-stone-200 text-stone-500 uppercase tracking-wider text-[10px] bg-stone-50/50">
+                  <tr className="border-b border-stone-200 text-stone-500 uppercase tracking-wider text-[11px] bg-stone-50/50">
                     <th className="py-3 px-4 font-semibold">Date & Time</th>
                     <th className="py-3 px-4 font-semibold">Product</th>
                     <th className="py-3 px-4 font-semibold">Transaction Type</th>
@@ -676,11 +682,11 @@ export const Inventory: React.FC<InventoryProps> = ({ onNavigate }) => {
                         </td>
                         <td className="py-3 px-4">
                           <span className="font-semibold text-stone-900 block">{t.product_name}</span>
-                          <span className="font-mono text-[10px] text-stone-400">SKU: {t.sku}</span>
+                          <span className="font-mono text-[11px] text-stone-400">SKU: {t.sku}</span>
                         </td>
                         <td className="py-3 px-4">
                           <span
-                            className={`inline-flex items-center px-2 py-0.5 rounded text-[10px] font-bold ${
+                            className={`inline-flex items-center px-2 py-0.5 rounded text-[11px] font-bold ${
                               t.transaction_type === 'PURCHASE' || t.transaction_type === 'ADJUSTMENT_IN' || t.transaction_type === 'OPENING_STOCK'
                                 ? 'bg-emerald-100 text-emerald-800'
                                 : 'bg-rose-100 text-rose-800'
@@ -702,7 +708,7 @@ export const Inventory: React.FC<InventoryProps> = ({ onNavigate }) => {
                           {t.notes || '—'}
                         </td>
                         <td className="py-3 px-4 text-stone-500 text-[11px]">
-                          {t.user_name || 'System'}
+                          {t.creator_name || t.user_name || '—'}
                         </td>
                       </tr>
                     );

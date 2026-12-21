@@ -668,7 +668,7 @@ export const CustomersView: React.FC = () => {
           <button
             type="button"
             onClick={() => setShowAddModal(true)}
-            className="inline-flex items-center space-x-1.5 px-3.5 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-xs font-bold shadow-xs transition-colors"
+            className="inline-flex items-center space-x-1.5 px-3.5 py-2 bg-amber-700 hover:bg-amber-800 text-white rounded-lg text-xs font-bold shadow-xs transition-colors"
           >
             <UserPlus className="w-4 h-4" />
             <span>Add New Contractor</span>
@@ -751,7 +751,7 @@ export const CustomersView: React.FC = () => {
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse text-xs">
             <thead>
-              <tr className="bg-stone-50 text-stone-600 font-bold uppercase border-b border-stone-200 text-[10px] tracking-wider">
+              <tr className="bg-stone-50 text-stone-600 font-bold uppercase border-b border-stone-200 text-[11px] tracking-wider">
                 <th className="py-3 px-4">Customer Name</th>
                 <th className="py-3 px-4">Contact Info</th>
                 <th className="py-3 px-4">Project / Site Address</th>
@@ -783,11 +783,11 @@ export const CustomersView: React.FC = () => {
                     <td className="py-3 px-4">
                       <div className="font-bold text-stone-900">{c.name}</div>
                       {c.is_walk_in ? (
-                        <span className="inline-block px-1.5 py-0.2 bg-stone-100 text-stone-600 rounded text-[9px] font-semibold uppercase">
+                        <span className="inline-block px-1.5 py-0.2 bg-stone-100 text-stone-600 rounded text-[11px] font-semibold uppercase">
                           General Counter
                         </span>
                       ) : (
-                        <span className="text-[10px] text-stone-500">ID #{c.id}</span>
+                        <span className="text-[11px] text-stone-500">ID #{c.id}</span>
                       )}
                     </td>
 
@@ -847,7 +847,7 @@ export const CustomersView: React.FC = () => {
                               setPaymentCustomer(c);
                               setPaymentAmount(c.outstanding_balance > 0 ? c.outstanding_balance.toString() : '');
                             }}
-                            className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-lg text-[10px] transition-colors shadow-xs"
+                            className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-lg text-[11px] transition-colors shadow-xs"
                             title="Collect Vasooli"
                           >
                             Receive Cash
@@ -858,7 +858,7 @@ export const CustomersView: React.FC = () => {
                           <button
                             type="button"
                             onClick={() => openOpeningModal(c)}
-                            className="px-2.5 py-1 bg-amber-600 hover:bg-amber-700 text-white font-bold rounded-lg text-[10px] transition-colors shadow-xs"
+                            className="px-2.5 py-1 bg-amber-700 hover:bg-amber-800 text-white font-bold rounded-lg text-[11px] transition-colors shadow-xs"
                             title="Add Opening Udhaar (Admin)"
                           >
                             Opening Udhaar
@@ -868,7 +868,7 @@ export const CustomersView: React.FC = () => {
                         <button
                           type="button"
                           onClick={() => openLedger(c)}
-                          className="px-2 py-1 bg-stone-100 hover:bg-stone-200 text-stone-700 font-semibold rounded-lg text-[10px] transition-colors"
+                          className="px-2 py-1 bg-stone-100 hover:bg-stone-200 text-stone-700 font-semibold rounded-lg text-[11px] transition-colors"
                           title="View Statement / Khata"
                         >
                           Statement
@@ -877,7 +877,7 @@ export const CustomersView: React.FC = () => {
                         <button
                           type="button"
                           onClick={() => openLedger(c, 'invoices')}
-                          className="px-2 py-1 bg-amber-100 hover:bg-amber-200 text-amber-800 font-semibold rounded-lg text-[10px] transition-colors"
+                          className="px-2 py-1 bg-amber-100 hover:bg-amber-200 text-amber-800 font-semibold rounded-lg text-[11px] transition-colors"
                           title="View all invoices of this customer"
                         >
                           Invoices
@@ -887,7 +887,7 @@ export const CustomersView: React.FC = () => {
                           <button
                             type="button"
                             onClick={() => openEditModal(c)}
-                            className="inline-flex items-center space-x-1 px-2 py-1 bg-stone-100 hover:bg-stone-200 text-stone-700 font-semibold rounded-lg text-[10px] transition-colors"
+                            className="inline-flex items-center space-x-1 px-2 py-1 bg-stone-100 hover:bg-stone-200 text-stone-700 font-semibold rounded-lg text-[11px] transition-colors"
                             title="Edit customer details"
                           >
                             <Pencil className="w-3 h-3" />
@@ -902,7 +902,7 @@ export const CustomersView: React.FC = () => {
                               setDeleteError('');
                               setDeleteCustomer(c);
                             }}
-                            className="inline-flex items-center space-x-1 px-2 py-1 bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 font-semibold rounded-lg text-[10px] transition-colors"
+                            className="inline-flex items-center space-x-1 px-2 py-1 bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 font-semibold rounded-lg text-[11px] transition-colors"
                             title="Delete customer (Admin, only if no financial history)"
                           >
                             <Trash2 className="w-3 h-3" />
@@ -1112,7 +1112,7 @@ export const CustomersView: React.FC = () => {
                 </button>
                 <button
                   type="submit"
-                  className="px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-xs font-bold"
+                  className="px-4 py-2 bg-amber-700 hover:bg-amber-800 text-white rounded-lg text-xs font-bold"
                 >
                   Save Contractor
                 </button>
@@ -1200,7 +1200,7 @@ export const CustomersView: React.FC = () => {
                   }
                   className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs"
                 />
-                <span className="text-[10px] text-stone-500">
+                <span className="text-[11px] text-stone-500">
                   Agar asal date maloom nahi to khali chhor dein, koi date invent nahi hogi.
                 </span>
               </div>
@@ -1242,7 +1242,7 @@ export const CustomersView: React.FC = () => {
                 <button
                   type="submit"
                   disabled={isSavingOpening}
-                  className="px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-xs font-bold transition-colors"
+                  className="px-4 py-2 bg-amber-700 hover:bg-amber-800 text-white rounded-lg text-xs font-bold transition-colors"
                 >
                   {isSavingOpening ? 'Saving...' : 'Add Opening Udhaar'}
                 </button>
@@ -1438,7 +1438,7 @@ export const CustomersView: React.FC = () => {
                 <button
                   type="submit"
                   disabled={isSavingEdit || !editForm.name.trim()}
-                  className="px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-xs font-bold transition-colors"
+                  className="px-4 py-2 bg-amber-700 hover:bg-amber-800 text-white rounded-lg text-xs font-bold transition-colors"
                 >
                   {isSavingEdit ? 'Saving...' : 'Save Changes'}
                 </button>
@@ -1619,7 +1619,7 @@ export const CustomersView: React.FC = () => {
                     ledgerCustomer.outstanding_balance)?.toLocaleString()}
                 </span>
                 {ledgerSummary && (
-                  <span className="block text-[10px] text-stone-500">
+                  <span className="block text-[11px] text-stone-500">
                     {ledgerSummary.branch_scope === 'ALL_BRANCHES'
                       ? 'All branches'
                       : 'Your branch only'}
@@ -1667,7 +1667,7 @@ export const CustomersView: React.FC = () => {
                   {/* Invoices summary cards */}
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 mb-3 text-center">
                     <div className="bg-stone-50 border border-stone-200 rounded-lg p-2">
-                      <span className="block text-[10px] uppercase font-bold text-stone-500">Total Bills</span>
+                      <span className="block text-[11px] uppercase font-bold text-stone-500">Total Bills</span>
                       <span className="font-black text-stone-900">
                         {invoicesSummary?.total_bills ?? '-'}
                         {invoicesSummary && invoicesSummary.void_bills > 0
@@ -1676,26 +1676,26 @@ export const CustomersView: React.FC = () => {
                       </span>
                     </div>
                     <div className="bg-stone-50 border border-stone-200 rounded-lg p-2">
-                      <span className="block text-[10px] uppercase font-bold text-stone-500">Total Amount</span>
+                      <span className="block text-[11px] uppercase font-bold text-stone-500">Total Amount</span>
                       <span className="font-black text-stone-900">
                         Rs. {(invoicesSummary?.total_amount ?? 0).toLocaleString()}
                       </span>
                     </div>
                     <div className="bg-stone-50 border border-stone-200 rounded-lg p-2">
-                      <span className="block text-[10px] uppercase font-bold text-stone-500">Paid on Bills</span>
+                      <span className="block text-[11px] uppercase font-bold text-stone-500">Paid on Bills</span>
                       <span className="font-black text-emerald-700">
                         Rs. {(invoicesSummary?.total_paid_invoices ?? 0).toLocaleString()}
                       </span>
                     </div>
                     <div className="bg-stone-50 border border-stone-200 rounded-lg p-2">
-                      <span className="block text-[10px] uppercase font-bold text-stone-500">Due on Bills</span>
+                      <span className="block text-[11px] uppercase font-bold text-stone-500">Due on Bills</span>
                       <span className="font-black text-rose-700">
                         Rs. {(invoicesSummary?.total_due ?? 0).toLocaleString()}
                       </span>
                     </div>
                   </div>
                   {invoicesSummary && (
-                    <p className="text-[10px] text-stone-500 mb-3">
+                    <p className="text-[11px] text-stone-500 mb-3">
                       {invoicesSummary.branch_scope === 'ALL_BRANCHES'
                         ? 'All branches'
                         : 'Your branch only'}
@@ -1759,7 +1759,7 @@ export const CustomersView: React.FC = () => {
                     <>
                       <table className="w-full text-left text-xs border-collapse">
                         <thead>
-                          <tr className="border-b border-stone-300 text-[10px] font-bold uppercase text-stone-600">
+                          <tr className="border-b border-stone-300 text-[11px] font-bold uppercase text-stone-600">
                             <th className="pb-2">Bill Date</th>
                             <th className="pb-2">Invoice</th>
                             <th className="pb-2 text-right">Total</th>
@@ -1783,7 +1783,7 @@ export const CustomersView: React.FC = () => {
                                 <span className="font-mono font-semibold text-stone-800">
                                   {inv.invoice_number}
                                 </span>
-                                <span className="block text-[10px] text-stone-500">
+                                <span className="block text-[11px] text-stone-500">
                                   {inv.items_count} item{inv.items_count === 1 ? '' : 's'}
                                   {inv.branch_name ? ` • ${inv.branch_name}` : ''}
                                   {inv.cashier_name ? ` • ${inv.cashier_name}` : ''}
@@ -1802,12 +1802,12 @@ export const CustomersView: React.FC = () => {
                               </td>
                               <td className="py-2 text-right">
                                 {inv.status === 'VOID' ? (
-                                  <span className="px-1.5 py-0.5 bg-rose-700 text-white rounded text-[10px] font-black">
+                                  <span className="px-1.5 py-0.5 bg-rose-700 text-white rounded text-[11px] font-black">
                                     VOID
                                   </span>
                                 ) : (
                                   <span
-                                    className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                                    className={`px-1.5 py-0.5 rounded text-[11px] font-bold ${
                                       inv.payment_status === 'PAID'
                                         ? 'bg-emerald-100 text-emerald-800'
                                         : inv.payment_status === 'PARTIAL'
@@ -1863,7 +1863,7 @@ export const CustomersView: React.FC = () => {
               ) : (
                 <table className="w-full text-left text-xs border-collapse">
                   <thead>
-                    <tr className="border-b border-stone-300 text-[10px] font-bold uppercase text-stone-600">
+                    <tr className="border-b border-stone-300 text-[11px] font-bold uppercase text-stone-600">
                       <th className="pb-2">Date</th>
                       <th className="pb-2">Reference</th>
                       <th className="pb-2 text-right">Debit (Bill)</th>
@@ -1881,7 +1881,7 @@ export const CustomersView: React.FC = () => {
                         </td>
                         <td className="py-2">
                           <span className="font-mono font-semibold text-stone-800">{entry.reference}</span>
-                          <span className="block text-[10px] text-stone-500">
+                          <span className="block text-[11px] text-stone-500">
                             {entry.type === 'INVOICE'
                               ? 'Sales Invoice'
                               : entry.type === 'OPENING_RECEIVABLE'
@@ -1890,10 +1890,10 @@ export const CustomersView: React.FC = () => {
                             {entry.branch_name ? ` - ${entry.branch_name}` : ''}
                           </span>
                           {entry.notes && (
-                            <span className="block text-[10px] text-stone-400">{entry.notes}</span>
+                            <span className="block text-[11px] text-stone-400">{entry.notes}</span>
                           )}
                           {entry.allocations && entry.allocations.length > 0 && (
-                            <span className="block text-[10px] text-emerald-700">
+                            <span className="block text-[11px] text-emerald-700">
                               Allocated:{' '}
                               {entry.allocations
                                 .map(
@@ -1910,7 +1910,7 @@ export const CustomersView: React.FC = () => {
                               <button
                                 type="button"
                                 onClick={() => openReversalModal(entry)}
-                                className="mt-1 px-2 py-0.5 bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 rounded text-[10px] font-bold"
+                                className="mt-1 px-2 py-0.5 bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 rounded text-[11px] font-bold"
                                 title="Reverse this payment (Admin)"
                               >
                                 Reverse Payment
@@ -1922,7 +1922,7 @@ export const CustomersView: React.FC = () => {
                               <button
                                 type="button"
                                 onClick={() => openVoidOpeningModal(entry)}
-                                className="mt-1 px-2 py-0.5 bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 rounded text-[10px] font-bold"
+                                className="mt-1 px-2 py-0.5 bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 rounded text-[11px] font-bold"
                                 title="Void this opening udhaar (Admin, only while unsettled)"
                               >
                                 Void Opening Udhaar
