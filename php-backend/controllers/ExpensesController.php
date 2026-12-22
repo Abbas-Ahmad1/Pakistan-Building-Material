@@ -27,6 +27,9 @@ class ExpensesController
         if (!$existing) {
             return false;
         }
+        // Replay exits below; never leave a transaction (or the user
+        // row lock) open behind it. No-op outside a transaction.
+        Database::rollBack();
         if ($requestHash !== null) {
             Idempotency::assertHashMatches($existing['idempotency_request_hash'] ?? null, $requestHash);
         }
@@ -316,6 +319,13 @@ class ExpensesController
             // user row first, before the shift lock, so both expense
             // screens serialize on the same lock order.
             if ($isCash && !$isAdmin) {
+                Policy::lockCashierUserRow($pdo, $session);
+                // Concurrent retry: the original may have committed
+                // while we waited for the lock and filled the daily
+                // cap. Replay it instead of rejecting with 403.
+                if ($idempotencyKey !== null) {
+                    self::replayExpense($pdo, $idempotencyKey, $session, $idempotencyHash);
+                }
                 Policy::assertCashierDailyCashExpense($pdo, $session, $amount);
             }
             $shiftId = null;

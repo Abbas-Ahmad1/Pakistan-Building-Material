@@ -354,8 +354,19 @@ class CashDrawerController
         try {
             // Daily cashier cash cap Rs. 10,000 (Task 1): locks the
             // user row first, before the shift lock, so both expense
-            // screens serialize on the same lock order. Idempotent
-            // replays already returned above and never reach here.
+            // screens serialize on the same lock order.
+            Policy::lockCashierUserRow($pdo, $session);
+            // Concurrent retry: the original may have committed while
+            // we waited for the lock and filled the daily cap. Replay
+            // it instead of rejecting with 403. (Hash mismatch exits
+            // 409; transaction rolls back on connection close.)
+            if ($idempotencyKey !== null) {
+                $record = Idempotency::findRecord($pdo, 'drawer_expense', $idempotencyKey, $idempotencyHash);
+                if ($record !== null) {
+                    Database::rollBack();
+                    Idempotency::replayRecord($record, 'Petty cash expense already recorded. Returning the original expense.');
+                }
+            }
             Policy::assertCashierDailyCashExpense($pdo, $session, $amount);
             $idempotencyRecordId = $idempotencyKey !== null
                 ? Idempotency::claim($pdo, 'drawer_expense', $idempotencyKey, $idempotencyHash, (int)$session['userId'])

@@ -106,15 +106,30 @@ class Policy
      * APP_TIMEZONE (Asia/Karachi) and expense_date is stored in the
      * same local time. ADMIN is uncapped.
      */
+    /**
+     * Lock the cashier's user row (inside caller's transaction).
+     * Expense endpoints take this lock BEFORE re-checking idempotent
+     * replay and the daily cap, so a concurrent retry of an expense
+     * that filled the cap waits for the original to commit, then
+     * replays it instead of hitting the cap (403).
+     */
+    public static function lockCashierUserRow(\PDO $pdo, array $session): void
+    {
+        if (self::isAdmin($session)) {
+            return;
+        }
+        $lock = $pdo->prepare('SELECT id FROM users WHERE id = ? FOR UPDATE');
+        $lock->execute([(int)($session['userId'] ?? 0)]);
+        $lock->fetchColumn();
+    }
+
     public static function assertCashierDailyCashExpense(\PDO $pdo, array $session, float $amount): void
     {
         if (self::isAdmin($session)) {
             return;
         }
         $userId = (int)($session['userId'] ?? 0);
-        $lock = $pdo->prepare('SELECT id FROM users WHERE id = ? FOR UPDATE');
-        $lock->execute([$userId]);
-        $lock->fetchColumn();
+        self::lockCashierUserRow($pdo, $session);
 
         $todayStart = (new \DateTimeImmutable('today'))->format('Y-m-d H:i:s');
         $tomorrowStart = (new \DateTimeImmutable('tomorrow'))->format('Y-m-d H:i:s');
