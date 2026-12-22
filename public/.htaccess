@@ -11,6 +11,24 @@
 <IfModule mod_rewrite.c>
     RewriteEngine On
 
+    # --- Force HTTPS for page loads only (GET/HEAD) ---
+    # POST/PUT/DELETE are NEVER redirected: a 301 drops the request
+    # body, so login/inquiry/sale forms would silently fail. Forms
+    # must be submitted to the https:// address (the app is only
+    # ever linked over HTTPS once the certificate is active; the
+    # host panel Force HTTPS switch may also be on -- this rule is
+    # the safety net for typed/bookmarked http:// page links).
+    # Excluded: ACME challenge path (certificate issuance/renewal),
+    # localhost/127.0.0.1 (local testing), and requests already
+    # HTTPS directly or via a proxy (X-Forwarded-Proto), so there
+    # is no redirect loop behind a proxy/CDN.
+    RewriteCond %{REQUEST_METHOD} ^(GET|HEAD)$
+    RewriteCond %{REQUEST_URI} !/\.well-known/
+    RewriteCond %{HTTP_HOST} !^(localhost|127\.0\.0\.1)(:[0-9]+)?$ [NC]
+    RewriteCond %{HTTPS} !=on
+    RewriteCond %{HTTP:X-Forwarded-Proto} !^https [NC]
+    RewriteRule ^ https://%{HTTP_HOST}%{REQUEST_URI} [R=301,L,QSA]
+
     # Pass the Authorization header through to PHP (CGI/FastCGI hosts
     # strip it; the backend .htaccess repeats this for direct hits).
     SetEnvIf Authorization "(.*)" HTTP_AUTHORIZATION=$1

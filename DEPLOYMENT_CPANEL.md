@@ -8,9 +8,11 @@ Production architecture:
   `https://your-domain.example/api/...` (the root `.htaccess` rewrites
   `/api/*` to `php-backend/index.php`).
 - **Database:** MySQL 8+ (or MariaDB 10.5+) on the same hosting account.
-- The legacy Node/SQLite code in `server/` is **not** part of production.
-  `bun run build` builds the frontend only (type-check first, then
-  Vite); never upload `server/`, `node_modules/`, `src/`, or any
+- Production is PHP/MySQL + the React frontend only. (The old legacy
+  Node/SQLite `server/` code was removed from the repo on 2026-12-22
+  with the owner's approval; it is recoverable from git history if
+  ever needed.) `bun run build` builds the frontend only (type-check
+  first, then Vite); never upload `node_modules/`, `src/`, or any
   `*.db` file to the hosting account.
 
 > Replace `your-domain.example` with the real domain everywhere below.
@@ -63,11 +65,10 @@ bun run build        # tsc --noEmit (type-check) && vite build -> dist/
   `bun.lock`, resolves fresh versions that may differ from the locked
   ones, and creates a `package-lock.json` (git-ignored — do not commit
   it). Prefer Bun for any build that goes to the client.
-- Some `package.json` dependencies (`express`, `bcryptjs`, and the
-  dev-only `tsx`/`esbuild`/`@types/*`) exist solely for the legacy
-  Node/SQLite preview (`bun run dev:legacy` / `build:legacy`). The
-  production frontend build does not use them; they stay so the legacy
-  preview keeps working, and none of them is uploaded (step 4).
+- All `package.json` dependencies are frontend/build only; the legacy
+  Node dependencies (`express`, `bcryptjs`, `tsx`, `esbuild`,
+  `@types/express`, `@types/bcryptjs`) were removed together with
+  `server/`. None of `node_modules/` is uploaded (step 4).
 
 - Single-domain setup (recommended, API on the same domain): build with
   **no** `VITE_API_BASE_URL` set. The app calls `/api/...` on its own
@@ -144,7 +145,7 @@ Rules:
   re-upload, confirm both `.htaccess` files above still exist, then test
   a form submission (login), not just page loads. A redirect/rewrite
   mistake can silently drop POST bodies while pages look fine.
-- Do not upload: `server/`, `src/`, `node_modules/`, `test_e2e.py`,
+- Do not upload: `src/`, `node_modules/`, `test_e2e.py`,
   `hardware_store.db`, backup `.sql` dumps, or your local `.env` from
   the repo root.
 - `database.sql`, `seed.sql`, `seed-demo.sql` and `migrate.php` are
@@ -260,13 +261,27 @@ if you see the POS login/storefront instead, the URL prefix or an
    - Hostinger: *Websites → Dashboard → SSL → Force HTTPS* (or
      *Advanced → Force HTTPS* depending on plan).
    - cPanel: *Domains* → Force HTTPS Redirect = On.
-3. Do **not** hand-write your own HTTP→HTTPS rewrite in `.htaccess`
-   unless you test POST forms afterwards: a blanket 301 redirect drops
-   POST bodies (login, quote/inquiry forms silently fail while pages
-   load). The panel switch plus always using the `https://` address
-   avoids this.
+3. The shipped root `.htaccess` already contains a **GET/HEAD-only**
+   HTTPS redirect as a safety net for typed/bookmarked `http://` page
+   links. It never redirects POST/PUT/DELETE (a blanket 301 drops
+   request bodies — login and inquiry forms would silently fail while
+   pages load), and it excludes `/.well-known/` (certificate renewal),
+   localhost, and requests already HTTPS via a proxy
+   (`X-Forwarded-Proto`), so it cannot loop. Keep the panel switch ON
+   as well, and always share/link the `https://` address — the
+   GET-only rule does not protect a form submitted to an `http://`
+   address. Do not replace it with a blanket all-methods redirect.
 4. Test after enabling: open `http://your-domain.example` (must land on
-   HTTPS), then log in and submit one form over HTTPS.
+   HTTPS), then log in and submit one form over HTTPS. Also confirm
+   `http://your-domain.example/.well-known/` is not redirected (a 404
+   there is fine; a redirect breaks certificate renewal).
+5. Once the real domain is live, update `index.html` social preview:
+   `og:image`/`twitter:image` currently point at the relative
+   `/images/products/cement.jpg`; change them to the absolute
+   `https://your-domain.example/images/products/cement.jpg` and add
+   `og:url`, then rebuild and re-upload `dist/`. Until then
+   WhatsApp/Facebook link previews may show no picture. The favicon
+   (`/favicon.svg`) needs no domain and works as shipped.
 
 ## 8. Migrations and updates (CLI preferred; ADMIN API route exists)
 
