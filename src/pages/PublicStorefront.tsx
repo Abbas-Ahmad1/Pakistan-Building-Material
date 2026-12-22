@@ -172,16 +172,22 @@ const localProductPicture = (product: PublicProduct): string | null => {
 };
 
 const ProductPicture: React.FC<{ product: PublicProduct }> = ({ product }) => {
-  const [imageFailed, setImageFailed] = useState(false);
+  // Fallback chain: uploaded photo -> local picture -> icon panel, so a
+  // broken upload never leaves an empty card.
+  const [failedSrcs, setFailedSrcs] = useState<string[]>([]);
   const { Icon, classes } = categoryVisual(product);
-  const pictureSrc = product.image_url || localProductPicture(product);
-  if (pictureSrc && !imageFailed) {
+  const candidates = [product.image_url, localProductPicture(product)]
+    .filter((src): src is string => Boolean(src))
+    .filter((src, index, all) => all.indexOf(src) === index);
+  const pictureSrc = candidates.find((src) => !failedSrcs.includes(src));
+  if (pictureSrc) {
     return (
       <img
+        key={pictureSrc}
         src={pictureSrc}
         alt={product.name}
         loading="lazy"
-        onError={() => setImageFailed(true)}
+        onError={() => setFailedSrcs((prev) => [...prev, pictureSrc])}
         className="h-full w-full object-cover transition-transform duration-500 group-hover:scale-105"
       />
     );
