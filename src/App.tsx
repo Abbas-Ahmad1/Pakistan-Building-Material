@@ -1,29 +1,82 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, Suspense, lazy } from 'react';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { SettingsProvider } from './context/SettingsContext';
+// Eager: public visitors and the cashier counter must open instantly,
+// so the storefront, login, dashboard and POS stay in the main bundle.
 import { Login } from './pages/Login';
 import { Dashboard } from './pages/Dashboard';
-import { UsersManagement } from './pages/UsersManagement';
-import { SettingsView } from './pages/SettingsView';
-import { Products } from './pages/Products';
-import { Categories } from './pages/Categories';
-import { Inventory } from './pages/Inventory';
 import { PosTerminal } from './pages/PosTerminal';
-import { SalesRegister } from './pages/SalesRegister';
-import { CustomersView } from './pages/CustomersView';
-import { SuppliersView } from './pages/SuppliersView';
-import { PurchasesView } from './pages/PurchasesView';
-import { ExpensesView } from './pages/ExpensesView';
-import { ProfitLossView } from './pages/ProfitLossView';
-import { BusinessReportsView } from './pages/BusinessReportsView';
-import { BestSellersView } from './pages/BestSellersView';
-import { ZakatCalculatorView } from './pages/ZakatCalculatorView';
-import { AuditLogsView } from './pages/AuditLogsView';
-import { QuotationsView } from './pages/QuotationsView';
-import { BarcodeGeneratorView } from './pages/BarcodeGeneratorView';
-import { MultiBranchView } from './pages/MultiBranchView';
 import { PublicStorefront } from './pages/PublicStorefront';
-import { PhasePlaceholder } from './pages/PhasePlaceholder';
+
+// Task 5 (speed): every other screen loads on first visit only, so a
+// public storefront visitor no longer downloads the whole POS/admin.
+// Pages use named exports, mapped to the default React.lazy expects.
+//
+// Stale-cache guard: after a deploy, an already-open tab may request a
+// chunk file that no longer exists. Reload once (sessionStorage flag
+// stops a reload loop if the chunk is genuinely broken) so the fresh
+// index.html and chunk names are picked up.
+const lazyWithRetry = <T extends React.ComponentType<any>>(
+  loader: () => Promise<{ default: T }>
+) =>
+  lazy(async () => {
+    try {
+      const mod = await loader();
+      try { sessionStorage.removeItem('hs_chunk_reloaded'); } catch (_) {}
+      return mod;
+    } catch (err) {
+      let alreadyReloaded = false;
+      try {
+        alreadyReloaded = !!sessionStorage.getItem('hs_chunk_reloaded');
+        if (!alreadyReloaded) sessionStorage.setItem('hs_chunk_reloaded', '1');
+      } catch (_) {}
+      if (!alreadyReloaded) {
+        window.location.reload();
+        // Keep Suspense waiting while the page reloads.
+        return new Promise<{ default: T }>(() => {});
+      }
+      throw err;
+    }
+  });
+
+const UsersManagement = lazyWithRetry(() =>
+  import('./pages/UsersManagement').then((m) => ({ default: m.UsersManagement })));
+const SettingsView = lazyWithRetry(() =>
+  import('./pages/SettingsView').then((m) => ({ default: m.SettingsView })));
+const Products = lazyWithRetry(() =>
+  import('./pages/Products').then((m) => ({ default: m.Products })));
+const Categories = lazyWithRetry(() =>
+  import('./pages/Categories').then((m) => ({ default: m.Categories })));
+const Inventory = lazyWithRetry(() =>
+  import('./pages/Inventory').then((m) => ({ default: m.Inventory })));
+const SalesRegister = lazyWithRetry(() =>
+  import('./pages/SalesRegister').then((m) => ({ default: m.SalesRegister })));
+const CustomersView = lazyWithRetry(() =>
+  import('./pages/CustomersView').then((m) => ({ default: m.CustomersView })));
+const SuppliersView = lazyWithRetry(() =>
+  import('./pages/SuppliersView').then((m) => ({ default: m.SuppliersView })));
+const PurchasesView = lazyWithRetry(() =>
+  import('./pages/PurchasesView').then((m) => ({ default: m.PurchasesView })));
+const ExpensesView = lazyWithRetry(() =>
+  import('./pages/ExpensesView').then((m) => ({ default: m.ExpensesView })));
+const ProfitLossView = lazyWithRetry(() =>
+  import('./pages/ProfitLossView').then((m) => ({ default: m.ProfitLossView })));
+const BusinessReportsView = lazyWithRetry(() =>
+  import('./pages/BusinessReportsView').then((m) => ({ default: m.BusinessReportsView })));
+const BestSellersView = lazyWithRetry(() =>
+  import('./pages/BestSellersView').then((m) => ({ default: m.BestSellersView })));
+const ZakatCalculatorView = lazyWithRetry(() =>
+  import('./pages/ZakatCalculatorView').then((m) => ({ default: m.ZakatCalculatorView })));
+const AuditLogsView = lazyWithRetry(() =>
+  import('./pages/AuditLogsView').then((m) => ({ default: m.AuditLogsView })));
+const QuotationsView = lazyWithRetry(() =>
+  import('./pages/QuotationsView').then((m) => ({ default: m.QuotationsView })));
+const BarcodeGeneratorView = lazyWithRetry(() =>
+  import('./pages/BarcodeGeneratorView').then((m) => ({ default: m.BarcodeGeneratorView })));
+const MultiBranchView = lazyWithRetry(() =>
+  import('./pages/MultiBranchView').then((m) => ({ default: m.MultiBranchView })));
+const PhasePlaceholder = lazyWithRetry(() =>
+  import('./pages/PhasePlaceholder').then((m) => ({ default: m.PhasePlaceholder })));
 import { Sidebar } from './components/layout/Sidebar';
 import { Navbar } from './components/layout/Navbar';
 import { RefreshCw } from 'lucide-react';
@@ -334,7 +387,20 @@ const MainLayout: React.FC = () => {
           key={user?.id ?? 'guest'}
           className="flex-1 flex flex-col min-h-0 md:overflow-hidden overflow-y-auto touch-scroll"
         >
-          {renderCurrentView()}
+          <Suspense
+            fallback={
+              <div className="flex-1 flex items-center justify-center bg-stone-100">
+                <div className="flex flex-col items-center space-y-3">
+                  <RefreshCw className="w-8 h-8 animate-spin text-amber-800" />
+                  <span className="text-xs font-semibold text-stone-600 tracking-wide uppercase">
+                    Loading screen...
+                  </span>
+                </div>
+              </div>
+            }
+          >
+            {renderCurrentView()}
+          </Suspense>
         </main>
       </div>
     </div>
