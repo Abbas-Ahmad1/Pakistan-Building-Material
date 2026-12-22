@@ -439,7 +439,15 @@ class CashDrawerController
         $session = Auth::requireAuth($request);
         self::writeBranch($session, $request->body('branch_id'));
         $shiftId = (int)$request->body('shift_id', 0);
-        $actualClosingCash = (float)$request->body('actual_closing_cash', 0);
+        $actualClosingCashRaw = $request->body('actual_closing_cash');
+        if ($actualClosingCashRaw === null
+            || (is_string($actualClosingCashRaw) && trim($actualClosingCashRaw) === '')
+            || !is_numeric($actualClosingCashRaw)
+            || (float)$actualClosingCashRaw < 0) {
+            Response::error('Actual closing cash is required and must be zero or more.', 422);
+            return;
+        }
+        $actualClosingCash = (float)$actualClosingCashRaw;
         $closingNotes = trim((string)$request->body('closing_notes', ''));
 
         $pdo = Database::getConnection();

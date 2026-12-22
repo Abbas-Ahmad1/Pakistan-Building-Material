@@ -371,9 +371,9 @@ class QuotationsController
 
         if ($isPublic) {
             $customerId = null;
-            $customerName = substr(trim((string)$request->body('customer_name', '')), 0, 150)
+            $customerName = mb_substr(trim((string)$request->body('customer_name', '')), 0, 150, 'UTF-8')
                 ?: 'Online Customer / Contractor';
-            $customerPhone = substr(trim((string)$request->body('customer_phone', '')), 0, 50) ?: null;
+            $customerPhone = mb_substr(trim((string)$request->body('customer_phone', '')), 0, 50, 'UTF-8') ?: null;
             // Canonical 03xxxxxxxxx storage (0092/+92/92 formats are
             // the same khata identity), so the rate-limit key below
             // and a later conversion see one form. Non-mobile values
@@ -381,9 +381,9 @@ class QuotationsController
             if ($customerPhone !== null) {
                 $customerPhone = PhoneNumber::normalizePkMobile($customerPhone) ?? $customerPhone;
             }
-            $projectTitle = substr(trim((string)$request->body('project_title', 'Website Material Estimate')), 0, 200)
+            $projectTitle = mb_substr(trim((string)$request->body('project_title', 'Website Material Estimate')), 0, 200, 'UTF-8')
                 ?: 'Website Material Estimate';
-            $notes = substr(trim((string)$request->body('notes', '')), 0, 2000);
+            $notes = mb_substr(trim((string)$request->body('notes', '')), 0, 2000, 'UTF-8');
             $discountAmount = 0.0;
             $loadingFee = 0.0;
             $clientSubtotal = 0.0;
