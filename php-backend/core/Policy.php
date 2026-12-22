@@ -10,7 +10,8 @@ namespace App\Core;
  * - the wholesale price tier and custom quotation unit prices are
  *   ADMIN-only (a cashier sells/quotes at the retail/selling price);
  * - a cashier cash expense (expenses screen or drawer petty cash) is
- *   at most Rs. 5,000 per expense.
+ *   at most Rs. 5,000 per expense and Rs. 10,000 in total per day
+ *   (Abbas, 2026-12-22; Claude prompt Task 1).
  * ADMIN is uncapped. These constants are the single source of truth;
  * login/me responses expose them as `limits` so the frontend can hint
  * the same caps before submitting (server still enforces).
@@ -19,6 +20,7 @@ class Policy
 {
     public const CASHIER_DISCOUNT_MAX_PERCENT = 5.0;
     public const CASHIER_CASH_EXPENSE_MAX = 5000.0;
+    public const CASHIER_CASH_EXPENSE_DAILY_MAX = 10000.0;
 
     public static function isAdmin(array $session): bool
     {
@@ -34,6 +36,7 @@ class Policy
                 'wholesale_price_allowed' => true,
                 'custom_quotation_price_allowed' => true,
                 'cash_expense_max' => null,
+                'cash_expense_daily_max' => null,
             ];
         }
         return [
@@ -41,6 +44,7 @@ class Policy
             'wholesale_price_allowed' => false,
             'custom_quotation_price_allowed' => false,
             'cash_expense_max' => self::CASHIER_CASH_EXPENSE_MAX,
+            'cash_expense_daily_max' => self::CASHIER_CASH_EXPENSE_DAILY_MAX,
         ];
     }
 
@@ -81,6 +85,57 @@ class Policy
                 'Cashier cash expense zyada se zyada Rs. 5,000 ho sakta hai. '
                 . 'Is se bara cash expense ADMIN record karega. '
                 . '(Cashier cash expenses are capped at Rs. 5,000; ask an ADMIN to record a larger one.)',
+                403
+            );
+        }
+    }
+
+    /**
+     * Reject (403, exits) when a non-admin's cash expenses for today
+     * plus $amount would exceed Rs. 10,000.
+     *
+     * MUST be called inside a transaction: the cashier's user row is
+     * locked FOR UPDATE so simultaneous requests (expenses screen and
+     * drawer petty cash at once) serialize and cannot both pass.
+     * Both screens mirror every cash expense into `expenses` AND
+     * `drawer_expenses`, so the total is counted from `expenses`
+     * only — counting both tables would double-count each expense.
+     * Expense delete is a hard delete (ADMIN only), so a deleted
+     * expense naturally frees its allowance again. "Today" is the
+     * shop-local day: config/config.php sets the PHP timezone from
+     * APP_TIMEZONE (Asia/Karachi) and expense_date is stored in the
+     * same local time. ADMIN is uncapped.
+     */
+    public static function assertCashierDailyCashExpense(\PDO $pdo, array $session, float $amount): void
+    {
+        if (self::isAdmin($session)) {
+            return;
+        }
+        $userId = (int)($session['userId'] ?? 0);
+        $lock = $pdo->prepare('SELECT id FROM users WHERE id = ? FOR UPDATE');
+        $lock->execute([$userId]);
+        $lock->fetchColumn();
+
+        $todayStart = (new \DateTimeImmutable('today'))->format('Y-m-d H:i:s');
+        $tomorrowStart = (new \DateTimeImmutable('tomorrow'))->format('Y-m-d H:i:s');
+        $stmt = $pdo->prepare(
+            "SELECT COALESCE(SUM(amount), 0) FROM expenses
+             WHERE recorded_by = ?
+               AND LOWER(payment_method) = 'cash'
+               AND expense_date >= ? AND expense_date < ?"
+        );
+        $stmt->execute([$userId, $todayStart, $tomorrowStart]);
+        $usedToday = round((float)$stmt->fetchColumn(), 2);
+        $remaining = round(self::CASHIER_CASH_EXPENSE_DAILY_MAX - $usedToday, 2);
+        if ($amount > $remaining + 0.005) {
+            Database::rollBack();
+            Response::error(
+                'Cashier cash expense ki roz ki had Rs. 10,000 hai. '
+                . 'Aaj Rs. ' . number_format($usedToday, 2) . ' ho chuka hai, '
+                . 'sirf Rs. ' . number_format(max(0.0, $remaining), 2) . ' baqi hai. '
+                . 'Is se zyada ke liye ADMIN se kahein. '
+                . '(Cashier cash expenses are capped at Rs. 10,000 per day; Rs. '
+                . number_format(max(0.0, $remaining), 2) . ' remains today. Ask an ADMIN.)',
                 403
             );
         }

@@ -352,6 +352,11 @@ class CashDrawerController
         Database::beginTransaction();
 
         try {
+            // Daily cashier cash cap Rs. 10,000 (Task 1): locks the
+            // user row first, before the shift lock, so both expense
+            // screens serialize on the same lock order. Idempotent
+            // replays already returned above and never reach here.
+            Policy::assertCashierDailyCashExpense($pdo, $session, $amount);
             $idempotencyRecordId = $idempotencyKey !== null
                 ? Idempotency::claim($pdo, 'drawer_expense', $idempotencyKey, $idempotencyHash, (int)$session['userId'])
                 : null;

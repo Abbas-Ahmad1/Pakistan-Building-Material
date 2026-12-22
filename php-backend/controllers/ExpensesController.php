@@ -312,6 +312,12 @@ class ExpensesController
 
         Database::beginTransaction();
         try {
+            // Daily cashier cash cap Rs. 10,000 (Task 1): locks the
+            // user row first, before the shift lock, so both expense
+            // screens serialize on the same lock order.
+            if ($isCash && !$isAdmin) {
+                Policy::assertCashierDailyCashExpense($pdo, $session, $amount);
+            }
             $shiftId = null;
             $drawerExpenseId = null;
             if ($linkDrawer) {
