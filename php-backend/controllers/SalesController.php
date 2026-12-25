@@ -2097,9 +2097,11 @@ class SalesController
             // Customer row first (Stage 2B/2C lock order), then the sale.
             $custLock = $pdo->prepare('SELECT id, is_walk_in FROM customers WHERE id = ? FOR UPDATE');
             $custLock->execute([$customerId]);
-            if (!$custLock->fetch(PDO::FETCH_ASSOC)) {
+            $lockedCustomer = $custLock->fetch(PDO::FETCH_ASSOC);
+            if (!$lockedCustomer) {
                 throw new CustomerPaymentException('Customer not found.', 404);
             }
+            $isWalkInCustomer = (int)$lockedCustomer['is_walk_in'] === 1;
             $lockStmt = $pdo->prepare('SELECT * FROM sales WHERE id = ? FOR UPDATE');
             $lockStmt->execute([$saleId]);
             $sale = $lockStmt->fetch(PDO::FETCH_ASSOC);
@@ -2375,6 +2377,19 @@ class SalesController
                     $externalRefund = round(min($shortfall, $externalCapacity), 2);
                     $ledgerExcess = round($ledgerExcess + ($shortfall - $externalRefund), 2);
                 }
+            }
+            // Walk-in has no khata: the shared walk-in account must
+            // never receive store credit. Money beyond cancelling an
+            // actual due (dueOffset, impossible on new walk-in sales)
+            // must leave as cash or external refund only.
+            if ($isWalkInCustomer && $ledgerExcess > 0.005) {
+                throw new CustomerPaymentException(
+                    'Walk-in customer ka khata nahi hota, is liye Rs. '
+                    . number_format($ledgerExcess, 2)
+                    . ' khate mein credit nahi ho sakta. Customer ko cash wapas karein, ya bank/card se external refund karke reference likhein. '
+                    . '(Walk-in customers have no khata account, so this amount cannot be credited to a ledger. Refund it in cash, or externally by bank/card with a reference.)',
+                    422
+                );
             }
             if ($externalRefund > 0.005 && $externalRefundReference === '') {
                 throw new CustomerPaymentException(

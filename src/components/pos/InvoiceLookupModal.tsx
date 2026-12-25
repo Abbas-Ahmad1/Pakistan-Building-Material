@@ -43,6 +43,8 @@ const normalizeSale = (sale: Sale): Sale => ({
   net_total: sale.net_total === undefined ? undefined : Number(sale.net_total),
   paid_amount: Number(sale.paid_amount || 0),
   due_amount: Number(sale.due_amount || 0),
+  // Walk-in flag may arrive as 1/0; coerce so checks are reliable.
+  is_walk_in: Boolean(Number(sale.is_walk_in || 0)),
   returned_amount: Number(sale.returned_amount || 0),
   // Lifecycle status; absent on older payloads means COMPLETED.
   status:
@@ -75,6 +77,9 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
   const [currentSale, setCurrentSale] = useState<Sale | null>(initialSale ? normalizeSale(initialSale) : null);
   const isVoidSale = currentSale?.status === 'VOID';
+  // Walk-in has no khata: never offer ledger credit on its returns
+  // (backend also rejects it with 422).
+  const isWalkInSale = Boolean(currentSale?.is_walk_in);
   const [showVoidModal, setShowVoidModal] = useState(false);
 
   // Active sub-tab
@@ -164,6 +169,7 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
         setPayAmount(sale.due_amount > 0 ? String(sale.due_amount) : '');
         // Reset return selections
         setReturnMap({});
+        setRefundAction('AUTO');
         setExternalRefundReference('');
         setReturnError(null);
         setShowVoidModal(false);
@@ -422,7 +428,9 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
       // (CASH_REFUND | LEDGER_ADJUSTMENT | MIXED + cash_refund_amount) and
       // reason. AUTO = offset the invoice due first, cash for the rest.
       const refundType =
-        refundAction === 'AUTO'
+        isWalkInSale
+          ? 'CASH_REFUND'
+          : refundAction === 'AUTO'
           ? returnSummary.totalRefund <= currentSale.due_amount
             ? 'LEDGER_ADJUSTMENT'
             : currentSale.due_amount > 0
@@ -1496,8 +1504,12 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                           {['cash', 'credit', 'store credit'].includes(
                             String(currentSale.payment_method || '').trim().toLowerCase()
                           )
-                            ? 'in CASH to the customer (or credit to Khata ledger if registered contractor).'
-                            : `by external refund (${currentSale.payment_method}) — enter the transaction reference below (or credit to Khata ledger instead).`}
+                            ? isWalkInSale
+                              ? 'in CASH to the customer. Walk-in customer has no khata account.'
+                              : 'in CASH to the customer (or credit to Khata ledger if registered contractor).'
+                            : isWalkInSale
+                              ? `by external refund (${currentSale.payment_method}) — enter the transaction reference below. Walk-in customer has no khata account.`
+                              : `by external refund (${currentSale.payment_method}) — enter the transaction reference below (or credit to Khata ledger instead).`}
                         </div>
                       )}
                     </div>
@@ -1515,7 +1527,9 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                         >
                           <option value="AUTO">Auto-Determine (Offset Udhaar / Cash Refund)</option>
                           <option value="CASH_REFUND">Return Cash to Customer</option>
-                          <option value="LEDGER_ADJUSTMENT">Credit Customer Khata Account</option>
+                          {!isWalkInSale && (
+                            <option value="LEDGER_ADJUSTMENT">Credit Customer Khata Account</option>
+                          )}
                         </select>
                       </div>
 
