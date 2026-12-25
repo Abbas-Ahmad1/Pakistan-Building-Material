@@ -22,6 +22,8 @@ const defaultSettings: StoreSettings = {
   default_discount: 0,
   low_stock_threshold: 10,
   zakat_rate: 2.5,
+  allow_negative_stock: 'false',
+  store_logo: '',
   silver_rate_per_gram: 260,
   invoice_footer: 'Goods once sold can be exchanged within 7 days with original invoice.',
 };

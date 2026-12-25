@@ -1,4 +1,5 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
+import { idempotencyKeyFor, IdempotencyRef } from '../../utils/idempotency';
 import { Category, Supplier } from '../../types';
 import { apiRequest } from '../../services/api';
 import { useSettings } from '../../context/SettingsContext';
@@ -19,18 +20,19 @@ interface BulkPriceModalProps {
   isOpen: boolean;
   onClose: () => void;
   onSuccess: (count: number) => void;
-  categories: Category[];
-  suppliers: Supplier[];
+  categories?: Category[];
+  suppliers?: Supplier[];
 }
 
 export const BulkPriceModal: React.FC<BulkPriceModalProps> = ({
   isOpen,
   onClose,
   onSuccess,
-  categories,
-  suppliers,
+  categories = [],
+  suppliers = [],
 }) => {
   const { settings } = useSettings();
+  const bulkIdempotencyRef = useRef<IdempotencyRef>(null);
 
   const [targetScope, setTargetScope] = useState<'all' | 'category' | 'supplier'>('all');
   const [selectedCategoryId, setSelectedCategoryId] = useState<string>('');
@@ -104,6 +106,11 @@ export const BulkPriceModal: React.FC<BulkPriceModalProps> = ({
     try {
       const res = await apiRequest('/api/products/bulk-price-update', {
         method: 'POST',
+        // A percent/fixed adjustment applied twice on retry would
+        // compound prices; same payload reuses the key.
+        headers: {
+          'Idempotency-Key': idempotencyKeyFor(bulkIdempotencyRef, payload, 'bulk-price'),
+        },
         body: JSON.stringify(payload),
       });
 
@@ -112,6 +119,7 @@ export const BulkPriceModal: React.FC<BulkPriceModalProps> = ({
           res.data?.updated_count ?? (res as any).updated_count ?? 0
         );
         if (updatedCount > 0) {
+          bulkIdempotencyRef.current = null;
           onSuccess(updatedCount);
           onClose();
         } else {

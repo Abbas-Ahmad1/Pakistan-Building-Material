@@ -1,4 +1,5 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
+import { idempotencyKeyFor, IdempotencyRef } from '../../utils/idempotency';
 import { Product, Category, Supplier, ProductUnit } from '../../types';
 import { apiRequest } from '../../services/api';
 import { useSettings } from '../../context/SettingsContext';
@@ -116,7 +117,20 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
     }
   };
 
+  // Initialize the form ONCE per open (per product being edited).
+  // Previously this effect re-ran whenever categories/suppliers/
+  // settings identities changed — e.g. a settings refresh or parent
+  // re-render — silently wiping everything the admin had typed.
+  const initializedForRef = useRef<string | null>(null);
+  const createIdempotencyRef = useRef<IdempotencyRef>(null);
   useEffect(() => {
+    if (!isOpen) {
+      initializedForRef.current = null;
+      return;
+    }
+    const initKey = productToEdit ? `edit:${productToEdit.id}` : 'new';
+    if (initializedForRef.current === initKey) return;
+    initializedForRef.current = initKey;
     if (productToEdit) {
       setFormData({
         sku: productToEdit.sku || '',
@@ -167,14 +181,27 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
     setError(null);
     setPhotoError(null);
     setOpeningStock({});
-    if (isOpen && !productToEdit) {
+    if (!productToEdit) {
       apiRequest('/api/branches').then((res) => {
         if (res.success && Array.isArray(res.data)) {
           setBranches(res.data.filter((b: any) => !b.status || b.status === 'ACTIVE'));
         }
       });
     }
-  }, [productToEdit, isOpen, categories, suppliers, settings]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, productToEdit?.id]);
+
+  // Categories/suppliers may finish loading after the form opened:
+  // fill ONLY still-empty defaults, never overwrite typed values.
+  useEffect(() => {
+    if (!isOpen || productToEdit) return;
+    setFormData((prev) => {
+      const next = { ...prev };
+      if (!next.category_id && categories.length > 0) next.category_id = categories[0].id;
+      if (!next.supplier_id && suppliers.length > 0) next.supplier_id = suppliers[0].id;
+      return next;
+    });
+  }, [isOpen, productToEdit, categories, suppliers]);
 
   if (!isOpen) return null;
 
@@ -224,6 +251,22 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
       return;
     }
 
+    // Image link: empty, an http(s) URL, or a site-relative path
+    // (uploaded photos come back as /uploads/...). Reject script/data
+    // URLs and anything with spaces. (type="url" blocked the relative
+    // uploaded path in browser validation, so the field is type=text
+    // and validation lives here.)
+    const imageUrl = formData.image_url.trim();
+    if (
+      imageUrl !== '' &&
+      (/\s/.test(imageUrl) || !/^(https?:\/\/|\/|uploads\/)/i.test(imageUrl))
+    ) {
+      setError(
+        'Product photo link durust nahi hai: full https:// link, ya uploaded photo use karein (ya field khali chhor dein).'
+      );
+      return;
+    }
+
     if (isUploadingPhoto) {
       setError('Photo is still uploading. Please wait a moment, then save.');
       return;
@@ -233,6 +276,7 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
 
     const payload = {
       ...formData,
+      image_url: imageUrl,
       category_id: Number(formData.category_id),
       subcategory_id: formData.subcategory_id ? Number(formData.subcategory_id) : null,
       supplier_id: formData.supplier_id ? Number(formData.supplier_id) : null,
@@ -259,10 +303,16 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
 
     const res = await apiRequest(endpoint, {
       method,
+      // Creating a product also posts opening stock: payload-bound key
+      // so a retry cannot create the product (and stock) twice.
+      headers: isEditing
+        ? undefined
+        : { 'Idempotency-Key': idempotencyKeyFor(createIdempotencyRef, payload, 'product-create') },
       body: JSON.stringify(payload),
     });
 
     if (res.success) {
+      createIdempotencyRef.current = null;
       onSuccess();
       onClose();
     } else {
@@ -820,10 +870,12 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
                 </label>
                 <div className="flex space-x-2">
                   <input
-                    type="url"
+                    type="text"
+                    inputMode="url"
+                    autoComplete="off"
                     value={formData.image_url}
                     onChange={(e) => setFormData({ ...formData, image_url: e.target.value })}
-                    placeholder="https://images.unsplash.com/..."
+                    placeholder="https://... photo link, ya Upload Photo button use karein"
                     className="flex-1 px-3 py-2 border border-stone-300 rounded-lg text-xs focus:ring-2 focus:ring-amber-600 focus:outline-none"
                   />
                   {formData.image_url && (

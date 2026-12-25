@@ -37,6 +37,10 @@ interface ReceiptModalProps {
 export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => {
   const [printFormat, setPrintFormat] = useState<'thermal' | 'a4'>('thermal');
   const [loadingFee, setLoadingFee] = useState<number>(Number(sale.loading_fee || 0));
+  // Draft fee typed in the editor. Typing never saves: the fee (and
+  // every total/print/WhatsApp figure) stays at the server-confirmed
+  // loadingFee until Confirm PATCHes the draft successfully.
+  const [feeDraft, setFeeDraft] = useState<string>(String(Number(sale.loading_fee || 0) || ''));
   const [isSavingFee, setIsSavingFee] = useState(false);
   const [feeError, setFeeError] = useState<string | null>(null);
   // Server allows loading-fee changes for ADMIN only; cashiers see the
@@ -785,13 +789,15 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
     }
   };
 
-  // Persist loading fee change to server in real time
-  const handleLoadingFeeChange = async (val: number) => {
-    if (isVoidSale || !isAdmin) return;
-    const cleanVal = Math.max(0, isNaN(val) ? 0 : val);
-    setLoadingFee(cleanVal);
+  // Save the draft loading fee ONLY on explicit Confirm (Enter or the
+  // Confirm button) — never per keystroke, which fired a PATCH (and a
+  // khata/due change) for every digit typed, e.g. "5", "50", "500".
+  const feeDraftValue = Math.max(0, Number(feeDraft) || 0);
+  const feeDraftDirty = feeDraftValue !== (Number(loadingFee) || 0);
+  const handleConfirmLoadingFee = async () => {
+    if (isVoidSale || !isAdmin || isSavingFee || !feeDraftDirty) return;
+    const cleanVal = feeDraftValue;
     setFeeError(null);
-
     try {
       setIsSavingFee(true);
       const res = await apiRequest(`/api/sales/${sale.id}/loading-fee`, {
@@ -800,14 +806,15 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
       });
       if (res.success) {
         confirmedLoadingFeeRef.current = cleanVal;
+        setLoadingFee(cleanVal);
+        setFeeDraft(String(cleanVal || ''));
       } else {
-        // Revert to the last server-confirmed fee: screen = database.
-        setLoadingFee(confirmedLoadingFeeRef.current);
+        // Draft stays visible for correction; confirmed fee untouched,
+        // so screen totals still equal the database.
         setFeeError(res.message || 'Loading fee could not be saved.');
       }
     } catch (err) {
       console.error('Failed to sync loading fee:', err);
-      setLoadingFee(confirmedLoadingFeeRef.current);
       setFeeError('Loading fee could not be saved.');
     } finally {
       setIsSavingFee(false);
@@ -1845,8 +1852,8 @@ _Store Contact: ${storePhone}_`;
                 type="number"
                 min="0"
                 placeholder="0 (Optional)"
-                value={loadingFee || ''}
-                disabled={isVoidSale || !isAdmin}
+                value={feeDraft}
+                disabled={isVoidSale || !isAdmin || isSavingFee}
                 title={
                   isVoidSale
                     ? 'Disabled: this sale is VOID'
@@ -1854,16 +1861,51 @@ _Store Contact: ${storePhone}_`;
                     ? 'Only ADMIN can change the loading fee'
                     : undefined
                 }
-                onChange={(e) => handleLoadingFeeChange(Number(e.target.value))}
+                onChange={(e) => {
+                  setFeeDraft(e.target.value);
+                  setFeeError(null);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    handleConfirmLoadingFee();
+                  }
+                }}
                 className="w-32 pl-8 pr-2.5 py-1.5 text-xs font-bold border border-stone-300 rounded-lg focus:ring-1 focus:ring-amber-500 bg-white disabled:opacity-40 disabled:cursor-not-allowed"
               />
             </div>
-            {loadingFee > 0 && (
+            {isAdmin && !isVoidSale && feeDraftDirty && (
+              <>
+                <button
+                  type="button"
+                  onClick={handleConfirmLoadingFee}
+                  disabled={isSavingFee}
+                  className="px-2.5 py-1.5 bg-amber-700 hover:bg-amber-800 disabled:opacity-50 text-white rounded-lg text-[11px] font-bold transition-colors"
+                >
+                  {isSavingFee ? 'Saving...' : 'Confirm Fee'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFeeDraft(String(Number(loadingFee) || ''));
+                    setFeeError(null);
+                  }}
+                  disabled={isSavingFee}
+                  className="px-2 py-1.5 bg-white border border-stone-300 hover:bg-stone-100 disabled:opacity-50 text-stone-600 rounded-lg text-[11px] font-bold transition-colors"
+                >
+                  Cancel
+                </button>
+                <span className="text-[10px] font-bold text-amber-800">
+                  Unsaved — total abhi Rs. {formatMoney(effectiveNetTotal)} hai, Confirm par Rs.{' '}
+                  {formatMoney(Math.max(0, effectiveNetTotal + (feeDraftValue - (Number(loadingFee) || 0))))} hoga
+                </span>
+              </>
+            )}
+            {!feeDraftDirty && loadingFee > 0 && (
               <span className="text-[11px] font-bold text-amber-800 bg-amber-100/90 px-2 py-0.5 rounded-md">
                 +Rs. {formatMoney(loadingFee)} added
               </span>
             )}
-            {isSavingFee && <span className="text-[10px] text-stone-400 italic">Saving...</span>}
             {feeError && <span className="text-[10px] font-bold text-red-600">{feeError}</span>}
             {!isAdmin && !isVoidSale && (
               <span className="text-[10px] text-stone-400 italic">ADMIN only</span>

@@ -65,7 +65,7 @@ class ProductsController
                 " . ($isAdmin ? "p.purchase_price, p.previous_cost, p.weighted_avg_cost," : "0 as purchase_price, 0 as previous_cost, 0 as weighted_avg_cost,") . "
                 p.cost_change_percent,
                 p.selling_price,
-                p.wholesale_price,
+                " . ($isAdmin ? "p.wholesale_price," : "0 as wholesale_price,") . "
                 p.pricing_mode,
                 p.markup_percentage,
                 p.margin_percentage,
@@ -285,7 +285,7 @@ class ProductsController
                 p.unit,
                 " . ($isAdmin ? "p.purchase_price," : "0 as purchase_price,") . "
                 p.selling_price,
-                p.wholesale_price,
+                " . ($isAdmin ? "p.wholesale_price," : "0 as wholesale_price,") . "
                 COALESCE(bs.current_stock, 0) as current_stock,
                 COALESCE(bs.minimum_stock, p.minimum_stock) as minimum_stock,
                 c.name as category_name,
@@ -357,6 +357,10 @@ class ProductsController
         }
 
         if (!$isAdmin) {
+            // FE-04: wholesale tier is ADMIN-only (Policy), so its
+            // price is masked for cashiers like cost (0, the existing
+            // masking pattern; frontend falls back to selling price).
+            $product['wholesale_price'] = 0.00;
             $product['purchase_price'] = 0.00;
             if (isset($product['previous_cost'])) $product['previous_cost'] = 0.00;
             if (isset($product['weighted_avg_cost'])) $product['weighted_avg_cost'] = 0.00;

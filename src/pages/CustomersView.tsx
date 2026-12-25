@@ -31,13 +31,7 @@ import {
   Sale,
 } from '../types';
 import { ReceiptModal } from '../components/pos/ReceiptModal';
-// Stable Idempotency-Key for one form attempt: generated when the form
-// opens, reused if the same attempt is retried (timeout/double tap),
-// regenerated only after a success. The server dedupes on this key.
-const newIdempotencyKey = (prefix: string): string =>
-  typeof crypto !== 'undefined' && 'randomUUID' in crypto
-    ? crypto.randomUUID()
-    : `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+import { idempotencyKeyFor, IdempotencyRef } from '../utils/idempotency';
 
 import { useAuth } from '../context/AuthContext';
 
@@ -76,7 +70,13 @@ export const CustomersView: React.FC = () => {
   const [paymentRef, setPaymentRef] = useState('');
   const [isProcessingPayment, setIsProcessingPayment] = useState(false);
   const [paymentError, setPaymentError] = useState('');
-  const paymentIdempotencyKeyRef = useRef<string | null>(null);
+  // Payload-bound keys (utils/idempotency): same payload retry reuses
+  // the key, an edited amount mints a new one — the old form-open key
+  // collided (409/replay) when the amount was corrected after a failure.
+  const paymentIdempotencyRef = useRef<IdempotencyRef>(null);
+  const openingIdempotencyRef = useRef<IdempotencyRef>(null);
+  const reversalIdempotencyRef = useRef<IdempotencyRef>(null);
+  const voidOpeningIdempotencyRef = useRef<IdempotencyRef>(null);
   const [paymentResult, setPaymentResult] = useState('');
   const [createError, setCreateError] = useState('');
   const [listError, setListError] = useState('');
@@ -238,26 +238,29 @@ export const CustomersView: React.FC = () => {
   const handlePaymentSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!paymentCustomer || !paymentAmount || isProcessingPayment) return;
-    if (!paymentIdempotencyKeyRef.current) {
-      paymentIdempotencyKeyRef.current = newIdempotencyKey('khata');
-    }
 
     setIsProcessingPayment(true);
     setPaymentError('');
     setPaymentResult('');
     try {
-      const idempotencyKey = paymentIdempotencyKeyRef.current;
+      const payPayload = {
+        amount: Number(paymentAmount),
+        payment_method: paymentMethod,
+        reference_no: paymentRef,
+        notes: paymentNotes,
+      };
       const res = await apiRequest<any>(
         `/api/customers/${paymentCustomer.id}/payments`,
         {
           method: 'POST',
-          headers: { 'Idempotency-Key': idempotencyKey },
-          body: JSON.stringify({
-            amount: Number(paymentAmount),
-            payment_method: paymentMethod,
-            reference_no: paymentRef,
-            notes: paymentNotes,
-          }),
+          headers: {
+            'Idempotency-Key': idempotencyKeyFor(
+              paymentIdempotencyRef,
+              { customer_id: paymentCustomer.id, ...payPayload },
+              'khata'
+            ),
+          },
+          body: JSON.stringify(payPayload),
         }
       );
 
@@ -271,7 +274,7 @@ export const CustomersView: React.FC = () => {
             `. New balance: Rs. ${newBalance.toLocaleString()}.`
         );
         // Success: next payment in this modal is a new attempt.
-        paymentIdempotencyKeyRef.current = newIdempotencyKey('khata');
+        paymentIdempotencyRef.current = null;
         setPaymentAmount('');
         setPaymentNotes('');
         setPaymentRef('');
@@ -414,21 +417,30 @@ export const CustomersView: React.FC = () => {
     setOpeningError('');
     setOpeningResult('');
     try {
+      const openingPayload = {
+        amount: Number(openingForm.amount),
+        branch_id: Number(openingForm.branch_id),
+        original_debt_date: openingForm.original_debt_date || undefined,
+        source_reference: openingForm.source_reference.trim() || undefined,
+        notes: openingForm.notes.trim() || undefined,
+      };
       const res = await apiRequest<any>(
         `/api/customers/${openingCustomer.id}/opening-receivables`,
         {
           method: 'POST',
-          body: JSON.stringify({
-            amount: Number(openingForm.amount),
-            branch_id: Number(openingForm.branch_id),
-            original_debt_date: openingForm.original_debt_date || undefined,
-            source_reference: openingForm.source_reference.trim() || undefined,
-            notes: openingForm.notes.trim() || undefined,
-          }),
+          headers: {
+            'Idempotency-Key': idempotencyKeyFor(
+              openingIdempotencyRef,
+              { customer_id: openingCustomer.id, ...openingPayload },
+              'customer-opening'
+            ),
+          },
+          body: JSON.stringify(openingPayload),
         }
       );
 
       if (res.success && res.data) {
+        openingIdempotencyRef.current = null;
         const applied = Number(res.data.advance_applied || 0);
         setOpeningResult(
           'Opening udhaar added.' +
@@ -474,11 +486,23 @@ export const CustomersView: React.FC = () => {
         `/api/customers/${ledgerCustomer.id}/payments/${reversalEntry.payment_id}/reverse`,
         {
           method: 'POST',
+          headers: {
+            'Idempotency-Key': idempotencyKeyFor(
+              reversalIdempotencyRef,
+              {
+                customer_id: ledgerCustomer.id,
+                payment_id: reversalEntry.payment_id,
+                reason: reversalReason.trim(),
+              },
+              'customer-reversal'
+            ),
+          },
           body: JSON.stringify({ reason: reversalReason.trim() }),
         }
       );
 
       if (res.success && res.data) {
+        reversalIdempotencyRef.current = null;
         setReversalResult(
           `Payment reversed. Udhaar reopened: Rs. ${Number(res.data.allocated_reopened || 0).toLocaleString()}` +
             (Number(res.data.advance_removed || 0) > 0
@@ -624,11 +648,23 @@ export const CustomersView: React.FC = () => {
         `/api/customers/${ledgerCustomer.id}/opening-receivables/${voidOpeningEntry.id}/void`,
         {
           method: 'POST',
+          headers: {
+            'Idempotency-Key': idempotencyKeyFor(
+              voidOpeningIdempotencyRef,
+              {
+                customer_id: ledgerCustomer.id,
+                opening_id: voidOpeningEntry.id,
+                reason: voidOpeningReason.trim(),
+              },
+              'customer-void-opening'
+            ),
+          },
           body: JSON.stringify({ reason: voidOpeningReason.trim() }),
         }
       );
 
       if (res.success && res.data) {
+        voidOpeningIdempotencyRef.current = null;
         setVoidOpeningResult(
           `Opening udhaar voided. New balance: Rs. ${Number(res.data.new_balance || 0).toLocaleString()}.`
         );
@@ -841,7 +877,7 @@ export const CustomersView: React.FC = () => {
                           <button
                             type="button"
                             onClick={() => {
-                              paymentIdempotencyKeyRef.current = newIdempotencyKey('khata');
+                              paymentIdempotencyRef.current = null; // fresh form, fresh key on submit
                               setPaymentError('');
                               setPaymentResult('');
                               setPaymentCustomer(c);

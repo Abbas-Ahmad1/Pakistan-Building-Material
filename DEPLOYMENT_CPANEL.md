@@ -186,6 +186,7 @@ DB_USER=u123456789_posuser
 DB_PASS=<the database password>
 APP_TIMEZONE=Asia/Karachi
 SESSION_LIFETIME=86400
+SETUP_TOKEN=<long random value, 32+ characters — see note below>
 # Single-domain setup: leave CORS_ORIGINS unset (same-origin is allowed).
 # Separate frontend origin only, exact origins, comma-separated, no
 # trailing slash, never * :
@@ -198,6 +199,18 @@ Notes:
   `DB_NAME`/`DB_USER`/`DB_PASS` are missing the API refuses to start.
 - `DB_HOST` on Hostinger/cPanel shared hosting is `127.0.0.1` or
   `localhost` (use the value shown on the MySQL Databases page).
+- **`SETUP_TOKEN` is required before the site goes public (B2-01).**
+  Generate a long random value (32+ characters, e.g. from a password
+  generator) and put it in `.env` *before* anyone else can reach the
+  site. While no user account exists, the one-time setup form then
+  requires this exact value in its **Setup Token** field — without
+  it, whoever opens a fresh deployment first could claim the first
+  ADMIN account. Wrong-token guesses are throttled per IP. After the
+  first ADMIN is created (step 10), remove the `SETUP_TOKEN` line
+  (or rotate the value): setup is permanently disabled once any user
+  exists, so the token must not stay in `.env` longer than needed.
+  Never commit the real value or share it in chat/screenshots. Only
+  local/dev installs may leave it unset.
 - Do not set `MIGRATION_KEY`. Direct web access to
   `migrate_schema.php` is blocked by `php-backend/.htaccess` anyway,
   and neither the CLI runner nor the ADMIN-only migration API route
@@ -221,7 +234,10 @@ credentials. Prove the database connection separately:
 
 ```
 https://your-domain.example/api/auth/setup-status
--> {"success":true,"data":{"setup_required":true}}   (fresh install)
+-> {"success":true,"data":{"setup_required":true,"setup_token_required":true}}   (fresh install)
+   setup_token_required must be true in production: it proves
+   SETUP_TOKEN is set (the token itself is never exposed). If it is
+   false, stop and set SETUP_TOKEN in .env before continuing.
 ```
 
 If health is fine but setup-status errors (500), the problem is the
@@ -400,10 +416,13 @@ There are **no default credentials**. While no user exists, the login
 screen shows a one-time **Create Administrator Account** form.
 
 1. Open `https://your-domain.example`, create the owner ADMIN account
-   (strong password, min. 8 characters). The form disables itself
-   permanently afterwards (`POST /api/auth/setup` returns 409 once any
-   user exists) — so do this immediately after deployment, before
-   sharing the link.
+   (strong password, min. 8 characters), entering the `SETUP_TOKEN`
+   value from `php-backend/.env` in the form's **Setup Token** field
+   (step 5). The form disables itself permanently afterwards
+   (`POST /api/auth/setup` returns 409 once any user exists) — so do
+   this immediately after deployment, before sharing the link. Then
+   remove the `SETUP_TOKEN` line from `.env` (or rotate it); it has
+   done its job and must not stay there.
 2. Sign in → **Settings**: real store name, address and phone
    numbers (the seed is neutral on purpose, with the phone fields
    blank). **Primary Phone is the shop's WhatsApp number**: it drives
@@ -446,7 +465,8 @@ screen shows a one-time **Create Administrator Account** form.
 - [ ] `/php-backend/.env`, `/php-backend/config/config.php` and
       `/php-backend/migrate_schema.php` → 403, not contents
 - [ ] HTTP redirects to HTTPS; login works over HTTPS
-- [ ] First ADMIN created; setup form no longer appears
+- [ ] First ADMIN created with the SETUP_TOKEN; setup form no longer
+      appears and the `SETUP_TOKEN` line is removed/rotated in `.env`
 - [ ] Cashier created, branch-assigned, can log in and open a shift
 - [ ] One cash sale with change, one khata payment, one bill print
 - [ ] Daily branch report figures look right

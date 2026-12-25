@@ -32,24 +32,65 @@ class AuthController
     // Change-password: failed current-password guesses per user+IP.
     private const CHANGE_PASSWORD_MAX_FAILED = 5;
 
+    /** Configured one-time setup token, or null when unset/blank. */
+    private static function setupToken(): ?string
+    {
+        $token = getenv('SETUP_TOKEN');
+        $token = is_string($token) ? trim($token) : '';
+        return $token === '' ? null : $token;
+    }
+
     /**
      * GET /api/auth/setup-status
      * Setup is available only while no user account exists at all.
+     * setup_token_required only says whether the form must ask for
+     * the deployment token; the token itself is never exposed.
      */
     public function setupStatus(Request $request, array $params = []): void
     {
         $pdo = Database::getConnection();
         $count = (int)$pdo->query("SELECT COUNT(*) FROM users")->fetchColumn();
-        Response::success(['setup_required' => $count === 0]);
+        Response::success([
+            'setup_required' => $count === 0,
+            'setup_token_required' => self::setupToken() !== null,
+        ]);
     }
 
     /**
      * POST /api/auth/setup
      * One-time creation of the first ADMIN account. Permanently disabled
      * (409) as soon as any user exists; there are no default credentials.
+     *
+     * B2-01: when SETUP_TOKEN is set in php-backend/.env (the deployment
+     * guide requires setting a long random value BEFORE the site goes
+     * public and removing/rotating it after the first ADMIN exists),
+     * the request must carry the matching setup_token field. Without
+     * it, anyone who reaches a fresh deployment before the owner could
+     * claim the first ADMIN account. When SETUP_TOKEN is not set the
+     * old behaviour remains (setup open until the first user exists),
+     * so local/dev installs keep working — production must set it.
+     * Wrong-token guesses are throttled per IP like login failures.
      */
     public function setup(Request $request, array $params = []): void
     {
+        $configuredToken = self::setupToken();
+        if ($configuredToken !== null) {
+            $pdo = Database::getConnection();
+            $ip = $request->getClientIp();
+            if ($this->isLockedOut($pdo, ['setup-token'], $ip)) {
+                Response::error('Too many failed setup attempts. Please try again later.', 429);
+                return;
+            }
+            $provided = $request->body('setup_token', '');
+            $provided = is_string($provided) ? trim($provided) : '';
+            if (!hash_equals($configuredToken, $provided)) {
+                $this->recordAttempt($pdo, 'setup-token', $ip, false);
+                Response::error('Setup token is missing or incorrect. Enter the SETUP_TOKEN value from the server .env file.', 403);
+                return;
+            }
+            $this->clearFailedAttempts($pdo, ['setup-token'], $ip);
+        }
+
         $name = trim((string)$request->body('name', ''));
         $username = trim((string)$request->body('username', ''));
         $email = trim((string)$request->body('email', ''));

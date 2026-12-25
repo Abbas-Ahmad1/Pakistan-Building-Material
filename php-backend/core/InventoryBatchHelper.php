@@ -55,11 +55,20 @@ class InventoryBatchHelper
         $marginPercent = (float)($product['margin_percentage'] ?? 0);
         $autoUpdate = (int)($product['auto_price_update'] ?? 0);
 
-        // 1. Calculate Weighted Average Cost
-        // If currentStock <= 0, new weighted average cost is simply unitCost
-        $totalStockAfter = $currentStock + $quantity;
+        // 1. Calculate Weighted Average Cost.
+        // F02: inward first covers a negative-stock deficit. Those
+        // units were already sold (COGS taken then), so they create no
+        // new inventory layer and add no stock value: only the surplus
+        // over the deficit becomes a batch and enters the WAC. E.g.
+        // stock -5, inward 8 @ 120 -> stock 3, batch 3, WAC 120 (not a
+        // phantom batch of 8 or a WAC of 960/3).
+        $totalStockAfter = round($currentStock + $quantity, 2);
+        $deficitCovered = $currentStock < 0
+            ? min($quantity, -$currentStock)
+            : 0.0;
+        $surplusQty = round($quantity - $deficitCovered, 2);
         $existingTotalVal = max(0.0, $currentStock * ($product['weighted_avg_cost'] > 0 ? (float)$product['weighted_avg_cost'] : $oldCost));
-        $newInwardVal = $quantity * $unitCost;
+        $newInwardVal = $surplusQty * $unitCost;
         $newWeightedAvgCost = $totalStockAfter > 0 ? round(($existingTotalVal + $newInwardVal) / $totalStockAfter, 2) : $unitCost;
 
         // 2. Calculate Cost Change %
@@ -82,47 +91,57 @@ class InventoryBatchHelper
             $product, $unitCost, $retailSellingPrice, $wholesaleSellingPrice
         );
 
-        // 4. Insert into inventory_batches
-        $insBatch = $pdo->prepare("
-            INSERT INTO inventory_batches (
-                product_id, branch_id, supplier_id, purchase_id, purchase_item_id, batch_number,
-                unit_cost, retail_selling_price, wholesale_selling_price,
-                initial_quantity, remaining_quantity, received_date, notes
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), ?)
-        ");
-        $notes = "Inward from {$referenceType}" . ($purchaseId ? " #{$purchaseId}" : "");
-        $insBatch->execute([
-            $productId,
-            $branchId,
-            $supplierId,
-            $purchaseId,
-            $purchaseItemId,
-            $batchNumber,
-            $unitCost,
-            $batchRetailPrice,
-            $batchWholesalePrice,
-            $quantity,
-            $quantity,
-            $notes
-        ]);
-        $batchId = (int)$pdo->lastInsertId();
+        // 4. Insert into inventory_batches for the SURPLUS only (F02):
+        // the deficit-covered part never becomes a sellable layer.
+        // When the whole inward only fills the deficit there is no
+        // batch at all (batch_id null); stock/WAC/price updates below
+        // still run.
+        $batchId = null;
+        if ($surplusQty > 0.0001) {
+            $insBatch = $pdo->prepare("
+                INSERT INTO inventory_batches (
+                    product_id, branch_id, supplier_id, purchase_id, purchase_item_id, batch_number,
+                    unit_cost, retail_selling_price, wholesale_selling_price,
+                    initial_quantity, remaining_quantity, received_date, notes
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), ?)
+            ");
+            $notes = "Inward from {$referenceType}" . ($purchaseId ? " #{$purchaseId}" : "")
+                . ($deficitCovered > 0.0001
+                    ? " ({$deficitCovered} covered negative stock, {$surplusQty} new layer)"
+                    : "");
+            $insBatch->execute([
+                $productId,
+                $branchId,
+                $supplierId,
+                $purchaseId,
+                $purchaseItemId,
+                $batchNumber,
+                $unitCost,
+                $batchRetailPrice,
+                $batchWholesalePrice,
+                $surplusQty,
+                $surplusQty,
+                $notes
+            ]);
+            $batchId = (int)$pdo->lastInsertId();
 
-        // 5. Log batch transaction
-        $insBatchTx = $pdo->prepare("
-            INSERT INTO inventory_batch_transactions (
-                batch_id, transaction_type, reference_type, reference_id,
-                quantity, unit_cost, unit_price, remaining_quantity_after
-            ) VALUES (?, 'PURCHASE', ?, ?, ?, ?, ?, ?)
-        ");
-        $insBatchTx->execute([
-            $batchId,
-            $referenceType,
-            $purchaseId,
-            $quantity,
-            $unitCost,
-            $batchRetailPrice,
-            $quantity
-        ]);
+            // 5. Log batch transaction
+            $insBatchTx = $pdo->prepare("
+                INSERT INTO inventory_batch_transactions (
+                    batch_id, transaction_type, reference_type, reference_id,
+                    quantity, unit_cost, unit_price, remaining_quantity_after
+                ) VALUES (?, 'PURCHASE', ?, ?, ?, ?, ?, ?)
+            ");
+            $insBatchTx->execute([
+                $batchId,
+                $referenceType,
+                $purchaseId,
+                $surplusQty,
+                $unitCost,
+                $batchRetailPrice,
+                $surplusQty
+            ]);
+        }
 
         // 6. Automatic Selling Price Calculation if pricing_mode != 'FIXED' and auto_price_update == 1
         $newSellingPrice = $oldSellingPrice;
@@ -204,6 +223,8 @@ class InventoryBatchHelper
             'new_selling_price'   => $newSellingPrice,
             'price_changed'       => $priceChanged,
             'weighted_avg_cost'   => $newWeightedAvgCost,
+            'deficit_covered'     => round($deficitCovered, 2),
+            'batch_quantity'      => $surplusQty,
             'retail_selling_price' => $batchRetailPrice,
             'wholesale_selling_price' => $batchWholesalePrice
         ];
@@ -424,11 +445,17 @@ class InventoryBatchHelper
         $consumedLayers = [];
 
         $updBatch = $pdo->prepare("UPDATE inventory_batches SET remaining_quantity = ? WHERE id = ?");
+        // F01: unit_cost stays the batch's own (FIFO) cost — that is
+        // the stock layer being depleted/restored — while
+        // cogs_unit_cost (migration 022) records the EFFECTIVE cost
+        // actually charged to COGS (the WAC under WEIGHTED_AVERAGE,
+        // the batch cost under FIFO). Returns/voids reverse COGS at
+        // cogs_unit_cost, so AVCO COGS and its reversal always match.
         $insTx = $pdo->prepare("
             INSERT INTO inventory_batch_transactions (
                 batch_id, transaction_type, reference_type, reference_id, sale_item_id,
-                quantity, unit_cost, unit_price, remaining_quantity_after
-            ) VALUES (?, 'SALE', 'INVOICE', ?, ?, ?, ?, ?, ?)
+                quantity, unit_cost, cogs_unit_cost, unit_price, remaining_quantity_after
+            ) VALUES (?, 'SALE', 'INVOICE', ?, ?, ?, ?, ?, ?, ?)
         ");
 
         foreach ($batches as $b) {
@@ -442,7 +469,8 @@ class InventoryBatchHelper
 
             $takeQty = min($remainingToConsume, $bRem);
             $newRem = round($bRem - $takeQty, 2);
-            $lineCogs = round($takeQty * ($isAvco ? $avgCost : $bCost), 2);
+            $effectiveCost = round($isAvco ? $avgCost : $bCost, 2);
+            $lineCogs = round($takeQty * $effectiveCost, 2);
             $lineRevenue = round($takeQty * $bPrice, 2);
 
             $totalCogs += $lineCogs;
@@ -450,12 +478,14 @@ class InventoryBatchHelper
             $remainingToConsume = round($remainingToConsume - $takeQty, 2);
 
             $updBatch->execute([$newRem, $bId]);
-            $insTx->execute([$bId, $saleId, $saleItemId, -$takeQty, $bCost, $bPrice, $newRem]);
+            $insTx->execute([$bId, $saleId, $saleItemId, -$takeQty, $bCost, $effectiveCost, $bPrice, $newRem]);
 
             $consumedLayers[] = [
                 'batch_id' => $bId,
                 'batch_number' => $b['batch_number'],
-                'cost' => $bCost,
+                'cost' => $effectiveCost,
+                'batch_unit_cost' => $bCost,
+                'cogs_unit_cost' => $effectiveCost,
                 'unit_price' => $bPrice,
                 'quantity' => $takeQty,
                 'subtotal_cost' => $lineCogs,
@@ -475,6 +505,8 @@ class InventoryBatchHelper
                 'batch_id' => null,
                 'batch_number' => 'UNBATCHED_STOCK',
                 'cost' => $fallbackCost,
+                'batch_unit_cost' => $fallbackCost,
+                'cogs_unit_cost' => round($fallbackCost, 2),
                 'unit_price' => $fallbackPrice,
                 'quantity' => $remainingToConsume,
                 'subtotal_cost' => $shortageCogs,
@@ -525,8 +557,12 @@ class InventoryBatchHelper
 
         $allocations = [];
         if ($saleItemId !== null && $saleItemId > 0) {
+            // F01: cogs_unit_cost is the effective cost charged at
+            // sale time (WAC under AVCO); legacy rows without it fall
+            // back to the stored batch (FIFO) unit_cost.
             $stmt = $pdo->prepare("
                 SELECT bt.batch_id, bt.unit_cost, bt.unit_price,
+                       COALESCE(bt.cogs_unit_cost, bt.unit_cost) AS cogs_unit_cost,
                        SUM(-bt.quantity) AS sold_qty,
                        COALESCE((SELECT SUM(r.quantity)
                                  FROM inventory_batch_transactions r
@@ -535,7 +571,8 @@ class InventoryBatchHelper
                                    AND r.transaction_type IN ('SALE_RETURN', 'SALE_VOID')), 0) AS returned_qty
                 FROM inventory_batch_transactions bt
                 WHERE bt.sale_item_id = ? AND bt.transaction_type = 'SALE'
-                GROUP BY bt.sale_item_id, bt.batch_id, bt.unit_cost, bt.unit_price
+                GROUP BY bt.sale_item_id, bt.batch_id, bt.unit_cost, bt.unit_price,
+                         COALESCE(bt.cogs_unit_cost, bt.unit_cost)
                 ORDER BY MIN(bt.id) ASC
             ");
             $stmt->execute([$saleItemId, $saleItemId]);
@@ -545,6 +582,7 @@ class InventoryBatchHelper
                     $allocations[] = [
                         'batch_id' => (int)$row['batch_id'],
                         'unit_cost' => round((float)$row['unit_cost'], 2),
+                        'cogs_unit_cost' => round((float)$row['cogs_unit_cost'], 2),
                         'unit_price' => round((float)$row['unit_price'], 2),
                         'returnable' => $returnable,
                     ];
@@ -555,8 +593,8 @@ class InventoryBatchHelper
         $insTx = $pdo->prepare("
             INSERT INTO inventory_batch_transactions (
                 batch_id, transaction_type, reference_type, reference_id, sale_item_id,
-                quantity, unit_cost, unit_price, remaining_quantity_after
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                quantity, unit_cost, cogs_unit_cost, unit_price, remaining_quantity_after
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ");
 
         if ($allocations === []) {
@@ -574,12 +612,14 @@ class InventoryBatchHelper
                 "Restocked from {$sourceLabel} #{$returnId} (legacy sale, no batch allocation)",
             ]);
             $batchId = (int)$pdo->lastInsertId();
-            $insTx->execute([$batchId, $transactionType, $referenceType, $returnId, $saleItemId, $quantity, $unitCost, $unitPrice, $quantity]);
+            // Legacy: $unitCost is the sale line's effective cost.
+            $insTx->execute([$batchId, $transactionType, $referenceType, $returnId, $saleItemId, $quantity, $unitCost, $unitCost, $unitPrice, $quantity]);
             return [
                 'cogs_reversed' => round($quantity * $unitCost, 2),
                 'layers' => [[
                     'batch_id' => $batchId, 'quantity' => $quantity,
-                    'unit_cost' => $unitCost, 'unit_price' => $unitPrice,
+                    'unit_cost' => $unitCost, 'cogs_unit_cost' => $unitCost,
+                    'unit_price' => $unitPrice,
                 ]],
             ];
         }
@@ -612,13 +652,17 @@ class InventoryBatchHelper
                 ->execute([$newRem, $alloc['batch_id']]);
             $insTx->execute([
                 $alloc['batch_id'], $transactionType, $referenceType, $returnId, $saleItemId, $qty,
-                $alloc['unit_cost'], $alloc['unit_price'], $newRem,
+                $alloc['unit_cost'], $alloc['cogs_unit_cost'], $alloc['unit_price'], $newRem,
             ]);
 
-            $cogsReversed += round($qty * $alloc['unit_cost'], 2);
+            // Stock layer restores at batch cost; COGS reverses at the
+            // effective cost charged on the sale (F01).
+            $cogsReversed += round($qty * $alloc['cogs_unit_cost'], 2);
             $layers[] = [
                 'batch_id' => $alloc['batch_id'], 'quantity' => $qty,
-                'unit_cost' => $alloc['unit_cost'], 'unit_price' => $alloc['unit_price'],
+                'unit_cost' => $alloc['unit_cost'],
+                'cogs_unit_cost' => $alloc['cogs_unit_cost'],
+                'unit_price' => $alloc['unit_price'],
             ];
         }
 
@@ -640,11 +684,12 @@ class InventoryBatchHelper
                 "Restocked from {$sourceLabel} #{$returnId} (beyond recorded allocation)",
             ]);
             $batchId = (int)$pdo->lastInsertId();
-            $insTx->execute([$batchId, $transactionType, $referenceType, $returnId, $saleItemId, $leftover, $unitCost, $unitPrice, $leftover]);
+            $insTx->execute([$batchId, $transactionType, $referenceType, $returnId, $saleItemId, $leftover, $unitCost, $unitCost, $unitPrice, $leftover]);
             $cogsReversed += round($leftover * $unitCost, 2);
             $layers[] = [
                 'batch_id' => $batchId, 'quantity' => $leftover,
-                'unit_cost' => $unitCost, 'unit_price' => $unitPrice,
+                'unit_cost' => $unitCost, 'cogs_unit_cost' => $unitCost,
+                'unit_price' => $unitPrice,
             ];
         }
 

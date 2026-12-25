@@ -338,14 +338,65 @@ class BranchesController
                 return;
             }
 
-            $saleCheck = $pdo->prepare("SELECT COUNT(*) FROM sales WHERE branch_id = ?");
-            $saleCheck->execute([$id]);
-            if ((int)$saleCheck->fetchColumn() > 0) {
+            // B2-02: refuse when ANY stock, batch, opening or
+            // financial/history record links to this branch. Several
+            // of those tables are ON DELETE CASCADE / SET NULL
+            // (inventory_batches, opening_balances, expenses,
+            // quotations, inventory_transactions, sales_returns,
+            // users...), so deleting would silently erase stock
+            // value and history or orphan records instead of failing.
+            // Only a branch with nothing but empty (zero) branch_stocks
+            // rows may be deleted; everything else is INACTIVE-only.
+            // The branch row is locked FOR UPDATE above, so a
+            // concurrent child insert (FK shared lock on the parent)
+            // cannot slip a new link in between check and delete;
+            // restrictive FKs remain the backstop (409 below).
+            $linkChecks = [
+                'stock on hand' => ["SELECT COUNT(*) FROM branch_stocks WHERE branch_id = ? AND current_stock <> 0", [$id]],
+                'stock batches' => ["SELECT COUNT(*) FROM inventory_batches WHERE branch_id = ?", [$id]],
+                'opening cash/bank balances' => ["SELECT COUNT(*) FROM opening_balances WHERE branch_id = ?", [$id]],
+                'sales' => ["SELECT COUNT(*) FROM sales WHERE branch_id = ?", [$id]],
+                'sales returns' => ["SELECT COUNT(*) FROM sales_returns WHERE branch_id = ?", [$id]],
+                'purchases' => ["SELECT COUNT(*) FROM purchases WHERE branch_id = ?", [$id]],
+                'purchase returns' => ["SELECT COUNT(*) FROM purchase_returns WHERE branch_id = ?", [$id]],
+                'expenses' => ["SELECT COUNT(*) FROM expenses WHERE branch_id = ?", [$id]],
+                'drawer expenses' => ["SELECT COUNT(*) FROM drawer_expenses WHERE branch_id = ?", [$id]],
+                'cash drawer shifts' => ["SELECT COUNT(*) FROM cash_drawer_shifts WHERE branch_id = ?", [$id]],
+                'customer payments' => ["SELECT COUNT(*) FROM customer_payments WHERE branch_id = ?", [$id]],
+                'customer payment allocations' => ["SELECT COUNT(*) FROM customer_payment_allocations WHERE branch_id = ?", [$id]],
+                'customer opening receivables' => ["SELECT COUNT(*) FROM customer_opening_receivables WHERE branch_id = ?", [$id]],
+                'supplier payments' => ["SELECT COUNT(*) FROM supplier_payments WHERE branch_id = ?", [$id]],
+                'supplier payment allocations' => ["SELECT COUNT(*) FROM supplier_payment_allocations WHERE branch_id = ?", [$id]],
+                'supplier opening payables' => ["SELECT COUNT(*) FROM supplier_opening_payables WHERE branch_id = ?", [$id]],
+                'quotations' => ["SELECT COUNT(*) FROM quotations WHERE branch_id = ?", [$id]],
+                'inventory transactions' => ["SELECT COUNT(*) FROM inventory_transactions WHERE branch_id = ?", [$id]],
+                'stock transfers' => ["SELECT COUNT(*) FROM stock_transfers WHERE from_branch_id = ? OR to_branch_id = ?", [$id, $id]],
+                'price history' => ["SELECT COUNT(*) FROM product_price_history WHERE branch_id = ?", [$id]],
+                'assigned users' => ["SELECT COUNT(*) FROM users WHERE branch_id = ?", [$id]],
+                'active sessions' => ["SELECT COUNT(*) FROM user_sessions WHERE branch_id = ?", [$id]],
+            ];
+            $blockers = [];
+            foreach ($linkChecks as $label => [$sql, $bind]) {
+                $check = $pdo->prepare($sql);
+                $check->execute($bind);
+                $linked = (int)$check->fetchColumn();
+                if ($linked > 0) {
+                    $blockers[] = "{$label} ({$linked})";
+                }
+            }
+            if ($blockers !== []) {
                 Database::rollBack();
-                Response::error('Cannot delete branch with historical sales. You can change its status to INACTIVE.', 400);
+                Response::error(
+                    'Branch delete nahi ho sakti: is branch ke linked records hain — '
+                    . implode(', ', $blockers)
+                    . '. Branch ko INACTIVE kar dein; history mehfooz rahegi. '
+                    . '(Cannot delete a branch with linked records; set it to INACTIVE instead. Nothing was deleted.)',
+                    409
+                );
                 return;
             }
 
+            // Only empty zero-stock rows can remain at this point.
             $pdo->prepare("DELETE FROM branch_stocks WHERE branch_id = ?")->execute([$id]);
             $pdo->prepare("DELETE FROM branches WHERE id = ?")->execute([$id]);
 

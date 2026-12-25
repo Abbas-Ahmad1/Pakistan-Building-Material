@@ -653,6 +653,7 @@ CREATE TABLE `inventory_batch_transactions` (
   `sale_item_id` INT DEFAULT NULL,
   `quantity` DECIMAL(12,2) NOT NULL,
   `unit_cost` DECIMAL(12,2) NOT NULL,
+  `cogs_unit_cost` DECIMAL(12,2) DEFAULT NULL,
   `unit_price` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
   `remaining_quantity_after` DECIMAL(12,2) NOT NULL,
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,

@@ -22,6 +22,7 @@ import { apiRequest } from '../../services/api';
 import { CashDrawerShift, DrawerExpense } from '../../types';
 import { ShiftThermalSlip } from './ShiftThermalSlip';
 import { formatMoney } from '../../utils/format';
+import { idempotencyKeyFor, IdempotencyRef } from '../../utils/idempotency';
 
 interface CashDrawerModalProps {
   branchId: number;
@@ -54,6 +55,8 @@ export const CashDrawerModal: React.FC<CashDrawerModalProps> = ({
   // the same payload reuses the key (backend replays the original
   // expense); editing the payload starts a new attempt.
   const expenseIdempotencyRef = useRef<{ signature: string; key: string } | null>(null);
+  const openShiftIdempotencyRef = useRef<IdempotencyRef>(null);
+  const closeShiftIdempotencyRef = useRef<IdempotencyRef>(null);
 
   // Close Shift Form State
   const [actualCashCount, setActualCashCount] = useState<string>('');
@@ -143,19 +146,24 @@ export const CashDrawerModal: React.FC<CashDrawerModalProps> = ({
       // Backend open() returns flat { shift_id, shift_code, opening_balance }.
       // opening_notes is sent so the note is saved once the backend
       // accepts/stores it (currently ignored server-side — Batch 3 report).
+      const openPayload = {
+        branch_id: branchId,
+        opening_balance: Number(openingBalance) || 0,
+        opening_notes: openingNotes.trim(),
+      };
       const res = await apiRequest<{ shift_id: number; shift_code: string; opening_balance: number }>(
         '/api/cash-drawer/open',
         {
           method: 'POST',
-          body: JSON.stringify({
-            branch_id: branchId,
-            opening_balance: Number(openingBalance) || 0,
-            opening_notes: openingNotes.trim(),
-          }),
+          headers: {
+            'Idempotency-Key': idempotencyKeyFor(openShiftIdempotencyRef, openPayload, 'drawer-open'),
+          },
+          body: JSON.stringify(openPayload),
         }
       );
 
       if (res.success) {
+        openShiftIdempotencyRef.current = null;
         setSuccessMsg(res.message || 'Register shift opened successfully!');
         await loadShiftData();
         if (onShiftStatusChange) onShiftStatusChange();
@@ -260,6 +268,17 @@ export const CashDrawerModal: React.FC<CashDrawerModalProps> = ({
         cash_difference: number;
       }>('/api/cash-drawer/close', {
         method: 'POST',
+        headers: {
+          'Idempotency-Key': idempotencyKeyFor(
+            closeShiftIdempotencyRef,
+            {
+              shift_id: activeShift.id,
+              actual_closing_cash: Number(actualCashCount) || 0,
+              closing_notes: closingNotes.trim(),
+            },
+            'drawer-close'
+          ),
+        },
         body: JSON.stringify({
           shift_id: activeShift.id,
           actual_closing_cash: Number(actualCashCount) || 0,
@@ -268,6 +287,7 @@ export const CashDrawerModal: React.FC<CashDrawerModalProps> = ({
       });
 
       if (res.success && res.data) {
+        closeShiftIdempotencyRef.current = null;
         setSuccessMsg(res.message || 'Shift closed successfully.');
         setPrintedShift({
           ...activeShift,

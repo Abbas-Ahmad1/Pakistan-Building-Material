@@ -19,13 +19,7 @@ import {
 import { apiRequest } from '../services/api';
 import { Purchase, PurchaseItem, PurchaseReturnResult, ReturnableBatches, Supplier, Product } from '../types';
 import { useAuth } from '../context/AuthContext';
-// Stable Idempotency-Key for one form attempt: generated when the form
-// opens, reused if the same attempt is retried (timeout/double tap),
-// regenerated only after a success. The server dedupes on this key.
-const newIdempotencyKey = (prefix: string): string =>
-  typeof crypto !== 'undefined' && 'randomUUID' in crypto
-    ? crypto.randomUUID()
-    : `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+import { idempotencyKeyFor, IdempotencyRef } from '../utils/idempotency';
 
 
 export const PurchasesView: React.FC = () => {
@@ -85,7 +79,7 @@ export const PurchasesView: React.FC = () => {
   const [payBillNotes, setPayBillNotes] = useState('');
   const [payBillError, setPayBillError] = useState<string | null>(null);
   const [isPayingBill, setIsPayingBill] = useState(false);
-  const payBillIdempotencyKeyRef = useRef<string | null>(null);
+  const payBillIdempotencyRef = useRef<IdempotencyRef>(null);
   const [notes, setNotes] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -105,8 +99,8 @@ export const PurchasesView: React.FC = () => {
   const [returnError, setReturnError] = useState<string | null>(null);
   const [returnResult, setReturnResult] = useState<string | null>(null);
   const [isSubmittingReturn, setIsSubmittingReturn] = useState(false);
-  const purchaseIdempotencyKeyRef = useRef<string | null>(null);
-  const returnIdempotencyKeyRef = useRef<string | null>(null);
+  const purchaseIdempotencyRef = useRef<IdempotencyRef>(null);
+  const returnIdempotencyRef = useRef<IdempotencyRef>(null);
 
   const fmt = (v: number | string | null | undefined) => Number(v || 0).toLocaleString();
 
@@ -281,26 +275,26 @@ export const PurchasesView: React.FC = () => {
       return Array.from(byKey.values());
     })();
 
-    if (!purchaseIdempotencyKeyRef.current) {
-      purchaseIdempotencyKeyRef.current = newIdempotencyKey('purchase');
-    }
     setIsSubmitting(true);
     try {
+      const purchasePayload = {
+        supplier_id: Number(selectedSupplierId),
+        items: mergedItems,
+        discount_amount: Number(discountAmount) || 0,
+        paid_amount: Number(paidAmount) || 0,
+        payment_method: upfrontPaymentMethod,
+        notes,
+      };
       const res = await apiRequest<{ success: boolean; message: string }>('/api/purchases', {
         method: 'POST',
-        headers: { 'Idempotency-Key': purchaseIdempotencyKeyRef.current },
-        body: JSON.stringify({
-          supplier_id: Number(selectedSupplierId),
-          items: mergedItems,
-          discount_amount: Number(discountAmount) || 0,
-          paid_amount: Number(paidAmount) || 0,
-          payment_method: upfrontPaymentMethod,
-          notes,
-        }),
+        headers: {
+          'Idempotency-Key': idempotencyKeyFor(purchaseIdempotencyRef, purchasePayload, 'purchase'),
+        },
+        body: JSON.stringify(purchasePayload),
       });
 
       if (res.success) {
-        purchaseIdempotencyKeyRef.current = null;
+        purchaseIdempotencyRef.current = null;
         setShowInwardModal(false);
         setPaidAmount('');
         setPaidAmountTouched(false);
@@ -321,7 +315,7 @@ export const PurchasesView: React.FC = () => {
   };
 
   const openPayBill = (po: any) => {
-    payBillIdempotencyKeyRef.current = newIdempotencyKey('purchase-payment');
+    payBillIdempotencyRef.current = null; // fresh form, fresh key on submit
     setPayBillError(null);
     setPayBillAmount(Number(po.due_amount) > 0 ? String(Number(po.due_amount)) : '');
     setPayBillMethod('Bank Transfer');
@@ -338,24 +332,28 @@ export const PurchasesView: React.FC = () => {
       setPayBillError('Payment amount must be greater than zero.');
       return;
     }
-    if (!payBillIdempotencyKeyRef.current) {
-      payBillIdempotencyKeyRef.current = newIdempotencyKey('purchase-payment');
-    }
     setIsPayingBill(true);
     setPayBillError(null);
     try {
+      const payPayload = {
+        amount,
+        payment_method: payBillMethod,
+        reference_no: payBillRef.trim() || undefined,
+        notes: payBillNotes.trim() || undefined,
+      };
       const res = await apiRequest(`/api/purchases/${payBill.id}/payments`, {
         method: 'POST',
-        headers: { 'Idempotency-Key': payBillIdempotencyKeyRef.current },
-        body: JSON.stringify({
-          amount,
-          payment_method: payBillMethod,
-          reference_no: payBillRef.trim() || undefined,
-          notes: payBillNotes.trim() || undefined,
-        }),
+        headers: {
+          'Idempotency-Key': idempotencyKeyFor(
+            payBillIdempotencyRef,
+            { purchase_id: payBill.id, ...payPayload },
+            'purchase-payment'
+          ),
+        },
+        body: JSON.stringify(payPayload),
       });
       if (res.success) {
-        payBillIdempotencyKeyRef.current = null;
+        payBillIdempotencyRef.current = null;
         setSuccessMessage(res.message || 'Purchase bill payment recorded successfully!');
         setPayBill(null);
         fetchData();
@@ -389,7 +387,7 @@ export const PurchasesView: React.FC = () => {
   };
 
   const openReturnModal = async (id: number) => {
-    returnIdempotencyKeyRef.current = newIdempotencyKey('purchase-return');
+    returnIdempotencyRef.current = null; // fresh attempt, fresh key on submit
     setIsLoadingDetails(true);
     setReturnError(null);
     setReturnResult(null);
@@ -489,17 +487,21 @@ export const PurchasesView: React.FC = () => {
       return;
     }
 
-    if (!returnIdempotencyKeyRef.current) {
-      returnIdempotencyKeyRef.current = newIdempotencyKey('purchase-return');
-    }
     setIsSubmittingReturn(true);
     try {
+      const returnPayload = { reason: returnReason.trim(), items };
       const res = await apiRequest<PurchaseReturnResult>(
         `/api/purchases/${returnPurchase.id}/returns`,
         {
           method: 'POST',
-          headers: { 'Idempotency-Key': returnIdempotencyKeyRef.current },
-          body: JSON.stringify({ reason: returnReason.trim(), items }),
+          headers: {
+            'Idempotency-Key': idempotencyKeyFor(
+              returnIdempotencyRef,
+              { purchase_id: returnPurchase.id, ...returnPayload },
+              'purchase-return'
+            ),
+          },
+          body: JSON.stringify(returnPayload),
         }
       );
       if (res.success && res.data) {
@@ -511,7 +513,7 @@ export const PurchasesView: React.FC = () => {
             : '') +
           `. New payable balance: Rs. ${fmt(res.data.new_payable_balance)}.`;
         // Success: a further return in this modal is a new attempt.
-        returnIdempotencyKeyRef.current = newIdempotencyKey('purchase-return');
+        returnIdempotencyRef.current = null; // fresh attempt, fresh key on submit
         setReturnResult(msg);
         setSuccessMessage(msg);
         setReturnQty({});
@@ -563,7 +565,7 @@ export const PurchasesView: React.FC = () => {
         <button
           type="button"
           onClick={() => {
-            purchaseIdempotencyKeyRef.current = newIdempotencyKey('purchase');
+            purchaseIdempotencyRef.current = null; // fresh form, fresh key on submit
             // New bill: paid amount auto-fills again until typed by hand.
             setPaidAmountTouched(false);
             if (inwardItems.length === 0) {

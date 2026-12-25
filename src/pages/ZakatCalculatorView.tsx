@@ -1,4 +1,5 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
+import { idempotencyKeyFor, IdempotencyRef } from '../utils/idempotency';
 import {
   Moon,
   Coins,
@@ -131,11 +132,38 @@ export const ZakatCalculatorView: React.FC = () => {
     Number(receivablesValue || 0);
 
   const netZakatable = Math.max(0, totalAssets - Number(liabilitiesValue || 0));
-  const isNisabReached = netZakatable >= nisabSilver;
+  // A zero/blank silver rate makes Nisab 0, which would falsely mark
+  // Nisab "reached" and save a meaningless assessment.
+  const silverRateValid = Number.isFinite(Number(silverRatePerGram)) && Number(silverRatePerGram) > 0;
+  const zakatRateValid =
+    Number.isFinite(Number(zakatRate)) && Number(zakatRate) > 0 && Number(zakatRate) <= 100;
+  const amountsValid = [cashBalance, bankBalance, inventoryValue, receivablesValue, liabilitiesValue].every(
+    (v) => Number.isFinite(Number(v)) && Number(v) >= 0
+  );
+  const baselineLoaded = !isLoading && !loadError;
+  const canSaveZakat =
+    baselineLoaded && silverRateValid && zakatRateValid && amountsValid && fiscalYear.trim() !== '';
+  const saveBlockReason = !baselineLoaded
+    ? 'Store figures load nahi hue — pehle Retry karein, phir save karein.'
+    : !silverRateValid
+      ? 'Silver rate 0 se zyada likhein — is ke baghair Nisab durust nahi banta.'
+      : !zakatRateValid
+        ? 'Zakat rate durust likhein (0 se zyada, 100 tak).'
+        : !amountsValid
+          ? 'Tamam amounts 0 ya us se zyada honay chahiyein.'
+          : fiscalYear.trim() === ''
+            ? 'Fiscal / Hijri year likhein.'
+            : null;
+  const isNisabReached = silverRateValid && netZakatable >= nisabSilver;
   const calculatedZakat = isNisabReached ? (netZakatable * (zakatRate / 100)) : 0;
 
+  const zakatSaveIdempotencyRef = useRef<IdempotencyRef>(null);
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!canSaveZakat) {
+      setSaveError(saveBlockReason || 'Zakat record save nahi ho sakta — values check karein.');
+      return;
+    }
     setIsSaving(true);
     setSaveSuccess(false);
     setSaveError(null);
@@ -154,25 +182,30 @@ export const ZakatCalculatorView: React.FC = () => {
           return;
         }
       }
+      const zakatPayload = {
+        fiscal_year: fiscalYear,
+        cash_balance: cashBalance,
+        bank_balance: bankBalance,
+        inventory_value: inventoryValue,
+        receivables_value: receivablesValue,
+        liabilities_value: liabilitiesValue,
+        net_zakatable_amount: netZakatable,
+        zakat_rate: zakatRate,
+        silver_rate_per_gram: Number(silverRatePerGram) || 0,
+        nisab_silver_pkr: nisabSilver,
+        calculated_zakat: calculatedZakat,
+        notes: notes,
+      };
       const res = await apiRequest('/api/zakat/save', {
         method: 'POST',
-        body: JSON.stringify({
-          fiscal_year: fiscalYear,
-          cash_balance: cashBalance,
-          bank_balance: bankBalance,
-          inventory_value: inventoryValue,
-          receivables_value: receivablesValue,
-          liabilities_value: liabilitiesValue,
-          net_zakatable_amount: netZakatable,
-          zakat_rate: zakatRate,
-          silver_rate_per_gram: Number(silverRatePerGram) || 0,
-          nisab_silver_pkr: nisabSilver,
-          calculated_zakat: calculatedZakat,
-          notes: notes,
-        }),
+        headers: {
+          'Idempotency-Key': idempotencyKeyFor(zakatSaveIdempotencyRef, zakatPayload, 'zakat-save'),
+        },
+        body: JSON.stringify(zakatPayload),
       });
 
       if (res.success) {
+        zakatSaveIdempotencyRef.current = null;
         setSaveSuccess(true);
         const histRes = await apiRequest<any[]>('/api/zakat/records');
         if (histRes.success && histRes.data) {
@@ -427,9 +460,15 @@ export const ZakatCalculatorView: React.FC = () => {
                     onChange={(e) => setSilverRatePerGram(Number(e.target.value))}
                     className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs font-bold text-stone-900 focus:ring-1 focus:ring-emerald-500"
                   />
-                  <span className="text-[11px] text-stone-400">
-                    Current market silver rate — saved to settings for next time
-                  </span>
+                  {silverRateValid ? (
+                    <span className="text-[11px] text-stone-400">
+                      Current market silver rate — saved to settings for next time
+                    </span>
+                  ) : (
+                    <span className="text-[11px] font-bold text-rose-700">
+                      Silver rate 0 se zyada lazmi hai — warna Nisab aur Zakat ghalat banein ge.
+                    </span>
+                  )}
                 </div>
                 <div>
                   <label className="block text-xs font-bold text-stone-700 mb-1">
@@ -469,6 +508,8 @@ export const ZakatCalculatorView: React.FC = () => {
                     <CheckCircle2 className="w-4 h-4" />
                     <span>Assessment saved to permanent records!</span>
                   </span>
+                ) : saveBlockReason ? (
+                  <span className="text-[11px] font-bold text-amber-800">{saveBlockReason}</span>
                 ) : (
                   <span className="text-[11px] text-stone-400">
                     Saves assessment with complete audit trail
@@ -477,8 +518,9 @@ export const ZakatCalculatorView: React.FC = () => {
 
                 <button
                   type="submit"
-                  disabled={isSaving}
-                  className="inline-flex items-center space-x-1.5 px-5 py-2 bg-emerald-700 hover:bg-emerald-800 text-white rounded-lg text-xs font-bold transition-colors"
+                  disabled={isSaving || !canSaveZakat}
+                  title={saveBlockReason || undefined}
+                  className="inline-flex items-center space-x-1.5 px-5 py-2 bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 disabled:cursor-not-allowed text-white rounded-lg text-xs font-bold transition-colors"
                 >
                   <Save className="w-4 h-4" />
                   <span>{isSaving ? 'Saving...' : 'Save Zakat Record'}</span>

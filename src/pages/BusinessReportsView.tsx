@@ -1,4 +1,5 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
+import { idempotencyKeyFor, IdempotencyRef } from '../utils/idempotency';
 import {
   FileText,
   Boxes,
@@ -79,20 +80,26 @@ export const BusinessReportsView: React.FC = () => {
   ];
 
   const [openingForm, setOpeningForm] = useState({ branch_id: '', account_type: 'CASH', amount: '', notes: '' });
+  const openingIdempotencyRef = useRef<IdempotencyRef>(null);
   const [openingMsg, setOpeningMsg] = useState<string | null>(null);
   const saveOpeningBalance = async () => {
     setOpeningMsg(null);
+    const openingPayload = {
+      branch_id: Number(openingForm.branch_id),
+      account_type: openingForm.account_type,
+      amount: Number(openingForm.amount),
+      balance_date: dailyDate,
+      notes: openingForm.notes || undefined,
+    };
     const res = await apiRequest('/api/opening-balances', {
       method: 'POST',
-      body: JSON.stringify({
-        branch_id: Number(openingForm.branch_id),
-        account_type: openingForm.account_type,
-        amount: Number(openingForm.amount),
-        balance_date: dailyDate,
-        notes: openingForm.notes || undefined,
-      }),
+      headers: {
+        'Idempotency-Key': idempotencyKeyFor(openingIdempotencyRef, openingPayload, 'opening-balance'),
+      },
+      body: JSON.stringify(openingPayload),
     });
     if (res.success) {
+      openingIdempotencyRef.current = null;
       setOpeningMsg('Opening balance saved.');
       fetchDailyReport(dailyDate);
     } else {

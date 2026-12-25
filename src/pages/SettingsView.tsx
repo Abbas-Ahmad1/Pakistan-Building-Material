@@ -50,7 +50,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack }) => {
     currency: '',
     address: '',
     phone: '',
+    phone_primary: '',
+    phone_secondary: '',
     email: '',
+    store_logo: '',
+    tax_rate: '',
+    default_discount: '',
+    allow_negative_stock: 'false',
     invoice_prefix: '',
     low_stock_threshold: '',
     zakat_rate: '',
@@ -114,7 +120,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack }) => {
       setFormData((prev: any) => {
         const next: any = { ...prev };
         for (const key of Object.keys(next)) next[key] = '';
-        return { ...next, ...res.data };
+        const merged = { ...next, ...res.data };
+        merged.allow_negative_stock =
+          merged.allow_negative_stock === true ||
+          merged.allow_negative_stock === 'true' ||
+          merged.allow_negative_stock === 1 ||
+          merged.allow_negative_stock === '1'
+            ? 'true'
+            : 'false';
+        return merged;
       });
       setSettingsLoaded(true);
     } else {
@@ -226,7 +240,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack }) => {
     }
   };
 
-  const handleChange = (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+  const handleChange = (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>) => {
     const { name, value } = e.target;
     setFormData((prev) => ({ ...prev, [name]: value }));
   };
@@ -242,12 +256,54 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack }) => {
       });
       return;
     }
+    // Client-side checks mirroring the backend whitelist validation,
+    // so a bad value is caught here with a clear message.
+    for (const [key, label] of [
+      ['tax_rate', 'Tax rate'],
+      ['default_discount', 'Default discount'],
+    ] as const) {
+      const raw = String(formData[key] ?? '').trim();
+      if (raw !== '' && (!Number.isFinite(Number(raw)) || Number(raw) < 0 || Number(raw) > 100)) {
+        setMessage({ type: 'error', text: `${label} must be between 0 and 100.` });
+        return;
+      }
+    }
+    const logo = String(formData.store_logo ?? '').trim();
+    if (logo !== '' && !/^(https?:\/\/|\/)/i.test(logo)) {
+      setMessage({
+        type: 'error',
+        text: 'Store logo must be a full http(s) link or a site path starting with / (or leave it empty).',
+      });
+      return;
+    }
+
     setIsSaving(true);
     setMessage(null);
 
+    // Send ONLY backend-whitelisted keys: echoing back an unknown key
+    // loaded from the database would 422 the whole save.
+    const WHITELIST = [
+      'store_name', 'owner_name', 'tagline', 'store_logo', 'address',
+      'phone', 'phone_primary', 'phone_secondary', 'email', 'currency',
+      'invoice_prefix', 'invoice_footer', 'tax_rate', 'default_discount',
+      'low_stock_threshold', 'zakat_rate', 'silver_rate_per_gram',
+      'allow_negative_stock', 'inventory_costing_method',
+    ];
+    const payload: Record<string, any> = {};
+    for (const key of WHITELIST) {
+      if (formData[key] !== undefined) payload[key] = formData[key];
+    }
+    payload.allow_negative_stock =
+      formData.allow_negative_stock === true ||
+      formData.allow_negative_stock === 'true' ||
+      formData.allow_negative_stock === 1 ||
+      formData.allow_negative_stock === '1'
+        ? 'true'
+        : 'false';
+
     const res = await apiRequest('/api/settings', {
       method: 'POST',
-      body: JSON.stringify(formData),
+      body: JSON.stringify(payload),
     });
 
     if (res.success) {
@@ -410,6 +466,63 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack }) => {
 
             <div>
               <label className="block text-xs font-semibold text-stone-700 uppercase tracking-wider mb-1">
+                Primary Phone / WhatsApp
+              </label>
+              <input
+                type="text"
+                inputMode="tel"
+                name="phone_primary"
+                value={formData.phone_primary || ''}
+                onChange={handleChange}
+                placeholder="e.g. 0300 1234567 (storefront WhatsApp button uses this)"
+                className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs focus:ring-2 focus:ring-amber-600 focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-stone-700 uppercase tracking-wider mb-1">
+                Secondary Phone
+              </label>
+              <input
+                type="text"
+                inputMode="tel"
+                name="phone_secondary"
+                value={formData.phone_secondary || ''}
+                onChange={handleChange}
+                placeholder="Optional second contact number"
+                className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs focus:ring-2 focus:ring-amber-600 focus:outline-none"
+              />
+            </div>
+
+            <div className="md:col-span-2">
+              <label className="block text-xs font-semibold text-stone-700 uppercase tracking-wider mb-1">
+                Store Logo (image link or site path)
+              </label>
+              <div className="flex items-center space-x-2">
+                <input
+                  type="text"
+                  inputMode="url"
+                  name="store_logo"
+                  value={formData.store_logo || ''}
+                  onChange={handleChange}
+                  placeholder="https://.../logo.png or /uploads/logo.png (empty = no logo)"
+                  className="flex-1 px-3 py-2 border border-stone-300 rounded-lg text-xs focus:ring-2 focus:ring-amber-600 focus:outline-none"
+                />
+                {formData.store_logo && (
+                  <img
+                    src={formData.store_logo}
+                    alt="Store logo preview"
+                    className="w-9 h-9 rounded-lg border border-stone-300 object-contain bg-stone-50 shrink-0"
+                    onError={(e) => {
+                      (e.target as HTMLElement).style.display = 'none';
+                    }}
+                  />
+                )}
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-stone-700 uppercase tracking-wider mb-1">
                 Official Email
               </label>
               <input
@@ -480,6 +593,61 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack }) => {
                 placeholder="e.g. 260"
                 className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs focus:ring-2 focus:ring-amber-600 focus:outline-none"
               />
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-stone-700 uppercase tracking-wider mb-1">
+                Tax Rate (% — included in price)
+              </label>
+              <input
+                type="number"
+                step="0.01"
+                min="0"
+                max="100"
+                name="tax_rate"
+                value={formData.tax_rate ?? ''}
+                onChange={handleChange}
+                placeholder="0 = no tax shown"
+                className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs focus:ring-2 focus:ring-amber-600 focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-stone-700 uppercase tracking-wider mb-1">
+                Default Discount (%)
+              </label>
+              <input
+                type="number"
+                step="0.01"
+                min="0"
+                max="100"
+                name="default_discount"
+                value={formData.default_discount ?? ''}
+                onChange={handleChange}
+                placeholder="0 = none"
+                className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs focus:ring-2 focus:ring-amber-600 focus:outline-none"
+              />
+            </div>
+
+            <div className="md:col-span-2">
+              <label className="block text-xs font-semibold text-stone-700 uppercase tracking-wider mb-1">
+                Allow Negative Stock (bill without stock)
+              </label>
+              <select
+                name="allow_negative_stock"
+                value={formData.allow_negative_stock === 'true' ? 'true' : 'false'}
+                onChange={handleChange}
+                className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs bg-white focus:ring-2 focus:ring-amber-600 focus:outline-none"
+              >
+                <option value="false">No — block billing when stock is insufficient (recommended)</option>
+                <option value="true">Yes — allow billing beyond available stock</option>
+              </select>
+              {formData.allow_negative_stock === 'true' && (
+                <p className="text-[11px] font-semibold text-amber-800 mt-1">
+                  Warning: stock can go below zero. Sirf tab on karein jab register
+                  stock system se peeche ho.
+                </p>
+              )}
             </div>
 
             <div className="md:col-span-2">

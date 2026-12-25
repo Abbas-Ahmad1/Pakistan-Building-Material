@@ -111,8 +111,14 @@ class QuotationsController
         return $clean === '' ? null : $clean;
     }
 
-    /** Expose loading_fee (column, legacy-note fallback) on a quote row. */
-    private static function presentQuote(array $quote): array
+    /**
+     * Expose loading_fee (column, legacy-note fallback) on a quote row.
+     * B2-03 masking: for a non-admin, any cost/profit field that ever
+     * appears on the row is zeroed (quotations carry none today, so
+     * this is a guard, not a data change) and the public-inquiry
+     * source IP / idempotency internals from q.* are hidden.
+     */
+    private static function presentQuote(array $quote, ?array $session = null): array
     {
         $columnFee = round((float)($quote['loading_fee'] ?? 0), 2);
         $quote['loading_fee'] = $columnFee > 0
@@ -121,6 +127,17 @@ class QuotationsController
         $quote['notes'] = self::notesWithoutLoadingMarker($quote['notes'] ?? null);
         $quote['subtotal'] = (float)($quote['subtotal'] ?? 0);
         $quote['discount_amount'] = (float)($quote['discount_amount'] ?? 0);
+        if ($session !== null && !self::isAdmin($session)) {
+            foreach (['cogs_total', 'total_cogs', 'gross_profit', 'profit',
+                      'purchase_price', 'unit_cost'] as $costField) {
+                if (array_key_exists($costField, $quote)) {
+                    $quote[$costField] = 0.0;
+                }
+            }
+            $quote['source_ip'] = null;
+            $quote['idempotency_key'] = null;
+            $quote['idempotency_request_hash'] = null;
+        }
         return $quote;
     }
 
@@ -248,7 +265,7 @@ class QuotationsController
         $quotes = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
         foreach ($quotes as &$q) {
-            $q = self::presentQuote($q);
+            $q = self::presentQuote($q, $session);
             $q['id'] = (int)$q['id'];
             $q['grand_total'] = (float)$q['grand_total'];
             $q['items_count'] = (int)$q['items_count'];
@@ -292,7 +309,7 @@ class QuotationsController
             $quote['customer_address'] = null;
         }
         $quote['branch_id'] = $quote['branch_id'] !== null ? (int)$quote['branch_id'] : null;
-        $quote = self::presentQuote($quote);
+        $quote = self::presentQuote($quote, $session);
         $quote['grand_total'] = (float)$quote['grand_total'];
 
         $itemsStmt = $pdo->prepare("
@@ -304,6 +321,19 @@ class QuotationsController
         ");
         $itemsStmt->execute([$id]);
         $quote['items'] = $itemsStmt->fetchAll(PDO::FETCH_ASSOC);
+        if (!self::isAdmin($session)) {
+            // B2-03: no cost/profit on quotation lines for cashiers
+            // (none is selected today; guard against future columns).
+            foreach ($quote['items'] as &$quoteItem) {
+                foreach (['purchase_price', 'unit_cost', 'line_cost',
+                          'line_profit', 'cogs', 'profit'] as $costField) {
+                    if (array_key_exists($costField, $quoteItem)) {
+                        $quoteItem[$costField] = 0.0;
+                    }
+                }
+            }
+            unset($quoteItem);
+        }
 
         Response::success($quote);
     }
@@ -846,9 +876,38 @@ class QuotationsController
 
         $pdo = Database::getConnection();
 
+        // FE-09 (backend part): an Idempotency-Key is supported and
+        // replayed (same key + same request returns the original
+        // conversion payload, incl. invoice number, instead of a
+        // bare 409), but not yet required: the current frontend
+        // convert call sends no key, and the CONVERTED status guard
+        // below already makes a duplicate conversion create no
+        // second sale. Require the key only once the frontend sends
+        // a stable one per convert attempt. The stored payload is
+        // the exact response for this user (cashier payloads are
+        // cost-masked before storage) and the hash binds user +
+        // quotation, so a key cannot replay another user's result.
+        $idempotencyKey = Idempotency::parseKey($request);
+        $idempotencyHash = $idempotencyKey !== null
+            ? Idempotency::requestHash(
+                ['scope' => 'quotation_convert', 'user_id' => (int)$session['userId'],
+                 'quotation_id' => $id],
+                $request->body()
+            )
+            : null;
+        if ($idempotencyKey !== null) {
+            $record = Idempotency::findRecord($pdo, 'quotation_convert', $idempotencyKey, $idempotencyHash);
+            if ($record !== null) {
+                Idempotency::replayRecord($record, 'Quotation conversion already recorded. Returning the original invoice.');
+            }
+        }
+
         Database::beginTransaction();
 
         try {
+            $idempotencyRecordId = $idempotencyKey !== null
+                ? Idempotency::claim($pdo, 'quotation_convert', $idempotencyKey, $idempotencyHash, (int)$session['userId'])
+                : null;
             // Lock the quotation row so two conversions cannot both pass
             // the CONVERTED check and create two sales.
             $quoteStmt = $pdo->prepare("SELECT * FROM quotations WHERE id = ? FOR UPDATE");
@@ -909,7 +968,7 @@ class QuotationsController
 
             // Fetch quotation items
             $itemsStmt = $pdo->prepare("
-                SELECT qi.*, p.purchase_price, p.current_stock
+                SELECT qi.*, p.purchase_price, p.selling_price, p.wholesale_price, p.current_stock
                 FROM quotation_items qi
                 JOIN products p ON qi.product_id = p.id
                 WHERE qi.quotation_id = ?
@@ -1012,6 +1071,38 @@ class QuotationsController
             } else {
                 $discountAmount = max(0.0, $discountAmount);
             }
+            // B2-03: re-apply the cashier Policy caps at conversion.
+            // A quotation may have been created by an ADMIN (or before
+            // the caps existed) with terms a cashier may not sell on;
+            // converting must not become a way around them. Checked
+            // here, before any customer/stock/money write (the
+            // CONVERTED claim above rolls back with this transaction).
+            // Policy::assertCashierDiscount() exits directly, so the
+            // cap is compared here and thrown for rollback + 403.
+            if (!Policy::isAdmin($session)) {
+                if ($loadingFee > 0.005) {
+                    throw new \Exception('CASHIER_POLICY: Loading fee wali quotation cashier convert nahi kar sakta; ADMIN se convert karwayein. (A quotation with a loading fee must be converted by an ADMIN.)');
+                }
+                $discountCap = Policy::cashierDiscountCap($linesTotal);
+                if ($discountAmount > $discountCap + 0.01) {
+                    throw new \Exception(
+                        'CASHIER_POLICY: Cashier discount zyada se zyada 5% (Rs. '
+                        . number_format($discountCap, 2) . ') ho sakta hai; is quotation ka discount Rs. '
+                        . number_format($discountAmount, 2) . ' hai. ADMIN se convert karwayein. '
+                        . '(Cashier discount is capped at 5% of the subtotal; ask an ADMIN to convert this quotation.)'
+                    );
+                }
+                foreach ($items as $policyItem) {
+                    // Wholesale/custom prices are ADMIN-only: any line
+                    // not at the current catalog selling price (the
+                    // wholesale tier price, a custom price, or a price
+                    // from before a catalog change) needs an ADMIN.
+                    if (abs(round((float)$policyItem['unit_price'], 2)
+                            - round((float)$policyItem['selling_price'], 2)) > 0.01) {
+                        throw new \Exception('CASHIER_POLICY: Wholesale/custom price wali quotation cashier convert nahi kar sakta; ADMIN se convert karwayein. (Wholesale/custom quotation prices are ADMIN-only; ask an ADMIN to convert this quotation.)');
+                    }
+                }
+            }
             $reqPaid = $request->body('paid_amount');
             $actualPaid = $reqPaid !== null ? round((float)$reqPaid, 2) : $grandTotal;
             if ($actualPaid < 0 || $actualPaid > $grandTotal + 0.01) {
@@ -1038,9 +1129,15 @@ class QuotationsController
                 if ($dueAmount > 0.005 && $canonicalPhone === null) {
                     throw new \Exception('MOBILE_REQUIRED: Udhaar (credit) conversion ke liye customer ka mobile number lazmi hai. Quotation par mobile likhein ya poori payment lein. (Customer mobile number is required for a credit conversion.)');
                 }
+                // B2-03: auto-created khata gets credit_limit 0, the
+                // same default as POS auto-create / the customers
+                // table — conversion no longer silently grants a
+                // Rs. 50,000 limit nobody approved. (In this system
+                // 0 means "no limit set", as in POS; an ADMIN sets a
+                // real limit in Customers when one is wanted.)
                 $insCust = $pdo->prepare("
                     INSERT INTO customers (name, phone, address, credit_limit, is_walk_in)
-                    VALUES (?, ?, 'From Quotation', 50000, 0)
+                    VALUES (?, ?, 'From Quotation', 0, 0)
                 ");
                 $insCust->execute([$quote['customer_name'], $canonicalPhone ?? ($quote['customer_phone'] ?: '')]);
                 $custId = (int)$pdo->lastInsertId();
@@ -1350,14 +1447,14 @@ class QuotationsController
                 $request->getClientIp()
             );
 
-            Database::commit();
-
-            Response::success([
+            // B2-03: COGS/profit masked for cashiers (0.0, the same
+            // pattern as POS sale responses); ADMIN sees real values.
+            $convertPayload = [
                 'sale_id'        => $saleId,
                 'branch_id'      => $branchId,
                 'invoice_number' => $invoiceNumber,
-                'cogs_total'     => round($totalCogs, 2),
-                'gross_profit'   => $grossProfit,
+                'cogs_total'     => self::isAdmin($session) ? round($totalCogs, 2) : 0.0,
+                'gross_profit'   => self::isAdmin($session) ? $grossProfit : 0.0,
                 'subtotal'       => $linesTotal,
                 'discount_amount' => $discountAmount,
                 'loading_fee'    => $loadingFee,
@@ -1371,10 +1468,29 @@ class QuotationsController
                 'delivery_status' => $deliveryStatus,
                 'delivered_quantity' => round($totalDeliveredQty, 2),
                 'remaining_quantity' => round($totalRemainingQty, 2),
-            ], "Quotation converted to Invoice {$invoiceNumber} successfully!", 201);
+            ];
+            if ($idempotencyRecordId !== null) {
+                Idempotency::complete($pdo, $idempotencyRecordId, 'sale', $saleId, $convertPayload);
+            }
+            Database::commit();
+            $convertPayload['idempotent_replay'] = false;
+            Response::success($convertPayload, "Quotation converted to Invoice {$invoiceNumber} successfully!", 201);
         } catch (\Throwable $e) {
             Database::rollBack();
+            // Concurrent duplicate with the same key: the winner has
+            // committed by the time the unique index rejects us, so
+            // replay its conversion instead of erroring.
+            if ($idempotencyKey !== null && Idempotency::isUniqueViolation($e)) {
+                $record = Idempotency::findRecord($pdo, 'quotation_convert', $idempotencyKey, $idempotencyHash);
+                if ($record !== null) {
+                    Idempotency::replayRecord($record, 'Quotation conversion already recorded. Returning the original invoice.');
+                }
+            }
             $msg = $e->getMessage();
+            if (str_contains($msg, 'CASHIER_POLICY:')) {
+                Response::error(trim(str_replace('CASHIER_POLICY:', '', $msg)), 403);
+                return;
+            }
             foreach (['MOBILE_REQUIRED:', 'CREDIT_LIMIT_EXCEEDED:', 'CREDIT_PAID:'] as $prefix) {
                 if (str_contains($msg, $prefix)) {
                     Response::error(trim(str_replace($prefix, '', $msg)), 422);

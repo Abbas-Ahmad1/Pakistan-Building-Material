@@ -1,4 +1,5 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
+import { idempotencyKeyFor, IdempotencyRef } from '../../utils/idempotency';
 import { X, Ban, AlertCircle, AlertTriangle, RefreshCw } from 'lucide-react';
 import { Sale, SaleVoidPreview } from '../../types';
 import { apiRequest } from '../../services/api';
@@ -76,6 +77,7 @@ const formatApiError = (res: any, fallback: string): string => {
 };
 
 export const VoidSaleModal: React.FC<VoidSaleModalProps> = ({ sale, onClose, onVoided }) => {
+  const voidIdempotencyRef = useRef<IdempotencyRef>(null);
   const [preview, setPreview] = useState<SaleVoidPreview | null>(null);
   const [isLoadingPreview, setIsLoadingPreview] = useState(true);
   const [previewError, setPreviewError] = useState<string | null>(null);
@@ -177,17 +179,26 @@ export const VoidSaleModal: React.FC<VoidSaleModalProps> = ({ sale, onClose, onV
     setSubmitError(null);
     try {
       // POST /api/sales/{id}/void (ADMIN only)
+      const voidPayload = {
+        reason: reason.trim(),
+        // When delivery is already completed the checkbox is not shown
+        // and the confirmation is not required by the contract.
+        goods_received: showGoodsReceived ? goodsReceived : true,
+        refund_reference: refundReference.trim() || null,
+      };
       const res = await apiRequest<any>(`/api/sales/${sale.id}/void`, {
         method: 'POST',
-        body: JSON.stringify({
-          reason: reason.trim(),
-          // When delivery is already completed the checkbox is not shown
-          // and the confirmation is not required by the contract.
-          goods_received: showGoodsReceived ? goodsReceived : true,
-          refund_reference: refundReference.trim() || null,
-        }),
+        headers: {
+          'Idempotency-Key': idempotencyKeyFor(
+            voidIdempotencyRef,
+            { sale_id: sale.id, ...voidPayload },
+            'sale-void'
+          ),
+        },
+        body: JSON.stringify(voidPayload),
       });
       if (res.success) {
+        voidIdempotencyRef.current = null;
         onVoided(res.data ?? null, res.message);
       } else {
         setSubmitError(formatApiError(res, 'Failed to void this sale.'));

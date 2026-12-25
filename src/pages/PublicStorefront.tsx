@@ -1,4 +1,5 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
+import { idempotencyKeyFor, IdempotencyRef } from '../utils/idempotency';
 import { useSettings } from '../context/SettingsContext';
 import { useAuth } from '../context/AuthContext';
 import { Category } from '../types';
@@ -246,6 +247,16 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
   // GET /api/settings, which returns only store_name / owner_name /
   // address / phone(s) / email / whatsapp to logged-out visitors.
   const [publicSettings, setPublicSettings] = useState<Record<string, string> | null>(null);
+  // Server-side catalog paging/search: the public API supports
+  // search + category_id + limit/offset and returns `total`, so items
+  // beyond the first page are reachable and search covers the WHOLE
+  // catalog, not just the first 100 loaded.
+  const PAGE_SIZE = 60;
+  const [totalCount, setTotalCount] = useState<number | null>(null);
+  const [isLoadingMore, setIsLoadingMore] = useState(false);
+  const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
+  const catalogSeqRef = useRef(0);
+  const inquiryIdempotencyRef = useRef<IdempotencyRef>(null);
   // Item 22: a failed catalog request must not look like an empty shop.
   const [catalogError, setCatalogError] = useState<string | null>(null);
 
@@ -261,6 +272,57 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // One page of the public catalog. Search and a single category pill
+  // go to the server (search/category_id/limit/offset); department
+  // cards span several categories, so they filter client-side over
+  // the loaded pages (Load More keeps fetching further pages).
+  const fetchProductsPage = async (
+    append: boolean,
+    query: string,
+    category: string,
+    currentCount: number
+  ): Promise<boolean> => {
+    const seq = ++catalogSeqRef.current;
+    if (append) setIsLoadingMore(true);
+    const params = new URLSearchParams({
+      limit: String(PAGE_SIZE),
+      offset: String(append ? currentCount : 0),
+    });
+    if (query.trim()) params.set('search', query.trim());
+    if (/^\d+$/.test(category)) params.set('category_id', category);
+    try {
+      const res = await apiRequest<PublicProduct[]>(`/api/products?${params.toString()}`, {
+        skipAuth: true,
+      });
+      if (seq !== catalogSeqRef.current) return true; // superseded
+      if (res.success && Array.isArray(res.data)) {
+        setProducts((prev) =>
+          append
+            ? [...prev, ...res.data!.filter((r) => !prev.some((p) => p.id === r.id))]
+            : res.data!
+        );
+        setTotalCount(
+          res.total !== undefined && res.total !== null ? Number(res.total) : null
+        );
+        setLoadMoreError(null);
+        return true;
+      }
+      if (append) {
+        setLoadMoreError('More products could not be loaded. Please try again.');
+      }
+      return false;
+    } catch (err) {
+      if (seq !== catalogSeqRef.current) return true;
+      if (append) setLoadMoreError('More products could not be loaded. Please try again.');
+      return false;
+    } finally {
+      if (seq === catalogSeqRef.current) setIsLoadingMore(false);
+    }
+  };
+
+  const hasMoreProducts =
+    totalCount !== null ? products.length < totalCount : products.length >= PAGE_SIZE;
+
   // Fetch public products and categories (retryable: item 22)
   const fetchCatalog = async () => {
     setIsLoading(true);
@@ -268,8 +330,8 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
     try {
       // skipAuth: public payloads only, even if a staff token exists —
       // a stale token must not turn the public page into a 401.
-      const [prodRes, catRes, settingsRes] = await Promise.all([
-        apiRequest<PublicProduct[]>('/api/products?limit=100', { skipAuth: true }),
+      const [productsOk, catRes, settingsRes] = await Promise.all([
+        fetchProductsPage(false, searchQuery, selectedCategory, 0),
         apiRequest<Category[]>('/api/categories', { skipAuth: true }),
         apiRequest<Record<string, string>>('/api/settings', { skipAuth: true }),
       ]);
@@ -279,11 +341,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
       }
 
       const failures: string[] = [];
-      if (prodRes.success && Array.isArray(prodRes.data)) {
-        setProducts(prodRes.data);
-      } else {
-        failures.push('products could not be loaded');
-      }
+      if (!productsOk) failures.push('products could not be loaded');
       if (catRes.success && Array.isArray(catRes.data)) {
         setCategories(catRes.data);
       } else {
@@ -308,6 +366,21 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
     fetchCatalog();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Debounced server search / category change: reset to page 1.
+  // (Skips the first run — fetchCatalog already loaded page 1.)
+  const searchEffectReadyRef = useRef(false);
+  useEffect(() => {
+    if (!searchEffectReadyRef.current) {
+      searchEffectReadyRef.current = true;
+      return;
+    }
+    const timer = setTimeout(() => {
+      fetchProductsPage(false, searchQuery, selectedCategory, 0);
+    }, 350);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchQuery, selectedCategory]);
 
   // Filtered products
   const filteredProducts = useMemo(() => {
@@ -456,8 +529,14 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
       const res = await apiRequest<{ id: number; quotation_number: string }>('/api/quotations', {
         method: 'POST',
         skipAuth: true,
+        // Same cart retried after a failure reuses the key: no
+        // duplicate inquiry quotations in the staff system.
+        headers: {
+          'Idempotency-Key': idempotencyKeyFor(inquiryIdempotencyRef, quotePayload, 'storefront-inquiry'),
+        },
         body: JSON.stringify(quotePayload),
       });
+      if (res.success) inquiryIdempotencyRef.current = null;
 
       if (res.success) {
         savedInStoreSystem = true;
@@ -966,6 +1045,9 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
             <div className="flex items-center justify-between pt-2 border-t border-stone-100 text-xs text-stone-600">
               <span>
                 Showing <strong>{filteredProducts.length}</strong> matching products
+                {totalCount !== null && (
+                  <> of <strong>{totalCount}</strong> in catalog</>
+                )}
               </span>
               <button
                 type="button"
@@ -1076,6 +1158,36 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                 </article>
               );
             })}
+          </div>
+        )}
+
+        {/* Catalog pagination: further pages from the server */}
+        {!isLoading && products.length > 0 && (
+          <div className="mt-8 flex flex-col items-center gap-2">
+            <span className="text-xs text-stone-500">
+              Showing <strong className="text-stone-800">{filteredProducts.length}</strong>
+              {totalCount !== null ? (
+                <> of <strong className="text-stone-800">{totalCount}</strong> products</>
+              ) : (
+                <> products</>
+              )}
+            </span>
+            {loadMoreError && (
+              <span role="alert" className="text-xs font-bold text-red-700">{loadMoreError}</span>
+            )}
+            {hasMoreProducts && (
+              <button
+                type="button"
+                disabled={isLoadingMore}
+                onClick={() =>
+                  fetchProductsPage(true, searchQuery, selectedCategory, products.length)
+                }
+                className="inline-flex items-center space-x-1.5 px-6 py-2.5 bg-stone-900 hover:bg-amber-800 disabled:opacity-50 text-white rounded-xl text-xs font-bold shadow-sm transition-colors"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isLoadingMore ? 'animate-spin' : ''}`} />
+                <span>{isLoadingMore ? 'Loading...' : 'Load More Products'}</span>
+              </button>
+            )}
           </div>
         )}
       </section>

@@ -334,6 +334,7 @@ export interface StoreSettings {
   low_stock_threshold: number;
   zakat_rate: number;
   silver_rate_per_gram?: number;
+  allow_negative_stock?: boolean | string;
   invoice_footer: string;
 }
 

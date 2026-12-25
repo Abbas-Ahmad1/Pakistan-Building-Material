@@ -13,6 +13,10 @@ export const Login: React.FC<LoginProps> = ({ onBackToWebsite }) => {
   const { settings } = useSettings();
 
   const [setupRequired, setSetupRequired] = useState<boolean | null>(null);
+  // B2-01: when the server has SETUP_TOKEN configured, setup-status
+  // says so (never the token itself) and the form asks for it.
+  const [setupTokenRequired, setSetupTokenRequired] = useState(false);
+  const [setupToken, setSetupToken] = useState('');
   // Item 18: a failed setup-status check must not silently fall through
   // to the login form (on a fresh install that hides the one-time admin
   // setup; on a down server it looks like a wrong-password problem).
@@ -30,12 +34,13 @@ export const Login: React.FC<LoginProps> = ({ onBackToWebsite }) => {
   const checkSetupStatus = async () => {
     setIsCheckingSetup(true);
     setSetupStatusError(null);
-    const res = await apiRequest<{ setup_required: boolean }>('/api/auth/setup-status', {
+    const res = await apiRequest<{ setup_required: boolean; setup_token_required?: boolean }>('/api/auth/setup-status', {
       skipAuth: true,
     });
     setIsCheckingSetup(false);
     if (res.success && res.data && typeof res.data.setup_required === 'boolean') {
       setSetupRequired(res.data.setup_required);
+      setSetupTokenRequired(res.data.setup_token_required === true);
     } else {
       setSetupRequired(null);
       setSetupStatusError(
@@ -68,13 +73,14 @@ export const Login: React.FC<LoginProps> = ({ onBackToWebsite }) => {
       setIsSubmitting(true);
       const res = await apiRequest('/api/auth/setup', {
         method: 'POST',
-        body: JSON.stringify({ name, username, email, password }),
+        body: JSON.stringify({ name, username, email, password, setup_token: setupToken.trim() || undefined }),
       });
       setIsSubmitting(false);
       if (res.success) {
         setSetupRequired(false);
         setPassword('');
         setConfirmPassword('');
+        setSetupToken('');
         setFeedback({ type: 'success', text: 'Administrator account created. Please sign in.' });
       } else {
         setFeedback({ type: 'error', text: res.message || 'Setup failed. Please try again.' });
@@ -271,6 +277,25 @@ export const Login: React.FC<LoginProps> = ({ onBackToWebsite }) => {
                   <p className="mt-1 text-[11px] text-stone-500">Minimum 8 characters. Choose a strong password only you know.</p>
                 )}
               </div>
+
+              {setupRequired && (
+                <div>
+                  <label className="block text-xs font-semibold text-stone-700 uppercase tracking-wider mb-1">
+                    Setup Token{setupTokenRequired ? '' : ' (if configured on server)'}
+                  </label>
+                  <div className="relative">
+                    <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-stone-400">
+                      <ShieldCheck className="w-4 h-4" />
+                    </div>
+                    <input type="password" required={setupTokenRequired} disabled={isSubmitting} value={setupToken} onChange={(e) => setSetupToken(e.target.value)} placeholder="SETUP_TOKEN from server .env" autoComplete="off" className={inputClass} />
+                  </div>
+                  <p className="mt-1 text-[11px] text-stone-500">
+                    {setupTokenRequired
+                      ? 'This server requires the one-time setup token set in php-backend/.env before deployment.'
+                      : 'Leave blank unless a SETUP_TOKEN was set in php-backend/.env before deployment.'}
+                  </p>
+                </div>
+              )}
 
               {setupRequired && (
                 <div>

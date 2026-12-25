@@ -328,7 +328,7 @@ export const Products: React.FC<ProductsProps> = ({ onNavigate }) => {
                   <th className="py-3 px-4 font-semibold">Unit</th>
                   <th className="py-3 px-4 font-semibold">Current Stock</th>
                   <th className="py-3 px-4 font-semibold text-right">Retail Price</th>
-                  <th className="py-3 px-4 font-semibold text-right">Wholesale</th>
+                  {isAdmin && <th className="py-3 px-4 font-semibold text-right">Wholesale</th>}
                   {isAdmin && <th className="py-3 px-4 font-semibold text-right">Purchase Cost</th>}
                   {isAdmin && <th className="py-3 px-4 font-semibold text-center">Margin</th>}
                   <th className="py-3 px-4 font-semibold text-center">Actions</th>
@@ -431,10 +431,12 @@ export const Products: React.FC<ProductsProps> = ({ onNavigate }) => {
                         {formatCurrency(p.selling_price)}
                       </td>
 
-                      {/* Wholesale Price */}
-                      <td className="py-3 px-4 text-right font-mono text-stone-700">
-                        {formatCurrency(p.wholesale_price || p.selling_price)}
-                      </td>
+                      {/* Wholesale Price (ADMIN only) */}
+                      {isAdmin && (
+                        <td className="py-3 px-4 text-right font-mono text-stone-700">
+                          {formatCurrency(p.wholesale_price || p.selling_price)}
+                        </td>
+                      )}
 
                       {/* Purchase Cost (Admin) */}
                       {isAdmin && (

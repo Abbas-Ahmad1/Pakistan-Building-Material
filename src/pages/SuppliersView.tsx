@@ -1,4 +1,5 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
+import { idempotencyKeyFor, IdempotencyRef } from '../utils/idempotency';
 import {
   Truck,
   Search,
@@ -106,6 +107,14 @@ export const SuppliersView: React.FC = () => {
   const [isVoidingOpening, setIsVoidingOpening] = useState(false);
 
   const fmt = (v: number | string | null | undefined) => Number(v || 0).toLocaleString();
+
+  // Payload-bound idempotency keys for every money POST below: a retry
+  // with the same payload reuses the key (no duplicate payment), an
+  // edited payload mints a new one. Cleared after each success.
+  const payIdempotencyRef = useRef<IdempotencyRef>(null);
+  const openingIdempotencyRef = useRef<IdempotencyRef>(null);
+  const reversalIdempotencyRef = useRef<IdempotencyRef>(null);
+  const voidOpeningIdempotencyRef = useRef<IdempotencyRef>(null);
 
   const fetchSuppliers = async () => {
     setIsLoading(true);
@@ -260,25 +269,29 @@ export const SuppliersView: React.FC = () => {
     try {
       // Backend: POST /api/suppliers/{id}/payments (plural, ADMIN only),
       // body { amount, payment_method, reference_no, notes }.
-      const idempotencyKey =
-        typeof crypto !== 'undefined' && 'randomUUID' in crypto
-          ? crypto.randomUUID()
-          : `supplier-pay-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      const payPayload = {
+        amount: Number(paymentAmount),
+        payment_method: paymentMethod,
+        reference_no: paymentRef,
+        notes: paymentNotes,
+      };
       const res = await apiRequest<SupplierPaymentResult>(
         `/api/suppliers/${paySupplier.id}/payments`,
         {
           method: 'POST',
-          headers: { 'Idempotency-Key': idempotencyKey },
-          body: JSON.stringify({
-            amount: Number(paymentAmount),
-            payment_method: paymentMethod,
-            reference_no: paymentRef,
-            notes: paymentNotes,
-          }),
+          headers: {
+            'Idempotency-Key': idempotencyKeyFor(
+              payIdempotencyRef,
+              { supplier_id: paySupplier.id, ...payPayload },
+              'supplier-pay'
+            ),
+          },
+          body: JSON.stringify(payPayload),
         }
       );
 
       if (res.success && res.data) {
+        payIdempotencyRef.current = null;
         const allocated = Number(res.data.allocated_amount || 0);
         const advance = Number(res.data.advance_amount || 0);
         setActionMessage({
@@ -378,21 +391,30 @@ export const SuppliersView: React.FC = () => {
     setOpeningError('');
     setOpeningResult('');
     try {
+      const openingPayload = {
+        amount: Number(openingForm.amount),
+        branch_id: Number(openingForm.branch_id),
+        original_debt_date: openingForm.original_debt_date || undefined,
+        source_reference: openingForm.source_reference.trim() || undefined,
+        notes: openingForm.notes.trim() || undefined,
+      };
       const res = await apiRequest<OpeningPayableResult>(
         `/api/suppliers/${openingSupplier.id}/opening-payables`,
         {
           method: 'POST',
-          body: JSON.stringify({
-            amount: Number(openingForm.amount),
-            branch_id: Number(openingForm.branch_id),
-            original_debt_date: openingForm.original_debt_date || undefined,
-            source_reference: openingForm.source_reference.trim() || undefined,
-            notes: openingForm.notes.trim() || undefined,
-          }),
+          headers: {
+            'Idempotency-Key': idempotencyKeyFor(
+              openingIdempotencyRef,
+              { supplier_id: openingSupplier.id, ...openingPayload },
+              'supplier-opening'
+            ),
+          },
+          body: JSON.stringify(openingPayload),
         }
       );
 
       if (res.success && res.data) {
+        openingIdempotencyRef.current = null;
         const applied = Number(res.data.advance_applied || 0);
         setOpeningResult(
           'Opening payable added.' +
@@ -441,11 +463,23 @@ export const SuppliersView: React.FC = () => {
         `/api/suppliers/${ledgerSupplier.id}/payments/${reversalEntry.payment_id}/reverse`,
         {
           method: 'POST',
+          headers: {
+            'Idempotency-Key': idempotencyKeyFor(
+              reversalIdempotencyRef,
+              {
+                supplier_id: ledgerSupplier.id,
+                payment_id: reversalEntry.payment_id,
+                reason: reversalReason.trim(),
+              },
+              'supplier-reversal'
+            ),
+          },
           body: JSON.stringify({ reason: reversalReason.trim() }),
         }
       );
 
       if (res.success && res.data) {
+        reversalIdempotencyRef.current = null;
         setReversalResult(
           `Payment reversed. Payable reopened: Rs. ${fmt(res.data.allocated_reopened)}` +
             (Number(res.data.advance_removed || 0) > 0
@@ -490,11 +524,23 @@ export const SuppliersView: React.FC = () => {
         `/api/suppliers/${ledgerSupplier.id}/opening-payables/${voidOpeningEntry.id}/void`,
         {
           method: 'POST',
+          headers: {
+            'Idempotency-Key': idempotencyKeyFor(
+              voidOpeningIdempotencyRef,
+              {
+                supplier_id: ledgerSupplier.id,
+                opening_id: voidOpeningEntry.id,
+                reason: voidOpeningReason.trim(),
+              },
+              'supplier-void-opening'
+            ),
+          },
           body: JSON.stringify({ reason: voidOpeningReason.trim() }),
         }
       );
 
       if (res.success && res.data) {
+        voidOpeningIdempotencyRef.current = null;
         setVoidOpeningResult(
           `Opening payable voided. New payable balance: Rs. ${fmt(res.data.new_balance)}.`
         );

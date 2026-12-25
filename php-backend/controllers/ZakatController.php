@@ -241,9 +241,12 @@ class ZakatController
             return (float)$stmt->fetchColumn();
         };
 
+        // F04 (mirrors drawerCashMetrics): add back only the
+        // cash-retained part of a return excess (excess - external);
+        // the external part never sat in the drawer as cash.
         $cashSales = $sum(
             "SELECT COALESCE(SUM(s.paid_amount), 0)
-                  + COALESCE((SELECT SUM(sr.excess_amount) FROM sales_returns sr
+                  + COALESCE((SELECT SUM(sr.excess_amount - COALESCE(sr.external_refund_amount, 0)) FROM sales_returns sr
                               INNER JOIN sales s2 ON sr.sale_id = s2.id
                               WHERE s2.shift_id = ? AND s2.payment_method = 'Cash'), 0)
              FROM sales s

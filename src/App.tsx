@@ -78,6 +78,7 @@ const MultiBranchView = lazyWithRetry(() =>
 const PhasePlaceholder = lazyWithRetry(() =>
   import('./pages/PhasePlaceholder').then((m) => ({ default: m.PhasePlaceholder })));
 import { Sidebar } from './components/layout/Sidebar';
+import { ErrorBoundary } from './components/common/ErrorBoundary';
 import { Navbar } from './components/layout/Navbar';
 import { RefreshCw } from 'lucide-react';
 
@@ -256,13 +257,19 @@ const MainLayout: React.FC = () => {
   // 1. Not Authenticated: Default to Public Customer-Facing Website (with Staff Login option)
   if (!isAuthenticated) {
     if (showStaffLogin) {
-      return <Login onBackToWebsite={goToStore} />;
+      return (
+        <ErrorBoundary resetKey="login">
+          <Login onBackToWebsite={goToStore} />
+        </ErrorBoundary>
+      );
     }
     return (
-      <PublicStorefront
-        onOpenLogin={goToLogin}
-        onGoToDashboard={() => {}}
-      />
+      <ErrorBoundary resetKey="store">
+        <PublicStorefront
+          onOpenLogin={goToLogin}
+          onGoToDashboard={() => {}}
+        />
+      </ErrorBoundary>
     );
   }
 
@@ -285,10 +292,12 @@ const MainLayout: React.FC = () => {
             ← Return to Store POS & Management
           </button>
         </div>
-        <PublicStorefront
-          onOpenLogin={() => {}}
-          onGoToDashboard={() => navigate(currentView)}
-        />
+        <ErrorBoundary resetKey="store-preview">
+          <PublicStorefront
+            onOpenLogin={() => {}}
+            onGoToDashboard={() => navigate(currentView)}
+          />
+        </ErrorBoundary>
       </div>
     );
   }
@@ -399,7 +408,9 @@ const MainLayout: React.FC = () => {
               </div>
             }
           >
-            {renderCurrentView()}
+            <ErrorBoundary resetKey={currentView}>
+              {renderCurrentView()}
+            </ErrorBoundary>
           </Suspense>
         </main>
       </div>

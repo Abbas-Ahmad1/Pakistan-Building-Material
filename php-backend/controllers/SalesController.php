@@ -435,13 +435,17 @@ class SalesController
             Response::error('Forbidden: Only an ADMIN can add a loading fee. Cashier sales must have loading fee 0.', 403);
             return;
         }
+        // FE09: Idempotency-Key is REQUIRED for a sale (the POS always
+        // sends one); a keyless submit/retry must never double-bill.
         $idempotencyKey = Idempotency::parseKey($request);
-        $idempotencyHash = $idempotencyKey !== null
-            ? Idempotency::requestHash(
-                ['scope' => 'sale', 'user_id' => $userId, 'branch_id' => $branchId],
-                $request->body()
-            )
-            : null;
+        if ($idempotencyKey === null) {
+            Response::error('Idempotency-Key header is required to create a sale.', 422);
+            return;
+        }
+        $idempotencyHash = Idempotency::requestHash(
+            ['scope' => 'sale', 'user_id' => $userId, 'branch_id' => $branchId],
+            $request->body()
+        );
         // Requested delivery summary; the stored status is re-derived
         // from the per-line picked quantities below, never trusted.
         $deliveryStatus = strtoupper(trim((string)$request->body('delivery_status', 'DELIVERED')));
@@ -2018,13 +2022,16 @@ class SalesController
         $saleId = (int)($params['id'] ?? 0);
         $userId = (int)$session['userId'];
 
+        // FE09: Idempotency-Key is REQUIRED for a sales return.
         $idempotencyKey = Idempotency::parseKey($request);
-        $idempotencyHash = $idempotencyKey !== null
-            ? Idempotency::requestHash(
-                ['scope' => 'sale_return', 'sale_id' => $saleId, 'user_id' => $userId],
-                $request->body()
-            )
-            : null;
+        if ($idempotencyKey === null) {
+            Response::error('Idempotency-Key header is required to process a sales return.', 422);
+            return;
+        }
+        $idempotencyHash = Idempotency::requestHash(
+            ['scope' => 'sale_return', 'sale_id' => $saleId, 'user_id' => $userId],
+            $request->body()
+        );
 
         $returnItems = $request->body('items', []);
         if (empty($returnItems) || !is_array($returnItems)) {

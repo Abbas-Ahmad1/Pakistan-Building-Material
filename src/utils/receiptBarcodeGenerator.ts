@@ -1,3 +1,5 @@
+import { encodeQrMatrix } from './qrCode';
+
 /**
  * Utility to generate crisp Base64 PNG data URLs for Barcodes and QR Codes.
  * Embedded directly into printable HTML receipts/invoices so they are 100% visible
@@ -98,52 +100,13 @@ export function generateQrCodeBase64Png(value: string, size = 96): string {
   const safeValue = String(value || '').trim();
   if (!safeValue) return '';
 
-  const gridSize = 21;
-  const matrix: boolean[][] = Array(gridSize).fill(null).map(() => Array(gridSize).fill(false));
-
-  const setFinder = (startX: number, startY: number) => {
-    for (let r = 0; r < 7; r++) {
-      for (let c = 0; c < 7; c++) {
-        if (r === 0 || r === 6 || c === 0 || c === 6 || (r >= 2 && r <= 4 && c >= 2 && c <= 4)) {
-          matrix[startY + r][startX + c] = true;
-        }
-      }
-    }
-  };
-
-  setFinder(0, 0);
-  setFinder(14, 0);
-  setFinder(0, 14);
-
-  for (let i = 8; i < 13; i++) {
-    matrix[6][i] = i % 2 === 0;
-    matrix[i][6] = i % 2 === 0;
-  }
-
-  let hash = 0;
-  for (let i = 0; i < safeValue.length; i++) {
-    hash = (hash * 31 + safeValue.charCodeAt(i)) & 0xffffffff;
-  }
-
-  let bitIndex = 0;
-  for (let r = 0; r < gridSize; r++) {
-    for (let c = 0; c < gridSize; c++) {
-      const inFinderTL = r < 8 && c < 8;
-      const inFinderTR = r < 8 && c >= 13;
-      const inFinderBL = r >= 13 && c < 8;
-      const inTiming = r === 6 || c === 6;
-
-      if (!inFinderTL && !inFinderTR && !inFinderBL && !inTiming) {
-        const charVal = safeValue.charCodeAt(bitIndex % safeValue.length);
-        const bit = ((hash ^ (r * 17 + c * 31 + charVal)) >> ((r + c) % 8)) & 1;
-        matrix[r][c] = bit === 1;
-        bitIndex++;
-      }
-    }
-  }
+  // Real QR encoding (utils/qrCode): if the value cannot be encoded,
+  // return no image instead of a decorative non-scannable pattern.
+  const matrix = encodeQrMatrix(safeValue);
+  if (!matrix) return '';
 
   const canvas = document.createElement('canvas');
-  const dpr = 2;
+  const dpr = 3;
   canvas.width = size * dpr;
   canvas.height = size * dpr;
   const ctx = canvas.getContext('2d');
@@ -153,15 +116,18 @@ export function generateQrCodeBase64Png(value: string, size = 96): string {
   ctx.fillStyle = '#ffffff';
   ctx.fillRect(0, 0, size, size);
 
-  const padding = 4;
-  const matrixSize = size - (padding * 2);
-  const moduleSize = matrixSize / gridSize;
-
+  const quiet = 4; // modules of white margin scanners require
+  const moduleSize = size / (matrix.length + quiet * 2);
   ctx.fillStyle = '#000000';
-  for (let r = 0; r < gridSize; r++) {
-    for (let c = 0; c < gridSize; c++) {
+  for (let r = 0; r < matrix.length; r++) {
+    for (let c = 0; c < matrix.length; c++) {
       if (matrix[r][c]) {
-        ctx.fillRect(padding + c * moduleSize, padding + r * moduleSize, moduleSize + 0.3, moduleSize + 0.3);
+        ctx.fillRect(
+          (c + quiet) * moduleSize,
+          (r + quiet) * moduleSize,
+          moduleSize + 0.3,
+          moduleSize + 0.3
+        );
       }
     }
   }

@@ -27,6 +27,7 @@ import { useAuth } from '../../context/AuthContext';
 import { BarcodeSvg } from '../common/BarcodeSvg';
 import { QrCodeSvg } from '../common/QrCodeSvg';
 import { ReceiptModal } from './ReceiptModal';
+import { idempotencyKeyFor, IdempotencyRef } from '../../utils/idempotency';
 import { VoidSaleModal } from './VoidSaleModal';
 
 // SalesController::show()/lookup() return the raw sales row, so DECIMAL
@@ -103,6 +104,9 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
   // failure reuses the key (backend replays), an edited payload is a
   // new attempt with a new key.
   const deliveryIdempotencyRef = useRef<{ signature: string; key: string } | null>(null);
+  // Same payload-bound key for invoice payment (was missing: a retry
+  // after a network failure could collect the same payment twice).
+  const payIdempotencyRef = useRef<IdempotencyRef>(null);
 
   // Delivery metrics
   const totalPurchasedQty = (currentSale?.items || []).reduce((acc, it) => acc + Number(it.quantity || 0), 0);
@@ -111,6 +115,36 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
     0
   );
   const totalRemainingDelivery = Math.max(0, totalPurchasedQty - totalDeliveredQty);
+
+  // A list-row sale (Sales Register Delivery/Manage) carries no items:
+  // fetch the full invoice on open so delivery/returns/payment tabs
+  // never render against an item-less shell. Callers that already
+  // fetched the full sale (POS scan) skip this.
+  React.useEffect(() => {
+    if (!initialSale || initialSale.items) return;
+    let cancelled = false;
+    setIsLoading(true);
+    apiRequest<Sale>(`/api/sales/${initialSale.id}`)
+      .then((res) => {
+        if (cancelled) return;
+        if (res.success && res.data) {
+          setCurrentSale(normalizeSale(res.data));
+          setErrorMessage(null);
+        } else {
+          setErrorMessage(res.message || 'Invoice details could not be loaded. Close and try again.');
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setErrorMessage('Invoice details could not be loaded. Close and try again.');
+      })
+      .finally(() => {
+        if (!cancelled) setIsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // Sync deliveryMap whenever currentSale changes
   React.useEffect(() => {
@@ -236,6 +270,18 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
         new_balance: number;
       }>(`/api/sales/${currentSale.id}/pay`, {
         method: 'POST',
+        headers: {
+          'Idempotency-Key': idempotencyKeyFor(
+            payIdempotencyRef,
+            {
+              sale_id: currentSale.id,
+              amount: amountToSettle,
+              payment_method: paymentMethod,
+              notes: payNotes,
+            },
+            'sale-pay'
+          ),
+        },
         body: JSON.stringify({
           amount: amountToSettle,
           payment_method: paymentMethod,
@@ -244,6 +290,7 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
       });
 
       if (res.success && res.data) {
+        payIdempotencyRef.current = null; // next payment is a new operation
         // Refresh lookup to get full items & state
         const refreshed = await handleLookup(res.data.invoice_number || currentSale.invoice_number);
         setSuccessMessage(res.message || 'Payment recorded successfully!');

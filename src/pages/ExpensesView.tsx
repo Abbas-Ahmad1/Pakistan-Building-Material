@@ -17,13 +17,7 @@ import {
 import { apiRequest } from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import { Branch, Expense } from '../types';
-// Stable Idempotency-Key for one form attempt: generated when the form
-// opens, reused if the same attempt is retried (timeout/double tap),
-// regenerated only after a success. The server dedupes on this key.
-const newIdempotencyKey = (prefix: string): string =>
-  typeof crypto !== 'undefined' && 'randomUUID' in crypto
-    ? crypto.randomUUID()
-    : `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+import { idempotencyKeyFor, IdempotencyRef } from '../utils/idempotency';
 
 
 export const ExpensesView: React.FC = () => {
@@ -71,7 +65,7 @@ export const ExpensesView: React.FC = () => {
   });
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const expenseIdempotencyKeyRef = useRef<string | null>(null);
+  const expenseIdempotencyRef = useRef<IdempotencyRef>(null);
 
   const fetchExpenses = async (append = false) => {
     if (append) setIsLoadingMore(true); else setIsLoading(true);
@@ -182,26 +176,26 @@ export const ExpensesView: React.FC = () => {
       return;
     }
 
-    if (!expenseIdempotencyKeyRef.current) {
-      expenseIdempotencyKeyRef.current = newIdempotencyKey('expense');
-    }
     setIsSubmitting(true);
     try {
+      const expensePayload = {
+        title: formData.title.trim(),
+        category: chosenCat,
+        amount: Number(formData.amount),
+        payment_method: formData.payment_method,
+        expense_date: formData.expense_date,
+        description: formData.description.trim(),
+      };
       const res = await apiRequest('/api/expenses', {
         method: 'POST',
-        headers: { 'Idempotency-Key': expenseIdempotencyKeyRef.current },
-        body: JSON.stringify({
-          title: formData.title.trim(),
-          category: chosenCat,
-          amount: Number(formData.amount),
-          payment_method: formData.payment_method,
-          expense_date: formData.expense_date,
-          description: formData.description.trim(),
-        }),
+        headers: {
+          'Idempotency-Key': idempotencyKeyFor(expenseIdempotencyRef, expensePayload, 'expense'),
+        },
+        body: JSON.stringify(expensePayload),
       });
 
       if (res.success) {
-        expenseIdempotencyKeyRef.current = null;
+        expenseIdempotencyRef.current = null;
         setShowAddModal(false);
         setFormData({
           title: '',
@@ -271,7 +265,7 @@ export const ExpensesView: React.FC = () => {
         <button
           type="button"
           onClick={() => {
-            expenseIdempotencyKeyRef.current = newIdempotencyKey('expense');
+            expenseIdempotencyRef.current = null; // fresh form, fresh key on submit
             setShowAddModal(true);
           }}
           className="inline-flex items-center space-x-1.5 px-4 py-2 bg-amber-700 hover:bg-amber-800 text-white rounded-lg text-xs font-bold shadow-xs transition-colors"

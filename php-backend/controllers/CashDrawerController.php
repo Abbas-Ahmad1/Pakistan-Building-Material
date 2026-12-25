@@ -308,7 +308,13 @@ class CashDrawerController
         $pdo = Database::getConnection();
 
         // Idempotency (major 12): retried petty cash must not pay out twice.
+        // FE09: the key is REQUIRED (frontend always sends one) so a
+        // keyless retry can never pay out a second time.
         $idempotencyKey = Idempotency::parseKey($request);
+        if ($idempotencyKey === null) {
+            Response::error('Idempotency-Key header is required for a drawer expense.', 422);
+            return;
+        }
         $idempotencyHash = $idempotencyKey !== null
             ? Idempotency::requestHash(
                 ['scope' => 'drawer_expense', 'user_id' => (int)$session['userId']],
@@ -641,12 +647,16 @@ class CashDrawerController
      */
     private static function drawerCashMetrics(PDO $pdo, int $shiftId): array
     {
-        // paid_amount drops by a return's excess_amount; add it back so
-        // the original (possibly closed) shift never changes. The cash
+        // paid_amount drops by a return's excess_amount; add back only
+        // the cash-retained part (excess - external_refund_amount, F04)
+        // so the original (possibly closed) shift never changes. The
+        // external part was bank/card money that never sat in this
+        // drawer as cash; adding it back would invent drawer cash
+        // (excess 400, external 300 -> add back 100, not 400). The cash
         // part leaves in the refund shift via cash_refunds_amount below.
         $cashSalesStmt = $pdo->prepare(
             "SELECT COALESCE(SUM(s.paid_amount), 0)
-                  + COALESCE((SELECT SUM(sr.excess_amount) FROM sales_returns sr
+                  + COALESCE((SELECT SUM(sr.excess_amount - COALESCE(sr.external_refund_amount, 0)) FROM sales_returns sr
                               INNER JOIN sales s2 ON sr.sale_id = s2.id
                               WHERE s2.shift_id = ? AND s2.payment_method = 'Cash'), 0)
              FROM sales s

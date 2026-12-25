@@ -223,6 +223,7 @@ export const PosTerminal: React.FC = () => {
   const [showInvoiceLookupModal, setShowInvoiceLookupModal] = useState(false);
   const [activeInvoiceForLookup, setActiveInvoiceForLookup] = useState<Sale | null>(null);
   const [barcodeScanInput, setBarcodeScanInput] = useState('');
+  const [scanNotice, setScanNotice] = useState<string | null>(null);
   const [isScanningInvoice, setIsScanningInvoice] = useState(false);
   const [recentInvoices, setRecentInvoices] = useState<{ id: number; invoice_number: string; payment_status: string }[]>([]);
   const barcodeInputRef = useRef<HTMLInputElement>(null);
@@ -412,6 +413,124 @@ export const PosTerminal: React.FC = () => {
     }
   };
 
+
+  // ---- Product barcode scanning (FE-07) ----
+  // One scanner, two code kinds, distinguished by content:
+  //  - QR payload "INVOICE:<no>|AMT:..|DUE:.." or a code starting with
+  //    the invoice prefix -> invoice lookup (existing behaviour).
+  //  - A product barcode/SKU (exact match, loaded catalog first, then
+  //    the server search) -> add that product to the cart.
+  //  - Anything else -> invoice lookup fallback (numeric sale id etc.).
+  const isInvoiceCode = (code: string): boolean => {
+    if (/^INVOICE:/i.test(code)) return true;
+    const prefix = String(settings.invoice_prefix || '').trim();
+    return prefix !== '' && code.toUpperCase().startsWith(prefix.toUpperCase());
+  };
+
+  const handleScannedCode = async (rawCode: string) => {
+    const code = rawCode.trim();
+    if (!code) return;
+    setScanNotice(null);
+
+    if (/^INVOICE:/i.test(code)) {
+      const invoiceNo = code.slice('INVOICE:'.length).split('|')[0].trim();
+      if (invoiceNo) {
+        await handleScanInvoiceBarcode(invoiceNo);
+        return;
+      }
+    }
+    if (isInvoiceCode(code)) {
+      await handleScanInvoiceBarcode(code);
+      return;
+    }
+
+    const addScannedProduct = (product: Product): boolean => {
+      if (addToCart(product)) {
+        setScanNotice(`Added to cart: ${product.name}`);
+        setErrorMsg(null);
+        return true;
+      }
+      setErrorMsg(`'${product.name}' out of stock hai — cart mein add nahi hua.`);
+      return true; // recognised product; do not fall through to invoice
+    };
+
+    const local = products.find(
+      (p) => (p.barcode && p.barcode === code) || p.sku === code
+    );
+    if (local) {
+      addScannedProduct(local);
+      return;
+    }
+
+    // Not in the loaded catalog (e.g. added after POS opened): ask the
+    // server, exact barcode/SKU match only — a partial name match must
+    // never add the wrong item to a bill.
+    try {
+      const res = await apiRequest<Product[]>(
+        `/api/products/search?q=${encodeURIComponent(code)}`
+      );
+      const exact = (res.success && Array.isArray(res.data) ? res.data : []).find(
+        (p: any) => (p.barcode && p.barcode === code) || p.sku === code
+      );
+      if (exact) {
+        addScannedProduct({
+          ...exact,
+          selling_price: Number(exact.selling_price || 0),
+          wholesale_price: Number(exact.wholesale_price || 0),
+          current_stock: Number(exact.current_stock || 0),
+          minimum_stock: Number(exact.minimum_stock || 0),
+        } as Product);
+        return;
+      }
+    } catch (_) {
+      // fall through to invoice lookup
+    }
+
+    await handleScanInvoiceBarcode(code);
+  };
+
+  // Keyboard-wedge scanner: a gun "types" the code in a burst ending
+  // with Enter. When focus is NOT in a form field, capture that burst
+  // so scanning works without clicking the scanner box first. Slow
+  // human typing (avg > 60ms/char) is ignored, and fields keep their
+  // normal behaviour (the scanner box + product search handle Enter
+  // themselves).
+  const wedgeBufferRef = useRef<{ chars: string; lastAt: number; startedAt: number }>({
+    chars: '',
+    lastAt: 0,
+    startedAt: 0,
+  });
+  useEffect(() => {
+    const onWedgeKey = (e: KeyboardEvent) => {
+      if (completedSale || showInvoiceLookupModal || showCashDrawerModal || showAddCustomerModal) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) return;
+      const now = performance.now();
+      const buf = wedgeBufferRef.current;
+      if (e.key === 'Enter') {
+        const code = buf.chars;
+        const elapsed = now - buf.startedAt;
+        wedgeBufferRef.current = { chars: '', lastAt: 0, startedAt: 0 };
+        if (code.length >= 4 && elapsed <= code.length * 60) {
+          e.preventDefault();
+          handleScannedCode(code);
+        }
+        return;
+      }
+      if (e.key.length !== 1 || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (now - buf.lastAt > 100) {
+        wedgeBufferRef.current = { chars: e.key, lastAt: now, startedAt: now };
+      } else {
+        buf.chars += e.key;
+        buf.lastAt = now;
+      }
+    };
+    window.addEventListener('keydown', onWedgeKey);
+    return () => window.removeEventListener('keydown', onWedgeKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [products, settings.invoice_prefix, completedSale, showInvoiceLookupModal, showCashDrawerModal, showAddCustomerModal]);
+
   // Keyboard shortcut Ctrl+B or F2 to focus barcode scanner input, F4 for cash drawer
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -478,10 +597,11 @@ export const PosTerminal: React.FC = () => {
     setSelectedCustomerId(matchedCustomer ? matchedCustomer.id : null);
   }, [matchedCustomer?.id]);
 
-  // Add product to cart
-  const addToCart = (product: Product) => {
+  // Add product to cart. Returns false when out of stock so scan
+  // handlers can tell the cashier instead of silently doing nothing.
+  const addToCart = (product: Product): boolean => {
     if (product.current_stock <= 0) {
-      return;
+      return false;
     }
 
     setCart((prev) => {
@@ -518,6 +638,7 @@ export const PosTerminal: React.FC = () => {
         },
       ];
     });
+    return true;
   };
 
   // Update total purchased quantity
@@ -1376,7 +1497,10 @@ export const PosTerminal: React.FC = () => {
           <form
             onSubmit={(e) => {
               e.preventDefault();
-              handleScanInvoiceBarcode();
+              const code = barcodeScanInput;
+              setBarcodeScanInput('');
+              if (code.trim()) handleScannedCode(code);
+              else handleScanInvoiceBarcode();
             }}
             className="flex-1 flex items-center space-x-1.5"
           >
@@ -1384,7 +1508,7 @@ export const PosTerminal: React.FC = () => {
               <input
                 ref={barcodeInputRef}
                 type="text"
-                placeholder="Scan Receipt Barcode with scanner gun OR enter Invoice # (Ctrl+B)..."
+                placeholder="Scan product barcode (cart mein add) ya receipt barcode / Invoice # (Ctrl+B)..."
                 value={barcodeScanInput}
                 onChange={(e) => setBarcodeScanInput(e.target.value)}
                 className="w-full pl-8 pr-3 py-1.5 bg-stone-800/90 border border-stone-700 focus:border-amber-500 focus:ring-1 focus:ring-amber-500 rounded-lg text-xs text-white placeholder-stone-400 font-medium"
@@ -1398,9 +1522,14 @@ export const PosTerminal: React.FC = () => {
               className="px-3 py-1.5 bg-amber-700 hover:bg-amber-800 disabled:opacity-50 text-white rounded-lg text-xs font-bold shrink-0 transition-colors shadow-xs flex items-center space-x-1"
             >
               <Search className="w-3.5 h-3.5" />
-              <span>{isScanningInvoice ? 'Looking up...' : 'Verify Bill'}</span>
+              <span>{isScanningInvoice ? 'Looking up...' : 'Scan / Verify'}</span>
             </button>
           </form>
+          {scanNotice && (
+            <span className="text-[11px] font-bold text-emerald-300 bg-emerald-950/80 border border-emerald-700/60 px-2 py-1 rounded-lg shrink-0">
+              {scanNotice}
+            </span>
+          )}
         </div>
 
         {/* Right: Quick Action Buttons, Branch/Cashier info, & Recent Invoices */}
@@ -1537,9 +1666,24 @@ export const PosTerminal: React.FC = () => {
             <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-stone-400" />
             <input
               type="text"
-              placeholder="Search by product name, SKU, barcode (e.g. Paint, Cement, PVC, 8964...)"
+              placeholder="Search by product name, SKU, barcode — scan + Enter adds to cart"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  const code = searchQuery.trim();
+                  // Exact barcode/SKU (or invoice code) scans add/verify;
+                  // a plain name search just keeps filtering.
+                  const exact = products.some(
+                    (p) => (p.barcode && p.barcode === code) || p.sku === code
+                  );
+                  if (exact || isInvoiceCode(code)) {
+                    setSearchQuery('');
+                    handleScannedCode(code);
+                  }
+                }
+              }}
               className="w-full pl-9 pr-4 py-2 bg-white border border-stone-300 rounded-lg text-xs md:text-sm focus:outline-none focus:ring-2 focus:ring-amber-500/20 focus:border-amber-600 transition-all shadow-xs"
             />
           </div>
@@ -1645,7 +1789,9 @@ export const PosTerminal: React.FC = () => {
                         <div className="text-xs font-black text-stone-900">
                           Rs. {product.selling_price.toLocaleString()}
                         </div>
-                        {product.wholesale_price > 0 && (
+                        {/* Wholesale rate is ADMIN-only information:
+                            cashiers bill at retail and never see it. */}
+                        {isAdmin && product.wholesale_price > 0 && (
                           <div className="text-[11px] text-stone-500">
                             Ws: Rs. {product.wholesale_price.toLocaleString()}
                           </div>
@@ -2135,9 +2281,7 @@ export const PosTerminal: React.FC = () => {
                         >
                           {item.priceTier === 'wholesale' ? 'Wholesale' : 'Retail'}
                         </button>
-                        {!isAdmin && (
-                          <span className="text-[11px] text-stone-400">Wholesale: ADMIN only</span>
-                        )}
+
                         <span className="text-[11px] text-stone-500">
                           @ Rs. {item.unitPrice.toLocaleString()}
                         </span>

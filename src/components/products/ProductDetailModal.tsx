@@ -281,6 +281,8 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
                   <span className="text-[11px] text-stone-400 mt-1 block">Per {product.unit}</span>
                 </div>
 
+                {/* Wholesale rate: ADMIN only, hidden from cashiers. */}
+                {isAdmin && (
                 <div className="p-3.5 rounded-xl bg-stone-50 border border-stone-200">
                   <span className="text-[11px] uppercase font-bold text-stone-500 tracking-wider">Wholesale Price</span>
                   <div className="text-xl font-bold font-mono text-stone-900 mt-1">
@@ -288,6 +290,7 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
                   </div>
                   <span className="text-[11px] text-stone-400 mt-1 block">Trade / Contractors</span>
                 </div>
+                )}
 
                 {isAdmin && (
                   <div className="p-3.5 rounded-xl bg-stone-50 border border-stone-200">
@@ -606,26 +609,26 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
                             {new Date(b.received_date).toLocaleDateString()}
                           </td>
                           <td className="py-2.5 px-3 font-mono text-stone-600">
-                            {b.quantity_initial} {product.unit}
+                            {b.initial_quantity} {product.unit}
                           </td>
                           <td className="py-2.5 px-3 font-mono font-bold text-stone-900">
-                            {b.quantity_remaining} {product.unit}
+                            {b.remaining_quantity} {product.unit}
                           </td>
                           <td className="py-2.5 px-3 font-mono text-stone-700">
                             {formatCurrency(b.unit_cost)}
                           </td>
                           <td className="py-2.5 px-3 font-mono font-bold text-stone-900">
-                            {formatCurrency(b.quantity_remaining * b.unit_cost)}
+                            {formatCurrency(b.remaining_quantity * b.unit_cost)}
                           </td>
                           <td className="py-2.5 px-3">
                             <span
                               className={`inline-block px-1.5 py-0.5 rounded text-[11px] font-bold ${
-                                b.status === 'ACTIVE'
+                                b.remaining_quantity > 0
                                   ? 'bg-emerald-100 text-emerald-800'
                                   : 'bg-stone-100 text-stone-600'
                               }`}
                             >
-                              {b.status}
+                              {b.remaining_quantity > 0 ? 'ACTIVE' : 'DEPLETED'}
                             </span>
                           </td>
                         </tr>

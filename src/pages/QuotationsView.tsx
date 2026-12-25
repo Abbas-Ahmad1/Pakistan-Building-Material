@@ -19,6 +19,7 @@ import {
 import { apiRequest } from '../services/api';
 import { useSettings } from '../context/SettingsContext';
 import { Product, Customer } from '../types';
+import { idempotencyKeyFor, IdempotencyRef } from '../utils/idempotency';
 
 // Print HTML is built as a string and written into an iframe document,
 // so every interpolated field must be escaped (React does not help here).
@@ -32,6 +33,8 @@ const escapeHtml = (value: unknown): string =>
 
 export const QuotationsView: React.FC = () => {
   const { settings } = useSettings();
+  const createIdempotencyRef = useRef<IdempotencyRef>(null);
+  const convertIdempotencyRef = useRef<IdempotencyRef>(null);
 
   const [quotations, setQuotations] = useState<any[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
@@ -234,21 +237,26 @@ export const QuotationsView: React.FC = () => {
 
     setIsSubmitting(true);
     try {
+      const createPayload = {
+        customer_id: selectedCustomerId ? Number(selectedCustomerId) : null,
+        customer_name: customerName.trim(),
+        customer_phone: customerPhone.trim(),
+        project_title: projectTitle.trim(),
+        valid_until: validUntil,
+        discount_amount: Number(discountAmount) || 0,
+        notes: notes.trim(),
+        items,
+      };
       const res = await apiRequest('/api/quotations', {
         method: 'POST',
-        body: JSON.stringify({
-          customer_id: selectedCustomerId ? Number(selectedCustomerId) : null,
-          customer_name: customerName.trim(),
-          customer_phone: customerPhone.trim(),
-          project_title: projectTitle.trim(),
-          valid_until: validUntil,
-          discount_amount: Number(discountAmount) || 0,
-          notes: notes.trim(),
-          items,
-        }),
+        headers: {
+          'Idempotency-Key': idempotencyKeyFor(createIdempotencyRef, createPayload, 'quotation-create'),
+        },
+        body: JSON.stringify(createPayload),
       });
 
       if (res.success) {
+        createIdempotencyRef.current = null;
         setShowCreateModal(false);
         // Reset
         setCustomerName('');
@@ -624,17 +632,27 @@ export const QuotationsView: React.FC = () => {
 
     setIsConverting(true);
     try {
+      const convertPayload = {
+        payment_method: convertPaymentMethod,
+        paid_amount: convertPaidAmount,
+        delivery_status: convertDeliveryStatus,
+        ...(deliveryItems ? { delivery_items: deliveryItems } : {}),
+      };
       const res = await apiRequest(`/api/quotations/${convertingQuotation.id}/convert-to-sale`, {
         method: 'POST',
-        body: JSON.stringify({
-          payment_method: convertPaymentMethod,
-          paid_amount: convertPaidAmount,
-          delivery_status: convertDeliveryStatus,
-          ...(deliveryItems ? { delivery_items: deliveryItems } : {}),
-        }),
+        // Converting creates a sale + payment: retry must not bill twice.
+        headers: {
+          'Idempotency-Key': idempotencyKeyFor(
+            convertIdempotencyRef,
+            { quotation_id: convertingQuotation.id, ...convertPayload },
+            'quotation-convert'
+          ),
+        },
+        body: JSON.stringify(convertPayload),
       });
 
       if (res.success) {
+        convertIdempotencyRef.current = null;
         setToast({
           kind: 'success',
           message: res.message || 'Quotation successfully converted to Sale Invoice!',

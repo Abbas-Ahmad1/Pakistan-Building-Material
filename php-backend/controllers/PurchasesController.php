@@ -340,16 +340,17 @@ class PurchasesController
     {
         $session = Auth::requireAuth($request);
         Auth::requireAdmin($session);
+        // FE09: Idempotency-Key is REQUIRED for a purchase.
         $idempotencyKey = Idempotency::parseKey($request);
-        $idempotencyHash = $idempotencyKey !== null
-            ? Idempotency::requestHash(
-                ['scope' => 'purchase', 'user_id' => (int)$session['userId'], 'branch_id' => (int)$session['branchId']],
-                $request->body()
-            )
-            : null;
-        if ($idempotencyKey !== null) {
-            self::replayPurchase(Database::getConnection(), $idempotencyKey, $idempotencyHash);
+        if ($idempotencyKey === null) {
+            Response::error('Idempotency-Key header is required to create a purchase.', 422);
+            return;
         }
+        $idempotencyHash = Idempotency::requestHash(
+            ['scope' => 'purchase', 'user_id' => (int)$session['userId'], 'branch_id' => (int)$session['branchId']],
+            $request->body()
+        );
+        self::replayPurchase(Database::getConnection(), $idempotencyKey, $idempotencyHash);
 
         $supplierId = (int)$request->body('supplier_id', 0);
         $items = $request->body('items', []);
@@ -410,6 +411,18 @@ class PurchasesController
             return;
         }
         $grandTotal = round($subtotal + $taxAmount - $discountAmount, 2);
+        // F03: batch/WAC cost is the NET landed cost — tax added and
+        // discount removed, allocated proportionally to line value
+        // (factor = grand_total / subtotal). E.g. A 10@100 + B 10@300,
+        // tax 400, discount 200: factor 4200/4000 = 1.05, batch costs
+        // 105 / 315. purchase_items keeps the gross bill cost; only
+        // inventory valuation carries the landed cost. A zero-value
+        // bill (free goods + tax) spreads the net total by quantity.
+        $landedFactor = $subtotal > 0 ? $grandTotal / $subtotal : null;
+        $totalItemQty = 0.0;
+        foreach ($items as $item) {
+            $totalItemQty += (float)($item['quantity'] ?? 0);
+        }
         if ($paidAmount > $grandTotal + 0.01) {
             Response::error('Paid amount cannot exceed the purchase total.', 422);
             return;
@@ -499,6 +512,9 @@ class PurchasesController
                 $qty = (float)$it['quantity'];
                 $unitCost = (float)$it['unit_cost'];
                 $lineTotal = round($qty * $unitCost, 2);
+                $landedUnitCost = $landedFactor !== null
+                    ? round($unitCost * $landedFactor, 2)
+                    : ($totalItemQty > 0 ? round($grandTotal / $totalItemQty, 2) : $unitCost);
 
                 $prodQuery->execute([$pId]);
                 $prod = $prodQuery->fetch(PDO::FETCH_ASSOC);
@@ -516,12 +532,13 @@ class PurchasesController
 
                 // Batch/WAC first: helper reads pre-purchase stock to compute
                 // weighted average; incrementing stock before it double-counts.
+                // F03: inward at NET landed cost (tax/discount allocated).
                 $batchResult = InventoryBatchHelper::processStockInward(
                     $pdo,
                     $pId,
                     $branchId,
                     $qty,
-                    $unitCost,
+                    $landedUnitCost,
                     $purchaseId,
                     $supplierId,
                     $it['batch_number'] ?? null,
@@ -544,7 +561,7 @@ class PurchasesController
 
                 // Inventory transaction audit
                 $invTxStmt->execute([
-                    $pId, $purchaseId, $qty, $unitCost, $stockBefore, $stockAfter,
+                    $pId, $purchaseId, $qty, $landedUnitCost, $stockBefore, $stockAfter,
                     "Stock inward from PO #{$poNumber} (Batch: {$batchResult['batch_number']})", $session['userId'], $branchId
                 ]);
             }
@@ -838,16 +855,17 @@ class PurchasesController
             Response::error('Invalid purchase ID.', 422);
             return;
         }
+        // FE09: Idempotency-Key is REQUIRED for a purchase return.
         $idempotencyKey = Idempotency::parseKey($request);
-        $idempotencyHash = $idempotencyKey !== null
-            ? Idempotency::requestHash(
-                ['scope' => 'purchase_return', 'purchase_id' => $purchaseId, 'user_id' => (int)$session['userId']],
-                $request->body()
-            )
-            : null;
-        if ($idempotencyKey !== null) {
-            self::replayPurchaseReturn(Database::getConnection(), $idempotencyKey, $purchaseId, $idempotencyHash);
+        if ($idempotencyKey === null) {
+            Response::error('Idempotency-Key header is required to record a purchase return.', 422);
+            return;
         }
+        $idempotencyHash = Idempotency::requestHash(
+            ['scope' => 'purchase_return', 'purchase_id' => $purchaseId, 'user_id' => (int)$session['userId']],
+            $request->body()
+        );
+        self::replayPurchaseReturn(Database::getConnection(), $idempotencyKey, $purchaseId, $idempotencyHash);
         $reason = SupplierPaymentService::optionalText($request->body('reason'), 1000);
         if ($reason === false || $reason === null) {
             Response::error('A reason is required for a purchase return.', 422);
@@ -1028,6 +1046,7 @@ class PurchasesController
                 $row = $purchaseItems[$purchaseItemId];
                 $batchId = $reqLine['batch_id'];
                 $unitCostCents = SupplierPaymentService::decimalToCents((string)$row['unit_cost']);
+                $alreadyNet = false;
                 if ($batchId !== null) {
                     $batch = $selectedBatches[$batchId];
                     $linkedItem = $batch['purchase_item_id'] !== null
@@ -1045,7 +1064,20 @@ class PurchasesController
                         );
                     }
                     $batchCostCents = SupplierPaymentService::decimalToCents((string)$batch['unit_cost']);
-                    if ($batchCostCents !== $unitCostCents) {
+                    // F03: a batch from this bill carries either the
+                    // legacy gross cost (= bill line cost) or the net
+                    // landed cost (line cost x grand_total/subtotal,
+                    // tax in, discount out). Anything else is not this
+                    // bill's layer. Credit below is scaled ONCE from
+                    // the gross line cost, never from the landed batch
+                    // cost, so tax/discount is not applied twice.
+                    $billSubtotalCents = SupplierPaymentService::decimalToCents((string)$purchase['subtotal']);
+                    $billGrandCents = SupplierPaymentService::decimalToCents((string)$purchase['grand_total']);
+                    $expectedLandedCents = $billSubtotalCents > 0
+                        ? (int)round($unitCostCents * $billGrandCents / $billSubtotalCents)
+                        : $batchCostCents;
+                    if ($batchCostCents !== $unitCostCents
+                        && abs($batchCostCents - $expectedLandedCents) > 1) {
                         throw new SupplierPaymentException(
                             'Selected batch #' . $batchId . ' cost does not match this purchase bill line.'
                         );
@@ -1058,9 +1090,16 @@ class PurchasesController
                             $batchId
                         ), 422);
                     }
-                    // Gross credit is qty x selected batch cost; the
-                    // purchase discount proportion is netted below.
-                    $unitCostCents = $batchCostCents;
+                    // F03: credit base stays the GROSS bill line cost;
+                    // the net proportion is applied once below. Using
+                    // the landed batch cost here would apply tax/
+                    // discount a second time. Only a zero-subtotal
+                    // bill (free goods + tax, no proportion exists)
+                    // credits at the batch landed cost directly.
+                    if ($billSubtotalCents <= 0) {
+                        $unitCostCents = $batchCostCents;
+                        $alreadyNet = true;
+                    }
                 }
                 $lineCents = (int)round($qty * $unitCostCents);
                 $totalCents += $lineCents;
@@ -1071,32 +1110,49 @@ class PurchasesController
                     'quantity' => $qty,
                     'unit_cost_cents' => $unitCostCents,
                     'line_cents' => $lineCents,
+                    'already_net' => $alreadyNet,
                 ];
             }
             if ($totalCents <= 0) {
                 throw new SupplierPaymentException('Return total must be greater than zero.');
             }
 
-            // Credit is net of the purchase discount proportion: each
-            // gross rupee of goods carried grand_total / subtotal of
-            // payable (tax share included, discount share removed), so
-            // returned goods credit at that same proportion and a full
-            // return credits exactly grand_total.
+            // Credit is net of the purchase tax/discount proportion:
+            // each gross rupee of goods carried grand_total / subtotal
+            // of payable (tax share included, discount share removed),
+            // so returned goods credit at that same proportion and a
+            // full return credits exactly grand_total. This is the
+            // SAME net landed cost the batch now carries (F03) —
+            // applied here once, from the gross line cost, so it is
+            // never double-applied on top of the landed batch cost.
             // Net cents are allocated per line (largest remainder) so
             // line totals sum exactly to the net return total. Stock
-            // value/WAC still leaves at gross batch cost below.
+            // value/WAC leaves at the actual batch cost below.
             $grossTotalCents = $totalCents;
             $billGrossCents = SupplierPaymentService::decimalToCents((string)$purchase['subtotal']);
             $billNetCents = SupplierPaymentService::decimalToCents((string)$purchase['grand_total']);
             if ($billGrossCents > 0 && $billNetCents !== $billGrossCents) {
-                $targetNetCents = (int)round($grossTotalCents * $billNetCents / $billGrossCents);
+                $scalableGrossCents = 0;
+                $alreadyNetCents = 0;
+                foreach ($lines as $line) {
+                    if (!empty($line['already_net'])) {
+                        $alreadyNetCents += $line['line_cents'];
+                    } else {
+                        $scalableGrossCents += $line['line_cents'];
+                    }
+                }
+                $targetNetCents = $alreadyNetCents
+                    + (int)round($scalableGrossCents * $billNetCents / $billGrossCents);
                 $remainders = [];
-                $allocatedCents = 0;
+                $allocatedCents = $alreadyNetCents;
                 foreach ($lines as $idx => $line) {
-                    $exact = $line['line_cents'] * $billNetCents / $billGrossCents;
-                    $floor = (int)floor($exact);
                     $lines[$idx]['gross_line_cents'] = $line['line_cents'];
                     $lines[$idx]['gross_unit_cost_cents'] = $line['unit_cost_cents'];
+                    if (!empty($line['already_net'])) {
+                        continue;
+                    }
+                    $exact = $line['line_cents'] * $billNetCents / $billGrossCents;
+                    $floor = (int)floor($exact);
                     $lines[$idx]['line_cents'] = $floor;
                     $remainders[$idx] = $exact - $floor;
                     $allocatedCents += $floor;
@@ -1213,19 +1269,21 @@ class PurchasesController
                     $batchStmt->execute([$line['product_id'], $branchId]);
                 }
                 $remainingToDeplete = $line['quantity'];
+                $depletedValue = 0.0;
                 foreach ($batchStmt->fetchAll(PDO::FETCH_ASSOC) as $batch) {
                     if ($remainingToDeplete <= 0) {
                         break;
                     }
                     $take = min($remainingToDeplete, (float)$batch['remaining_quantity']);
                     $newRem = round((float)$batch['remaining_quantity'] - $take, 2);
+                    $depletedValue += round($take * (float)$batch['unit_cost'], 2);
                     $pdo->prepare('UPDATE inventory_batches SET remaining_quantity = ? WHERE id = ?')
                         ->execute([$newRem, (int)$batch['id']]);
                     $pdo->prepare(
                         "INSERT INTO inventory_batch_transactions (
-                            batch_id, transaction_type, reference_type, reference_id, quantity, unit_cost, remaining_quantity_after
-                         ) VALUES (?, 'PURCHASE_RETURN', 'PURCHASE_RETURN', ?, ?, ?, ?)"
-                    )->execute([$batch['id'], $returnId, -$take, $batch['unit_cost'], $newRem]);
+                            batch_id, transaction_type, reference_type, reference_id, quantity, unit_cost, cogs_unit_cost, remaining_quantity_after
+                         ) VALUES (?, 'PURCHASE_RETURN', 'PURCHASE_RETURN', ?, ?, ?, ?, ?)"
+                    )->execute([$batch['id'], $returnId, -$take, $batch['unit_cost'], $batch['unit_cost'], $newRem]);
                     $remainingToDeplete = round($remainingToDeplete - $take, 2);
                 }
                 if ($remainingToDeplete > 0.001) {
@@ -1239,13 +1297,16 @@ class PurchasesController
                     );
                 }
 
-                // WAC: remove returned value at original (gross) unit
-                // cost, not the discount-netted credit cost.
+                // WAC: remove the ACTUAL batch value depleted (net
+                // landed cost for new batches, F03), so inventory
+                // value leaving matches the layer that left.
                 $wac = (float)$product['weighted_avg_cost'] > 0
                     ? (float)$product['weighted_avg_cost'] : (float)$product['purchase_price'];
                 $newWac = $stockAfter > 0
-                    ? max(0.0, round(($stockBefore * $wac - $line['quantity'] * ($line['gross_unit_cost_cents'] / 100)) / $stockAfter, 2))
+                    ? max(0.0, round(($stockBefore * $wac - $depletedValue) / $stockAfter, 2))
                     : $wac;
+                $depletedUnitCost = $line['quantity'] > 0
+                    ? round($depletedValue / $line['quantity'], 2) : 0.0;
                 $pdo->prepare(
                     'UPDATE products SET current_stock = ?, weighted_avg_cost = ?, updated_at = NOW() WHERE id = ?'
                 )->execute([$stockAfter, $newWac, $line['product_id']]);
@@ -1259,7 +1320,7 @@ class PurchasesController
                      ) VALUES (?, 'PURCHASE_RETURN', 'PURCHASE_RETURN', ?, ?, ?, ?, ?, ?, ?, ?)"
                 )->execute([
                     $line['product_id'], $returnId, -$line['quantity'],
-                    SupplierPaymentService::centsToDecimal($line['gross_unit_cost_cents']),
+                    $depletedUnitCost,
                     $stockBefore, $stockAfter,
                     "Returned to supplier via {$returnNumber} (PO #{$purchase['purchase_number']})",
                     $userId, $branchId,

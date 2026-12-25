@@ -125,6 +125,35 @@ export const SalesRegister: React.FC = () => {
     fetchSales();
   };
 
+  // Delivery/Manage need the FULL sale (items with delivered/returned
+  // quantities); the register list row has no items, so opening the
+  // lookup modal with it showed an empty delivery/returns screen.
+  // Fetch GET /api/sales/{id} first, exactly like Print does.
+  const [openingLookupId, setOpeningLookupId] = useState<number | null>(null);
+  const openInvoiceLookup = async (
+    sale: Sale,
+    tab: 'details' | 'delivery'
+  ) => {
+    if (openingLookupId !== null) return;
+    setOpeningLookupId(sale.id);
+    try {
+      const res = await apiRequest<Sale>(`/api/sales/${sale.id}`);
+      if (res.success && res.data) {
+        setSelectedSaleForLookup(res.data);
+        setLookupInitialTab(tab);
+        setShowLookupModal(true);
+        setPageError(null);
+      } else {
+        setPageError(res.message || 'Failed to load invoice details.');
+      }
+    } catch (err) {
+      console.error('Error loading full invoice for lookup:', err);
+      setPageError('Failed to load invoice details.');
+    } finally {
+      setOpeningLookupId(null);
+    }
+  };
+
   const openInvoiceReceipt = async (saleId: number) => {
     setIsLoadingInvoiceDetails(true);
     try {
@@ -447,26 +476,19 @@ export const SalesRegister: React.FC = () => {
                       <div className="flex items-center justify-center space-x-1.5">
                         <button
                           type="button"
-                          disabled={sale.status === 'VOID'}
-                          onClick={() => {
-                            setSelectedSaleForLookup(sale);
-                            setLookupInitialTab('delivery');
-                            setShowLookupModal(true);
-                          }}
+                          disabled={sale.status === 'VOID' || openingLookupId !== null}
+                          onClick={() => openInvoiceLookup(sale, 'delivery')}
                           className="p-2 bg-amber-50 hover:bg-amber-100 disabled:opacity-40 disabled:cursor-not-allowed text-amber-900 border border-amber-300 rounded-lg transition-colors inline-flex items-center space-x-1"
                           title={sale.status === 'VOID' ? 'Disabled: this sale is VOID' : 'Record partial pickup / delivery'}
                         >
                           <Truck className="w-3.5 h-3.5 text-amber-700" />
-                          <span className="text-[11px] font-bold">Delivery</span>
+                          <span className="text-[11px] font-bold">{openingLookupId === sale.id ? 'Loading…' : 'Delivery'}</span>
                         </button>
 
                         <button
                           type="button"
-                          onClick={() => {
-                            setSelectedSaleForLookup(sale);
-                            setLookupInitialTab('details');
-                            setShowLookupModal(true);
-                          }}
+                          disabled={openingLookupId !== null}
+                          onClick={() => openInvoiceLookup(sale, 'details')}
                           className="p-2 bg-stone-100 hover:bg-stone-200 text-stone-700 rounded-lg transition-colors inline-flex items-center space-x-1"
                           title={
                             sale.status === 'VOID'
@@ -475,7 +497,7 @@ export const SalesRegister: React.FC = () => {
                           }
                         >
                           <RotateCcw className="w-3.5 h-3.5" />
-                          <span className="text-[11px] font-bold">Manage</span>
+                          <span className="text-[11px] font-bold">{openingLookupId === sale.id ? 'Loading…' : 'Manage'}</span>
                         </button>
 
                         <button
