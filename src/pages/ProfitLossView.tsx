@@ -141,6 +141,7 @@ export const ProfitLossView: React.FC = () => {
           </h1>
           <p className="text-xs text-stone-600 mt-0.5">
             Full retail trade accounting: Revenue, Cost of Goods Sold (COGS), Gross Profit, Operating Expenses & Net Income.
+            Sales returns count in the period they are recorded in, so a later return never changes an earlier month.
           </p>
         </div>
 
@@ -310,9 +311,9 @@ export const ProfitLossView: React.FC = () => {
               </span>
             </div>
             <div className="flex justify-between items-center text-stone-500 pl-4">
-              <span>Sales Returns Recorded in Period</span>
+              <span>Less: Sales Returns Recorded in Period</span>
               <span className="text-rose-600 font-semibold">
-                Rs. {Number(summary.total_sales_returns).toLocaleString()}
+                - Rs. {Number(summary.total_sales_returns).toLocaleString()}
               </span>
             </div>
             <div className="flex justify-between items-center font-black text-stone-900 pl-4 pt-1 bg-stone-50 p-2 rounded">

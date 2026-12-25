@@ -110,7 +110,7 @@ export const BestSellersView: React.FC = () => {
                 <Flame className="w-5 h-5 text-amber-500" />
                 <h2 className="font-bold text-sm">Top 15 Fast-Moving & Highest Revenue Products</h2>
               </div>
-              <span className="text-xs text-stone-400">This month, ranked by units sold</span>
+              <span className="text-xs text-stone-400">This month, ranked by units sold. Revenue and profit are after bill discounts and returns.</span>
             </div>
 
             <div className="overflow-x-auto">

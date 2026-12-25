@@ -25,34 +25,73 @@ class ReportsController
 
         $pdo = Database::getConnection();
 
-        // 1. Sales & Gross Profit. Batch 2 (audit item 31): revenue
-        // is net of sales returns — a return lowers the sale's
-        // net_total (and its cogs_total/gross_profit) in the return
-        // transaction, so revenue uses net_total and profit/COGS are
-        // already net; subtracting returns again would double-count.
-        // Attribution stays with the sale date, matching profit.
+        // 1. Sales & Gross Profit. Period attribution (Claude report
+        // minor, 2026-12-25): a sale counts in its sale period at its
+        // ORIGINAL values, and a sales return counts in the period it
+        // was recorded in — a January return no longer restates
+        // December. The sale row's net_total/cogs_total/gross_profit
+        // are reduced by every return whenever it happens, so the
+        // original COGS/profit are reconstructed by adding back all
+        // returns against the sale (migration 021 stores each
+        // return's reversed COGS/profit), then returns recorded in
+        // THIS period are subtracted below. All-time totals reconcile
+        // exactly with the old sale-date view.
         $salesQuery = "
-            SELECT 
+            SELECT
                 COUNT(*) as total_sales_count,
-                COALESCE(SUM(COALESCE(net_total, grand_total)), 0) as total_revenue,
+                COALESCE(SUM(COALESCE(original_grand_total, grand_total)), 0) as total_revenue,
                 COALESCE(SUM(subtotal), 0) as gross_sales,
                 COALESCE(SUM(discount_amount), 0) as total_discounts,
-                COALESCE(SUM(returned_amount), 0) as total_sales_returns,
-                COALESCE(SUM(cogs_total), 0) as total_cogs,
-                COALESCE(SUM(gross_profit), 0) as gross_profit
-            FROM sales
-            WHERE DATE(sale_date) >= :d_from AND DATE(sale_date) <= :d_to AND status = 'COMPLETED'
+                COALESCE(SUM(cogs_total + COALESCE(ret.cogs_reversed, 0)), 0) as total_cogs,
+                COALESCE(SUM(gross_profit + COALESCE(ret.profit_reversed, 0)), 0) as gross_profit
+            FROM sales s
+            LEFT JOIN (
+                SELECT sale_id,
+                       SUM(cogs_reversed_amount) AS cogs_reversed,
+                       SUM(profit_reversed_amount) AS profit_reversed
+                FROM sales_returns
+                GROUP BY sale_id
+            ) ret ON ret.sale_id = s.id
+            WHERE DATE(s.sale_date) >= :d_from AND DATE(s.sale_date) <= :d_to AND s.status = 'COMPLETED'
         ";
 
         $bindings = [':d_from' => $dateFrom, ':d_to' => $dateTo];
         if ($branchId && $branchId !== 'all') {
-            $salesQuery .= " AND branch_id = :b_id";
+            $salesQuery .= " AND s.branch_id = :b_id";
             $bindings[':b_id'] = (int)$branchId;
         }
 
         $sStmt = $pdo->prepare($salesQuery);
         $sStmt->execute($bindings);
         $salesData = $sStmt->fetch(PDO::FETCH_ASSOC);
+
+        // Returns recorded in this period (whatever month the sale
+        // was in): revenue, COGS and profit all reverse here.
+        $returnsQuery = "
+            SELECT
+                COALESCE(SUM(sr.total_refund_amount), 0) as total_sales_returns,
+                COALESCE(SUM(sr.cogs_reversed_amount), 0) as cogs_reversed,
+                COALESCE(SUM(sr.profit_reversed_amount), 0) as profit_reversed
+            FROM sales_returns sr
+            INNER JOIN sales s ON s.id = sr.sale_id AND s.status = 'COMPLETED'
+            WHERE DATE(sr.created_at) >= :d_from AND DATE(sr.created_at) <= :d_to
+        ";
+        $returnsBindings = [':d_from' => $dateFrom, ':d_to' => $dateTo];
+        if ($branchId && $branchId !== 'all') {
+            $returnsQuery .= " AND COALESCE(sr.branch_id, s.branch_id) = :b_id";
+            $returnsBindings[':b_id'] = (int)$branchId;
+        }
+        $rStmt = $pdo->prepare($returnsQuery);
+        $rStmt->execute($returnsBindings);
+        $returnsData = $rStmt->fetch(PDO::FETCH_ASSOC);
+
+        $salesData['total_revenue'] = round(
+            (float)$salesData['total_revenue'] - (float)$returnsData['total_sales_returns'], 2);
+        $salesData['total_cogs'] = round(
+            (float)$salesData['total_cogs'] - (float)$returnsData['cogs_reversed'], 2);
+        $salesData['gross_profit'] = round(
+            (float)$salesData['gross_profit'] - (float)$returnsData['profit_reversed'], 2);
+        $salesData['total_sales_returns'] = (float)$returnsData['total_sales_returns'];
 
         // 2. Expenses (same branch filter as sales; legacy NULL-branch
         // expenses count only in the all-branches view)
@@ -120,8 +159,15 @@ class ReportsController
         // subtracts the actual refunded line value, and line_profit
         // is already reduced by the return transaction. A product
         // sold and fully returned no longer tops the list.
+        // Whole-bill discount (Claude report minor, 2026-12-25):
+        // line_total/line_profit only carry the LINE discount, so
+        // the bill-level discount_amount is allocated to lines in
+        // proportion to line_total (the same factor the return
+        // refund uses) and subtracted from both revenue and profit.
+        // Refunds already reflect that factor, so the full allocated
+        // share comes off even after a partial return.
         $stmt = $pdo->prepare("
-            SELECT 
+            SELECT
                 p.id,
                 p.name,
                 p.sku,
@@ -129,12 +175,30 @@ class ReportsController
                 c.name as category_name,
                 COALESCE(SUM(si.quantity - si.returned_quantity), 0) as units_sold,
                 COALESCE(SUM(si.returned_quantity), 0) as units_returned,
-                COALESCE(SUM(si.line_total - COALESCE(ret.refunded, 0)), 0) as total_revenue,
-                COALESCE(SUM(si.line_profit), 0) as total_profit
+                COALESCE(SUM(
+                    si.line_total
+                    - CASE WHEN bill.line_total_sum > 0.005
+                           THEN LEAST(s.discount_amount, bill.line_total_sum)
+                                * si.line_total / bill.line_total_sum
+                           ELSE 0 END
+                    - COALESCE(ret.refunded, 0)
+                ), 0) as total_revenue,
+                COALESCE(SUM(
+                    si.line_profit
+                    - CASE WHEN bill.line_total_sum > 0.005
+                           THEN LEAST(s.discount_amount, bill.line_total_sum)
+                                * si.line_total / bill.line_total_sum
+                           ELSE 0 END
+                ), 0) as total_profit
             FROM sale_items si
             INNER JOIN sales s ON si.sale_id = s.id
             INNER JOIN products p ON si.product_id = p.id
             LEFT JOIN categories c ON p.category_id = c.id
+            LEFT JOIN (
+                SELECT sale_id, SUM(line_total) AS line_total_sum
+                FROM sale_items
+                GROUP BY sale_id
+            ) bill ON bill.sale_id = si.sale_id
             LEFT JOIN (
                 SELECT sale_item_id, SUM(refund_line_total) AS refunded
                 FROM sales_return_items

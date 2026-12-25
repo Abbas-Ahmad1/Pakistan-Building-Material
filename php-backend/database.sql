@@ -550,6 +550,8 @@ CREATE TABLE `sales_returns` (
   `external_refund_reference` VARCHAR(100) NULL,
   `ledger_credit_amount` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
   `excess_amount` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+  `cogs_reversed_amount` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+  `profit_reversed_amount` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
   `reason` TEXT DEFAULT NULL,
   `processed_by` INT DEFAULT NULL,
   `idempotency_key` VARCHAR(128) NULL,
@@ -1071,7 +1073,7 @@ CREATE TABLE `idempotency_records` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- 33. SCHEMA MIGRATIONS (Migration tracking)
--- NOTE: Migrations 001-020 are pre-applied in fresh installs: their schema changes
+-- NOTE: Migrations 001-021 are pre-applied in fresh installs: their schema changes
 -- are already reflected in the table definitions above and their data changes in
 -- seed.sql, so they are recorded here as applied to keep the migrator in sync.
 CREATE TABLE IF NOT EXISTS `schema_migrations` (
@@ -1109,7 +1111,8 @@ INSERT INTO `schema_migrations` (`migration`) VALUES
   ('017_customer_mobile_unique.sql'),
   ('018_cash_drawer_opening_notes.sql'),
   ('019_partial_allocation_reversals.sql'),
-  ('020_major_backend_fixes.sql')
+  ('020_major_backend_fixes.sql'),
+  ('021_sales_return_profit_reversal.sql')
 ON DUPLICATE KEY UPDATE `migration` = `migration`;
 
 SET FOREIGN_KEY_CHECKS = 1;

@@ -2542,6 +2542,17 @@ class SalesController
                 ]);
             }
 
+            // Record the exact COGS/profit this return reversed
+            // (migration 021): profit & loss attributes the return to
+            // the month it is recorded in, so the reversal amounts
+            // must live on the return row, not only as reductions of
+            // the original sale's totals.
+            $pdo->prepare(
+                'UPDATE sales_returns
+                 SET cogs_reversed_amount = ?, profit_reversed_amount = ?
+                 WHERE id = ?'
+            )->execute([$cogsReversedTotal, $profitReversedTotal, $returnId]);
+
             // Khata credit excess becomes usable advance: reverse net
             // allocations to this sale first (newest first), then record
             // any checkout-money remainder as a Store Credit payment in
