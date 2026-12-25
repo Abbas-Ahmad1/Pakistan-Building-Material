@@ -22,9 +22,17 @@ if (!in_array($appTimezone, timezone_identifiers_list(), true)) {
 date_default_timezone_set($appTimezone);
 
 $corsOriginsRaw = getenv('CORS_ORIGINS');
+// Production-safe default: localhost dev origins are allowed only
+// when APP_ENV explicitly says local/development/dev. Unset APP_ENV
+// is treated as production (same-origin requests still work; a
+// separate frontend origin must be named in CORS_ORIGINS).
+$appEnv = strtolower(trim((string)(getenv('APP_ENV') ?: 'production')));
+$isLocalEnv = in_array($appEnv, ['local', 'development', 'dev'], true);
 $allowedOrigins = $corsOriginsRaw
     ? array_values(array_filter(array_map('trim', explode(',', $corsOriginsRaw)), static fn ($o) => $o !== '' && $o !== '*'))
-    : ['http://localhost:3000', 'http://127.0.0.1:3000', 'http://localhost:5173'];
+    : ($isLocalEnv
+        ? ['http://localhost:3000', 'http://127.0.0.1:3000', 'http://localhost:5173']
+        : []);
 
 // Uploaded files live in php-backend/uploads/. On the cPanel layout
 // (frontend in public_html/, backend in public_html/php-backend/) they

@@ -92,7 +92,9 @@ class CustomersController
      * Branch-derived money per customer, keyed by customer id.
      * outstanding = branch invoice dues + branch opening-receivable
      * remainders (VOID remainders are generated as 0), matching the
-     * ledger's branch outstanding. total_paid = branch sales
+     * ledger's branch outstanding. total_purchases is NET of sales
+     * returns (net_total, F-11) like the global stored figure, not
+     * gross grand_total. total_paid = branch sales
      * paid_amount (checkout + settlement growth) minus net allocations
      * to branch sales (that growth) plus completed branch khata
      * payments, so a settlement counts once and advance counts when
@@ -113,7 +115,7 @@ class CustomersController
                   WHERE s.customer_id = c.id AND s.branch_id = ? AND s.status = 'COMPLETED') AS due_sales,
                 (SELECT COALESCE(SUM(r.remaining_amount), 0) FROM customer_opening_receivables r
                   WHERE r.customer_id = c.id AND r.branch_id = ?) AS due_opening,
-                (SELECT COALESCE(SUM(s.grand_total), 0) FROM sales s
+                (SELECT COALESCE(SUM(COALESCE(s.net_total, s.grand_total)), 0) FROM sales s
                   WHERE s.customer_id = c.id AND s.branch_id = ? AND s.status = 'COMPLETED') AS purchases,
                 (SELECT COALESCE(SUM(s.paid_amount), 0) FROM sales s
                   WHERE s.customer_id = c.id AND s.branch_id = ? AND s.status = 'COMPLETED') AS paid_sales,
@@ -799,6 +801,77 @@ class CustomersController
             ];
         }
 
+        // Sales returns (F-11). The invoice debit above stays gross,
+        // checkout/khata payments stay as credits, and a store-credit
+        // excess already appears as its own payment credit — so the
+        // only part of a return not yet in the ledger is the portion
+        // that cancelled the bill's due (due offset). Crediting
+        // exactly that makes debit - credit reconcile to
+        // outstanding - advance after returns; cash/external refunds
+        // are shown in the note with zero ledger credit (the money
+        // left, it was never khata). due offset is derived from the
+        // stored split: ledger_credit - (excess - cash - external).
+        $returnSql = 'SELECT sr.id, sr.return_number, sr.total_refund_amount,
+                             sr.cash_refund_amount, sr.external_refund_amount,
+                             sr.ledger_credit_amount, sr.excess_amount,
+                             sr.created_at, s.invoice_number,
+                             COALESCE(sr.branch_id, s.branch_id) AS branch_id,
+                             b.name AS branch_name
+                      FROM sales_returns sr
+                      INNER JOIN sales s ON s.id = sr.sale_id
+                      LEFT JOIN branches b ON b.id = COALESCE(sr.branch_id, s.branch_id)
+                      WHERE sr.customer_id = ?';
+        $returnBindings = [$id];
+        if ($branchScope !== null) {
+            $returnSql .= ' AND COALESCE(sr.branch_id, s.branch_id) = ?';
+            $returnBindings[] = $branchScope;
+        }
+        $returnStmt = $pdo->prepare($returnSql);
+        $returnStmt->execute($returnBindings);
+        foreach ($returnStmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $totalCents = self::decimalToCents((string)$row['total_refund_amount']);
+            $cashCents = self::decimalToCents((string)$row['cash_refund_amount']);
+            $externalCents = self::decimalToCents((string)$row['external_refund_amount']);
+            $ledgerExcessCents = self::decimalToCents((string)$row['excess_amount'])
+                - $cashCents - $externalCents;
+            $dueOffsetCents = max(0, min($totalCents,
+                self::decimalToCents((string)$row['ledger_credit_amount'])
+                - $ledgerExcessCents));
+            $noteParts = ['Return against invoice ' . (string)$row['invoice_number']
+                . ': total Rs. ' . number_format($totalCents / 100, 2)];
+            if ($dueOffsetCents > 0) {
+                $noteParts[] = 'due cancelled Rs. ' . number_format($dueOffsetCents / 100, 2);
+            }
+            if ($ledgerExcessCents > 0) {
+                $noteParts[] = 'khata credit Rs. ' . number_format($ledgerExcessCents / 100, 2)
+                    . ' (separate payment entry)';
+            }
+            if ($cashCents > 0) {
+                $noteParts[] = 'cash refunded Rs. ' . number_format($cashCents / 100, 2);
+            }
+            if ($externalCents > 0) {
+                $noteParts[] = 'external refund Rs. ' . number_format($externalCents / 100, 2);
+            }
+            $entries[] = [
+                'id' => (int)$row['id'],
+                'reference' => (string)$row['return_number'],
+                'date' => substr((string)$row['created_at'], 0, 10),
+                'original_date_unknown' => false,
+                'debit_cents' => 0,
+                'credit_cents' => $dueOffsetCents,
+                'due_amount' => null,
+                'payment_status' => 'COMPLETED',
+                'status' => 'COMPLETED',
+                'payment_method' => null,
+                'notes' => implode('; ', $noteParts) . '.',
+                'type' => 'SALES_RETURN',
+                'branch_id' => $row['branch_id'] !== null ? (int)$row['branch_id'] : null,
+                'branch_name' => $row['branch_name'],
+                'allocations' => [],
+                'type_order' => 2,
+            ];
+        }
+
         // Allocations, nested under payments (detail only, no running effect).
         $allocSql = 'SELECT a.id, a.payment_id, a.sale_id, a.opening_receivable_id,
                             a.entry_type, a.amount, a.branch_id, s.invoice_number, s.status AS sale_status
@@ -898,7 +971,7 @@ class CustomersController
                 'branch_id' => $row['branch_id'] !== null ? (int)$row['branch_id'] : null,
                 'branch_name' => $row['branch_name'],
                 'allocations' => $allocationsByPayment[(int)$row['id']] ?? [],
-                'type_order' => 2,
+                'type_order' => 3,
             ];
         }
 
@@ -1061,7 +1134,7 @@ class CustomersController
             "SELECT
                 SUM(CASE WHEN s.status = 'COMPLETED' THEN 1 ELSE 0 END) AS bills_count,
                 SUM(CASE WHEN s.status = 'VOID' THEN 1 ELSE 0 END) AS void_count,
-                COALESCE(SUM(CASE WHEN s.status = 'COMPLETED' THEN s.grand_total ELSE 0 END), 0) AS total_amount,
+                COALESCE(SUM(CASE WHEN s.status = 'COMPLETED' THEN COALESCE(s.net_total, s.grand_total) ELSE 0 END), 0) AS total_amount,
                 COALESCE(SUM(CASE WHEN s.status = 'COMPLETED' THEN s.paid_amount ELSE 0 END), 0) AS total_paid_invoices,
                 COALESCE(SUM(CASE WHEN s.status = 'COMPLETED' THEN s.due_amount ELSE 0 END), 0) AS total_due,
                 MAX(CASE WHEN s.status = 'COMPLETED' THEN s.sale_date END) AS last_purchase_date"

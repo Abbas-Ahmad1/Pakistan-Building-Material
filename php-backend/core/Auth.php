@@ -12,7 +12,9 @@ class Auth
      */
     public static function verifySession(?string $token): ?array
     {
-        if (!$token) {
+        if (!$token || !preg_match('/^[0-9a-f]{64}$/', $token)) {
+            // Issued tokens are 64 hex chars; anything else can never
+            // match and should not cost a database query.
             return null;
         }
 
@@ -74,6 +76,27 @@ class Auth
             exit;
         }
 
+        // General request throttle (MEDIUM batch): per user+IP and
+        // per IP overall. Defaults are far above normal POS use
+        // (screens fire a handful of calls; a busy counter stays in
+        // the low hundreds per minute) but stop runaway clients and
+        // stolen-session scraping. RATE_LIMIT_*_PER_MINUTE=0 in .env
+        // disables a bucket if a deployment ever needs that.
+        $ip = $request->getClientIp();
+        $userLimit = RateLimiter::limitFromEnv('RATE_LIMIT_USER_PER_MINUTE', 1200);
+        $ipLimit = RateLimiter::limitFromEnv('RATE_LIMIT_IP_PER_MINUTE', 3000);
+        if (!headers_sent() && $userLimit > 0) {
+            header('X-RateLimit-Limit: ' . $userLimit);
+        }
+        if (!RateLimiter::hit('auth:user:' . (int)$session['userId'] . ':' . $ip, $userLimit)
+            || !RateLimiter::hit('auth:ip:' . $ip, $ipLimit)) {
+            if (!headers_sent()) {
+                header('Retry-After: 60');
+            }
+            Response::error('Too many requests. Please slow down and try again shortly.', 429);
+            exit;
+        }
+
         return $session;
     }
 
@@ -97,6 +120,14 @@ class Auth
         $token = bin2hex(random_bytes(32)); // 64-char cryptographically secure token
         $config = require __DIR__ . '/../config/config.php';
         $lifetime = (int)($config['session_lifetime'] ?? 86400);
+        // A mistyped SESSION_LIFETIME (0, negative, or years) must
+        // not silently expire every session at once or make tokens
+        // effectively permanent: clamp to 5 minutes .. 7 days, with
+        // non-positive values falling back to the 24h default.
+        if ($lifetime <= 0) {
+            $lifetime = 86400;
+        }
+        $lifetime = max(300, min(604800, $lifetime));
         $expiresAt = date('Y-m-d H:i:s', time() + $lifetime);
 
         $stmt = $pdo->prepare("
@@ -161,22 +192,32 @@ class Auth
      */
     public static function logAudit(?int $userId, string $action, string $module, ?int $recordId = null, ?string $details = null, ?string $ip = null): void
     {
+        $pdo = Database::getConnection();
         try {
-            $pdo = Database::getConnection();
             $stmt = $pdo->prepare("
                 INSERT INTO audit_logs (user_id, action, module, record_id, details, ip_address)
                 VALUES (:user_id, :action, :module, :record_id, :details, :ip)
             ");
             $stmt->execute([
                 ':user_id'   => $userId,
-                ':action'    => $action,
-                ':module'    => $module,
+                // Column lengths: an over-long value must not be the
+                // reason an audit row fails to write.
+                ':action'    => substr($action, 0, 100),
+                ':module'    => substr($module, 0, 50),
                 ':record_id' => $recordId,
                 ':details'   => $details,
-                ':ip'        => $ip,
+                ':ip'        => $ip !== null ? substr($ip, 0, 45) : null,
             ]);
         } catch (\Throwable $e) {
-            // Do not fail operation if audit log insert encounters non-fatal issue
+            // MEDIUM batch (audit swallow): inside a transaction the
+            // audit row is part of the operation — rethrow so the
+            // caller rolls everything back instead of committing an
+            // unaudited change. Outside a transaction the operation
+            // already happened; log loudly instead of swallowing.
+            if ($pdo->inTransaction()) {
+                throw $e;
+            }
+            error_log("Audit log write failed ({$action}/{$module}): " . $e->getMessage());
         }
     }
 }

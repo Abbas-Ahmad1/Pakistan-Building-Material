@@ -103,14 +103,17 @@ export const BusinessReportsView: React.FC = () => {
       setOpeningMsg('Opening balance saved.');
       fetchDailyReport(dailyDate);
     } else {
-      setOpeningMsg(res.message || 'Opening balance save nahi hua.');
+      setOpeningMsg(res.message || 'Opening balance could not be saved.');
     }
   };
 
+  const dailySeqRef = useRef(0);
   const fetchDailyReport = async (date: string) => {
+    const seq = ++dailySeqRef.current;
     setIsLoadingDaily(true);
     try {
       const res = await apiRequest<DailyBranchReport>(`/api/reports/daily?date=${date}`);
+      if (seq !== dailySeqRef.current) return;
       if (res.success && res.data) {
         setDailyReport(res.data);
         setDailyError(null);
@@ -123,7 +126,7 @@ export const BusinessReportsView: React.FC = () => {
       setDailyReport(null);
       setDailyError('Failed to load the daily branch report.');
     } finally {
-      setIsLoadingDaily(false);
+      if (seq === dailySeqRef.current) setIsLoadingDaily(false);
     }
   };
 
@@ -171,6 +174,8 @@ export const BusinessReportsView: React.FC = () => {
       }
       if (alertRes.success && Array.isArray(alertRes.data)) {
         setPriceAlerts(alertRes.data);
+      } else if (!alertRes.success) {
+        errors.push(alertRes.message || 'Failed to load price change alerts.');
       }
       setErrorMessage(errors.length ? errors.join(' ') : null);
     } catch (err) {
@@ -181,10 +186,13 @@ export const BusinessReportsView: React.FC = () => {
     }
   };
 
+  const alertsSeqRef = useRef(0);
   const fetchPriceAlerts = async (thresh: number) => {
+    const seq = ++alertsSeqRef.current;
     setIsLoadingAlerts(true);
     try {
       const res = await apiRequest<any[]>(`/api/reports/price-change-alerts?threshold=${thresh}`);
+      if (seq !== alertsSeqRef.current) return;
       if (res.success && Array.isArray(res.data)) {
         setPriceAlerts(res.data);
       } else {
@@ -194,7 +202,7 @@ export const BusinessReportsView: React.FC = () => {
       console.error('Error fetching price alerts:', err);
       setErrorMessage('Failed to load price change alerts.');
     } finally {
-      setIsLoadingAlerts(false);
+      if (seq === alertsSeqRef.current) setIsLoadingAlerts(false);
     }
   };
 
@@ -266,7 +274,7 @@ export const BusinessReportsView: React.FC = () => {
             <span>Business Reports & Financial Statements</span>
           </h1>
           <p className="text-xs text-stone-600 mt-0.5">
-            Audit-grade reporting: Inventory capital valuation, market credit recovery, factory payables & payment channels.
+            Inventory capital valuation, market credit recovery and supplier payables — all branches, current balances unless a date is shown. Lists show the first 100 rows; CSV export includes all.
           </p>
         </div>
 
@@ -495,7 +503,7 @@ export const BusinessReportsView: React.FC = () => {
                   <div className="m-4 p-3 rounded-lg bg-amber-50 border border-amber-200 text-xs flex flex-wrap items-end gap-2">
                     <span className="font-bold text-stone-700 w-full">Opening Cash/Bank Balance (fresh start, register se)</span>
                     <select value={openingForm.branch_id} onChange={(e) => setOpeningForm({ ...openingForm, branch_id: e.target.value })} className="px-2 py-1.5 bg-white border border-stone-300 rounded">
-                      <option value="">Branch select karein</option>
+                      <option value="">Select branch</option>
                       {(dailyReport?.branches || []).filter((b) => b.branch_id).map((b) => (
                         <option key={b.branch_id} value={b.branch_id as number}>{b.branch_name}</option>
                       ))}
@@ -714,7 +722,7 @@ export const BusinessReportsView: React.FC = () => {
                         </td>
                       </tr>
                     ) : (
-                      customersWithDues.map((c) => (
+                      customersWithDues.slice(0, 100).map((c) => (
                         <tr key={c.id} className="hover:bg-stone-50">
                           <td className="py-2.5 px-4 font-bold text-stone-900">{c.name}</td>
                           <td className="py-2.5 px-4 text-stone-600 font-mono">{c.phone || '-'}</td>
@@ -794,7 +802,7 @@ export const BusinessReportsView: React.FC = () => {
                         </td>
                       </tr>
                     ) : (
-                      suppliersWithDues.map((s) => (
+                      suppliersWithDues.slice(0, 100).map((s) => (
                         <tr key={s.id} className="hover:bg-stone-50">
                           <td className="py-2.5 px-4 font-bold text-stone-900">{s.company}</td>
                           <td className="py-2.5 px-4 text-stone-700">{s.name}</td>
@@ -836,7 +844,7 @@ export const BusinessReportsView: React.FC = () => {
                 <div className="flex items-center space-x-3">
                   <div className="flex items-center space-x-1 text-xs">
                     <label className="text-stone-600 font-medium text-[11px]">Threshold:</label>
-                    <select
+                    <select aria-label="Cost increase alert threshold"
                       value={alertThreshold}
                       onChange={(e) => {
                         const val = Number(e.target.value);
@@ -893,7 +901,7 @@ export const BusinessReportsView: React.FC = () => {
                           </td>
                         </tr>
                       ) : (
-                        priceAlerts.map((p) => {
+                        priceAlerts.slice(0, 100).map((p) => {
                           const isUp = (Number(p.cost_change_percent) || 0) > 0;
                           const margin = Number(p.current_margin_percent) || 0;
                           const isMarginTight = margin < 10;

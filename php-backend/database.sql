@@ -26,10 +26,15 @@ CREATE TABLE `branches` (
   `phone` VARCHAR(50) DEFAULT NULL,
   `manager_name` VARCHAR(100) DEFAULT NULL,
   `is_main` TINYINT(1) NOT NULL DEFAULT 0,
+  -- Migration 023: exactly one main branch, DB-enforced.
+  `main_marker` TINYINT GENERATED ALWAYS AS (IF(`is_main` = 1, 1, NULL)) STORED,
   `status` VARCHAR(20) NOT NULL DEFAULT 'ACTIVE',
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   INDEX `idx_branches_code` (`code`),
-  INDEX `idx_branches_status` (`status`)
+  INDEX `idx_branches_status` (`status`),
+  UNIQUE INDEX `uq_branches_one_main` (`main_marker`),
+  CONSTRAINT `chk_branches_status` CHECK (`status` IN ('ACTIVE', 'INACTIVE')),
+  CONSTRAINT `chk_branches_is_main` CHECK (`is_main` IN (0, 1))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- 3. USERS
@@ -41,7 +46,7 @@ CREATE TABLE `users` (
   `email` VARCHAR(100) NOT NULL UNIQUE,
   `password_hash` VARCHAR(255) NOT NULL,
   `role_id` INT NOT NULL,
-  `branch_id` INT DEFAULT 1,
+  `branch_id` INT NULL DEFAULT NULL,
   `status` ENUM('active', 'inactive') NOT NULL DEFAULT 'active',
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
@@ -58,7 +63,7 @@ CREATE TABLE `user_sessions` (
   `id` INT AUTO_INCREMENT PRIMARY KEY,
   `token` VARCHAR(128) NOT NULL UNIQUE,
   `user_id` INT NOT NULL,
-  `branch_id` INT DEFAULT 1,
+  `branch_id` INT NULL DEFAULT NULL,
   `ip_address` VARCHAR(45) DEFAULT NULL,
   `user_agent` TEXT DEFAULT NULL,
   `expires_at` DATETIME NOT NULL,
@@ -89,6 +94,7 @@ CREATE TABLE `subcategories` (
   `name` VARCHAR(100) NOT NULL,
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   INDEX `idx_subcategories_category` (`category_id`),
+  UNIQUE INDEX `uq_subcategories_category_name` (`category_id`, `name`),
   CONSTRAINT `fk_subcategories_category` FOREIGN KEY (`category_id`) REFERENCES `categories` (`id`) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
@@ -149,7 +155,8 @@ CREATE TABLE `products` (
   INDEX `idx_products_status` (`status`),
   CONSTRAINT `fk_products_category` FOREIGN KEY (`category_id`) REFERENCES `categories` (`id`),
   CONSTRAINT `fk_products_subcategory` FOREIGN KEY (`subcategory_id`) REFERENCES `subcategories` (`id`) ON DELETE SET NULL,
-  CONSTRAINT `fk_products_supplier` FOREIGN KEY (`supplier_id`) REFERENCES `suppliers` (`id`) ON DELETE SET NULL
+  CONSTRAINT `fk_products_supplier` FOREIGN KEY (`supplier_id`) REFERENCES `suppliers` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `chk_products_prices` CHECK (`purchase_price` >= 0 AND `selling_price` >= 0 AND `wholesale_price` >= 0 AND `weighted_avg_cost` >= 0 AND `minimum_stock` >= 0)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- 9. BRANCH STOCKS (Location-specific stock matrix)
@@ -198,7 +205,8 @@ CREATE TABLE `stock_transfer_items` (
   INDEX `idx_transfer_items_transfer` (`transfer_id`),
   INDEX `idx_transfer_items_product` (`product_id`),
   CONSTRAINT `fk_transfer_items_transfer` FOREIGN KEY (`transfer_id`) REFERENCES `stock_transfers` (`id`) ON DELETE CASCADE,
-  CONSTRAINT `fk_transfer_items_product` FOREIGN KEY (`product_id`) REFERENCES `products` (`id`)
+  CONSTRAINT `fk_transfer_items_product` FOREIGN KEY (`product_id`) REFERENCES `products` (`id`),
+  CONSTRAINT `chk_transfer_items_qty` CHECK (`quantity` > 0)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- 12. CASH DRAWER SHIFTS
@@ -212,6 +220,8 @@ CREATE TABLE `cash_drawer_shifts` (
   `opened_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   `closed_at` DATETIME DEFAULT NULL,
   `status` ENUM('OPEN', 'CLOSED') NOT NULL DEFAULT 'OPEN',
+  -- Migration 023: one OPEN shift per cashier, DB-enforced.
+  `open_cashier_id` INT GENERATED ALWAYS AS (IF(`status` = 'OPEN', `cashier_id`, NULL)) STORED,
   `opening_balance` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
   `opening_notes` TEXT DEFAULT NULL,
   `cash_sales_amount` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
@@ -228,7 +238,9 @@ CREATE TABLE `cash_drawer_shifts` (
   INDEX `idx_shifts_cashier` (`cashier_id`),
   INDEX `idx_shifts_status` (`status`),
   CONSTRAINT `fk_shifts_branch` FOREIGN KEY (`branch_id`) REFERENCES `branches` (`id`),
-  CONSTRAINT `fk_shifts_cashier` FOREIGN KEY (`cashier_id`) REFERENCES `users` (`id`)
+  UNIQUE INDEX `uq_shifts_one_open_per_cashier` (`open_cashier_id`),
+  CONSTRAINT `fk_shifts_cashier` FOREIGN KEY (`cashier_id`) REFERENCES `users` (`id`),
+  CONSTRAINT `chk_shifts_opening` CHECK (`opening_balance` >= 0)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- 13. DRAWER EXPENSES (Petty cash out of register)
@@ -248,7 +260,8 @@ CREATE TABLE `drawer_expenses` (
   INDEX `idx_drawer_expenses_branch` (`branch_id`),
   CONSTRAINT `fk_drawer_exp_shift` FOREIGN KEY (`shift_id`) REFERENCES `cash_drawer_shifts` (`id`) ON DELETE CASCADE,
   CONSTRAINT `fk_drawer_exp_branch` FOREIGN KEY (`branch_id`) REFERENCES `branches` (`id`),
-  CONSTRAINT `fk_drawer_exp_cashier` FOREIGN KEY (`cashier_id`) REFERENCES `users` (`id`)
+  CONSTRAINT `fk_drawer_exp_cashier` FOREIGN KEY (`cashier_id`) REFERENCES `users` (`id`),
+  CONSTRAINT `chk_drawer_expenses_amount` CHECK (`amount` > 0)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- 14. CUSTOMERS (Khata Ledger Accounts)
@@ -290,7 +303,8 @@ CREATE TABLE `customers` (
   INDEX `idx_customers_name` (`name`),
   INDEX `idx_customers_phone` (`phone`),
   UNIQUE KEY `uq_customers_phone_canonical` (`phone_canonical`),
-  INDEX `idx_customers_balance` (`outstanding_balance`)
+  INDEX `idx_customers_balance` (`outstanding_balance`),
+  CONSTRAINT `chk_customers_credit_limit` CHECK (`credit_limit` >= 0)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- 15. CUSTOMER PAYMENTS
@@ -327,6 +341,8 @@ CREATE TABLE `customer_payments` (
   CONSTRAINT `fk_cust_payments_reversed_by` FOREIGN KEY (`reversed_by`) REFERENCES `users` (`id`) ON DELETE SET NULL,
   CONSTRAINT `fk_cust_payments_reversal_shift` FOREIGN KEY (`reversal_shift_id`) REFERENCES `cash_drawer_shifts` (`id`),
   CONSTRAINT `fk_cust_payments_user` FOREIGN KEY (`received_by`) REFERENCES `users` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `fk_cust_payments_sale` FOREIGN KEY (`sale_id`) REFERENCES `sales` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `chk_cust_payments_amount` CHECK (`amount` > 0),
   CONSTRAINT `chk_cust_payments_idempotency_hash` CHECK (`idempotency_request_hash` IS NULL OR CHAR_LENGTH(`idempotency_request_hash`) = 64),
   CONSTRAINT `chk_cust_payments_reversal` CHECK (
     (`status` = 'COMPLETED' AND `reversed_at` IS NULL AND `reversal_reason` IS NULL)
@@ -377,7 +393,8 @@ CREATE TABLE `purchase_items` (
   INDEX `idx_purchase_items_purchase` (`purchase_id`),
   INDEX `idx_purchase_items_product` (`product_id`),
   CONSTRAINT `fk_purchase_items_purchase` FOREIGN KEY (`purchase_id`) REFERENCES `purchases` (`id`) ON DELETE CASCADE,
-  CONSTRAINT `fk_purchase_items_product` FOREIGN KEY (`product_id`) REFERENCES `products` (`id`)
+  CONSTRAINT `fk_purchase_items_product` FOREIGN KEY (`product_id`) REFERENCES `products` (`id`),
+  CONSTRAINT `chk_purchase_items_qty` CHECK (`quantity` > 0 AND `unit_cost` >= 0)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- 18. SUPPLIER PAYMENTS
@@ -414,6 +431,8 @@ CREATE TABLE `supplier_payments` (
   CONSTRAINT `fk_sup_payments_reversed_by` FOREIGN KEY (`reversed_by`) REFERENCES `users` (`id`) ON DELETE SET NULL,
   CONSTRAINT `fk_sup_payments_reversal_shift` FOREIGN KEY (`reversal_shift_id`) REFERENCES `cash_drawer_shifts` (`id`),
   CONSTRAINT `fk_sup_payments_user` FOREIGN KEY (`paid_by`) REFERENCES `users` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `fk_sup_payments_purchase` FOREIGN KEY (`purchase_id`) REFERENCES `purchases` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `chk_sup_payments_amount` CHECK (`amount` > 0),
   CONSTRAINT `chk_sup_payments_idempotency_hash` CHECK (`idempotency_request_hash` IS NULL OR CHAR_LENGTH(`idempotency_request_hash`) = 64),
   CONSTRAINT `chk_sup_payments_reversal` CHECK (
     (`status` = 'COMPLETED' AND `reversed_at` IS NULL AND `reversal_reason` IS NULL)
@@ -445,7 +464,7 @@ CREATE TABLE `sales` (
   `payment_status` ENUM('PAID', 'PARTIAL', 'DUE') NOT NULL,
   `cashier_id` INT NOT NULL,
   `cashier_name` VARCHAR(100) DEFAULT NULL,
-  `branch_id` INT DEFAULT 1,
+  `branch_id` INT NULL DEFAULT NULL,
   `shift_id` INT DEFAULT NULL,
   `delivery_status` VARCHAR(30) NOT NULL DEFAULT 'DELIVERED',
   `loading_fee` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
@@ -473,6 +492,7 @@ CREATE TABLE `sales` (
   INDEX `idx_sales_customer` (`customer_id`),
   INDEX `idx_sales_cashier` (`cashier_id`),
   INDEX `idx_sales_branch` (`branch_id`),
+  INDEX `idx_sales_branch_date` (`branch_id`, `sale_date`),
   INDEX `idx_sales_shift` (`shift_id`),
   INDEX `idx_sales_date` (`sale_date`),
   INDEX `idx_sales_status` (`payment_status`),
@@ -513,7 +533,8 @@ CREATE TABLE `sale_items` (
   INDEX `idx_sale_items_sale` (`sale_id`),
   INDEX `idx_sale_items_product` (`product_id`),
   CONSTRAINT `fk_sale_items_sale` FOREIGN KEY (`sale_id`) REFERENCES `sales` (`id`) ON DELETE CASCADE,
-  CONSTRAINT `fk_sale_items_product` FOREIGN KEY (`product_id`) REFERENCES `products` (`id`)
+  CONSTRAINT `fk_sale_items_product` FOREIGN KEY (`product_id`) REFERENCES `products` (`id`),
+  CONSTRAINT `chk_sale_items_qty` CHECK (`quantity` > 0 AND `unit_price` >= 0 AND `discount` >= 0 AND `returned_quantity` >= 0 AND `returned_quantity` <= `quantity`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- 21. SALE DELIVERY LOGS (Remaining pickup batches)
@@ -531,7 +552,8 @@ CREATE TABLE `sale_delivery_logs` (
   INDEX `idx_delivery_sale` (`sale_id`),
   INDEX `idx_delivery_item` (`sale_item_id`),
   CONSTRAINT `fk_del_sale` FOREIGN KEY (`sale_id`) REFERENCES `sales` (`id`) ON DELETE CASCADE,
-  CONSTRAINT `fk_del_item` FOREIGN KEY (`sale_item_id`) REFERENCES `sale_items` (`id`) ON DELETE CASCADE
+  CONSTRAINT `fk_del_item` FOREIGN KEY (`sale_item_id`) REFERENCES `sale_items` (`id`) ON DELETE CASCADE,
+  CONSTRAINT `fk_del_recorded_by` FOREIGN KEY (`recorded_by`) REFERENCES `users` (`id`) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- 22. SALES RETURNS
@@ -602,7 +624,7 @@ CREATE TABLE `inventory_transactions` (
   `stock_after` DECIMAL(12,2) NOT NULL,
   `notes` TEXT DEFAULT NULL,
   `created_by` INT DEFAULT NULL,
-  `branch_id` INT DEFAULT 1,
+  `branch_id` INT NULL DEFAULT NULL,
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   INDEX `idx_inv_tx_product` (`product_id`),
   INDEX `idx_inv_tx_type` (`transaction_type`),
@@ -618,7 +640,7 @@ DROP TABLE IF EXISTS `inventory_batches`;
 CREATE TABLE `inventory_batches` (
   `id` INT AUTO_INCREMENT PRIMARY KEY,
   `product_id` INT NOT NULL,
-  `branch_id` INT NOT NULL DEFAULT 1,
+  `branch_id` INT NOT NULL,
   `supplier_id` INT DEFAULT NULL,
   `purchase_id` INT DEFAULT NULL,
   `purchase_item_id` INT DEFAULT NULL,
@@ -635,11 +657,12 @@ CREATE TABLE `inventory_batches` (
   INDEX `idx_batch_purchase` (`purchase_id`),
   INDEX `idx_batch_purchase_item` (`purchase_item_id`),
   INDEX `idx_batch_number` (`batch_number`),
-  CONSTRAINT `fk_batches_product` FOREIGN KEY (`product_id`) REFERENCES `products` (`id`) ON DELETE CASCADE,
-  CONSTRAINT `fk_batches_branch` FOREIGN KEY (`branch_id`) REFERENCES `branches` (`id`) ON DELETE CASCADE,
+  CONSTRAINT `fk_batches_product` FOREIGN KEY (`product_id`) REFERENCES `products` (`id`),
+  CONSTRAINT `fk_batches_branch` FOREIGN KEY (`branch_id`) REFERENCES `branches` (`id`),
   CONSTRAINT `fk_batches_supplier` FOREIGN KEY (`supplier_id`) REFERENCES `suppliers` (`id`) ON DELETE SET NULL,
   CONSTRAINT `fk_batches_purchase` FOREIGN KEY (`purchase_id`) REFERENCES `purchases` (`id`) ON DELETE SET NULL,
-  CONSTRAINT `fk_batches_purchase_item` FOREIGN KEY (`purchase_item_id`) REFERENCES `purchase_items` (`id`) ON DELETE SET NULL
+  CONSTRAINT `fk_batches_purchase_item` FOREIGN KEY (`purchase_item_id`) REFERENCES `purchase_items` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `chk_batches_quantities` CHECK (`initial_quantity` >= 0 AND `remaining_quantity` >= 0 AND `unit_cost` >= 0)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- 26. INVENTORY BATCH TRANSACTIONS (Batch Depletion & Replenishment Audit)
@@ -660,7 +683,8 @@ CREATE TABLE `inventory_batch_transactions` (
   INDEX `idx_batch_tx_batch` (`batch_id`),
   INDEX `idx_batch_tx_ref` (`reference_type`, `reference_id`),
   INDEX `idx_batch_tx_sale_item` (`sale_item_id`),
-  CONSTRAINT `fk_batch_tx_batch` FOREIGN KEY (`batch_id`) REFERENCES `inventory_batches` (`id`) ON DELETE CASCADE
+  CONSTRAINT `fk_batch_tx_batch` FOREIGN KEY (`batch_id`) REFERENCES `inventory_batches` (`id`) ON DELETE CASCADE,
+  CONSTRAINT `fk_batch_tx_sale_item` FOREIGN KEY (`sale_item_id`) REFERENCES `sale_items` (`id`) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- 27. PRODUCT PRICE HISTORY (Historical Cost & Selling Price Audit Trail)
@@ -681,7 +705,8 @@ CREATE TABLE `product_price_history` (
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   INDEX `idx_price_history_product` (`product_id`, `created_at`),
   CONSTRAINT `fk_price_hist_product` FOREIGN KEY (`product_id`) REFERENCES `products` (`id`) ON DELETE CASCADE,
-  CONSTRAINT `fk_price_hist_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE SET NULL
+  CONSTRAINT `fk_price_hist_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `fk_price_hist_branch` FOREIGN KEY (`branch_id`) REFERENCES `branches` (`id`) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- 28. EXPENSES
@@ -696,15 +721,19 @@ CREATE TABLE `expenses` (
   `description` TEXT DEFAULT NULL,
   `recorded_by` INT DEFAULT NULL,
   `branch_id` INT NULL,
+  `drawer_expense_id` INT DEFAULT NULL,
   `idempotency_key` VARCHAR(128) NULL,
   `idempotency_request_hash` CHAR(64) NULL,
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   UNIQUE INDEX `uq_expenses_idempotency` (`idempotency_key`),
+  INDEX `idx_expenses_drawer_expense` (`drawer_expense_id`),
   INDEX `idx_expenses_category` (`category`),
   INDEX `idx_expenses_date` (`expense_date`),
   INDEX `idx_expenses_branch_date` (`branch_id`, `expense_date`),
   CONSTRAINT `fk_expenses_user` FOREIGN KEY (`recorded_by`) REFERENCES `users` (`id`) ON DELETE SET NULL,
-  CONSTRAINT `fk_expenses_branch` FOREIGN KEY (`branch_id`) REFERENCES `branches` (`id`) ON DELETE SET NULL
+  CONSTRAINT `fk_expenses_branch` FOREIGN KEY (`branch_id`) REFERENCES `branches` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `fk_expenses_drawer_expense` FOREIGN KEY (`drawer_expense_id`) REFERENCES `drawer_expenses` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `chk_expenses_amount` CHECK (`amount` > 0)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- 26. QUOTATIONS (Estimates / Bids)
@@ -753,7 +782,8 @@ CREATE TABLE `quotation_items` (
   INDEX `idx_quotation_items_q` (`quotation_id`),
   INDEX `idx_quotation_items_p` (`product_id`),
   CONSTRAINT `fk_q_items_quotation` FOREIGN KEY (`quotation_id`) REFERENCES `quotations` (`id`) ON DELETE CASCADE,
-  CONSTRAINT `fk_q_items_product` FOREIGN KEY (`product_id`) REFERENCES `products` (`id`)
+  CONSTRAINT `fk_q_items_product` FOREIGN KEY (`product_id`) REFERENCES `products` (`id`),
+  CONSTRAINT `chk_quotation_items_qty` CHECK (`quantity` > 0 AND `unit_price` >= 0)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- 28. ZAKAT RECORDS (Annual Islamic Wealth Assessment)
@@ -770,7 +800,8 @@ CREATE TABLE `zakat_records` (
   `zakat_rate` DECIMAL(5,2) NOT NULL DEFAULT 2.50,
   `calculated_zakat` DECIMAL(14,2) NOT NULL,
   `notes` TEXT DEFAULT NULL,
-  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT `chk_zakat_rate` CHECK (`zakat_rate` >= 0 AND `zakat_rate` <= 100)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- 29. SETTINGS (Store Configuration)
@@ -1034,7 +1065,8 @@ CREATE TABLE `login_attempts` (
   `attempted_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   INDEX `idx_login_attempts_user_ip_time` (`username`, `ip_address`, `attempted_at`),
   INDEX `idx_login_attempts_user_time` (`username`, `attempted_at`),
-  INDEX `idx_login_attempts_time` (`attempted_at`)
+  INDEX `idx_login_attempts_time` (`attempted_at`),
+  INDEX `idx_login_attempts_ip_time` (`ip_address`, `attempted_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 
@@ -1052,7 +1084,7 @@ CREATE TABLE `opening_balances` (
   `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   UNIQUE KEY `uq_opening_branch_type` (`branch_id`, `account_type`),
   INDEX `idx_opening_branch` (`branch_id`),
-  CONSTRAINT `fk_opening_branch` FOREIGN KEY (`branch_id`) REFERENCES `branches`(`id`) ON DELETE CASCADE,
+  CONSTRAINT `fk_opening_branch` FOREIGN KEY (`branch_id`) REFERENCES `branches`(`id`),
   CONSTRAINT `fk_opening_user` FOREIGN KEY (`created_by`) REFERENCES `users`(`id`) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
@@ -1070,11 +1102,32 @@ CREATE TABLE `idempotency_records` (
   `response_json` TEXT DEFAULT NULL,
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   UNIQUE KEY `uq_idempotency_scope_key` (`scope`, `idempotency_key`),
-  INDEX `idx_idempotency_created` (`created_at`)
+  INDEX `idx_idempotency_created` (`created_at`),
+  CONSTRAINT `fk_idempotency_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- 32b. SALE LOADING FEE ADJUSTMENTS (migration 024, F-08)
+DROP TABLE IF EXISTS `sale_loading_fee_adjustments`;
+CREATE TABLE `sale_loading_fee_adjustments` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `sale_id` INT NOT NULL,
+  `branch_id` INT DEFAULT NULL,
+  `old_fee` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+  `new_fee` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+  `amount_diff` DECIMAL(14,2) NOT NULL,
+  `created_by` INT DEFAULT NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  INDEX `idx_loading_adj_sale` (`sale_id`),
+  INDEX `idx_loading_adj_branch_created` (`branch_id`, `created_at`),
+  INDEX `idx_loading_adj_created` (`created_at`),
+  CONSTRAINT `fk_loading_adj_sale` FOREIGN KEY (`sale_id`) REFERENCES `sales` (`id`),
+  CONSTRAINT `fk_loading_adj_branch` FOREIGN KEY (`branch_id`) REFERENCES `branches` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `fk_loading_adj_user` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `chk_loading_adj_fees` CHECK (`old_fee` >= 0 AND `new_fee` >= 0)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- 33. SCHEMA MIGRATIONS (Migration tracking)
--- NOTE: Migrations 001-021 are pre-applied in fresh installs: their schema changes
+-- NOTE: Migrations 001-024 are pre-applied in fresh installs: their schema changes
 -- are already reflected in the table definitions above and their data changes in
 -- seed.sql, so they are recorded here as applied to keep the migrator in sync.
 CREATE TABLE IF NOT EXISTS `schema_migrations` (
@@ -1113,7 +1166,10 @@ INSERT INTO `schema_migrations` (`migration`) VALUES
   ('018_cash_drawer_opening_notes.sql'),
   ('019_partial_allocation_reversals.sql'),
   ('020_major_backend_fixes.sql'),
-  ('021_sales_return_profit_reversal.sql')
+  ('021_sales_return_profit_reversal.sql'),
+  ('022_effective_cogs_cost.sql'),
+  ('023_medium_db_hardening.sql'),
+  ('024_loading_fee_adjustments_drawer_link.sql')
 ON DUPLICATE KEY UPDATE `migration` = `migration`;
 
 SET FOREIGN_KEY_CHECKS = 1;

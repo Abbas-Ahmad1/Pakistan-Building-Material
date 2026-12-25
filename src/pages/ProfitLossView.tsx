@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   TrendingUp,
   TrendingDown,
@@ -24,7 +24,9 @@ export const ProfitLossView: React.FC = () => {
 
   // GET /api/reports/profit-loss returns a FLAT object:
   // { date_from, date_to, total_sales_count, total_revenue, gross_sales,
-  //   total_discounts, total_sales_returns, total_cogs, gross_profit,
+  //   total_discounts, total_loading_fees, loading_fee_adjustment,
+  //   total_sales_returns, total_voids, void_count,
+  //   inventory_adjustment, total_cogs, gross_profit,
   //   total_expenses, net_profit, net_profit_margin,
   //   expenses_breakdown: [{ category, category_total }] }
   // It only accepts date_from/date_to (no range param), so preset ranges are
@@ -68,7 +70,9 @@ export const ProfitLossView: React.FC = () => {
     }
   };
 
+  const pnlSeqRef = useRef(0);
   const fetchPnL = async () => {
+    const seq = ++pnlSeqRef.current;
     const dates = rangeToDates();
     if (!dates) {
       setErrorMessage('Select both From and To dates for a custom range.');
@@ -79,6 +83,7 @@ export const ProfitLossView: React.FC = () => {
       const res = await apiRequest<any>(
         `/api/reports/profit-loss?date_from=${dates.from}&date_to=${dates.to}`
       );
+      if (seq !== pnlSeqRef.current) return;
       if (res.success && res.data) {
         setPnlData(res.data);
         setErrorMessage(null);
@@ -89,7 +94,7 @@ export const ProfitLossView: React.FC = () => {
       console.error('Error loading PnL report:', err);
       setErrorMessage('Failed to load profit & loss report.');
     } finally {
-      setIsLoading(false);
+      if (seq === pnlSeqRef.current) setIsLoading(false);
     }
   };
 
@@ -104,6 +109,11 @@ export const ProfitLossView: React.FC = () => {
     gross_sales: num(pnlData?.gross_sales),
     total_revenue: num(pnlData?.total_revenue),
     total_discounts: num(pnlData?.total_discounts),
+    total_loading_fees: num(pnlData?.total_loading_fees),
+    loading_fee_adjustment: num(pnlData?.loading_fee_adjustment),
+    total_voids: num(pnlData?.total_voids),
+    void_count: num(pnlData?.void_count),
+    inventory_adjustment: num(pnlData?.inventory_adjustment),
     total_sales_returns: num(pnlData?.total_sales_returns),
     total_cogs: num(pnlData?.total_cogs),
     gross_profit: num(pnlData?.gross_profit),
@@ -311,11 +321,33 @@ export const ProfitLossView: React.FC = () => {
               </span>
             </div>
             <div className="flex justify-between items-center text-stone-500 pl-4">
+              <span>Add: Loading / Unloading Fees</span>
+              <span className="text-emerald-700 font-semibold">
+                + Rs. {Number(summary.total_loading_fees).toLocaleString()}
+              </span>
+            </div>
+            {summary.loading_fee_adjustment !== 0 && (
+              <div className="flex justify-between items-center text-stone-500 pl-4">
+                <span>Loading Fee Changes Recorded in Period (older bills)</span>
+                <span className={summary.loading_fee_adjustment >= 0 ? 'text-emerald-700 font-semibold' : 'text-rose-600 font-semibold'}>
+                  {summary.loading_fee_adjustment >= 0 ? '+ ' : '- '}Rs. {Math.abs(Number(summary.loading_fee_adjustment)).toLocaleString()}
+                </span>
+              </div>
+            )}
+            <div className="flex justify-between items-center text-stone-500 pl-4">
               <span>Less: Sales Returns Recorded in Period</span>
               <span className="text-rose-600 font-semibold">
                 - Rs. {Number(summary.total_sales_returns).toLocaleString()}
               </span>
             </div>
+            {summary.total_voids !== 0 && (
+              <div className="flex justify-between items-center text-stone-500 pl-4">
+                <span>Less: Voided Bills Recorded in Period ({summary.void_count})</span>
+                <span className="text-rose-600 font-semibold">
+                  - Rs. {Number(summary.total_voids).toLocaleString()}
+                </span>
+              </div>
+            )}
             <div className="flex justify-between items-center font-black text-stone-900 pl-4 pt-1 bg-stone-50 p-2 rounded">
               <span>Net Sales Revenue</span>
               <span className="text-amber-800">Rs. {Number(summary.total_revenue).toLocaleString()}</span>
@@ -370,6 +402,17 @@ export const ProfitLossView: React.FC = () => {
               <div className="pl-4 text-stone-400 italic">No operating expenses recorded in this period.</div>
             )}
           </div>
+
+          {summary.inventory_adjustment !== 0 && (
+            <div className="flex justify-between items-center text-stone-600 px-1">
+              <span>
+                Stock Adjustment {summary.inventory_adjustment >= 0 ? 'Gain (found stock)' : 'Loss (shrinkage)'} in Period
+              </span>
+              <span className={summary.inventory_adjustment >= 0 ? 'text-emerald-700 font-semibold' : 'text-rose-600 font-semibold'}>
+                {summary.inventory_adjustment >= 0 ? '+ ' : '- '}Rs. {Math.abs(Number(summary.inventory_adjustment)).toLocaleString()}
+              </span>
+            </div>
+          )}
 
           {/* Final Net Operating Income */}
           <div

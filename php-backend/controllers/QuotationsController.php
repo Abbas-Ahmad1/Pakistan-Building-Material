@@ -35,6 +35,51 @@ class QuotationsController
         return (($session['role'] ?? '') === 'ADMIN');
     }
 
+    /**
+     * F-05: after conversion consumes batches, weighted_avg_cost
+     * follows the remaining batches under FIFO (legacy cover at
+     * purchase_price); under AVCO a sale leaves the moving average
+     * unchanged. Same rule as SalesController.
+     */
+    private static function refreshWeightedAvgCost(PDO $pdo, array $productIds): void
+    {
+        $methodStmt = $pdo->query(
+            "SELECT `value` FROM settings WHERE `key` = 'inventory_costing_method' LIMIT 1"
+        );
+        $method = strtoupper(trim((string)($methodStmt ? $methodStmt->fetchColumn() : 'FIFO')));
+        if (in_array($method, ['WEIGHTED_AVERAGE', 'AVCO'], true)) {
+            return;
+        }
+        $prodStmt = $pdo->prepare(
+            'SELECT current_stock, purchase_price FROM products WHERE id = ?'
+        );
+        $batchStmt = $pdo->prepare(
+            'SELECT COALESCE(SUM(remaining_quantity), 0) AS qty,
+                    COALESCE(SUM(remaining_quantity * unit_cost), 0) AS value
+             FROM inventory_batches
+             WHERE product_id = ? AND remaining_quantity > 0'
+        );
+        $updStmt = $pdo->prepare(
+            'UPDATE products SET weighted_avg_cost = ? WHERE id = ?'
+        );
+        foreach ($productIds as $productId) {
+            $prodStmt->execute([$productId]);
+            $prod = $prodStmt->fetch(PDO::FETCH_ASSOC);
+            if (!$prod || (float)$prod['current_stock'] <= 0.001) {
+                continue;
+            }
+            $batchStmt->execute([$productId]);
+            $batch = $batchStmt->fetch(PDO::FETCH_ASSOC);
+            $globalStock = (float)$prod['current_stock'];
+            $legacyQty = max(0.0, $globalStock - (float)$batch['qty']);
+            $updStmt->execute([
+                round(((float)$batch['value']
+                    + $legacyQty * (float)$prod['purchase_price']) / $globalStock, 2),
+                $productId,
+            ]);
+        }
+    }
+
     /** Parse a client branch_id: null = absent, -1 = 'all'/invalid. */
     private static function requestedBranchId(mixed $value): ?int
     {
@@ -518,6 +563,13 @@ class QuotationsController
                     return;
                 }
                 $validUntil = $validUntilDay;
+                // F-20 expiry: a quotation created already expired
+                // can never convert; reject the past date here
+                // instead of saving a dead quotation.
+                if ($validUntil < date('Y-m-d')) {
+                    Response::error('valid_until cannot be in the past. Choose today or a future date.', 422);
+                    return;
+                }
             }
         }
 
@@ -536,15 +588,22 @@ class QuotationsController
                 return;
             }
             $pId = (int)($it['product_id'] ?? 0);
-            $qty = (float)($it['quantity'] ?? 0);
-            if ($pId <= 0 || $qty <= 0 || $qty > 1000000) {
-                Response::error('Each quotation item needs a product and a valid quantity greater than zero.', 422);
+            $qtyRaw = $it['quantity'] ?? 0;
+            $qty = is_numeric($qtyRaw) ? (float)$qtyRaw : 0.0;
+            // F-15: quantity is DECIMAL(12,2) in quotation_items and
+            // becomes a sale quantity at conversion.
+            if ($pId <= 0 || $qty <= 0 || $qty > 1000000
+                || abs($qty - round($qty, 2)) > 0.0000001) {
+                Response::error('Each quotation item needs a product and a valid quantity greater than zero with at most 2 decimal places.', 422);
                 return;
             }
+            $qty = round($qty, 2);
             $productStmt->execute([$pId]);
             $product = $productStmt->fetch(PDO::FETCH_ASSOC);
-            if (!$product || ($isPublic && $product['status'] !== 'active')) {
-                Response::error('One or more quotation items are not available.', 422);
+            // F-17: discontinued/inactive products cannot be quoted
+            // (staff or public) — conversion would sell them.
+            if (!$product || $product['status'] !== 'active') {
+                Response::error('One or more quotation items are not available (discontinued/inactive products cannot be quoted).', 422);
                 return;
             }
             $tier = strtolower(trim((string)($it['price_tier'] ?? '')));
@@ -597,8 +656,12 @@ class QuotationsController
             }
         }
         $subtotal = $linesTotal;
-        if ($discountAmount > $subtotal + $loadingFee + 0.01) {
-            Response::error('Discount cannot exceed the quotation total.', 422);
+        // F-07/F-20: discount (incl. folded line discounts) is
+        // capped at the goods subtotal; it cannot eat the loading
+        // fee. Before, subtotal+loading was the cap, so a discount
+        // larger than the goods passed whenever a fee was present.
+        if ($discountAmount > $subtotal + 0.005) {
+            Response::error('Discount cannot exceed the goods subtotal. Loading fee cannot be discounted.', 422);
             return;
         }
         $grandTotal = max(0.0, round($subtotal + $loadingFee - $discountAmount, 2));
@@ -704,6 +767,11 @@ class QuotationsController
                 ], 'Inquiry recorded successfully', 201);
             }
 
+            // F-20 tax: prices are tax-included (same basis as POS);
+            // report the included-tax portion so the estimate and
+            // the eventual invoice show the same breakdown.
+            $taxRateStmt = $pdo->query("SELECT `value` FROM settings WHERE `key` = 'tax_rate' LIMIT 1");
+            $taxRate = max(0.00, (float)($taxRateStmt ? $taxRateStmt->fetchColumn() : 0));
             Response::success([
                 'id' => $quoteId,
                 'quotation_number' => $quoteNumber,
@@ -711,6 +779,9 @@ class QuotationsController
                 'discount_amount' => $discountAmount,
                 'loading_fee' => $loadingFee,
                 'grand_total' => $grandTotal,
+                'tax_rate' => $taxRate,
+                'tax_amount' => $taxRate > 0
+                    ? round($grandTotal * $taxRate / (100 + $taxRate), 2) : 0.00,
                 'status' => $status,
                 'branch_id' => $branchId,
             ], 'Quotation created successfully', 201);
@@ -860,7 +931,9 @@ class QuotationsController
                     || (int)($di['quotation_item_id'] ?? 0) <= 0
                     || !isset($di['delivered_quantity'])
                     || !is_numeric($di['delivered_quantity'])
-                    || (float)$di['delivered_quantity'] < 0) {
+                    || (float)$di['delivered_quantity'] < 0
+                    || abs((float)$di['delivered_quantity']
+                           - round((float)$di['delivered_quantity'], 2)) > 0.0000001) {
                     Response::error('Each delivery_items entry needs quotation_item_id and a non-negative delivered_quantity.', 422);
                     return;
                 }
@@ -968,7 +1041,8 @@ class QuotationsController
 
             // Fetch quotation items
             $itemsStmt = $pdo->prepare("
-                SELECT qi.*, p.purchase_price, p.selling_price, p.wholesale_price, p.current_stock
+                SELECT qi.*, p.purchase_price, p.selling_price, p.wholesale_price, p.current_stock,
+                       p.status AS product_status, p.name AS product_name
                 FROM quotation_items qi
                 JOIN products p ON qi.product_id = p.id
                 WHERE qi.quotation_id = ?
@@ -980,6 +1054,13 @@ class QuotationsController
                 Database::rollBack();
                 Response::error('Quotation has no items to convert.', 400);
                 return;
+            }
+            // F-17: a product discontinued after quoting cannot be
+            // sold through conversion either.
+            foreach ($items as $statusItem) {
+                if (($statusItem['product_status'] ?? 'active') !== 'active') {
+                    throw new \Exception("'{$statusItem['product_name']}' is {$statusItem['product_status']} and cannot be sold. Reactivate it or create a fresh quotation without it.");
+                }
             }
 
             // Per-line delivered/remaining truth for the sale.
@@ -1070,6 +1151,12 @@ class QuotationsController
                 $grandTotal = max(0.0, round($linesTotal + $loadingFee - $discountAmount, 2));
             } else {
                 $discountAmount = max(0.0, $discountAmount);
+            }
+            // F-07/F-20: a stored discount larger than the goods
+            // lines (legacy row) would discount the loading fee at
+            // conversion; refuse instead of silently converting.
+            if ($discountAmount > $linesTotal + 0.005) {
+                throw new \Exception('Quotation discount exceeds the goods total; create a fresh quotation with a corrected discount.');
             }
             // B2-03: re-apply the cashier Policy caps at conversion.
             // A quotation may have been created by an ADMIN (or before
@@ -1240,18 +1327,26 @@ class QuotationsController
             // held for the shortest possible time.
             $invoiceNumber = InvoiceHelper::generateInvoiceNumber($pdo);
 
+            // F-20 tax: same tax-included basis as POS — the stored
+            // tax_amount is the included portion of the grand total
+            // at the settings rate, not a hardcoded 0.
+            $taxRateStmt = $pdo->query("SELECT `value` FROM settings WHERE `key` = 'tax_rate' LIMIT 1");
+            $taxRate = max(0.00, (float)($taxRateStmt ? $taxRateStmt->fetchColumn() : 0));
+            $taxAmount = $taxRate > 0
+                ? round($grandTotal * $taxRate / (100 + $taxRate), 2) : 0.00;
             $insSale = $pdo->prepare("
                 INSERT INTO sales (
                     invoice_number, customer_id, branch_id, sale_date, subtotal, tax_amount, discount_amount,
                     grand_total, original_grand_total, net_total, returned_amount, cogs_total, gross_profit,
                     paid_amount, tendered_amount, due_amount, payment_method, payment_status, cashier_id, cashier_name, shift_id, loading_fee, delivery_status
-                ) VALUES (?, ?, ?, NOW(), ?, 0, ?, ?, ?, ?, 0.00, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, NOW(), ?, ?, ?, ?, ?, ?, 0.00, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ");
             $insSale->execute([
                 $invoiceNumber,
                 $custId,
                 $branchId,
                 $linesTotal,
+                $taxAmount,
                 $discountAmount,
                 $grandTotal,
                 $grandTotal,
@@ -1348,6 +1443,11 @@ class QuotationsController
                 ]);
             }
 
+            // F-05: WAC follows remaining batches under FIFO
+            // (AVCO average is unchanged by a sale).
+            self::refreshWeightedAvgCost($pdo, array_unique(array_map(
+                static fn($it) => (int)$it['product_id'], $items
+            )));
             $grossProfit = round($grandTotal - $totalCogs, 2);
             $pdo->prepare("UPDATE sales SET cogs_total = ?, gross_profit = ? WHERE id = ?")
                 ->execute([round($totalCogs, 2), $grossProfit, $saleId]);

@@ -44,9 +44,9 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
             This screen could not be displayed
           </h2>
           <p className="text-xs text-stone-600 leading-relaxed">
-            Kuch ghalat ho gaya hai is screen par. Aap ka data mehfooz hai —
-            dobara koshish karein, ya doosri screen par chalein. Agar masla
-            barqarar rahe to page reload karein.
+            Something went wrong on this screen. Your data is safe — try
+            again, or move to another screen. If the problem continues,
+            reload the page.
           </p>
           <div className="flex items-center justify-center gap-2 pt-1">
             <button

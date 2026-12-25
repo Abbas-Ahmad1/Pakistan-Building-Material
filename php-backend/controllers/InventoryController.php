@@ -13,6 +13,62 @@ use PDO;
 class InventoryController
 {
     /**
+     * F-05: maintain weighted_avg_cost after an adjustment (same
+     * rule as SalesController::refreshWeightedAvgCost). FIFO derives
+     * from remaining batches with legacy cover at purchase_price;
+     * AVCO blends an inward quantity/value into the moving average
+     * and is unchanged by an outward movement.
+     */
+    private static function refreshWeightedAvgCost(
+        PDO $pdo, int $productId,
+        ?float $avcoStockBefore = null, float $avcoInQty = 0.0, float $avcoInValue = 0.0
+    ): void {
+        $methodStmt = $pdo->query(
+            "SELECT `value` FROM settings WHERE `key` = 'inventory_costing_method' LIMIT 1"
+        );
+        $method = strtoupper(trim((string)($methodStmt ? $methodStmt->fetchColumn() : 'FIFO')));
+        $isAvco = in_array($method, ['WEIGHTED_AVERAGE', 'AVCO'], true);
+        $prodStmt = $pdo->prepare(
+            'SELECT current_stock, purchase_price, weighted_avg_cost FROM products WHERE id = ?'
+        );
+        $prodStmt->execute([$productId]);
+        $prod = $prodStmt->fetch(PDO::FETCH_ASSOC);
+        if (!$prod) {
+            return;
+        }
+        $globalStock = (float)$prod['current_stock'];
+        if ($globalStock <= 0.001) {
+            return;
+        }
+        if ($isAvco) {
+            if ($avcoStockBefore === null || $avcoInQty <= 0.001) {
+                return;
+            }
+            $oldWac = (float)$prod['weighted_avg_cost'] > 0
+                ? (float)$prod['weighted_avg_cost'] : (float)$prod['purchase_price'];
+            $newWac = round(
+                (max(0.0, $avcoStockBefore) * $oldWac + $avcoInValue) / $globalStock, 2);
+        } else {
+            $batchStmt = $pdo->prepare(
+                'SELECT COALESCE(SUM(remaining_quantity), 0) AS qty,
+                        COALESCE(SUM(remaining_quantity * unit_cost), 0) AS value
+                 FROM inventory_batches
+                 WHERE product_id = ? AND remaining_quantity > 0'
+            );
+            $batchStmt->execute([$productId]);
+            $batch = $batchStmt->fetch(PDO::FETCH_ASSOC);
+            $legacyQty = max(0.0, $globalStock - (float)$batch['qty']);
+            $newWac = round(
+                ((float)$batch['value'] + $legacyQty * (float)$prod['purchase_price'])
+                / $globalStock, 2);
+        }
+        if ($newWac >= 0) {
+            $pdo->prepare('UPDATE products SET weighted_avg_cost = ? WHERE id = ?')
+                ->execute([$newWac, $productId]);
+        }
+    }
+
+    /**
      * GET /api/inventory/summary (Valuation & Health KPIs)
      */
     public function summary(Request $request, array $params = []): void
@@ -224,6 +280,16 @@ class InventoryController
             Response::error('new_stock cannot be negative.', 422);
             return;
         }
+        // F-15: stock quantities are DECIMAL(12,2); a finer fraction
+        // would be rounded by the database while the adjustment math
+        // used the raw value. Reject instead of silently rounding.
+        foreach ([$quantityRaw, $newStockRaw] as $qtyValue) {
+            if ($qtyValue !== null && is_numeric($qtyValue)
+                && abs((float)$qtyValue - round((float)$qtyValue, 2)) > 0.0000001) {
+                Response::error('Stock quantities can have at most 2 decimal places.', 422);
+                return;
+            }
+        }
 
         $pdo = Database::getConnection();
 
@@ -326,9 +392,30 @@ class InventoryController
             $pdo->prepare("UPDATE products SET current_stock = current_stock + ? WHERE id = ?")
                 ->execute([$difference, $productId]);
 
-            // Keep batch layers consistent with branch stock:
-            // IN creates an adjustment batch at current cost; OUT depletes FIFO.
-            if ($difference > 0) {
+            // Batch layers reconciled to the counted branch stock
+            // (F-14 desync): batches must total exactly newStock
+            // after an adjustment, not merely move by the stock
+            // difference. Before, legacy stock without batch cover
+            // (or batches already above branch stock) stayed
+            // desynced forever, so valuation/POS batch pricing
+            // disagreed with branch stock. Shortfall becomes an
+            // adjustment batch at current cost/prices (legacy stock
+            // was already valued at purchase_price, so value does
+            // not jump); excess depletes FIFO.
+            $globalStockBefore = (float)$product['current_stock'];
+            $batchTotalStmt = $pdo->prepare(
+                "SELECT COALESCE(SUM(remaining_quantity), 0) FROM inventory_batches
+                 WHERE product_id = ? AND branch_id = ? AND remaining_quantity > 0"
+            );
+            $batchTotalStmt->execute([$productId, $branchId]);
+            $batchTotal = round((float)$batchTotalStmt->fetchColumn(), 2);
+            $batchDelta = round($newStock - $batchTotal, 2);
+            // Unit cost recorded on the adjustment transaction: P&L
+            // (ReportsController) values the gain/loss from it, so
+            // OUT carries the actual FIFO cost depleted, not the
+            // latest purchase price.
+            $txUnitCost = (float)$product['purchase_price'];
+            if ($batchDelta > 0.001) {
                 $adjRetail = $request->body('retail_selling_price') !== null
                     && (float)$request->body('retail_selling_price') > 0
                     ? (float)$request->body('retail_selling_price')
@@ -342,16 +429,18 @@ class InventoryController
                 $pdo->prepare("
                     INSERT INTO inventory_batches (product_id, branch_id, batch_number, unit_cost, retail_selling_price, wholesale_selling_price, initial_quantity, remaining_quantity, received_date, notes)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, NOW(), ?)
-                ")->execute([$productId, $branchId, $batchNum, $product['purchase_price'], $adjRetail, $adjWholesale, $difference, $difference, 'Stock adjustment in: ' . $reason]);
+                ")->execute([$productId, $branchId, $batchNum, $product['purchase_price'], $adjRetail, $adjWholesale, $batchDelta, $batchDelta, 'Stock adjustment in: ' . $reason]);
                 $adjBatchId = (int)$pdo->lastInsertId();
                 $pdo->prepare("
                     INSERT INTO inventory_batch_transactions (
                         batch_id, transaction_type, reference_type, reference_id,
                         quantity, unit_cost, unit_price, remaining_quantity_after
                     ) VALUES (?, 'ADJUSTMENT_IN', 'STOCK_ADJUSTMENT', NULL, ?, ?, ?, ?)
-                ")->execute([$adjBatchId, $difference, $product['purchase_price'], $adjRetail, $difference]);
-            } elseif ($difference < 0) {
-                $toDeplete = -$difference;
+                ")->execute([$adjBatchId, $batchDelta, $product['purchase_price'], $adjRetail, $batchDelta]);
+            } elseif ($batchDelta < -0.001) {
+                $toDeplete = -$batchDelta;
+                $depletedQty = 0.0;
+                $depletedValue = 0.0;
                 $bStmt = $pdo->prepare("SELECT id, remaining_quantity, unit_cost, retail_selling_price FROM inventory_batches WHERE product_id = ? AND branch_id = ? AND remaining_quantity > 0 ORDER BY received_date ASC, id ASC FOR UPDATE");
                 $bStmt->execute([$productId, $branchId]);
                 $updBatch = $pdo->prepare("UPDATE inventory_batches SET remaining_quantity = ? WHERE id = ?");
@@ -362,15 +451,20 @@ class InventoryController
                     ) VALUES (?, 'ADJUSTMENT_OUT', 'STOCK_ADJUSTMENT', NULL, ?, ?, ?, ?)
                 ");
                 foreach ($bStmt->fetchAll(PDO::FETCH_ASSOC) as $b) {
-                    if ($toDeplete <= 0) break;
-                    $take = min($toDeplete, (float)$b['remaining_quantity']);
+                    if ($toDeplete <= 0.001) break;
+                    $take = round(min($toDeplete, (float)$b['remaining_quantity']), 2);
                     $newRem = round((float)$b['remaining_quantity'] - $take, 2);
                     $updBatch->execute([$newRem, (int)$b['id']]);
                     $insBatchTx->execute([
                         (int)$b['id'], -$take, (float)$b['unit_cost'],
                         (float)$b['retail_selling_price'], $newRem,
                     ]);
+                    $depletedQty = round($depletedQty + $take, 2);
+                    $depletedValue = round($depletedValue + $take * (float)$b['unit_cost'], 2);
                     $toDeplete = round($toDeplete - $take, 2);
+                }
+                if ($difference < 0 && $depletedQty > 0.001) {
+                    $txUnitCost = round($depletedValue / $depletedQty, 2);
                 }
             }
 
@@ -381,9 +475,22 @@ class InventoryController
                     quantity, unit_cost, stock_before, stock_after, notes, created_by, branch_id
                 ) VALUES (?, ?, 'STOCK_ADJUSTMENT', NULL, ?, ?, ?, ?, ?, ?, ?)
             ")->execute([
-                $productId, $txType, $difference, $product['purchase_price'],
+                $productId, $txType, $difference, $txUnitCost,
                 $currentBranchStock, $newStock, $reason, $session['userId'], $branchId
             ]);
+
+            $payload['unit_cost'] = $txUnitCost;
+            $payload['adjustment_value'] = round($difference * $txUnitCost, 2);
+
+            // F-05: WAC follows the movement. FIFO derives from
+            // remaining batches (legacy cover at purchase_price);
+            // AVCO blends an IN at purchase price and is unchanged
+            // by an OUT.
+            self::refreshWeightedAvgCost(
+                $pdo, $productId, $globalStockBefore,
+                $difference > 0 ? $difference : 0.0,
+                $difference > 0 ? round($difference * (float)$product['purchase_price'], 2) : 0.0
+            );
 
             Auth::logAudit(
                 $session['userId'],

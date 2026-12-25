@@ -25,23 +25,32 @@ class ReportsController
 
         $pdo = Database::getConnection();
 
-        // 1. Sales & Gross Profit. Period attribution (Claude report
-        // minor, 2026-12-25): a sale counts in its sale period at its
-        // ORIGINAL values, and a sales return counts in the period it
-        // was recorded in — a January return no longer restates
-        // December. The sale row's net_total/cogs_total/gross_profit
-        // are reduced by every return whenever it happens, so the
-        // original COGS/profit are reconstructed by adding back all
-        // returns against the sale (migration 021 stores each
-        // return's reversed COGS/profit), then returns recorded in
-        // THIS period are subtracted below. All-time totals reconcile
-        // exactly with the old sale-date view.
+        // 1. Sales & Gross Profit. One period policy (F-08): a sale
+        // counts in its sale period at its ORIGINAL values; a return
+        // counts in the period it was recorded in; a void counts as a
+        // reversal in the void period (below), so neither a January
+        // return nor a January void restates December. The sale row's
+        // net_total/cogs_total/gross_profit are reduced by every
+        // return whenever it happens, so original COGS/profit are
+        // reconstructed by adding back all returns against the sale
+        // (migration 021), then returns recorded in THIS period are
+        // subtracted below. A VOID sale keeps grand_total/COGS/profit
+        // as snapshot, so it is included here when voided_at is known
+        // and reversed in its void period; legacy VOID rows without
+        // voided_at stay excluded (their reversal period is unknown).
+        // Bridge (F-09): gross_sales (gross lines) - total_discounts
+        // (line discounts + order discount) + total_loading_fees
+        // = original revenue before returns/voids. Loading-fee
+        // changes after the sale are period adjustments when the
+        // sale_loading_fee_adjustments table exists (see below).
         $salesQuery = "
             SELECT
                 COUNT(*) as total_sales_count,
                 COALESCE(SUM(COALESCE(original_grand_total, grand_total)), 0) as total_revenue,
                 COALESCE(SUM(subtotal), 0) as gross_sales,
-                COALESCE(SUM(discount_amount), 0) as total_discounts,
+                COALESCE(SUM(discount_amount), 0) as total_order_discounts,
+                COALESCE(SUM(COALESCE(ld.line_discounts, 0)), 0) as total_line_discounts,
+                COALESCE(SUM(COALESCE(loading_fee, 0)), 0) as total_loading_fees,
                 COALESCE(SUM(cogs_total + COALESCE(ret.cogs_reversed, 0)), 0) as total_cogs,
                 COALESCE(SUM(gross_profit + COALESCE(ret.profit_reversed, 0)), 0) as gross_profit
             FROM sales s
@@ -52,7 +61,14 @@ class ReportsController
                 FROM sales_returns
                 GROUP BY sale_id
             ) ret ON ret.sale_id = s.id
-            WHERE DATE(s.sale_date) >= :d_from AND DATE(s.sale_date) <= :d_to AND s.status = 'COMPLETED'
+            LEFT JOIN (
+                SELECT sale_id, SUM(discount) AS line_discounts
+                FROM sale_items
+                GROUP BY sale_id
+            ) ld ON ld.sale_id = s.id
+            WHERE DATE(s.sale_date) >= :d_from AND DATE(s.sale_date) <= :d_to
+              AND (s.status = 'COMPLETED'
+                   OR (s.status = 'VOID' AND s.voided_at IS NOT NULL))
         ";
 
         $bindings = [':d_from' => $dateFrom, ':d_to' => $dateTo];
@@ -93,6 +109,96 @@ class ReportsController
             (float)$salesData['gross_profit'] - (float)$returnsData['profit_reversed'], 2);
         $salesData['total_sales_returns'] = (float)$returnsData['total_sales_returns'];
 
+        // Voids recorded in this period reverse the original sale
+        // (whatever period it was in), mirroring returns above.
+        $voidQuery = "
+            SELECT
+                COUNT(*) as void_count,
+                COALESCE(SUM(COALESCE(original_grand_total, grand_total)), 0) as void_revenue,
+                COALESCE(SUM(cogs_total), 0) as void_cogs,
+                COALESCE(SUM(gross_profit), 0) as void_profit
+            FROM sales s
+            WHERE s.status = 'VOID' AND s.voided_at IS NOT NULL
+              AND DATE(s.voided_at) >= :d_from AND DATE(s.voided_at) <= :d_to
+        ";
+        $voidBindings = [':d_from' => $dateFrom, ':d_to' => $dateTo];
+        if ($branchId && $branchId !== 'all') {
+            $voidQuery .= " AND s.branch_id = :b_id";
+            $voidBindings[':b_id'] = (int)$branchId;
+        }
+        $vStmt = $pdo->prepare($voidQuery);
+        $vStmt->execute($voidBindings);
+        $voidData = $vStmt->fetch(PDO::FETCH_ASSOC);
+        $salesData['total_revenue'] = round(
+            (float)$salesData['total_revenue'] - (float)$voidData['void_revenue'], 2);
+        $salesData['total_cogs'] = round(
+            (float)$salesData['total_cogs'] - (float)$voidData['void_cogs'], 2);
+        $salesData['gross_profit'] = round(
+            (float)$salesData['gross_profit'] - (float)$voidData['void_profit'], 2);
+
+        // Loading-fee changes (F-08): updateLoadingFee mutates the
+        // sale row, so without a dated adjustment record a later
+        // change restates the sale period. When the
+        // sale_loading_fee_adjustments table exists (migration
+        // pending, see coordinator note), attribute each diff to the
+        // period it was recorded in: in-period sales are shown at
+        // their period-end fee (later diffs removed) and diffs
+        // recorded in this period on earlier sales are added here.
+        // Revenue and gross profit move by the same diff (no COGS).
+        $loadingAdjustment = 0.00;
+        try {
+            $adjQuery = "
+                SELECT COALESCE(SUM(CASE
+                    WHEN DATE(s.sale_date) >= :d_from1 AND DATE(s.sale_date) <= :d_to1
+                         AND DATE(a.created_at) > :d_to2 THEN -a.amount_diff
+                    WHEN DATE(s.sale_date) < :d_from2
+                         AND DATE(a.created_at) >= :d_from3
+                         AND DATE(a.created_at) <= :d_to3 THEN a.amount_diff
+                    ELSE 0 END), 0)
+                FROM sale_loading_fee_adjustments a
+                INNER JOIN sales s ON s.id = a.sale_id
+                WHERE 1=1
+            ";
+            $adjBindings = [
+                ':d_from1' => $dateFrom, ':d_to1' => $dateTo, ':d_to2' => $dateTo,
+                ':d_from2' => $dateFrom, ':d_from3' => $dateFrom, ':d_to3' => $dateTo,
+            ];
+            if ($branchId && $branchId !== 'all') {
+                $adjQuery .= " AND s.branch_id = :b_id";
+                $adjBindings[':b_id'] = (int)$branchId;
+            }
+            $adjStmt = $pdo->prepare($adjQuery);
+            $adjStmt->execute($adjBindings);
+            $loadingAdjustment = round((float)$adjStmt->fetchColumn(), 2);
+        } catch (\Throwable $e) {
+            $loadingAdjustment = 0.00; // Table not migrated yet.
+        }
+        $salesData['total_revenue'] = round(
+            (float)$salesData['total_revenue'] + $loadingAdjustment, 2);
+        $salesData['gross_profit'] = round(
+            (float)$salesData['gross_profit'] + $loadingAdjustment, 2);
+
+        // Inventory adjustments (F-14): shrinkage (OUT) is a loss and
+        // found stock (IN) a gain in the period recorded, at the
+        // unit_cost stored on the adjustment transaction (FIFO cost
+        // for OUT since this batch). Opening stock and branch
+        // transfers are not P&L and are excluded by reference_type.
+        $invAdjQuery = "
+            SELECT COALESCE(SUM(quantity * unit_cost), 0)
+            FROM inventory_transactions
+            WHERE reference_type = 'STOCK_ADJUSTMENT'
+              AND transaction_type IN ('ADJUSTMENT_IN', 'ADJUSTMENT_OUT')
+              AND DATE(created_at) >= :d_from AND DATE(created_at) <= :d_to
+        ";
+        $invAdjBindings = [':d_from' => $dateFrom, ':d_to' => $dateTo];
+        if ($branchId && $branchId !== 'all') {
+            $invAdjQuery .= " AND branch_id = :b_id";
+            $invAdjBindings[':b_id'] = (int)$branchId;
+        }
+        $invAdjStmt = $pdo->prepare($invAdjQuery);
+        $invAdjStmt->execute($invAdjBindings);
+        $inventoryAdjustment = round((float)$invAdjStmt->fetchColumn(), 2);
+
         // 2. Expenses (same branch filter as sales; legacy NULL-branch
         // expenses count only in the all-branches view)
         $expQuery = "
@@ -118,7 +224,7 @@ class ReportsController
         }
 
         $grossProfit = (float)$salesData['gross_profit'];
-        $netProfit = round($grossProfit - $totalExpenses, 2);
+        $netProfit = round($grossProfit - $totalExpenses + $inventoryAdjustment, 2);
         $netMargin = ((float)$salesData['total_revenue'] > 0)
             ? round(($netProfit / (float)$salesData['total_revenue']) * 100, 2)
             : 0.00;
@@ -129,8 +235,19 @@ class ReportsController
             'total_sales_count'   => (int)$salesData['total_sales_count'],
             'total_revenue'       => (float)$salesData['total_revenue'],
             'gross_sales'         => (float)$salesData['gross_sales'],
-            'total_discounts'     => (float)$salesData['total_discounts'],
+            // F-09 bridge: gross_sales - total_discounts
+            // + total_loading_fees - returns - voids
+            // + loading_fee_adjustment = total_revenue.
+            'total_discounts'     => round((float)$salesData['total_line_discounts']
+                + (float)$salesData['total_order_discounts'], 2),
+            'total_line_discounts'  => (float)$salesData['total_line_discounts'],
+            'total_order_discounts' => (float)$salesData['total_order_discounts'],
+            'total_loading_fees'    => (float)$salesData['total_loading_fees'],
+            'loading_fee_adjustment' => $loadingAdjustment,
             'total_sales_returns' => (float)$salesData['total_sales_returns'],
+            'total_voids'         => (float)$voidData['void_revenue'],
+            'void_count'          => (int)$voidData['void_count'],
+            'inventory_adjustment' => $inventoryAdjustment,
             'total_cogs'          => (float)$salesData['total_cogs'],
             'gross_profit'        => $grossProfit,
             'total_expenses'      => $totalExpenses,
@@ -148,9 +265,13 @@ class ReportsController
         $session = Auth::requireAuth($request);
         Auth::requireAdmin($session);
 
-        $limit = (int)($request->query('limit', 10));
+        $limit = max(1, min(100, (int)($request->query('limit', 10))));
         $dateFrom = $request->query('date_from', date('Y-m-01'));
         $dateTo = $request->query('date_to', date('Y-m-d'));
+        // F-10: optional branch filter, same contract as profit-loss
+        // (absent/'all' = every branch). ADMIN-only endpoint, so no
+        // cashier scope guard is needed here.
+        $branchId = $request->query('branch_id');
 
         $pdo = Database::getConnection();
 
@@ -205,6 +326,7 @@ class ReportsController
                 GROUP BY sale_item_id
             ) ret ON ret.sale_item_id = si.id
             WHERE DATE(s.sale_date) >= :d_from AND DATE(s.sale_date) <= :d_to AND s.status = 'COMPLETED'
+            " . (($branchId && $branchId !== 'all') ? " AND s.branch_id = :b_id" : "") . "
             GROUP BY p.id, p.name, p.sku, p.unit, c.name
             HAVING units_sold > 0
             ORDER BY units_sold DESC
@@ -213,6 +335,9 @@ class ReportsController
 
         $stmt->bindValue(':d_from', $dateFrom);
         $stmt->bindValue(':d_to', $dateTo);
+        if ($branchId && $branchId !== 'all') {
+            $stmt->bindValue(':b_id', (int)$branchId, PDO::PARAM_INT);
+        }
         $stmt->bindValue(':limit', $limit, PDO::PARAM_INT);
         $stmt->execute();
         $bestsellers = $stmt->fetchAll(PDO::FETCH_ASSOC);
@@ -245,32 +370,72 @@ class ReportsController
         } elseif ($request->query('branch_id') && $request->query('branch_id') !== 'all') {
             $summaryBranchId = (int)$request->query('branch_id');
         }
-        $branchClause = $summaryBranchId !== null ? " AND branch_id = ?" : "";
-        $branchParams = $summaryBranchId !== null ? [$summaryBranchId] : [];
 
-        // Today sales
-        $todayStmt = $pdo->prepare("
-            SELECT 
-                COUNT(*) as count,
-                COALESCE(SUM(COALESCE(net_total, grand_total)), 0) as revenue,
-                COALESCE(SUM(paid_amount), 0) as paid,
-                " . ($isAdmin ? "COALESCE(SUM(gross_profit), 0) as profit" : "0 as profit") . "
-            FROM sales WHERE DATE(sale_date) = ? AND status = 'COMPLETED'{$branchClause}
-        ");
-        $todayStmt->execute(array_merge([$today], $branchParams));
-        $todayData = $todayStmt->fetch(PDO::FETCH_ASSOC);
+        // Today / month sales (F-18): same period policy as P&L
+        // (F-08) instead of current net_total/gross_profit, which a
+        // later return or void silently restated. Revenue/profit =
+        // original bills dated in the period (VOID snapshot included
+        // when voided_at is known) minus returns and voids recorded
+        // in the period. paid stays the current paid_amount of the
+        // period's completed bills (collections against those bills).
+        // The month is capped at today so a future-dated sale cannot
+        // inflate this month. Branch clause is qualified per query.
+        $periodSales = function (string $from, string $to) use ($pdo, $isAdmin, $summaryBranchId) {
+            $branchSales = $summaryBranchId !== null ? " AND s.branch_id = ?" : "";
+            $branchRet = $summaryBranchId !== null
+                ? " AND COALESCE(sr.branch_id, s.branch_id) = ?" : "";
+            $branchVoid = $summaryBranchId !== null ? " AND branch_id = ?" : "";
+            $bp = $summaryBranchId !== null ? [$summaryBranchId] : [];
 
-        // Monthly sales
-        $monthStmt = $pdo->prepare("
-            SELECT 
-                COUNT(*) as count,
-                COALESCE(SUM(COALESCE(net_total, grand_total)), 0) as revenue,
-                COALESCE(SUM(paid_amount), 0) as paid,
-                " . ($isAdmin ? "COALESCE(SUM(gross_profit), 0) as profit" : "0 as profit") . "
-            FROM sales WHERE DATE(sale_date) >= ? AND status = 'COMPLETED'{$branchClause}
-        ");
-        $monthStmt->execute(array_merge([$thisMonth], $branchParams));
-        $monthData = $monthStmt->fetch(PDO::FETCH_ASSOC);
+            $stmt = $pdo->prepare("
+                SELECT COUNT(*) as count,
+                    COALESCE(SUM(COALESCE(s.original_grand_total, s.grand_total)), 0) as revenue,
+                    COALESCE(SUM(CASE WHEN s.status = 'COMPLETED' THEN s.paid_amount ELSE 0 END), 0) as paid,
+                    " . ($isAdmin
+                        ? "COALESCE(SUM(s.gross_profit + COALESCE(ret.profit_reversed, 0)), 0) as profit"
+                        : "0 as profit") . "
+                FROM sales s
+                LEFT JOIN (
+                    SELECT sale_id, SUM(profit_reversed_amount) AS profit_reversed
+                    FROM sales_returns GROUP BY sale_id
+                ) ret ON ret.sale_id = s.id
+                WHERE DATE(s.sale_date) >= ? AND DATE(s.sale_date) <= ?
+                  AND (s.status = 'COMPLETED'
+                       OR (s.status = 'VOID' AND s.voided_at IS NOT NULL)){$branchSales}
+            ");
+            $stmt->execute(array_merge([$from, $to], $bp));
+            $data = $stmt->fetch(PDO::FETCH_ASSOC);
+
+            $retStmt = $pdo->prepare("
+                SELECT COALESCE(SUM(sr.total_refund_amount), 0) as refunds,
+                       COALESCE(SUM(sr.profit_reversed_amount), 0) as profit_reversed
+                FROM sales_returns sr
+                INNER JOIN sales s ON s.id = sr.sale_id AND s.status = 'COMPLETED'
+                WHERE DATE(sr.created_at) >= ? AND DATE(sr.created_at) <= ?{$branchRet}
+            ");
+            $retStmt->execute(array_merge([$from, $to], $bp));
+            $ret = $retStmt->fetch(PDO::FETCH_ASSOC);
+
+            $voidStmt = $pdo->prepare("
+                SELECT COALESCE(SUM(COALESCE(original_grand_total, grand_total)), 0) as void_revenue,
+                       COALESCE(SUM(gross_profit), 0) as void_profit
+                FROM sales
+                WHERE status = 'VOID' AND voided_at IS NOT NULL
+                  AND DATE(voided_at) >= ? AND DATE(voided_at) <= ?{$branchVoid}
+            ");
+            $voidStmt->execute(array_merge([$from, $to], $bp));
+            $void = $voidStmt->fetch(PDO::FETCH_ASSOC);
+
+            $data['revenue'] = round((float)$data['revenue']
+                - (float)$ret['refunds'] - (float)$void['void_revenue'], 2);
+            $data['profit'] = $isAdmin
+                ? round((float)$data['profit']
+                    - (float)$ret['profit_reversed'] - (float)$void['void_profit'], 2)
+                : 0.0;
+            return $data;
+        };
+        $todayData = $periodSales($today, $today);
+        $monthData = $periodSales($thisMonth, $today);
 
         // Outstanding Receivables & Payables (branch-derived when scoped;
         // supplier payables are ADMIN-only information for cashiers)
@@ -361,7 +526,8 @@ class ReportsController
                 p.purchase_price,
                 p.selling_price,
                 p.current_stock,
-                (p.current_stock * p.purchase_price) as tied_capital,
+                (p.current_stock * CASE WHEN p.weighted_avg_cost > 0
+                     THEN p.weighted_avg_cost ELSE p.purchase_price END) as tied_capital,
                 c.name as category_name,
                 MAX(s.sale_date) as last_sold_date
             FROM products p
@@ -453,12 +619,13 @@ class ReportsController
      *
      * Figure definitions (all for the given Asia/Karachi calendar date;
      * stored timestamps are local time as everywhere else in the system):
-     * - sales_total / sales_count: SUM(net_total) / COUNT of COMPLETED
-     *   sales whose sale_date is that date, grouped by sales.branch_id
-     *   (VOID sales excluded, migration 014). net_total is revenue
-     *   after sales returns (Batch 2, audit item 31), so a return
-     *   recorded later restates the sale day's revenue figure; the
-     *   cash fields below are unaffected and stay on their own dates.
+     * - sales_total / sales_count: SUM(original_grand_total) / COUNT
+     *   of bills whose sale_date is that date, grouped by
+     *   sales.branch_id (F-08 period policy: a later return or void
+     *   no longer restates the sale day; returns and voids reverse
+     *   in their own columns on their own dates below). VOID bills
+     *   with a known voided_at count at their snapshot total;
+     *   legacy VOID rows without voided_at stay excluded.
      * - checkout_cash_received: customer_payments rows created at checkout
      *   (branch_id NULL, linked sale, method Cash) that date, grouped by
      *   the sale's branch. Advance applied at checkout is NOT included
@@ -562,8 +729,11 @@ class ReportsController
             return $stmt->fetchAll(PDO::FETCH_ASSOC);
         };
 
-        foreach ($run("SELECT branch_id, COUNT(*) AS c, COALESCE(SUM(COALESCE(net_total, grand_total)),0) AS t
-                        FROM sales WHERE DATE(sale_date) = ? AND status = 'COMPLETED' GROUP BY branch_id") as $r) {
+        foreach ($run("SELECT branch_id, COUNT(*) AS c, COALESCE(SUM(COALESCE(original_grand_total, grand_total)),0) AS t
+                        FROM sales WHERE DATE(sale_date) = ?
+                          AND (status = 'COMPLETED'
+                               OR (status = 'VOID' AND voided_at IS NOT NULL))
+                        GROUP BY branch_id") as $r) {
             $add($r['branch_id'], 'sales_count', (int)$r['c']);
             $add($r['branch_id'], 'sales_total', $cents($r['t']));
         }

@@ -70,6 +70,12 @@ class OpeningBalancesController
             Response::error('balance_date must be a valid YYYY-MM-DD date.', 422);
             return;
         }
+        // F-22: an opening balance is a past fresh-start figure; a
+        // future date is a typo that would misplace it in reports.
+        if ($balanceDate > date('Y-m-d')) {
+            Response::error('balance_date cannot be in the future.', 422);
+            return;
+        }
 
         $pdo = Database::getConnection();
         $branchStmt = $pdo->prepare("SELECT id FROM branches WHERE id = ? AND status = 'ACTIVE'");

@@ -100,7 +100,7 @@ Then open **phpMyAdmin**, select the new database, *Import* tab, and
 import from your computer, in this order:
 
 1. `php-backend/database.sql` — all tables. A fresh install already
-   includes and records **migrations 001–020** in `schema_migrations`;
+   includes and records **migrations 001-024** in `schema_migrations`;
    do **not** import the individual files in `php-backend/migrations/`
    on a fresh install.
 2. `php-backend/seed.sql` — clean fresh-start seed: roles, one main
@@ -116,8 +116,9 @@ demo data for disposable test databases only.
 > khata balances, stock and settings** and recreates empty tables.
 > Import it exactly once, into a new empty database. To update a live
 > database use migrations (step 8); to restore data use a backup
-> (step 9). The same applies to re-running `seed.sql` over live
-> settings — it overwrites the seeded settings values.
+> (step 9). Re-running `seed.sql` is safe for settings (existing
+> values are kept, only missing keys are inserted), but it is still
+> a fresh-install file; there is no reason to re-run it on live.
 
 ## 4. Upload files (exact layout)
 
@@ -302,9 +303,18 @@ if you see the POS login/storefront instead, the URL prefix or an
 ## 8. Migrations and updates (CLI preferred; ADMIN API route exists)
 
 - **Fresh install:** nothing to run; `database.sql` already records
-  migrations **001–020**. If you have shell access, confirm:
+  migrations **001-024**. If you have shell access, confirm:
   `cd ~/public_html/php-backend && php migrate_schema.php --status`
   → `Pending Migrations: 0`.
+- **Migration 023 pre-flight (existing databases):** it adds foreign
+  keys, CHECKs and uniqueness (one main branch, one OPEN shift per
+  cashier, subcategory name per category). Nothing is deleted or
+  rewritten; if legacy rows violate a rule the migration stops loudly
+  naming the constraint; fix those rows and rerun (applied
+  statements are skipped). Check first in phpMyAdmin:
+  `SELECT COUNT(*) FROM branches WHERE is_main = 1;` (must be 1),
+  duplicate OPEN shifts per cashier, duplicate subcategory names per
+  category (queries are in the migration file header).
 - **Updating an existing live database:** back up first (step 9), upload
   the new `php-backend/` (preserving `.env` and `uploads/`), then run
   pending migrations from the command line only:
@@ -361,9 +371,20 @@ php ~/public_html/php-backend/scripts/backup.php
 - Every dump gets a **SHA-256 checksum sidecar** next to it
   (`<dump>.sql.sha256`, also 600, pruned together with its dump).
   The sidecar proves the dump file is intact and unmodified; it is
-  **not encryption** — dumps are plain SQL containing full business
-  data, protected only by the 700/600 permissions and being outside
-  the web root. Keep any off-server copy in encrypted storage.
+  **not encryption**. By default dumps are **plain SQL** containing
+  full business data (the script prints a WARNING on every run),
+  protected only by the 700/600 permissions and being outside the
+  web root; keep any off-server copy in encrypted storage.
+- **Optional backup encryption:** set `BACKUP_ENCRYPTION_PASSPHRASE`
+  (16+ characters, long random value) in `php-backend/.env` and each
+  dump is encrypted to `<dump>.sql.enc` (AES-256-CBC/PBKDF2 via
+  openssl) with the plain dump deleted; the sidecar then covers the
+  `.enc` file. Store the passphrase in a password manager,
+  **separately from the backups**; without it the backups cannot be
+  restored. Decrypt before a restore (after `--verify` on the
+  `.sql.enc` file), with the passphrase exported in the environment:
+  `openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -in <dump>.sql.enc -out <dump>.sql -pass env:BACKUP_ENCRYPTION_PASSPHRASE`
+  Test one decrypt + restore before relying on it.
 - Schedule it: hPanel *Advanced → Cron Jobs* / cPanel *Cron Jobs*,
   daily (e.g. 02:30), command as above (use the full PHP path the panel
   shows, e.g. `/usr/bin/php`, if plain `php` is not found).
@@ -477,8 +498,9 @@ screen shows a one-time **Create Administrator Account** form.
       number (not a built-in fallback); test inquiry submitted
       successfully
 - [ ] Page refresh on an inner route (e.g. `/sales`) does not 404
-- [ ] `php migrate_schema.php --status` → 0 pending (001–020 applied)
-- [ ] Backup script run once by hand; dump + `.sql.sha256` sidecar
+- [ ] `php migrate_schema.php --status` → 0 pending (001-024 applied)
+- [ ] Backup script run once by hand; dump (`.sql`, or `.sql.enc`
+      when `BACKUP_ENCRYPTION_PASSPHRASE` is set) + `.sha256` sidecar
       exist outside `public_html` (default `~/backups`, permissions
       700/600, 14-day prune active); `backup.php --verify <dump>`
       passes; cron scheduled; one restore tested into a disposable

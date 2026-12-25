@@ -124,7 +124,9 @@ export const PurchasesView: React.FC = () => {
     return total;
   };
 
+  const purchasesSeqRef = useRef(0);
   const fetchData = async (append = false) => {
+    const seq = ++purchasesSeqRef.current;
     if (append) setIsLoadingMore(true); else setIsLoading(true);
     try {
       const [purchRes, supRes, prodRes] = await Promise.all([
@@ -134,6 +136,7 @@ export const PurchasesView: React.FC = () => {
         apiRequest<Supplier[]>('/api/suppliers'),
         apiRequest<Product[]>('/api/products'),
       ]);
+      if (seq !== purchasesSeqRef.current) return;
 
       const failures: string[] = [];
       if (purchRes.success && Array.isArray(purchRes.data)) {
@@ -159,8 +162,10 @@ export const PurchasesView: React.FC = () => {
       console.error('Error fetching purchases data:', err);
       setPageError(append ? 'Could not load more purchases. Loaded rows are unchanged.' : 'Failed to load purchases.');
     } finally {
-      setIsLoading(false);
-      setIsLoadingMore(false);
+      if (seq === purchasesSeqRef.current) {
+        setIsLoading(false);
+        setIsLoadingMore(false);
+      }
     }
   };
 
@@ -997,7 +1002,7 @@ export const PurchasesView: React.FC = () => {
                           </div>
                         </div>
                         <p className="text-[11px] text-stone-500">
-                          Yeh prices sirf is purchase ke batch par lagengi. Purana stock apni purani batch price par hi bikega.
+                          These prices apply only to this purchase batch. Older stock keeps selling at its own batch price.
                         </p>
                       </div>
                     );
@@ -1333,8 +1338,8 @@ export const PurchasesView: React.FC = () => {
               {returnBatches && (
                 <div className="space-y-3">
                   <p className="text-[11px] text-stone-500">
-                    Har batch alag select karein — sirf selected batch katega. Jo maal bik chuka
-                    hai woh return nahi ho sakta, sirf remaining quantity wapas jayegi.
+                    Select each batch separately — only the selected batch is deducted.
+                    Goods already sold cannot be returned; only the remaining quantity goes back.
                   </p>
                   {(returnBatches.items || []).map((item) => (
                     <div key={item.purchase_item_id} className="border border-stone-200 rounded-lg overflow-hidden">
@@ -1350,7 +1355,7 @@ export const PurchasesView: React.FC = () => {
                       </div>
                       {(item.batches || []).length === 0 ? (
                         <p className="px-3 py-2 text-[11px] text-stone-400 italic">
-                          Is bill ka koi batch remaining nahi hai.
+                          No batch of this bill has remaining quantity.
                         </p>
                       ) : (
                         <table className="w-full text-left text-xs">
@@ -1508,8 +1513,8 @@ export const PurchasesView: React.FC = () => {
                   className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs"
                 />
                 <span className="text-[11px] text-stone-500">
-                  Stock branch se deduct hoga aur supplier payable mein credit lagega; zyada credit
-                  advance ban jayega.
+                  Stock will be deducted from the branch and credited to the supplier
+                  payable; any excess credit becomes an advance.
                 </span>
               </div>
 

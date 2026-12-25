@@ -10,8 +10,10 @@ declare(strict_types=1);
  * Local development defaults remain for convenience only.
  */
 
-$appEnv = getenv('APP_ENV') ?: 'development';
-$isProduction = $appEnv === 'production';
+// Production-safe: unset APP_ENV means production, so DB_NAME/
+// DB_USER/DB_PASS must be explicit; local dev sets APP_ENV=local.
+$appEnv = getenv('APP_ENV') ?: 'production';
+$isProduction = !in_array(strtolower(trim($appEnv)), ['local', 'development', 'dev'], true);
 
 $dbName = getenv('DB_NAME') ?: ($isProduction ? '' : 'hardware_store_db');
 $dbUser = getenv('DB_USER') ?: ($isProduction ? '' : 'root');

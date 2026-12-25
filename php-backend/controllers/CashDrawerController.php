@@ -25,6 +25,22 @@ class CashDrawerController
         return (($session['role'] ?? '') === 'ADMIN');
     }
 
+    /** F-21: exact expense<->drawer link column (migration 024). */
+    private static function hasDrawerLinkColumn(PDO $pdo): bool
+    {
+        static $exists = null;
+        if ($exists === null) {
+            try {
+                $exists = (bool)$pdo->query(
+                    "SHOW COLUMNS FROM expenses LIKE 'drawer_expense_id'"
+                )->fetchColumn();
+            } catch (\Throwable $e) {
+                $exists = false;
+            }
+        }
+        return $exists;
+    }
+
     /** Real branch identity for shift slips (never a hard-coded code). */
     private static function branchMeta(PDO $pdo, int $branchId): array
     {
@@ -223,7 +239,7 @@ class CashDrawerController
 
             if ($existingShift) {
                 Database::rollBack();
-                Response::error("You already have an open shift ({$existingShift['shift_code']}). Please close it first.", 400);
+                Response::error("You already have an open shift ({$existingShift['shift_code']}). Please close it first.", 409);
                 return;
             }
 
@@ -265,6 +281,13 @@ class CashDrawerController
             Database::commit();
         } catch (\Throwable $e) {
             Database::rollBack();
+            // Migration 023's one-OPEN-shift-per-cashier unique index
+            // is the backstop if two opens race past the row lock:
+            // that is a friendly conflict, not a server error.
+            if (Idempotency::isUniqueViolation($e)) {
+                Response::error('You already have an open shift. Please close it first.', 409);
+                return;
+            }
             error_log('Failed to open cash drawer shift: ' . $e->getMessage());
             Response::error('Unable to open shift. Please try again.', 500);
             return;
@@ -411,13 +434,25 @@ class CashDrawerController
                 UPDATE cash_drawer_shifts SET drawer_expenses_amount = drawer_expenses_amount + ? WHERE id = ?
             ")->execute([$amount, $shiftId]);
 
-            // Also mirror into main expenses table so financial reports capture it
-            $pdo->prepare("
-                INSERT INTO expenses (title, category, amount, expense_date, payment_method, description, recorded_by, branch_id)
-                VALUES (?, ?, ?, NOW(), 'Cash', ?, ?, ?)
-            ")->execute([
-                "Petty Cash: {$note}", $category, $amount, "From Drawer Shift #{$shiftId} (Paid to: " . ($paidTo ?: 'N/A') . ")", $session['userId'], $shiftBranchId
-            ]);
+            // Also mirror into main expenses table so financial reports
+            // capture it. F-21: record the exact drawer row id when
+            // migration 024's column exists, so deleting this expense
+            // removes exactly this drawer entry.
+            if (self::hasDrawerLinkColumn($pdo)) {
+                $pdo->prepare("
+                    INSERT INTO expenses (title, category, amount, expense_date, payment_method, description, recorded_by, branch_id, drawer_expense_id)
+                    VALUES (?, ?, ?, NOW(), 'Cash', ?, ?, ?, ?)
+                ")->execute([
+                    "Petty Cash: {$note}", $category, $amount, "From Drawer Shift #{$shiftId} (Paid to: " . ($paidTo ?: 'N/A') . ")", $session['userId'], $shiftBranchId, $expenseId
+                ]);
+            } else {
+                $pdo->prepare("
+                    INSERT INTO expenses (title, category, amount, expense_date, payment_method, description, recorded_by, branch_id)
+                    VALUES (?, ?, ?, NOW(), 'Cash', ?, ?, ?)
+                ")->execute([
+                    "Petty Cash: {$note}", $category, $amount, "From Drawer Shift #{$shiftId} (Paid to: " . ($paidTo ?: 'N/A') . ")", $session['userId'], $shiftBranchId
+                ]);
+            }
 
             Auth::logAudit(
                 $session['userId'],

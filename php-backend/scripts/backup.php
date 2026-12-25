@@ -27,9 +27,21 @@ declare(strict_types=1);
  * database credentials. Verify before every restore, and test
  * restores monthly into a disposable/scratch database -- see
  * DEPLOYMENT_CPANEL.md step 9. A checksum proves the file is the one
- * that was written; it is NOT encryption. Dumps are plain SQL: keep
- * the off-server copy in encrypted storage, never commit a dump (or
+ * that was written; it is NOT encryption. Dumps are plain SQL unless
+ * BACKUP_ENCRYPTION_PASSPHRASE is set (see below): keep the
+ * off-server copy in encrypted storage, never commit a dump (or
  * its sidecar) to git.
+ *
+ * Optional encryption (MEDIUM batch): set BACKUP_ENCRYPTION_PASSPHRASE
+ * in the environment/.env (long random value, stored separately from
+ * the backups) and each dump is encrypted with OpenSSL AES-256-CBC +
+ * PBKDF2 to <dump>.sql.enc; the plain dump is deleted. Restore with:
+ *   BACKUP_ENCRYPTION_PASSPHRASE=... openssl enc -d -aes-256-cbc \
+ *     -pbkdf2 -iter 200000 -in <dump>.sql.enc -out <dump>.sql \
+ *     -pass env:BACKUP_ENCRYPTION_PASSPHRASE
+ * Verify the .sql.enc against its sidecar before decrypting.
+ * Without the passphrase the dump is PLAIN SQL and the script says so
+ * on every run; losing the passphrase loses the backups.
  */
 
 if (php_sapi_name() !== 'cli') {
@@ -45,7 +57,7 @@ $firstArg = $argv[1] ?? null;
 if ($firstArg === '--help' || $firstArg === '-h') {
     echo "Usage:\n";
     echo "  php backup.php [output-directory]          write a backup + .sha256 sidecar\n";
-    echo "  php backup.php --verify <dump.sql> [dump.sql.sha256]\n";
+    echo "  php backup.php --verify <dump.sql[.enc]> [sidecar.sha256]\n";
     echo "                                             check a dump against its checksum\n";
     exit(0);
 }
@@ -198,6 +210,41 @@ if ($exitCode !== 0 || !is_file($file) || filesize($file) === 0) {
 @chmod($file, 0600);
 echo "Backup written: {$file} (" . filesize($file) . " bytes)\n";
 
+// Optional encryption at rest. The passphrase travels via the
+// environment (openssl -pass env:...), never on the command line.
+$backupPassphrase = getenv('BACKUP_ENCRYPTION_PASSPHRASE');
+$encrypted = false;
+if (is_string($backupPassphrase) && $backupPassphrase !== '') {
+    if (strlen($backupPassphrase) < 16) {
+        fwrite(STDERR, "BACKUP_ENCRYPTION_PASSPHRASE is too short (minimum 16 characters). Backup aborted; plain dump removed.\n");
+        @unlink($file);
+        exit(1);
+    }
+    $encFile = $file . '.enc';
+    $encCmd = sprintf(
+        'openssl enc -aes-256-cbc -salt -pbkdf2 -iter 200000 -in %s -out %s -pass env:BACKUP_ENCRYPTION_PASSPHRASE',
+        escapeshellarg($file),
+        escapeshellarg($encFile)
+    );
+    exec($encCmd, $encOutput, $encExit);
+    if ($encExit !== 0 || !is_file($encFile) || filesize($encFile) === 0) {
+        // Encryption was requested: never fall back to leaving a
+        // plain dump the operator believes is encrypted.
+        if (is_file($encFile)) {
+            @unlink($encFile);
+        }
+        @unlink($file);
+        fwrite(STDERR, "Backup encryption FAILED (openssl exit {$encExit}). Plain dump removed; no backup kept. Check openssl is installed.\n");
+        exit(1);
+    }
+    @chmod($encFile, 0600);
+    @unlink($file);
+    $file = $encFile;
+    $encrypted = true;
+    echo "Backup encrypted: {$file} (" . filesize($file) . " bytes, AES-256-CBC/PBKDF2)\n";
+    echo "Keep BACKUP_ENCRYPTION_PASSPHRASE stored separately from the backups; without it this dump cannot be restored.\n";
+}
+
 // SHA-256 sidecar in sha256sum format ("<hash>  <basename>"), so both
 // `backup.php --verify <dump>` and `sha256sum -c <dump>.sha256` (run
 // in the backup directory) can prove the dump is intact before a
@@ -224,7 +271,8 @@ $cutoff = time() - 14 * 86400;
 $pruned = 0;
 foreach (scandir($realOutDir) ?: [] as $entry) {
     if (!str_starts_with($entry, $name . '-')
-        || !(str_ends_with($entry, '.sql') || str_ends_with($entry, '.sql.sha256'))) {
+        || !(str_ends_with($entry, '.sql') || str_ends_with($entry, '.sql.sha256')
+            || str_ends_with($entry, '.sql.enc') || str_ends_with($entry, '.sql.enc.sha256'))) {
         continue;
     }
     $oldFile = $realOutDir . '/' . $entry;
@@ -233,7 +281,7 @@ foreach (scandir($realOutDir) ?: [] as $entry) {
     }
     $mtime = filemtime($oldFile);
     if ($mtime !== false && $mtime < $cutoff && @unlink($oldFile)) {
-        if (str_ends_with($entry, '.sql')) {
+        if (str_ends_with($entry, '.sql') || str_ends_with($entry, '.sql.enc')) {
             $pruned++;
             @unlink($oldFile . '.sha256');
         }
@@ -241,5 +289,9 @@ foreach (scandir($realOutDir) ?: [] as $entry) {
 }
 if ($pruned > 0) {
     echo "Pruned {$pruned} backup(s) older than 14 days.\n";
+}
+if (!$encrypted) {
+    echo "WARNING: this backup is PLAIN SQL (not encrypted) and contains full business data.\n";
+    echo "Keep it only in access-controlled/encrypted storage, or set BACKUP_ENCRYPTION_PASSPHRASE (16+ chars) in .env for AES-256 encrypted dumps.\n";
 }
 echo "Keep daily backups for at least 14 days, copy one off-server weekly, and test restore monthly into a disposable database.\n";

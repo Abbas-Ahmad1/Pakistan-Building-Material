@@ -116,13 +116,19 @@ export const SuppliersView: React.FC = () => {
   const reversalIdempotencyRef = useRef<IdempotencyRef>(null);
   const voidOpeningIdempotencyRef = useRef<IdempotencyRef>(null);
 
+  const suppliersSeqRef = useRef(0);
+  const ledgerSeqRef = useRef(0);
+  const [visibleCount, setVisibleCount] = useState(100);
+  const [ledgerVisibleCount, setLedgerVisibleCount] = useState(100);
   const fetchSuppliers = async () => {
+    const seq = ++suppliersSeqRef.current;
     setIsLoading(true);
     try {
       // Payable-only is filtered client-side (see displayedSuppliers) so the
       // KPI totals always cover all suppliers, not just the filtered rows.
       const url = `/api/suppliers?search=${encodeURIComponent(search)}`;
       const res = await apiRequest<Supplier[]>(url);
+      if (seq !== suppliersSeqRef.current) return;
       if (res.success && res.data) {
         setSuppliers(
           res.data.map((sup) => ({
@@ -139,7 +145,7 @@ export const SuppliersView: React.FC = () => {
       console.error('Error fetching suppliers:', err);
       setActionMessage({ type: 'error', text: 'Failed to load suppliers. Please try again.' });
     } finally {
-      setIsLoading(false);
+      if (seq === suppliersSeqRef.current) setIsLoading(false);
     }
   };
 
@@ -323,11 +329,14 @@ export const SuppliersView: React.FC = () => {
     setLedgerData([]);
     setLedgerSummary(null);
     setLedgerError('');
+    setLedgerVisibleCount(100);
     setIsLoadingLedger(true);
+    const seq = ++ledgerSeqRef.current;
     try {
       const res = await apiRequest<SupplierLedgerResponse>(
         `/api/suppliers/${supplier.id}/ledger`
       );
+      if (seq !== ledgerSeqRef.current) return;
       if (res.success && res.data) {
         setLedgerData(
           (res.data.ledger || []).map((e) => ({
@@ -357,7 +366,7 @@ export const SuppliersView: React.FC = () => {
       console.error('Error fetching supplier ledger:', err);
       setLedgerError('Supplier ledger could not be loaded. Please try again.');
     } finally {
-      setIsLoadingLedger(false);
+      if (seq === ledgerSeqRef.current) setIsLoadingLedger(false);
     }
   };
 
@@ -693,7 +702,7 @@ export const SuppliersView: React.FC = () => {
                   </td>
                 </tr>
               ) : (
-                displayedSuppliers.map((s) => (
+                displayedSuppliers.slice(0, visibleCount).map((s) => (
                   <tr key={s.id} className="hover:bg-stone-50/70 transition-colors">
                     <td className="py-3 px-4">
                       <div className="font-bold text-stone-900">{s.company || s.name}</div>
@@ -793,6 +802,11 @@ export const SuppliersView: React.FC = () => {
             </tbody>
           </table>
         </div>
+        {displayedSuppliers.length > visibleCount && (
+          <button type="button" onClick={() => setVisibleCount((v) => v + 100)} className="w-full py-2.5 text-xs font-bold text-amber-800 hover:bg-amber-50 border-t border-stone-200">
+            Show more suppliers (showing {visibleCount} of {displayedSuppliers.length})
+          </button>
+        )}
       </div>
 
       {/* ================= MODAL: PAY VENDOR ================= */}
@@ -1165,7 +1179,7 @@ export const SuppliersView: React.FC = () => {
                   className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs"
                 />
                 <span className="text-[11px] text-stone-500">
-                  Agar asal date maloom nahi to khali chhor dein, koi date invent nahi hogi.
+                  If the original date is not known, leave this blank — no date will be invented.
                 </span>
               </div>
 
@@ -1238,9 +1252,9 @@ export const SuppliersView: React.FC = () => {
             </div>
 
             <p className="text-xs text-stone-600">
-              Poori payment reverse hogi. Jin purchase bills / opening payables par ye lagi thi woh
-              dobara due ho jayenge, advance khatam ho jayega, aur asal record ledger mein reversed
-              nazar aayega.
+              The full payment will be reversed. The purchase bills / opening payables it
+              was applied to will become due again, any advance will be removed, and the
+              original record will show as reversed in the ledger.
             </p>
 
             {reversalError && (
@@ -1261,7 +1275,7 @@ export const SuppliersView: React.FC = () => {
                   type="text"
                   required
                   maxLength={255}
-                  placeholder="e.g. Ghalat amount likha gaya tha"
+                  placeholder="e.g. Wrong amount was entered"
                   value={reversalReason}
                   onChange={(e) => setReversalReason(e.target.value)}
                   className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs"
@@ -1312,9 +1326,9 @@ export const SuppliersView: React.FC = () => {
             </div>
 
             <p className="text-xs text-stone-600">
-              Ye opening payable supplier ke khata se khatam ho jayega aur payable balance kam ho
-              jayega. Record ledger mein Void nazar aayega. Sirf wohi opening payable void ho sakta
-              hai jis par abhi tak koi payment na lagi ho.
+              This opening payable will be removed from the supplier khata and the payable
+              balance will decrease. The record will show as Void in the ledger. Only an
+              opening payable with no payment applied yet can be voided.
             </p>
 
             {voidOpeningError && (
@@ -1335,7 +1349,7 @@ export const SuppliersView: React.FC = () => {
                   type="text"
                   required
                   maxLength={1000}
-                  placeholder="e.g. Ghalat amount / ghalat supplier par lag gaya tha"
+                  placeholder="e.g. Wrong amount / applied to the wrong supplier"
                   value={voidOpeningReason}
                   onChange={(e) => setVoidOpeningReason(e.target.value)}
                   className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs"
@@ -1444,7 +1458,7 @@ export const SuppliersView: React.FC = () => {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-stone-200">
-                    {ledgerData.map((entry, idx) => {
+                    {ledgerData.slice(0, ledgerVisibleCount).map((entry, idx) => {
                       const isVoid =
                         entry.payment_status === 'REVERSED' || entry.payment_status === 'VOID';
                       return (
@@ -1536,6 +1550,11 @@ export const SuppliersView: React.FC = () => {
                     })}
                   </tbody>
                 </table>
+              )}
+              {ledgerData.length > ledgerVisibleCount && (
+                <button type="button" onClick={() => setLedgerVisibleCount((v) => v + 100)} className="w-full py-2.5 mt-2 text-xs font-bold text-amber-800 hover:underline">
+                  Show more ledger entries (showing {ledgerVisibleCount} of {ledgerData.length}; running balance is for the full ledger)
+                </button>
               )}
             </div>
           </div>

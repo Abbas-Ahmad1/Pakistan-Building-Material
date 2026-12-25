@@ -728,7 +728,7 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                           <Building className="w-3.5 h-3.5 text-amber-700" />
                           <span>Branch:</span>
                           <span className="font-bold text-stone-900 bg-white px-1.5 py-0.5 rounded border border-amber-200">
-                            {currentSale.branch_name || 'Main Store'} {currentSale.branch_code ? `(${currentSale.branch_code})` : ''}
+                            {currentSale.branch_name || 'Branch not recorded'} {currentSale.branch_code ? `(${currentSale.branch_code})` : ''}
                           </span>
                         </div>
                         <div className="flex items-center space-x-1.5 text-amber-900">

@@ -5,6 +5,7 @@ namespace App\Controllers;
 
 use App\Core\Auth;
 use App\Core\Policy;
+use App\Core\RateLimiter;
 use App\Core\Database;
 use App\Core\Request;
 use App\Core\Response;
@@ -48,6 +49,12 @@ class AuthController
      */
     public function setupStatus(Request $request, array $params = []): void
     {
+        // Unauthenticated + touches the DB: throttle per IP.
+        if (!RateLimiter::hit('auth:setup-status:' . $request->getClientIp(),
+                RateLimiter::limitFromEnv('RATE_LIMIT_PUBLIC_PER_MINUTE', 120))) {
+            Response::error('Too many requests. Please try again shortly.', 429);
+            return;
+        }
         $pdo = Database::getConnection();
         $count = (int)$pdo->query("SELECT COUNT(*) FROM users")->fetchColumn();
         Response::success([
@@ -91,13 +98,17 @@ class AuthController
             $this->clearFailedAttempts($pdo, ['setup-token'], $ip);
         }
 
-        $name = trim((string)$request->body('name', ''));
-        $username = trim((string)$request->body('username', ''));
-        $email = trim((string)$request->body('email', ''));
-        $password = (string)$request->body('password', '');
+        $name = trim((string)$request->stringBody('name', ''));
+        $username = trim((string)$request->stringBody('username', ''));
+        $email = trim((string)$request->stringBody('email', ''));
+        $password = (string)$request->stringBody('password', '');
 
         if ($name === '' || $username === '' || $email === '' || $password === '') {
             Response::error('Name, username, email and password are required.', 422);
+            return;
+        }
+        if (strlen($name) > 100 || strlen($username) > 50 || strlen($email) > 100) {
+            Response::error('Name, username or email is too long.', 422);
             return;
         }
         if (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
@@ -160,6 +171,9 @@ class AuthController
                 (int)$branchId,
             ]);
             $userId = (int)$pdo->lastInsertId();
+            // Audit inside the transaction: the first ADMIN must
+            // never exist without its audit row.
+            Auth::logAudit($userId, 'INITIAL_SETUP', 'Auth', $userId, 'First administrator account created via one-time setup', $request->getClientIp());
             $pdo->commit();
         } catch (\Throwable $e) {
             if ($pdo->inTransaction()) {
@@ -170,7 +184,6 @@ class AuthController
             return;
         }
 
-        Auth::logAudit($userId, 'INITIAL_SETUP', 'Auth', $userId, 'First administrator account created via one-time setup', $request->getClientIp());
         Response::success(['id' => $userId, 'username' => $username], 'Administrator account created. Please sign in.', 201);
     }
 
@@ -185,12 +198,20 @@ class AuthController
      */
     public function login(Request $request, array $params = []): void
     {
-        $username = trim((string)$request->body('username', ''));
-        $password = (string)$request->body('password', '');
+        $username = trim((string)$request->stringBody('username', ''));
+        $password = (string)$request->stringBody('password', '');
         $ip = $request->getClientIp();
 
         if ($username === '' || $password === '') {
-            Response::error('Username and password are required.', 400);
+            Response::error('Username and password are required.', 422);
+            return;
+        }
+        // Overall login volume per IP (successes included): the
+        // failure lockouts below do not stop bcrypt-cost flooding
+        // or success-path abuse. Generous for a shared shop NAT.
+        if (!RateLimiter::hit('auth:login:' . $ip,
+                RateLimiter::limitFromEnv('RATE_LIMIT_LOGIN_PER_MINUTE', 120))) {
+            Response::error('Too many login attempts. Please try again shortly.', 429);
             return;
         }
 
@@ -262,17 +283,29 @@ class AuthController
             return;
         }
 
-        $this->recordAttempt($pdo, $attemptKey, $ip, true);
-        $this->clearFailedAttempts($pdo, $identifiers, $ip);
-
-        $token = Auth::createSession(
-            (int)$user['id'],
-            $branchId,
-            $ip,
-            $_SERVER['HTTP_USER_AGENT'] ?? null
-        );
-
-        Auth::logAudit((int)$user['id'], 'LOGIN', 'Auth', (int)$user['id'], "User logged in via branch {$branch['name']}", $ip);
+        // Session, attempt bookkeeping and audit commit together:
+        // no live session without its audit row, and a failed
+        // session insert does not clear the failure history.
+        $pdo->beginTransaction();
+        try {
+            $this->recordAttempt($pdo, $attemptKey, $ip, true);
+            $this->clearFailedAttempts($pdo, $identifiers, $ip);
+            $token = Auth::createSession(
+                (int)$user['id'],
+                $branchId,
+                $ip,
+                $_SERVER['HTTP_USER_AGENT'] ?? null
+            );
+            Auth::logAudit((int)$user['id'], 'LOGIN', 'Auth', (int)$user['id'], "User logged in via branch {$branch['name']}", $ip);
+            $pdo->commit();
+        } catch (\Throwable $e) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            error_log('Login session creation failed: ' . $e->getMessage());
+            Response::error('Login failed. Please try again.', 500);
+            return;
+        }
 
         Response::success([
             'token' => $token,
@@ -308,10 +341,12 @@ class AuthController
             $stmt->execute([...$identifiers, $ip, self::LOCKOUT_MINUTES]);
             return (int)$stmt->fetchColumn() >= $maxFailed;
         } catch (\Throwable $e) {
-            // If migration 007 has not run yet, do not lock everyone out;
-            // the migration is part of this stage's deployment checklist.
-            error_log('Login rate-limit check unavailable: ' . $e->getMessage());
-            return false;
+            // Fail CLOSED (MEDIUM batch): if the attempts table is
+            // missing/broken (migration 007 not run), unlimited
+            // password guessing is worse than a visible lockout
+            // that forces the deployment to be fixed.
+            error_log('Login rate-limit check unavailable (failing closed): ' . $e->getMessage());
+            return true;
         }
     }
 
@@ -345,8 +380,8 @@ class AuthController
             $knownStmt->execute([...$identifiers, $ip]);
             return (int)$knownStmt->fetchColumn() === 0;
         } catch (\Throwable $e) {
-            error_log('Login global rate-limit check unavailable: ' . $e->getMessage());
-            return false;
+            error_log('Login global rate-limit check unavailable (failing closed): ' . $e->getMessage());
+            return true;
         }
     }
 
@@ -362,8 +397,8 @@ class AuthController
             $stmt->execute([$ip, self::LOCKOUT_MINUTES]);
             return (int)$stmt->fetchColumn() >= self::IP_FAILED_ATTEMPTS;
         } catch (\Throwable $e) {
-            error_log('Login IP rate-limit check unavailable: ' . $e->getMessage());
-            return false;
+            error_log('Login IP rate-limit check unavailable (failing closed): ' . $e->getMessage());
+            return true;
         }
     }
 
@@ -403,8 +438,8 @@ class AuthController
     public function changePassword(Request $request, array $params = []): void
     {
         $session = Auth::requireAuth($request);
-        $current = (string)$request->body('current_password', '');
-        $new = (string)$request->body('new_password', '');
+        $current = (string)$request->stringBody('current_password', '');
+        $new = (string)$request->stringBody('new_password', '');
 
         if ($current === '' || $new === '') {
             Response::error('Current and new password are required.', 422);
@@ -441,15 +476,27 @@ class AuthController
         }
         $this->clearFailedAttempts($pdo, [$attemptKey], $ip);
 
-        $pdo->prepare("UPDATE users SET password_hash = ? WHERE id = ?")
-            ->execute([password_hash($new, PASSWORD_BCRYPT), $session['userId']]);
-
+        // Password change, session revocation and audit are one
+        // transaction: never a new password with old sessions still
+        // alive because a later step failed.
         $token = $request->getBearerToken();
-        if ($token) {
-            Auth::revokeOtherSessions((int)$session['userId'], $token);
+        $pdo->beginTransaction();
+        try {
+            $pdo->prepare("UPDATE users SET password_hash = ? WHERE id = ?")
+                ->execute([password_hash($new, PASSWORD_BCRYPT), $session['userId']]);
+            if ($token) {
+                Auth::revokeOtherSessions((int)$session['userId'], $token);
+            }
+            Auth::logAudit((int)$session['userId'], 'CHANGE_PASSWORD', 'Auth', (int)$session['userId'], 'Password changed; other sessions revoked', $request->getClientIp());
+            $pdo->commit();
+        } catch (\Throwable $e) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            error_log('Password change failed: ' . $e->getMessage());
+            Response::error('Password change failed. Please try again.', 500);
+            return;
         }
-
-        Auth::logAudit((int)$session['userId'], 'CHANGE_PASSWORD', 'Auth', (int)$session['userId'], 'Password changed; other sessions revoked', $request->getClientIp());
         Response::success(null, 'Password changed successfully. Other sessions have been signed out.');
     }
 
@@ -517,9 +564,11 @@ class AuthController
         Auth::requireAdmin($session);
         $token = $request->getBearerToken();
 
-        $branchId = (int)$request->body('branch_id', 0);
+        $branchIdRaw = $request->body('branch_id', 0);
+        $branchId = is_int($branchIdRaw) || (is_string($branchIdRaw) && preg_match('/^\d+$/', trim($branchIdRaw)))
+            ? (int)$branchIdRaw : 0;
         if ($branchId <= 0) {
-            Response::error('Branch ID is required.', 400);
+            Response::error('Branch ID is required.', 422);
             return;
         }
 
@@ -533,9 +582,19 @@ class AuthController
             return;
         }
 
-        Auth::updateSessionBranch($token, $branchId);
-
-        Auth::logAudit($session['userId'], 'SWITCH_BRANCH', 'Branches', $branchId, "Switched session to branch: {$branch['name']}", $request->getClientIp());
+        $pdo->beginTransaction();
+        try {
+            Auth::updateSessionBranch($token, $branchId);
+            Auth::logAudit($session['userId'], 'SWITCH_BRANCH', 'Branches', $branchId, "Switched session to branch: {$branch['name']}", $request->getClientIp());
+            $pdo->commit();
+        } catch (\Throwable $e) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            error_log('Branch switch failed: ' . $e->getMessage());
+            Response::error('Branch switch failed. Please try again.', 500);
+            return;
+        }
 
         Response::success([
             'branch_id'   => (int)$branch['id'],

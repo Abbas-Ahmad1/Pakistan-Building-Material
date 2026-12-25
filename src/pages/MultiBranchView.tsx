@@ -74,6 +74,8 @@ export const MultiBranchView: React.FC = () => {
   // there is no brand filter; search covers name/SKU/category)
   const [matrixSearch, setMatrixSearch] = useState('');
   const [cementOnly, setCementOnly] = useState(false);
+  const [matrixVisibleCount, setMatrixVisibleCount] = useState(100);
+  const [transfersVisibleCount, setTransfersVisibleCount] = useState(50);
 
   // Modals
   const [showTransferModal, setShowTransferModal] = useState(false);
@@ -380,11 +382,9 @@ export const MultiBranchView: React.FC = () => {
                 <span className="px-2 py-0.5 bg-amber-500/30 text-amber-300 text-[11px] font-bold rounded uppercase tracking-wide">
                   Live Multi-Store Inventory Matrix
                 </span>
-                <h3 className="text-sm font-bold">
-                  Per-Branch Stock Breakdown (Falcon Cement, Fauji, Lucky, Cherat, Bestway & More)
-                </h3>
+                <h3 className="text-sm font-bold">Per-Branch Stock Breakdown</h3>
                 <p className="text-xs text-stone-300">
-                  Example: <strong>Falcon Cement</strong> has 50 bags in Branch 1 (Main Store), 20 bags in Branch 2 (Gulberg), and 0 in Branch 3.
+                  Each row shows live stock per branch and the total across all branches.
                 </p>
               </div>
 
@@ -471,7 +471,7 @@ export const MultiBranchView: React.FC = () => {
                         </td>
                       </tr>
                     ) : (
-                      filteredMatrix.map((item) => (
+                      filteredMatrix.slice(0, matrixVisibleCount).map((item) => (
                         <tr key={item.id} className="hover:bg-amber-50/30 transition-colors">
                           <td className="py-3 px-4">
                             <div className="font-bold text-stone-900">{item.name}</div>
@@ -525,6 +525,11 @@ export const MultiBranchView: React.FC = () => {
                   </tbody>
                 </table>
               </div>
+              {filteredMatrix.length > matrixVisibleCount && (
+                <button type="button" onClick={() => setMatrixVisibleCount((v) => v + 100)} className="w-full py-2.5 text-xs font-bold text-amber-800 hover:bg-amber-50 border-t border-stone-200">
+                  Show more products (showing {matrixVisibleCount} of {filteredMatrix.length})
+                </button>
+              )}
             </div>
           </div>
         )}
@@ -572,7 +577,7 @@ export const MultiBranchView: React.FC = () => {
                       </td>
                     </tr>
                   ) : (
-                    transfers.map((t) => (
+                    transfers.slice(0, transfersVisibleCount).map((t) => (
                       <tr key={t.id} className="hover:bg-stone-50">
                         <td className="py-3 px-4 font-mono font-bold text-stone-900">
                           {t.transfer_number}
@@ -600,13 +605,18 @@ export const MultiBranchView: React.FC = () => {
                           </span>
                         </td>
                         <td className="py-3 px-4 text-stone-700">
-                          {t.created_by_name || 'Admin'}
+                          {t.created_by_name || '—'}
                         </td>
                       </tr>
                     ))
                   )}
                 </tbody>
               </table>
+              {transfers.length > transfersVisibleCount && (
+                <button type="button" onClick={() => setTransfersVisibleCount((v) => v + 50)} className="w-full py-2.5 text-xs font-bold text-amber-800 hover:bg-amber-50 border-t border-stone-200">
+                  Show more transfers (showing {transfersVisibleCount} of {transfers.length})
+                </button>
+              )}
             </div>
           </div>
         )}

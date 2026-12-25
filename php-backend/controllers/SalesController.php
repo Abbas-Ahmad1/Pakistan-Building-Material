@@ -20,6 +20,68 @@ use PDO;
 class SalesController
 {
     /**
+     * F-05: keep products.weighted_avg_cost maintained after stock
+     * movements (purchases already did; sales/returns/voids did not,
+     * so WAC went stale as cheap/expensive batches left or came
+     * back). FIFO: derive from remaining batches, valuing legacy
+     * stock beyond batch cover at purchase_price (same fallback as
+     * inventory valuation). AVCO/WEIGHTED_AVERAGE: a sale leaves the
+     * moving average unchanged by definition, so only an inward
+     * restore blends (caller passes the pre-restore global stock and
+     * the restored qty/value). No stock left: keep the last WAC so
+     * the next inward blends against a sane figure.
+     */
+    private static function refreshWeightedAvgCost(
+        PDO $pdo, int $productId,
+        ?float $avcoStockBefore = null, float $avcoInQty = 0.0, float $avcoInValue = 0.0
+    ): void {
+        $methodStmt = $pdo->query(
+            "SELECT `value` FROM settings WHERE `key` = 'inventory_costing_method' LIMIT 1"
+        );
+        $method = strtoupper(trim((string)($methodStmt ? $methodStmt->fetchColumn() : 'FIFO')));
+        $isAvco = in_array($method, ['WEIGHTED_AVERAGE', 'AVCO'], true);
+
+        $prodStmt = $pdo->prepare(
+            'SELECT current_stock, purchase_price, weighted_avg_cost FROM products WHERE id = ?'
+        );
+        $prodStmt->execute([$productId]);
+        $prod = $prodStmt->fetch(PDO::FETCH_ASSOC);
+        if (!$prod) {
+            return;
+        }
+        $globalStock = (float)$prod['current_stock'];
+        if ($globalStock <= 0.001) {
+            return;
+        }
+        if ($isAvco) {
+            if ($avcoStockBefore === null || $avcoInQty <= 0.001) {
+                return; // Outward AVCO movement: average unchanged.
+            }
+            $oldWac = (float)$prod['weighted_avg_cost'] > 0
+                ? (float)$prod['weighted_avg_cost'] : (float)$prod['purchase_price'];
+            $before = max(0.0, $avcoStockBefore);
+            $newWac = round(($before * $oldWac + $avcoInValue) / $globalStock, 2);
+        } else {
+            $batchStmt = $pdo->prepare(
+                'SELECT COALESCE(SUM(remaining_quantity), 0) AS qty,
+                        COALESCE(SUM(remaining_quantity * unit_cost), 0) AS value
+                 FROM inventory_batches
+                 WHERE product_id = ? AND remaining_quantity > 0'
+            );
+            $batchStmt->execute([$productId]);
+            $batch = $batchStmt->fetch(PDO::FETCH_ASSOC);
+            $legacyQty = max(0.0, $globalStock - (float)$batch['qty']);
+            $newWac = round(
+                ((float)$batch['value'] + $legacyQty * (float)$prod['purchase_price'])
+                / $globalStock, 2);
+        }
+        if ($newWac >= 0) {
+            $pdo->prepare('UPDATE products SET weighted_avg_cost = ? WHERE id = ?')
+                ->execute([$newWac, $productId]);
+        }
+    }
+
+    /**
      * GET /api/sales
      */
     public function index(Request $request, array $params = []): void
@@ -253,6 +315,9 @@ class SalesController
             Response::error('Sale invoice not found.', 404);
             return;
         }
+        // s.* must not leak the idempotency key/hash to any client:
+        // knowing another sale's key would let it be replayed/probed.
+        unset($sale['idempotency_key'], $sale['idempotency_request_hash']);
 
         if (!$isAdmin && (int)($sale['branch_id'] ?? 0) !== (int)$session['branchId']) {
             Response::error('Sale invoice not found.', 404);
@@ -621,7 +686,7 @@ class SalesController
             $reservedByProduct = [];
 
             $prodStmt = $pdo->prepare("
-                SELECT id, name, sku, unit, purchase_price, selling_price, wholesale_price, current_stock
+                SELECT id, name, sku, unit, purchase_price, selling_price, wholesale_price, current_stock, status
                 FROM products WHERE id = ? FOR UPDATE
             ");
 
@@ -631,18 +696,31 @@ class SalesController
 
             foreach ($items as $item) {
                 $pId = (int)($item['product_id'] ?? 0);
-                $qty = (float)($item['quantity'] ?? 0);
+                $qtyRaw = $item['quantity'] ?? 0;
+                $qty = is_numeric($qtyRaw) ? (float)$qtyRaw : 0.0;
                 $discount = round((float)($item['discount'] ?? 0), 2);
 
-                if ($pId <= 0 || $qty <= 0) {
-                    throw new \Exception('Each sale item needs a valid product and positive quantity.');
+                // F-15: quantities are DECIMAL(12,2) everywhere. A
+                // finer fraction (0.001, 1.005) would be rounded by
+                // the database while money/stock math used the raw
+                // value, desyncing the two. Reject, never silently
+                // round a quantity the cashier typed.
+                if ($pId <= 0 || $qty <= 0 || abs($qty - round($qty, 2)) > 0.0000001) {
+                    throw new \Exception('Each sale item needs a valid product and a positive quantity with at most 2 decimal places.');
                 }
+                $qty = round($qty, 2);
 
                 $prodStmt->execute([$pId]);
                 $prod = $prodStmt->fetch(PDO::FETCH_ASSOC);
 
                 if (!$prod) {
                     throw new \Exception("Product ID #{$pId} not found in catalog.");
+                }
+                // F-17: discontinued/inactive products are not
+                // sellable, even by direct API call with a known id
+                // (POS search already hides them).
+                if (($prod['status'] ?? 'active') !== 'active') {
+                    throw new \Exception("'{$prod['name']}' is {$prod['status']} and cannot be sold. Reactivate it first if this is a mistake.");
                 }
 
                 $bsStmt->execute([$branchId, $pId]);
@@ -669,8 +747,10 @@ class SalesController
                 // 0..quantity and is stored truthfully with its
                 // remaining balance, never forced to full delivery.
                 if (isset($item['delivered_quantity']) && $item['delivered_quantity'] !== null && $item['delivered_quantity'] !== '') {
-                    if (!is_numeric($item['delivered_quantity'])) {
-                        throw new \Exception("Invalid delivered quantity for '{$prod['name']}'.");
+                    if (!is_numeric($item['delivered_quantity'])
+                        || abs((float)$item['delivered_quantity']
+                               - round((float)$item['delivered_quantity'], 2)) > 0.0000001) {
+                        throw new \Exception("Invalid delivered quantity for '{$prod['name']}' (at most 2 decimal places).");
                     }
                     $deliveredQty = round((float)$item['delivered_quantity'], 2);
                     if ($deliveredQty < -0.001 || $deliveredQty > $qty + 0.001) {
@@ -773,12 +853,20 @@ class SalesController
             // included portion (grand_total * rate / (100 + rate)) shown
             // as a receipt breakdown when settings tax_rate > 0.
             $subtotal = round($subtotal ?? 0, 2);
-            if ($discountAmount > $subtotal) {
-                throw new \Exception('Discount cannot exceed the subtotal.');
-            }
             $itemDiscountTotal = 0.00;
             foreach ($processedItems as $piCheck) {
                 $itemDiscountTotal += (float)$piCheck['discount'];
+            }
+            $itemDiscountTotal = round($itemDiscountTotal, 2);
+            // F-07: the order discount is capped at the NET goods
+            // value (subtotal minus line discounts), not the gross
+            // subtotal. Before, line discounts of 900 on a 1000 bill
+            // plus a 500 order discount passed whenever a loading fee
+            // kept the grand total positive — the discount was
+            // silently eating the loading fee / going negative on
+            // goods, which also broke the return refund factor.
+            if ($discountAmount > round($subtotal - $itemDiscountTotal, 2) + 0.005) {
+                throw new \Exception('Discount cannot exceed the net goods value (subtotal minus line discounts). Loading fee cannot be discounted.');
             }
             // Cashier total discount (line + order) capped at 5% of
             // the goods subtotal (owner decision, major 1).
@@ -993,6 +1081,11 @@ class SalesController
                     $userId, $branchId
                 ]);
             }
+            // F-05: WAC follows the batches that remain (FIFO);
+            // AVCO average is unchanged by a sale (helper no-ops).
+            foreach (array_unique(array_column($processedItems, 'product_id')) as $wacPid) {
+                self::refreshWeightedAvgCost($pdo, (int)$wacPid);
+            }
 
             $grossProfit = round($grandTotal - $cogsTotal, 2);
 
@@ -1191,7 +1284,8 @@ class SalesController
                       'Invalid shift', 'Discount cannot',
                       'Paid amount cannot', 'Sale total cannot', 'valid product',
                       'Walk-in customers cannot', 'not found in catalog', 'not found.',
-                      'Delivered quantity', 'Invalid delivered quantity'];
+                      'Delivered quantity', 'Invalid delivered quantity',
+                      'cannot be sold'];
             foreach ($known as $needle) {
                 if (str_contains($msg, $needle)) {
                     Response::error($msg, 422);
@@ -1221,21 +1315,28 @@ class SalesController
         }
         $pdo = Database::getConnection();
         $prodStmt = $pdo->prepare(
-            "SELECT id, name, selling_price, wholesale_price FROM products WHERE id = ?"
+            "SELECT id, name, selling_price, wholesale_price, status FROM products WHERE id = ?"
         );
         $reservedByProduct = [];
         $quoted = [];
         foreach ($items as $item) {
             $pId = (int)($item['product_id'] ?? 0);
-            $qty = (float)($item['quantity'] ?? 0);
-            if ($pId <= 0 || $qty <= 0) {
-                Response::error('Each item needs a valid product and positive quantity.', 422);
+            $qtyRaw = $item['quantity'] ?? 0;
+            $qty = is_numeric($qtyRaw) ? (float)$qtyRaw : 0.0;
+            if ($pId <= 0 || $qty <= 0
+                || abs($qty - round($qty, 2)) > 0.0000001) {
+                Response::error('Each item needs a valid product and positive quantity with at most 2 decimal places.', 422);
                 return;
             }
+            $qty = round($qty, 2);
             $prodStmt->execute([$pId]);
             $prod = $prodStmt->fetch(PDO::FETCH_ASSOC);
             if (!$prod) {
                 Response::error("Product ID #{$pId} not found in catalog.", 422);
+                return;
+            }
+            if (($prod['status'] ?? 'active') !== 'active') {
+                Response::error("'{$prod['name']}' is {$prod['status']} and cannot be sold.", 422);
                 return;
             }
             $tier = strtolower(trim((string)($item['price_tier'] ?? 'retail'))) === 'wholesale'
@@ -1820,6 +1921,7 @@ class SalesController
             $items = $itemsStmt->fetchAll(PDO::FETCH_ASSOC);
             $cogsReversed = 0.0;
             $stockRestored = [];
+            $wacRestore = []; // F-05
             foreach ($items as $item) {
                 $productId = (int)$item['product_id'];
                 $qty = (float)$item['quantity'];
@@ -1866,6 +1968,19 @@ class SalesController
                     'cogs_reversed' => $restore['cogs_reversed'],
                     'layers' => $restore['layers'],
                 ];
+                if (!isset($wacRestore[$productId])) {
+                    $wacRestore[$productId] = [
+                        'stock_before' => $stockBefore, 'qty' => 0.0, 'value' => 0.0,
+                    ];
+                }
+                $wacRestore[$productId]['qty'] += $qty;
+                $wacRestore[$productId]['value'] += (float)$restore['cogs_reversed'];
+            }
+            foreach ($wacRestore as $wacPid => $wacData) {
+                self::refreshWeightedAvgCost(
+                    $pdo, (int)$wacPid,
+                    $wacData['stock_before'], $wacData['qty'], $wacData['value']
+                );
             }
 
             // A becomes advance again: REVERSAL rows, payments untouched.
@@ -2166,8 +2281,9 @@ class SalesController
                     throw new CustomerPaymentException('Each return item must be an object with quantity.', 422);
                 }
                 $qtyRaw = $ri['quantity'] ?? $ri['return_quantity'] ?? null;
-                if ($qtyRaw === null || !is_numeric($qtyRaw)) {
-                    throw new CustomerPaymentException('Each return item needs a numeric quantity.', 422);
+                if ($qtyRaw === null || !is_numeric($qtyRaw)
+                    || abs((float)$qtyRaw - round((float)$qtyRaw, 2)) > 0.0000001) {
+                    throw new CustomerPaymentException('Each return item needs a numeric quantity with at most 2 decimal places.', 422);
                 }
                 $returnQty = round((float)$qtyRaw, 2);
                 if ($returnQty < 0) {
@@ -2491,6 +2607,7 @@ class SalesController
 
             $cogsReversedTotal = 0.00;
             $profitReversedTotal = 0.00;
+            $wacRestore = []; // F-05: per-product restore for WAC refresh
             $remainingAfterTotal = 0.00;
             $deliveredTotal = 0.00;
             foreach ($saleItems as $si) {
@@ -2547,6 +2664,19 @@ class SalesController
                     "Sale return #{$returnNumber} on Invoice #{$sale['invoice_number']}",
                     $userId, $branchId,
                 ]);
+                if (!isset($wacRestore[$pr['product_id']])) {
+                    $wacRestore[$pr['product_id']] = [
+                        'stock_before' => $stockBefore, 'qty' => 0.0, 'value' => 0.0,
+                    ];
+                }
+                $wacRestore[$pr['product_id']]['qty'] += (float)$pr['returned_quantity'];
+                $wacRestore[$pr['product_id']]['value'] += (float)$restore['cogs_reversed'];
+            }
+            foreach ($wacRestore as $wacPid => $wacData) {
+                self::refreshWeightedAvgCost(
+                    $pdo, (int)$wacPid,
+                    $wacData['stock_before'], $wacData['qty'], $wacData['value']
+                );
             }
 
             // Record the exact COGS/profit this return reversed
@@ -2944,8 +3074,9 @@ class SalesController
                     throw new CustomerPaymentException('Each delivery item must be an object with delivered_quantity.', 422);
                 }
                 $qtyRaw = $it['delivered_quantity'] ?? $it['quantity'] ?? null;
-                if ($qtyRaw === null || !is_numeric($qtyRaw)) {
-                    throw new CustomerPaymentException('Each delivery item needs a numeric delivered_quantity.', 422);
+                if ($qtyRaw === null || !is_numeric($qtyRaw)
+                    || abs((float)$qtyRaw - round((float)$qtyRaw, 2)) > 0.0000001) {
+                    throw new CustomerPaymentException('Each delivery item needs a numeric delivered_quantity with at most 2 decimal places.', 422);
                 }
                 $delQty = round((float)$qtyRaw, 2);
                 if ($delQty < 0) {
@@ -3140,13 +3271,17 @@ class SalesController
             }
 
             $customerId = !empty($sale['customer_id']) ? (int)$sale['customer_id'] : null;
+            $isWalkInCustomer = false;
             if ($customerId !== null) {
                 $custStmt = $pdo->prepare(
-                    "SELECT id, outstanding_balance FROM customers WHERE id = ? FOR UPDATE"
+                    "SELECT id, outstanding_balance, is_walk_in FROM customers WHERE id = ? FOR UPDATE"
                 );
                 $custStmt->execute([$customerId]);
-                if (!$custStmt->fetch(PDO::FETCH_ASSOC)) {
+                $custRow = $custStmt->fetch(PDO::FETCH_ASSOC);
+                if (!$custRow) {
                     $customerId = null;
+                } else {
+                    $isWalkInCustomer = (int)($custRow['is_walk_in'] ?? 0) === 1;
                 }
             }
 
@@ -3168,6 +3303,23 @@ class SalesController
                 $storeCredit = round($reduction - $dueOffset, 2);
                 // Never credit back more than was actually received.
                 $storeCredit = round(min($storeCredit, $paidBefore), 2);
+            }
+            // F-12: the shared walk-in customer must never gain
+            // khata credit or udhaar from a fee change (same rule as
+            // walk-in returns). An increase would put due on the
+            // shared khata; a reduction past the due would park the
+            // excess as shared store credit another walk-in could
+            // spend. Both are refused: refund/collect the difference
+            // in cash against a named customer bill instead. A
+            // reduction that only cancels existing due stays allowed.
+            if ($isWalkInCustomer && ($diff > 0.005 || $storeCredit > 0.005)) {
+                Database::rollBack();
+                Response::error(
+                    'Walk-in bill ki loading fee is tarah change nahi ho sakti: farq shared walk-in khate mein credit/udhaar ban jayega. '
+                    . '(A loading-fee change on a walk-in bill cannot create shared khata credit or due; settle the difference in cash or use a named customer.)',
+                    422
+                );
+                return;
             }
             $newPaid = round($paidBefore - $storeCredit, 2);
             $newDue = round(max(0.0, $newNetTotal - $newPaid), 2);
@@ -3194,6 +3346,28 @@ class SalesController
                 $newFee, $newGrandTotal, $newOriginalTotal, $newNetTotal,
                 $newPaid, $newDue, $newPaymentStatus, $taxAfter, $diff, $saleId,
             ]);
+
+            // F-08: dated adjustment record so P&L can attribute the
+            // diff to this period instead of restating the sale
+            // period. Table arrives via migration (coordinator note);
+            // until then the audit log below is the only record and
+            // P&L keeps the old behaviour.
+            if (abs($diff) > 0.005) {
+                $adjTable = $pdo->query(
+                    "SHOW TABLES LIKE 'sale_loading_fee_adjustments'"
+                )->fetchColumn();
+                if ($adjTable) {
+                    $pdo->prepare(
+                        "INSERT INTO sale_loading_fee_adjustments
+                            (sale_id, branch_id, old_fee, new_fee, amount_diff, created_by)
+                         VALUES (?, ?, ?, ?, ?, ?)"
+                    )->execute([
+                        $saleId,
+                        $sale['branch_id'] !== null ? (int)$sale['branch_id'] : null,
+                        $currentFee, $newFee, $diff, (int)$session['userId'],
+                    ]);
+                }
+            }
 
             $storeCreditPaymentId = null;
             if ($customerId !== null) {

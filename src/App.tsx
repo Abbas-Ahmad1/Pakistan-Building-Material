@@ -75,8 +75,6 @@ const BarcodeGeneratorView = lazyWithRetry(() =>
   import('./pages/BarcodeGeneratorView').then((m) => ({ default: m.BarcodeGeneratorView })));
 const MultiBranchView = lazyWithRetry(() =>
   import('./pages/MultiBranchView').then((m) => ({ default: m.MultiBranchView })));
-const PhasePlaceholder = lazyWithRetry(() =>
-  import('./pages/PhasePlaceholder').then((m) => ({ default: m.PhasePlaceholder })));
 import { Sidebar } from './components/layout/Sidebar';
 import { ErrorBoundary } from './components/common/ErrorBoundary';
 import { Navbar } from './components/layout/Navbar';
@@ -142,6 +140,10 @@ const MainLayout: React.FC = () => {
   // Back/Forward and manual hash edits.
   useEffect(() => {
     const onHashChange = () => {
+      // In-page anchors (e.g. storefront #catalog) are not routes:
+      // only #/... hashes drive navigation, anything else is left to
+      // the browser's normal anchor scrolling.
+      if (window.location.hash && !window.location.hash.startsWith('#/')) return;
       const route = parseHash();
       if (route === 'login') {
         if (isAuthenticated) {
@@ -357,12 +359,7 @@ const MainLayout: React.FC = () => {
       case 'settings':
         return <SettingsView onBack={() => navigate('dashboard')} />;
       default:
-        return (
-          <PhasePlaceholder
-            viewId={currentView}
-            onBackToDashboard={() => navigate('dashboard')}
-          />
-        );
+        return <Dashboard onNavigate={navigate} />;
     }
   };
 

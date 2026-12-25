@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Receipt,
   Search,
@@ -68,7 +68,9 @@ export const SalesRegister: React.FC = () => {
   const [showLookupModal, setShowLookupModal] = useState(false);
   const [lookupInitialTab, setLookupInitialTab] = useState<'details' | 'payment' | 'delivery' | 'returns' | 'history'>('details');
 
+  const salesSeqRef = useRef(0);
   const fetchSales = async (append = false) => {
+    const seq = ++salesSeqRef.current;
     if (append) setIsLoadingMore(true); else setIsLoading(true);
     try {
       let url = `/api/sales?search=${encodeURIComponent(search)}&limit=${PAGE_SIZE}&offset=${append ? sales.length : 0}`;
@@ -77,6 +79,7 @@ export const SalesRegister: React.FC = () => {
       if (saleStatus !== 'ALL') url += `&status=${saleStatus}`;
 
       const res = await apiRequest<Sale[]>(url);
+      if (seq !== salesSeqRef.current) return;
 
       if (res.success && Array.isArray(res.data)) {
         const merged = append
@@ -106,8 +109,10 @@ export const SalesRegister: React.FC = () => {
       console.error('Error fetching sales register:', err);
       setPageError(append ? 'Could not load more invoices. Loaded rows are unchanged.' : 'Failed to load sales register.');
     } finally {
-      setIsLoading(false);
-      setIsLoadingMore(false);
+      if (seq === salesSeqRef.current) {
+        setIsLoading(false);
+        setIsLoadingMore(false);
+      }
     }
   };
 
@@ -226,7 +231,7 @@ export const SalesRegister: React.FC = () => {
           <div className="mt-2 text-2xl font-black text-stone-900">
             {summary.total_invoices}
           </div>
-          <span className="text-[11px] text-stone-500">Processed through POS</span>
+          <span className="text-[11px] text-stone-500">Matching the filters below</span>
         </div>
 
         <div className="p-4 bg-white rounded-xl border border-stone-200 shadow-xs">
@@ -237,7 +242,7 @@ export const SalesRegister: React.FC = () => {
           <div className="mt-2 text-2xl font-black text-stone-900">
             Rs. {(Number(summary.total_revenue) || 0).toLocaleString()}
           </div>
-          <span className="text-[11px] text-stone-500">Gross billings amount</span>
+          <span className="text-[11px] text-stone-500">Gross billings, matching filters</span>
         </div>
 
         <div className="p-4 bg-white rounded-xl border border-stone-200 shadow-xs">
@@ -248,7 +253,7 @@ export const SalesRegister: React.FC = () => {
           <div className="mt-2 text-2xl font-black text-emerald-700">
             Rs. {(Number(summary.total_collected) || 0).toLocaleString()}
           </div>
-          <span className="text-[11px] text-stone-500">Paid upfront or settled</span>
+          <span className="text-[11px] text-stone-500">Paid on matching invoices</span>
         </div>
 
         <div className="p-4 bg-white rounded-xl border border-stone-200 shadow-xs">
@@ -259,7 +264,7 @@ export const SalesRegister: React.FC = () => {
           <div className="mt-2 text-2xl font-black text-rose-700">
             Rs. {(Number(summary.total_due) || 0).toLocaleString()}
           </div>
-          <span className="text-[11px] text-stone-500">Pending customer credit (Khata)</span>
+          <span className="text-[11px] text-stone-500">Pending khata on matching invoices</span>
         </div>
       </div>
 
@@ -278,7 +283,7 @@ export const SalesRegister: React.FC = () => {
 
         <div className="flex items-center space-x-2 w-full md:w-auto">
           {/* Status Filter */}
-          <select
+          <select aria-label="Filter by payment status"
             value={paymentStatus}
             onChange={(e) => setPaymentStatus(e.target.value)}
             className="px-3 py-2 bg-stone-50 border border-stone-200 rounded-lg text-xs font-semibold text-stone-700 focus:outline-none"
@@ -290,7 +295,7 @@ export const SalesRegister: React.FC = () => {
           </select>
 
           {/* Payment Method Filter */}
-          <select
+          <select aria-label="Filter by payment method"
             value={paymentMethod}
             onChange={(e) => setPaymentMethod(e.target.value)}
             className="px-3 py-2 bg-stone-50 border border-stone-200 rounded-lg text-xs font-semibold text-stone-700 focus:outline-none"
@@ -303,7 +308,7 @@ export const SalesRegister: React.FC = () => {
           </select>
 
           {/* Sale Status Filter (Completed / Void) */}
-          <select
+          <select aria-label="Filter by sale status"
             value={saleStatus}
             onChange={(e) => setSaleStatus(e.target.value)}
             className="px-3 py-2 bg-stone-50 border border-stone-200 rounded-lg text-xs font-semibold text-stone-700 focus:outline-none"

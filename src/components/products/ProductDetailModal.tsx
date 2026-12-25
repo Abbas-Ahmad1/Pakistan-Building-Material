@@ -59,6 +59,7 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
   const [isLoadingHistory, setIsLoadingHistory] = useState(false);
   const [isLoadingBatches, setIsLoadingBatches] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [batchesError, setBatchesError] = useState<string | null>(null);
 
   useEffect(() => {
     if (productId && isOpen) {
@@ -126,9 +127,15 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
       });
     } else if (productId && isOpen && activeTab === 'batches') {
       setIsLoadingBatches(true);
+      setBatchesError(null);
+      const requestedId = productId;
       apiRequest<InventoryBatch[]>(`/api/products/${productId}/batches`).then((res) => {
+        if (requestedId !== productId) return;
         if (res.success && res.data) {
           setBatches(res.data);
+        } else {
+          setBatches([]);
+          setBatchesError(res.message || 'Stock batches could not be loaded.');
         }
         setIsLoadingBatches(false);
       });
@@ -577,6 +584,8 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
                   <RefreshCw className="w-5 h-5 animate-spin text-amber-700" />
                   <span>Loading batch allocations...</span>
                 </div>
+              ) : batchesError ? (
+                <div className="py-8 text-center text-xs text-rose-700 font-semibold">{batchesError}</div>
               ) : batches.length === 0 ? (
                 <div className="p-8 bg-stone-50 rounded-xl border border-stone-200 text-xs text-stone-500 text-center">
                   <Boxes className="w-6 h-6 text-stone-300 mx-auto mb-2" />

@@ -59,6 +59,13 @@ class Router
 
     public function dispatch(string $method, string $uri, Request $request): void
     {
+        if ($request->isBodyTooLarge()) {
+            Response::error('Request body is too large.', 413);
+        }
+        if ($request->hasInvalidJson() && in_array($method, ['POST', 'PUT', 'PATCH'], true)) {
+            Response::error('Request body is not valid JSON.', 422);
+        }
+
         // Clean URI: remove query string
         $path = parse_url($uri, PHP_URL_PATH) ?: '/';
 
@@ -112,7 +119,24 @@ class Router
             }
         }
 
-        Response::error("Route not found: [{$method}] {$path}", 404);
+        // Path exists under another method: honest 405 (with Allow)
+        // instead of a misleading 404. The path itself is not echoed
+        // back into the response body.
+        $allowed = [];
+        foreach ($this->routes as $route) {
+            if (preg_match($route['regex'], $path)
+                || (preg_match('#(/api/.*)$#', $path, $m) && preg_match($route['regex'], $m[1]))) {
+                $allowed[$route['method']] = true;
+            }
+        }
+        if ($allowed !== []) {
+            if (!headers_sent()) {
+                header('Allow: ' . implode(', ', array_keys($allowed)));
+            }
+            Response::error('Method not allowed for this route.', 405);
+        }
+
+        Response::error('Route not found.', 404);
     }
 
     private function executeHandler(callable|array $handler, Request $request, array $params): void

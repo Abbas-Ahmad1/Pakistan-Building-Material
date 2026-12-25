@@ -25,7 +25,7 @@ const defaultSettings: StoreSettings = {
   allow_negative_stock: 'false',
   store_logo: '',
   silver_rate_per_gram: 260,
-  invoice_footer: 'Goods once sold can be exchanged within 7 days with original invoice.',
+  invoice_footer: '',
 };
 
 interface SettingsContextType {

@@ -1,6 +1,6 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { idempotencyKeyFor, IdempotencyRef } from '../../utils/idempotency';
-import { Category, Supplier } from '../../types';
+import { Category, Product, Supplier } from '../../types';
 import { apiRequest } from '../../services/api';
 import { useSettings } from '../../context/SettingsContext';
 import {
@@ -48,6 +48,61 @@ export const BulkPriceModal: React.FC<BulkPriceModalProps> = ({
 
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [previewProducts, setPreviewProducts] = useState<Product[] | null>(null);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [confirmedPreview, setConfirmedPreview] = useState(false);
+
+  // Preview loads the full active catalog so the scope count and
+  // sample old -> new prices match what the server will change.
+  useEffect(() => {
+    if (!isOpen) return;
+    setConfirmedPreview(false);
+    setPreviewError(null);
+    let cancelled = false;
+    apiRequest<Product[]>('/api/products?status=active').then((res) => {
+      if (cancelled) return;
+      if (res.success && Array.isArray(res.data)) setPreviewProducts(res.data);
+      else setPreviewError(res.message || 'Preview could not be loaded.');
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen]);
+
+  const preview = useMemo(() => {
+    if (!previewProducts) return null;
+    const scoped = previewProducts.filter((p) =>
+      targetScope === 'category'
+        ? String(p.category_id) === selectedCategoryId
+        : targetScope === 'supplier'
+        ? String(p.supplier_id ?? '') === selectedSupplierId
+        : true
+    );
+    const raw = Math.abs(Number(adjustmentValue) || 0);
+    const rows = scoped.map((p) => {
+      const oldPrice = Number(p.selling_price) || 0;
+      const cost = Number(p.purchase_price) || 0;
+      let newPrice = oldPrice;
+      if (actionType === 'PERCENTAGE_INCREASE') newPrice = oldPrice * (1 + raw / 100);
+      else if (actionType === 'PERCENTAGE_DECREASE') newPrice = oldPrice * (1 - raw / 100);
+      else if (actionType === 'FIXED_AMOUNT_ADD') newPrice = oldPrice + raw;
+      else if (p.pricing_mode === 'MARKUP' && Number(p.markup_percentage) > 0)
+        newPrice = cost * (1 + Number(p.markup_percentage) / 100);
+      else if (p.pricing_mode === 'MARGIN' && Number(p.margin_percentage) > 0 && Number(p.margin_percentage) < 100)
+        newPrice = cost / (1 - Number(p.margin_percentage) / 100);
+      newPrice = Math.round(Math.max(0, newPrice) * 100) / 100;
+      if (roundTo > 0 && newPrice > 0) {
+        const rounded = Math.round(newPrice / roundTo) * roundTo;
+        newPrice = Math.round((rounded > 0 ? rounded : newPrice) * 100) / 100;
+      }
+      return { product: p, oldPrice, newPrice, cost };
+    });
+    return {
+      rows,
+      changed: rows.filter((r) => Math.abs(r.newPrice - r.oldPrice) > 0.001 && r.newPrice > 0),
+      belowCost: rows.filter((r) => r.newPrice > 0 && r.cost > 0 && r.newPrice < r.cost),
+    };
+  }, [previewProducts, targetScope, selectedCategoryId, selectedSupplierId, actionType, adjustmentValue, roundTo]);
 
   if (!isOpen) return null;
 
@@ -67,6 +122,14 @@ export const BulkPriceModal: React.FC<BulkPriceModalProps> = ({
     const rawValue = Math.abs(Number(adjustmentValue) || 0);
     if (actionType !== 'RECALCULATE_FROM_COST' && rawValue <= 0) {
       setError('Please enter an adjustment value greater than 0.');
+      return;
+    }
+    if (actionType === 'PERCENTAGE_DECREASE' && rawValue >= 100) {
+      setError('Percentage decrease must be less than 100%.');
+      return;
+    }
+    if (!confirmedPreview) {
+      setError('Please review the preview below and tick the confirmation box first.');
       return;
     }
 
@@ -415,6 +478,55 @@ export const BulkPriceModal: React.FC<BulkPriceModalProps> = ({
                 className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs focus:ring-2 focus:ring-amber-600 focus:outline-none"
               />
             </div>
+          </div>
+
+          {/* Preview: scope count + sample old -> new before applying */}
+          <div className="p-3 bg-stone-50 rounded-xl border border-stone-200 text-xs space-y-2">
+            <p className="font-bold text-stone-800">Preview</p>
+            {previewError ? (
+              <p className="text-rose-700 font-semibold">
+                Preview could not be loaded ({previewError}). Close and reopen to retry before applying.
+              </p>
+            ) : !preview ? (
+              <p className="text-stone-500">Loading catalog for preview…</p>
+            ) : (
+              <>
+                <p className="text-stone-600">
+                  <strong className="text-stone-900">{preview.rows.length}</strong> product(s) in scope,{' '}
+                  <strong className="text-stone-900">{preview.changed.length}</strong> price(s) will change.
+                  {preview.belowCost.length > 0 && (
+                    <span className="text-rose-700 font-bold">
+                      {' '}{preview.belowCost.length} would sell below purchase cost.
+                    </span>
+                  )}
+                </p>
+                {preview.changed.slice(0, 8).map((r) => (
+                  <div key={r.product.id} className="flex justify-between gap-3 text-stone-600">
+                    <span className="truncate">{r.product.name}</span>
+                    <span className="font-mono shrink-0">
+                      Rs. {r.oldPrice.toLocaleString()} → <strong className="text-stone-900">Rs. {r.newPrice.toLocaleString()}</strong>
+                    </span>
+                  </div>
+                ))}
+                {preview.changed.length > 8 && (
+                  <p className="text-stone-400">…and {preview.changed.length - 8} more.</p>
+                )}
+                {preview.changed.length === 0 && (
+                  <p className="text-stone-500">No prices would change with these settings.</p>
+                )}
+              </>
+            )}
+            <label className="flex items-start gap-2 pt-1 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={confirmedPreview}
+                onChange={(e) => setConfirmedPreview(e.target.checked)}
+                className="mt-0.5 rounded text-amber-700"
+              />
+              <span className="text-stone-700 font-semibold">
+                I reviewed this preview and want to apply it to the products in scope.
+              </span>
+            </label>
           </div>
 
           <div className="p-3 bg-amber-50 rounded-xl border border-amber-200 text-xs text-amber-900 leading-relaxed">

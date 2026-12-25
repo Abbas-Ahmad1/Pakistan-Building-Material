@@ -262,9 +262,13 @@ export const PosTerminal: React.FC = () => {
         });
       } else {
         setActiveShift(null);
+        if (!res.success) {
+          setErrorMsg(res.message || 'Cash drawer shift status could not be loaded. Cash sales are paused until it loads.');
+        }
       }
     } catch (_) {
       setActiveShift(null);
+      setErrorMsg('Cash drawer shift status could not be loaded. Cash sales are paused until it loads.');
     } finally {
       setIsLoadingShift(false);
     }
@@ -280,9 +284,13 @@ export const PosTerminal: React.FC = () => {
         apiRequest<Customer[]>('/api/customers'),
       ]);
 
+      const failures: string[] = [];
       if (prodRes.success && prodRes.data) setProducts(prodRes.data);
-      else if (!prodRes.success) setErrorMsg(prodRes.message || 'Products could not be loaded.');
+      else failures.push(prodRes.message || 'Products could not be loaded.');
       if (catRes.success && catRes.data) setCategories(catRes.data);
+      else failures.push(catRes.message || 'Categories could not be loaded.');
+      if (!custRes.success) failures.push(custRes.message || 'Customers could not be loaded; khata lookup may be incomplete.');
+      if (failures.length) setErrorMsg(failures.join(' '));
       if (custRes.success && custRes.data) {
         setCustomers(custRes.data);
         // No walk-in default: every bill needs a customer mobile.
@@ -450,7 +458,7 @@ export const PosTerminal: React.FC = () => {
         setErrorMsg(null);
         return true;
       }
-      setErrorMsg(`'${product.name}' out of stock hai — cart mein add nahi hua.`);
+      setErrorMsg(`'${product.name}' is out of stock and was not added to the cart.`);
       return true; // recognised product; do not fall through to invoice
     };
 
@@ -735,7 +743,19 @@ export const PosTerminal: React.FC = () => {
   const cashierDiscountCap = Math.floor(cartSubtotal * CASHIER_DISCOUNT_CAP_PERCENT) / 100;
   const discountOverCashierCap =
     !isAdmin && (Number(orderDiscount) || 0) > cashierDiscountCap + 0.005;
-  const cashierCapError = `Cashier discount limit is ${CASHIER_DISCOUNT_CAP_PERCENT}% (max Rs. ${cashierDiscountCap.toLocaleString()} on this bill). Zyada discount ADMIN se karwayein.`;
+  const cashierCapError = `Cashier discount limit is ${CASHIER_DISCOUNT_CAP_PERCENT}% (max Rs. ${cashierDiscountCap.toLocaleString()} on this bill). Ask an ADMIN for a larger discount.`;
+  // Discount/paid guards shared by checkout and estimate: a discount
+  // larger than the goods subtotal (or negative) would silently make
+  // the bill free/negative; the server cap is the backstop, not the UX.
+  const discountValidationError = (): string | null => {
+    const discount = Number(orderDiscount) || 0;
+    if (!Number.isFinite(discount) || discount < 0) return 'Discount cannot be negative.';
+    if (discount > cartSubtotal + 0.005)
+      return `Discount (Rs. ${discount.toLocaleString()}) cannot exceed the goods subtotal (Rs. ${cartSubtotal.toLocaleString()}).`;
+    if (cart.some((item) => !(item.quantity > 0) || !(item.unitPrice >= 0) || item.discount < 0))
+      return 'A cart line has an invalid quantity, price or line discount. Please fix the cart.';
+    return null;
+  };
 
   // Merge duplicate product+tier lines (audit item 3) before sending:
   // addToCart already merges on add, this is the safety net so the
@@ -800,7 +820,7 @@ export const PosTerminal: React.FC = () => {
       <div className="flex items-start space-x-1.5 px-2 py-1.5 rounded-lg bg-rose-50 border border-rose-300 text-rose-800 text-[11px] font-bold" role="alert">
         <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-px" />
         <span>
-          Stock se zyada: cart mein {over.qty} {over.unit}, available sirf {Math.max(0, over.stock)} {over.unit} — quantity kam karein, warna checkout par bill nahi banega.
+          More than available stock: cart has {over.qty} {over.unit}, only {Math.max(0, over.stock)} {over.unit} available — reduce the quantity or checkout will fail.
         </span>
       </div>
     );
@@ -988,7 +1008,7 @@ export const PosTerminal: React.FC = () => {
     if (!newCustomerForm.name.trim()) return;
     const canonical = normalizePkMobile(newCustomerForm.phone);
     if (!canonical) {
-      setErrorMsg('Customer ka mobile number lazmi hai aur durust likhein, maslan 03001234567.');
+      setErrorMsg('A valid customer mobile number is required, e.g. 03001234567.');
       return;
     }
 
@@ -1039,7 +1059,7 @@ export const PosTerminal: React.FC = () => {
     }
 
     if (!canonicalMobile) {
-      setErrorMsg('Customer ka mobile number lazmi hai. Bill customer ke khate mein jayega. (Customer mobile number is required, e.g. 03001234567.)');
+      setErrorMsg('Customer mobile number is required (e.g. 03001234567). The bill is recorded on the customer khata.');
       return;
     }
 
@@ -1048,6 +1068,15 @@ export const PosTerminal: React.FC = () => {
       return;
     }
 
+    const discountError = discountValidationError();
+    if (discountError) {
+      setErrorMsg(discountError);
+      return;
+    }
+    if (!Number.isFinite(numPaid) || numPaid < 0) {
+      setErrorMsg('Paid amount cannot be negative.');
+      return;
+    }
     if (discountOverCashierCap) {
       setErrorMsg(cashierCapError);
       return;
@@ -1258,13 +1287,18 @@ export const PosTerminal: React.FC = () => {
       return;
     }
 
+    const discountError = discountValidationError();
+    if (discountError) {
+      setErrorMsg(discountError);
+      return;
+    }
     if (discountOverCashierCap) {
       setErrorMsg(cashierCapError);
       return;
     }
 
     if (customerMobile.trim() !== '' && !canonicalMobile) {
-      setErrorMsg('Mobile number durust likhein, maslan 03001234567, ya khaali chhor dein.');
+      setErrorMsg('Enter a valid mobile number, e.g. 03001234567, or leave it blank.');
       return;
     }
 
@@ -1426,7 +1460,7 @@ export const PosTerminal: React.FC = () => {
   const renderCustomerMobileFields = (idSuffix: string) => (
     <div className="p-3.5 bg-stone-50 border border-stone-200 border-l-4 border-l-amber-600 rounded-xl space-y-2.5">
       <label htmlFor={`customer-mobile-${idSuffix}`} className="block text-[11px] font-bold uppercase tracking-wide text-stone-700">
-        Customer Mobile Number * (lazmi)
+        Customer Mobile Number * (required)
       </label>
       <input
         id={`customer-mobile-${idSuffix}`}
@@ -1440,7 +1474,7 @@ export const PosTerminal: React.FC = () => {
       />
       {customerMobile.trim() !== '' && !canonicalMobile && (
         <p className="text-[11px] font-semibold text-rose-700">
-          Mobile number durust likhein, maslan 03001234567.
+          Enter a valid mobile number, e.g. 03001234567.
         </p>
       )}
       {matchedCustomer && (
@@ -1903,7 +1937,7 @@ export const PosTerminal: React.FC = () => {
                     Contractor & Khata Section
                   </h4>
                   <p className="text-[11px] text-stone-500">
-                    Mobile number lazmi hai — bill customer ke khate mein jayega
+                    Mobile number is required — the bill is recorded on the customer khata
                   </p>
                 </div>
               </div>
@@ -2277,7 +2311,7 @@ export const PosTerminal: React.FC = () => {
                               ? 'bg-amber-100 text-amber-800 border border-amber-200'
                               : 'bg-stone-100 text-stone-700 hover:bg-stone-200'
                           }`}
-                          title={isAdmin ? 'Toggle Retail / Wholesale Price' : 'Wholesale price sirf ADMIN laga sakta hai'}
+                          title={isAdmin ? 'Toggle Retail / Wholesale Price' : 'Only an ADMIN can apply the wholesale price'}
                         >
                           {item.priceTier === 'wholesale' ? 'Wholesale' : 'Retail'}
                         </button>
@@ -2338,7 +2372,7 @@ export const PosTerminal: React.FC = () => {
               </div>
               {!isAdmin && (
                 <p className={`text-[11px] text-right ${discountOverCashierCap ? 'text-rose-700 font-bold' : 'text-stone-400'}`}>
-                  Cashier discount limit: max {CASHIER_DISCOUNT_CAP_PERCENT}% (Rs. {cashierDiscountCap.toLocaleString()}). Zyada discount ADMIN se karwayein.
+                  Cashier discount limit: max {CASHIER_DISCOUNT_CAP_PERCENT}% (Rs. {cashierDiscountCap.toLocaleString()}). Ask an ADMIN for a larger discount.
                 </p>
               )}
 
@@ -2822,7 +2856,7 @@ export const PosTerminal: React.FC = () => {
                           <button
                             type="button"
                             disabled={!isAdmin}
-                            title={isAdmin ? 'Toggle Retail / Wholesale Price' : 'Wholesale price sirf ADMIN laga sakta hai'}
+                            title={isAdmin ? 'Toggle Retail / Wholesale Price' : 'Only an ADMIN can apply the wholesale price'}
                             onClick={() => togglePriceTier(item.product.id)}
                             className="text-[11px] font-bold px-2 py-0.5 rounded bg-stone-100 text-stone-700 disabled:opacity-60 disabled:cursor-not-allowed"
                           >
@@ -2858,7 +2892,7 @@ export const PosTerminal: React.FC = () => {
                   </div>
                   {!isAdmin && (
                     <p className={`text-[11px] text-right ${discountOverCashierCap ? 'text-rose-700 font-bold' : 'text-stone-400'}`}>
-                      Cashier discount limit: max {CASHIER_DISCOUNT_CAP_PERCENT}% (Rs. {cashierDiscountCap.toLocaleString()}). Zyada discount ADMIN se karwayein.
+                      Cashier discount limit: max {CASHIER_DISCOUNT_CAP_PERCENT}% (Rs. {cashierDiscountCap.toLocaleString()}). Ask an ADMIN for a larger discount.
                     </p>
                   )}
                   <div className="flex items-center justify-between">

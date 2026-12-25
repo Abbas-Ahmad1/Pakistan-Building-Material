@@ -261,7 +261,7 @@ export const BarcodeGeneratorView: React.FC = () => {
                 }`}
               >
                 A4 Sheet
-                <span className="block text-[11px] font-normal opacity-80">24 per sheet</span>
+                <span className="block text-[11px] font-normal opacity-80">63.5x33.9 mm · 24/sheet</span>
               </button>
             </div>
 
@@ -339,6 +339,16 @@ export const BarcodeGeneratorView: React.FC = () => {
               </select>
             </div>
 
+            {products.length >= 500 && (
+              <p className="text-[11px] font-semibold text-amber-800">
+                Only the first 500 products are loaded — search by name/SKU if an item is missing.
+              </p>
+            )}
+            {filteredProducts.length > 30 && (
+              <p className="text-[11px] text-stone-500">
+                Showing first 30 of {filteredProducts.length} matches — refine the search to narrow the list.
+              </p>
+            )}
             {/* Product list */}
             <div className="max-h-60 overflow-y-auto divide-y divide-stone-100 border border-stone-200 rounded-lg">
               {isLoading ? (
@@ -462,16 +472,11 @@ export const BarcodeGeneratorView: React.FC = () => {
           </div>
 
           {/* Printable Container */}
+          <style>{`@media print { @page { size: A4; margin: 8mm; } }`}</style>
           <div
             id="barcode-print-sheet"
             data-print-area="barcode-labels"
-            className={`bg-white shadow-xl p-6 rounded border border-stone-300 w-full min-h-[600px] overflow-y-auto print:shadow-none print:p-0 print:rounded-none print:border-none print:min-h-0 print:overflow-visible ${
-              labelType === 'shelf'
-                ? 'grid grid-cols-1 sm:grid-cols-2 gap-4'
-                : labelType === 'compact'
-                ? 'grid grid-cols-2 sm:grid-cols-3 gap-3'
-                : 'grid grid-cols-2 sm:grid-cols-3 gap-2.5'
-            }`}
+            className="bg-white shadow-xl p-6 rounded border border-stone-300 w-full min-h-[600px] overflow-y-auto print:shadow-none print:p-0 print:rounded-none print:border-none print:min-h-0 print:overflow-visible flex flex-wrap content-start gap-3 print:gap-[2mm]"
           >
             {expandedPrintList.length === 0 ? (
               <div className="col-span-full py-24 px-6 text-center text-stone-500 text-sm">
@@ -490,7 +495,8 @@ export const BarcodeGeneratorView: React.FC = () => {
                   return (
                     <div
                       key={idx}
-                      className="border border-stone-400 p-2.5 rounded bg-white flex flex-col justify-between text-center text-stone-900 h-28 print:break-inside-avoid"
+                      style={{ width: '38mm', height: '25mm' }}
+                      className="border border-stone-400 p-1.5 rounded bg-white flex flex-col justify-between text-center text-stone-900 overflow-hidden print:break-inside-avoid shrink-0"
                     >
                       {showStoreName && (
                         <div className="text-[9px] font-black uppercase tracking-wider text-stone-500 truncate">
@@ -500,7 +506,7 @@ export const BarcodeGeneratorView: React.FC = () => {
                       <div className="font-black text-xs leading-tight truncate">{prod.name}</div>
 
                       <div className="my-0.5">
-                        <LabelBarcode value={codeValue} width={120} height={26} />
+                        <LabelBarcode value={codeValue} width={110} height={22} />
                       </div>
 
                       <div className="flex justify-between items-center text-[10px] font-bold px-1 border-t border-stone-200 pt-0.5">
@@ -513,11 +519,18 @@ export const BarcodeGeneratorView: React.FC = () => {
                   );
                 }
 
-                // Default: Shelf Edge Tag
+                // Shelf Edge 60x35mm, or A4 sheet label 63.5x33.9mm
+                // (3 x 8 = 24 per A4 sheet) — exact physical sizes so
+                // printed labels match the chosen format.
                 return (
                   <div
                     key={idx}
-                    className="border-2 border-stone-800 p-3 rounded bg-white flex flex-col justify-between text-stone-900 shadow-xs h-36 print:shadow-none print:break-inside-avoid"
+                    style={
+                      labelType === 'sheet'
+                        ? { width: '63.5mm', height: '33.9mm' }
+                        : { width: '60mm', height: '35mm' }
+                    }
+                    className="border-2 border-stone-800 p-2 rounded bg-white flex flex-col justify-between text-stone-900 shadow-xs overflow-hidden print:shadow-none print:break-inside-avoid shrink-0"
                   >
                     <div className="flex justify-between items-start border-b border-stone-200 pb-1">
                       <div>
@@ -542,7 +555,7 @@ export const BarcodeGeneratorView: React.FC = () => {
                         <span className="text-[10px] font-bold text-stone-500 uppercase block">
                           Retail Price
                         </span>
-                        <div className="text-xl font-black text-stone-900 tracking-tight">
+                        <div className="text-base font-black text-stone-900 tracking-tight">
                           Rs. {Number(prod.selling_price).toLocaleString()}
                         </div>
                         <span className="text-[10px] text-stone-500 font-semibold">
@@ -551,7 +564,7 @@ export const BarcodeGeneratorView: React.FC = () => {
                       </div>
 
                       <div className="text-center">
-                        <LabelBarcode value={codeValue} width={130} height={32} />
+                        <LabelBarcode value={codeValue} width={115} height={26} />
                         <span className="font-mono text-[10px] font-bold tracking-widest text-stone-700 block mt-0.5">
                           {codeValue}
                         </span>
@@ -560,7 +573,7 @@ export const BarcodeGeneratorView: React.FC = () => {
 
                     <div className="flex justify-between items-center text-[9px] text-stone-500 border-t border-stone-200 pt-0.5">
                       {showSku && <span>SKU: {prod.sku}</span>}
-                      <span>Quality Guaranteed</span>
+                      <span>{prod.unit}</span>
                     </div>
                   </div>
                 );

@@ -68,7 +68,15 @@ class Idempotency
             unset($body['idempotency_key']);
         }
         $canonical = self::canonicalize(['context' => $context, 'body' => $body]);
-        return hash('sha256', (string)json_encode($canonical, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
+        $encoded = json_encode($canonical, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        if ($encoded === false) {
+            // Non-finite floats (JSON 1e999) or invalid UTF-8 used
+            // to hash the empty string, so different requests could
+            // collide on one idempotency hash. Fall back to a
+            // deterministic export that keeps them distinct.
+            $encoded = var_export($canonical, true);
+        }
+        return hash('sha256', $encoded);
     }
 
     private static function canonicalize(mixed $value): mixed
@@ -85,6 +93,9 @@ class Idempotency
             return $out;
         }
         if (is_float($value)) {
+            if (!is_finite($value)) {
+                return is_nan($value) ? 'NaN' : ($value > 0 ? 'INF' : '-INF');
+            }
             // 100.0 and 100 are the same request; keep real fractions.
             return floor($value) === $value && abs($value) < 1e15
                 ? (int)$value

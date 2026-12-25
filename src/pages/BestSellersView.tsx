@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Flame,
   AlertTriangle,
@@ -12,6 +12,7 @@ import {
   DollarSign,
 } from 'lucide-react';
 import { apiRequest } from '../services/api';
+import { Branch } from '../types';
 
 export const BestSellersView: React.FC = () => {
   const [data, setData] = useState<{
@@ -25,8 +26,16 @@ export const BestSellersView: React.FC = () => {
   });
   const [isLoading, setIsLoading] = useState(true);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  // F-10: backend bestsellers accepts branch_id (absent/all = every
+  // branch); this screen is ADMIN-only, so the filter always shows.
+  const [branches, setBranches] = useState<Branch[]>([]);
+  const [selectedBranch, setSelectedBranch] = useState('all');
 
+  const dataSeqRef = useRef(0);
+  const [showAllLow, setShowAllLow] = useState(false);
+  const [showAllDead, setShowAllDead] = useState(false);
   const fetchData = async () => {
+    const seq = ++dataSeqRef.current;
     setIsLoading(true);
     try {
       // Backend shapes:
@@ -35,15 +44,21 @@ export const BestSellersView: React.FC = () => {
       //  GET /api/reports/dead-stock?days=60   -> data: { items: [{ ..., tied_capital,
       //    last_sold_date }], total_tied_capital, ... }
       //  Low/out-of-stock lists come from /api/products?stock_status=...
+      const branchQs = selectedBranch !== 'all'
+        ? `&branch_id=${encodeURIComponent(selectedBranch)}`
+        : '';
       const [bestRes, deadRes, lowRes, outRes] = await Promise.all([
-        apiRequest<any[]>('/api/reports/bestsellers?limit=15'),
+        apiRequest<any[]>(`/api/reports/bestsellers?limit=15${branchQs}`),
         apiRequest<any>('/api/reports/dead-stock?days=60'),
         apiRequest<any[]>('/api/products?stock_status=low_stock'),
         apiRequest<any[]>('/api/products?stock_status=out_of_stock'),
       ]);
+      if (seq !== dataSeqRef.current) return;
       const errors: string[] = [];
       if (!bestRes.success) errors.push(bestRes.message || 'Failed to load best sellers.');
       if (!deadRes.success) errors.push(deadRes.message || 'Failed to load dead stock.');
+      if (!lowRes.success) errors.push(lowRes.message || 'Failed to load low-stock alerts.');
+      if (!outRes.success) errors.push(outRes.message || 'Failed to load out-of-stock alerts.');
       setErrorMessage(errors.length ? errors.join(' ') : null);
       setData({
         bestsellers: bestRes.success && Array.isArray(bestRes.data) ? bestRes.data : [],
@@ -58,12 +73,24 @@ export const BestSellersView: React.FC = () => {
       console.error('Error fetching bestsellers:', err);
       setErrorMessage('Failed to load best sellers report.');
     } finally {
-      setIsLoading(false);
+      if (seq === dataSeqRef.current) setIsLoading(false);
     }
   };
 
   useEffect(() => {
     fetchData();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedBranch]);
+
+  useEffect(() => {
+    (async () => {
+      try {
+        const res = await apiRequest<Branch[]>('/api/branches');
+        if (res.success && Array.isArray(res.data)) setBranches(res.data);
+      } catch (err) {
+        console.error('Error fetching branches:', err);
+      }
+    })();
   }, []);
 
   return (
@@ -80,6 +107,21 @@ export const BestSellersView: React.FC = () => {
           </p>
         </div>
 
+        <div className="flex items-center space-x-2">
+          <select
+            aria-label="Filter best sellers by branch"
+            value={selectedBranch}
+            onChange={(e) => setSelectedBranch(e.target.value)}
+            className="px-3 py-2 bg-white border border-stone-200 rounded-lg text-xs font-semibold focus:outline-none focus:ring-1 focus:ring-amber-500"
+            title="Filter by branch"
+          >
+            <option value="all">All Branches</option>
+            {branches.map((b) => (
+              <option key={b.id} value={String(b.id)}>
+                {b.name}{b.code ? ` (${b.code})` : ''}
+              </option>
+            ))}
+          </select>
         <button
           type="button"
           onClick={fetchData}
@@ -88,6 +130,7 @@ export const BestSellersView: React.FC = () => {
           <RefreshCw className="w-3.5 h-3.5" />
           <span>Refresh Analysis</span>
         </button>
+        </div>
       </div>
 
       {errorMessage && (
@@ -169,7 +212,7 @@ export const BestSellersView: React.FC = () => {
                           Rs. {(Number(item.total_revenue) || 0).toLocaleString()}
                         </td>
 
-                        <td className="py-3 px-4 text-right font-bold text-emerald-700">
+                        <td className={`py-3 px-4 text-right font-bold ${(Number(item.total_profit) || 0) < 0 ? 'text-rose-700' : 'text-emerald-700'}`}>
                           Rs. {(Number(item.total_profit) || 0).toLocaleString()}
                         </td>
                       </tr>
@@ -200,7 +243,7 @@ export const BestSellersView: React.FC = () => {
                     All inventory stocks are above minimum safety thresholds.
                   </div>
                 ) : (
-                  data.low_stock.map((item) => (
+                  (showAllLow ? data.low_stock : data.low_stock.slice(0, 50)).map((item) => (
                     <div
                       key={item.id}
                       className="p-3 bg-stone-50 border border-stone-200 rounded-lg flex justify-between items-center text-xs"
@@ -227,6 +270,11 @@ export const BestSellersView: React.FC = () => {
                     </div>
                   ))
                 )}
+                {data.low_stock.length > 50 && (
+                  <button type="button" onClick={() => setShowAllLow((v) => !v)} className="w-full py-2 text-xs font-bold text-amber-800 hover:underline">
+                    {showAllLow ? 'Show fewer' : `Show all ${data.low_stock.length} alerts (showing 50)`}
+                  </button>
+                )}
               </div>
             </div>
 
@@ -248,7 +296,7 @@ export const BestSellersView: React.FC = () => {
                     No stagnant inventory detected. Product turnover is healthy.
                   </div>
                 ) : (
-                  data.dead_stock.map((item) => (
+                  (showAllDead ? data.dead_stock : data.dead_stock.slice(0, 50)).map((item) => (
                     <div
                       key={item.id}
                       className="p-3 bg-stone-50 border border-stone-200 rounded-lg flex justify-between items-center text-xs"
@@ -270,6 +318,11 @@ export const BestSellersView: React.FC = () => {
                       </div>
                     </div>
                   ))
+                )}
+                {data.dead_stock.length > 50 && (
+                  <button type="button" onClick={() => setShowAllDead((v) => !v)} className="w-full py-2 text-xs font-bold text-amber-800 hover:underline">
+                    {showAllDead ? 'Show fewer' : `Show all ${data.dead_stock.length} items (showing 50)`}
+                  </button>
                 )}
               </div>
             </div>

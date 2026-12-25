@@ -123,7 +123,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
     const address = settings.address || '';
     const phone = settings.phone || '';
     const email = settings.email || '';
-    const footer = cleanInvoiceFooter(settings.invoice_footer) || 'Goods once sold can be exchanged within 7 days with original invoice.';
+    const footer = cleanInvoiceFooter(settings.invoice_footer);
     const saleDateObj = new Date(sale.sale_date);
     const invoiceDate = saleDateObj.toLocaleDateString('en-PK', {
       year: 'numeric',
@@ -322,7 +322,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
       </td>
       <td style="text-align: right;">
         <div style="display: inline-block; background: #000; color: #fff; padding: 4px 10px; font-weight: bold; font-size: 11px; text-transform: uppercase; margin-bottom: 4px;">
-          SALES TAX INVOICE
+          ${Number(sale.tax_amount) > 0 ? 'SALES TAX INVOICE (TAX INCLUDED IN PRICES)' : 'SALES INVOICE'}
         </div>
         <div style="font-size: 15px; font-weight: bold;">${escapeHtml(sale.invoice_number)}</div>
         <div style="color: #4b5563; font-size: 11px;">Bill Date: <strong>${escapeHtml(invoiceDate)} ${escapeHtml(invoiceTime)}</strong></div>
@@ -349,7 +349,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
       </tr>
       <tr>
         <td><strong>Delivery Status:</strong> ${escapeHtml(deliveryStatus)}</td>
-        <td><strong>Branch:</strong> ${escapeHtml(sale.branch_name || 'Main Store')}</td>
+        <td><strong>Branch:</strong> ${escapeHtml(sale.branch_name || 'Branch not recorded')}</td>
       </tr>
       ${isVoidSale ? `<tr><td colspan="2" style="color: #b91c1c;"><strong>Sale Status: VOID</strong>${voidedAtText ? ` (voided ${escapeHtml(voidedAtText)})` : ''}</td></tr>` : ''}
     </table>
@@ -382,7 +382,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
     </tr>` : ''}
     ${sale.tax_amount > 0 ? `
     <tr>
-      <td>Included Tax:</td>
+      <td>Included Tax${Number(settings.tax_rate) > 0 ? ` (${Number(settings.tax_rate)}%)` : ''}:</td>
       <td style="text-align: right;">Rs. ${formatMoney(sale.tax_amount)}</td>
     </tr>` : ''}
     ${loadingFee > 0 ? `
@@ -551,7 +551,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
     <tr><td>Bill Date:</td><td class="right bold">${escapeHtml(invoiceDate)} ${escapeHtml(invoiceTime)}</td></tr>
     <tr><td>Printed:</td><td class="right">${escapeHtml(printedDateTime)}</td></tr>
     <tr><td>Cust: <span class="bold">${escapeHtml(sale.customer_name || 'Walk-in')}</span></td><td class="right">${escapeHtml(sale.customer_phone || '')}</td></tr>
-    <tr><td>Cashier: ${escapeHtml(sale.cashier_name || '')}</td><td class="right">${escapeHtml(sale.branch_name || 'Main Store')}</td></tr>
+    <tr><td>Cashier: ${escapeHtml(sale.cashier_name || '')}</td><td class="right">${escapeHtml(sale.branch_name || 'Branch not recorded')}</td></tr>
   </table>
 
   <div class="divider"></div>
@@ -565,7 +565,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
   <table>
     <tr><td>Subtotal:</td><td class="right">Rs. ${formatMoney(sale.subtotal || 0)}</td></tr>
     ${sale.discount_amount > 0 ? `<tr><td>Discount:</td><td class="right">-Rs. ${formatMoney(sale.discount_amount)}</td></tr>` : ''}
-    ${sale.tax_amount > 0 ? `<tr><td>Included Tax:</td><td class="right">Rs. ${formatMoney(sale.tax_amount)}</td></tr>` : ''}
+    ${sale.tax_amount > 0 ? `<tr><td>Included Tax${Number(settings.tax_rate) > 0 ? ` (${Number(settings.tax_rate)}%)` : ''}:</td><td class="right">Rs. ${formatMoney(sale.tax_amount)}</td></tr>` : ''}
     ${loadingFee > 0 ? `<tr><td class="bold">Loading Fee:</td><td class="right bold">Rs. ${formatMoney(loadingFee)}</td></tr>` : ''}
     <tr style="font-size: 12.5px; font-weight: 900;"><td>GRAND TOTAL:</td><td class="right">Rs. ${formatMoney(effectiveGrandTotal)}</td></tr>
     <tr><td>Paid:</td><td class="right">Rs. ${formatMoney(sale.paid_amount || 0)}</td></tr>
@@ -776,13 +776,13 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
 
       setDownloadNotification({
         isOpen: true,
-        message: `Receipt PDF download ho chuki hai! File ${chosenLocationMsg} mein save hui hai.`,
+        message: `Receipt PDF downloaded. The file was saved ${chosenLocationMsg}.`,
         fileName: billFile.name,
         pdfUrl: URL.createObjectURL(billFile),
       });
     } catch (err) {
       console.warn('Bill PDF generation failed:', err);
-      setPdfNotification('Bill PDF nahi ban saka — Print button se PDF save kar lein.');
+      setPdfNotification('Bill PDF could not be created — use the Print button to save a PDF.');
       setTimeout(() => setPdfNotification(null), 5000);
     } finally {
       setIsSavingPdf(false);
@@ -889,7 +889,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
 *Bill Date:* ${dateFormatted}
 *Printed:* ${new Date().toLocaleString('en-PK', { dateStyle: 'medium', timeStyle: 'short' })}
 *Customer:* ${customerName}${customerPhone ? ` (${customerPhone})` : ''}
-*Cashier:* ${sale.cashier_name || ''} | *Branch:* ${sale.branch_name || 'Main Store'}
+*Cashier:* ${sale.cashier_name || ''} | *Branch:* ${sale.branch_name || 'Branch not recorded'}
 ━━━━━━━━━━━━━━━━━━━━
 *ITEMS LIST:*
 ${itemsLines}
@@ -898,7 +898,7 @@ ${itemsLines}
 ${discountLine}${taxLine}${feeLine}*GRAND TOTAL:* Rs. ${formatMoney(effectiveGrandTotal)}
 *Paid:* Rs. ${formatMoney(sale.paid_amount)} (${sale.payment_method})
 ${advanceLine}${tenderedLine}${dueLine}━━━━━━━━━━━━━━━━━━━━${remainingStockSection}━━━━━━━━━━━━━━━━━━━━
-_${cleanInvoiceFooter(settings.invoice_footer) || 'Goods once sold can be exchanged within 7 days.'}_
+${cleanInvoiceFooter(settings.invoice_footer) ? `_${cleanInvoiceFooter(settings.invoice_footer)}_` : ''}
 _Store Contact: ${storePhone}_`;
   };
 
@@ -1007,7 +1007,7 @@ _Store Contact: ${storePhone}_`;
       // with the text summary; attach the downloaded PDF in the chat.
       downloadBillFile(billFile);
       window.open(whatsappUrl, '_blank', 'noopener,noreferrer');
-      setPdfNotification(`✓ Bill PDF download ho gaya (${billFile.name}) — WhatsApp chat mein attach kar dein.`);
+      setPdfNotification(`✓ Bill PDF downloaded (${billFile.name}) — attach it in the WhatsApp chat.`);
       setTimeout(() => setPdfNotification(null), 6000);
     } catch (err) {
       // PDF generation itself failed — keep the old text-only behaviour
@@ -1017,7 +1017,7 @@ _Store Contact: ${storePhone}_`;
         navigator.clipboard.writeText(message).catch(() => {});
       }
       window.open(whatsappUrl, '_blank', 'noopener,noreferrer');
-      setPdfNotification('Bill PDF nahi ban saka — WhatsApp text khul gaya hai.');
+      setPdfNotification('Bill PDF could not be created — the WhatsApp text message has opened instead.');
       setTimeout(() => setPdfNotification(null), 5000);
     } finally {
       setIsSharingWhatsApp(false);
@@ -1145,7 +1145,7 @@ _Store Contact: ${storePhone}_`;
                 <div className="mt-1.5 py-1 px-2 bg-stone-100 rounded border border-stone-200 text-[10px] font-sans">
                   <span className="font-bold text-stone-900">Served by: {sale.cashier_name || ''}</span>
                   <span className="text-stone-400 mx-1.5">•</span>
-                  <span className="font-medium text-stone-700">Branch: {sale.branch_name || 'Main Store'}</span>
+                  <span className="font-medium text-stone-700">Branch: {sale.branch_name || 'Branch not recorded'}</span>
                 </div>
 
                 {/* Top Receipt Barcode */}
@@ -1177,7 +1177,7 @@ _Store Contact: ${storePhone}_`;
                 </div>
                 <div className="flex justify-between">
                   <span className="text-stone-600">Branch:</span>
-                  <span className="font-bold text-right truncate max-w-[170px]">{sale.branch_name || 'Main Store'}</span>
+                  <span className="font-bold text-right truncate max-w-[170px]">{sale.branch_name || 'Branch not recorded'}</span>
                 </div>
                 <div className="flex justify-between">
                   <span className="text-stone-600">Bill Date:</span>
@@ -1500,7 +1500,7 @@ _Store Contact: ${storePhone}_`;
                 </div>
                 <div className="text-right">
                   <span className="inline-block px-3 py-1 bg-stone-900 text-white font-bold text-xs uppercase tracking-wider rounded">
-                    SALES TAX INVOICE
+                    {Number(sale.tax_amount) > 0 ? 'SALES TAX INVOICE (TAX INCLUDED IN PRICES)' : 'SALES INVOICE'}
                   </span>
                   <div className="mt-2 text-right text-xs">
                     <div className="font-bold text-stone-900 text-sm">{sale.invoice_number}</div>
@@ -1538,7 +1538,7 @@ _Store Contact: ${storePhone}_`;
                   {/* Branch Details */}
                   <div className="mt-2 text-xs text-stone-600">
                     <span className="font-semibold text-stone-700">Billing Branch: </span>
-                    <span className="font-bold text-stone-900">{sale.branch_name || 'Main Store & Central Warehouse'}</span>
+                    <span className="font-bold text-stone-900">{sale.branch_name || 'Branch not recorded'}</span>
                     {sale.branch_code && <span className="text-stone-500"> ({sale.branch_code})</span>}
                   </div>
                 </div>
@@ -1587,7 +1587,7 @@ _Store Contact: ${storePhone}_`;
                   </div>
                   <div>
                     <span className="text-stone-500">Branch Location: </span>
-                    <span className="font-medium text-stone-800">{sale.branch_name || 'Main Store'}</span>
+                    <span className="font-medium text-stone-800">{sale.branch_name || 'Branch not recorded'}</span>
                   </div>
                 </div>
               </div>
@@ -1742,7 +1742,7 @@ _Store Contact: ${storePhone}_`;
 
                   <div className="p-2.5 bg-stone-50 rounded-lg border border-stone-200">
                     <span className="font-bold text-stone-800 block text-[10px] mb-0.5">TERMS & CONDITIONS:</span>
-                    <p className="text-[9px] text-stone-600">{invoiceFooterText || 'Goods once sold can be exchanged within 7 days with original invoice.'}</p>
+                    <p className="text-[9px] text-stone-600">{invoiceFooterText}</p>
                   </div>
 
                   <div className="p-2 bg-stone-50/80 rounded-lg border border-stone-200 flex items-center space-x-3">
@@ -1896,8 +1896,8 @@ _Store Contact: ${storePhone}_`;
                   Cancel
                 </button>
                 <span className="text-[10px] font-bold text-amber-800">
-                  Unsaved — total abhi Rs. {formatMoney(effectiveNetTotal)} hai, Confirm par Rs.{' '}
-                  {formatMoney(Math.max(0, effectiveNetTotal + (feeDraftValue - (Number(loadingFee) || 0))))} hoga
+                  Unsaved — total is currently Rs. {formatMoney(effectiveNetTotal)}; on Confirm it becomes Rs.{' '}
+                  {formatMoney(Math.max(0, effectiveNetTotal + (feeDraftValue - (Number(loadingFee) || 0))))}
                 </span>
               </>
             )}

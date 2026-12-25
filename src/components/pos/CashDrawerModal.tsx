@@ -23,6 +23,7 @@ import { CashDrawerShift, DrawerExpense } from '../../types';
 import { ShiftThermalSlip } from './ShiftThermalSlip';
 import { formatMoney } from '../../utils/format';
 import { idempotencyKeyFor, IdempotencyRef } from '../../utils/idempotency';
+import { useAuth } from '../../context/AuthContext';
 
 interface CashDrawerModalProps {
   branchId: number;
@@ -35,6 +36,8 @@ export const CashDrawerModal: React.FC<CashDrawerModalProps> = ({
   onClose,
   onShiftStatusChange,
 }) => {
+  const { user } = useAuth();
+  const isAdmin = user?.role === 'ADMIN';
   const [isLoading, setIsLoading] = useState(true);
   const [activeShift, setActiveShift] = useState<CashDrawerShift | null>(null);
   const [recentShifts, setRecentShifts] = useState<CashDrawerShift[]>([]);
@@ -189,6 +192,10 @@ export const CashDrawerModal: React.FC<CashDrawerModalProps> = ({
     }
     if (!expenseNote.trim()) {
       setErrorMsg('Please enter a short description/note for this payout');
+      return;
+    }
+    if (!isAdmin && amt > 5000) {
+      setErrorMsg('Cashier cash expense limit is Rs. 5,000 per entry (Rs. 10,000 per day). Ask an ADMIN to record a larger cash expense.');
       return;
     }
 
@@ -772,6 +779,9 @@ export const CashDrawerModal: React.FC<CashDrawerModalProps> = ({
                       className="w-full pl-10 pr-3 py-2 bg-white border border-stone-300 rounded-xl text-sm font-black text-stone-900 focus:outline-none focus:ring-1 focus:ring-amber-500"
                     />
                   </div>
+                  {!isAdmin && (
+                    <p className="text-[11px] text-stone-500 mt-1">Cashier cash limit: Rs. 5,000 per entry, Rs. 10,000 per day.</p>
+                  )}
                   {/* Quick Amount Chips */}
                   <div className="flex flex-wrap gap-1.5 mt-2">
                     {[100, 200, 300, 500, 1000, 1500, 2000, 3000].map((amt) => (

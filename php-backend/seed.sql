@@ -57,22 +57,25 @@ INSERT INTO `subcategories` (`id`, `category_id`, `name`, `created_at`) VALUES (
 -- Walk-in customer (zero balances; udhaar requires a named customer)
 INSERT INTO `customers` (`id`, `name`, `phone`, `email`, `address`, `credit_limit`, `total_purchases`, `total_paid`, `outstanding_balance`, `is_walk_in`, `created_at`, `updated_at`) VALUES (1, 'Walk-in Customer (General Counter)', '', '', 'Over the counter', 0, 0, 0, 0, 1, NOW(), NOW()) ON DUPLICATE KEY UPDATE `id`=`id`;
 
--- Neutral settings (16 rows; set real shop identity in Settings after setup)
-INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('store_name', 'Building Materials Store', NOW()) ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);
-INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('currency', 'Rs.', NOW()) ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);
-INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('invoice_prefix', 'INV-', NOW()) ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);
-INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('tax_rate', '0', NOW()) ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);
-INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('default_discount', '0', NOW()) ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);
-INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('low_stock_threshold', '10', NOW()) ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);
-INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('zakat_rate', '2.5', NOW()) ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);
-INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('invoice_footer', 'Goods once sold can be exchanged within 7 days with original invoice.', NOW()) ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);
-INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('email', '', NOW()) ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);
-INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('owner_name', '', NOW()) ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);
-INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('address', '', NOW()) ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);
-INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('phone', '', NOW()) ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);
-INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('phone_primary', '', NOW()) ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);
-INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('phone_secondary', '', NOW()) ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);
-INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('allow_negative_stock', 'false', NOW()) ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);
-INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('inventory_costing_method', 'FIFO', NOW()) ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);
+-- Neutral settings (16 rows; set real shop identity in Settings after setup).
+-- Re-running this seed must never overwrite live settings: existing
+-- keys keep their current values (ON DUPLICATE KEY UPDATE `key`=`key`
+-- is a no-op), only missing keys are inserted.
+INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('store_name', 'Building Materials Store', NOW()) ON DUPLICATE KEY UPDATE `key`=`key`;
+INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('currency', 'Rs.', NOW()) ON DUPLICATE KEY UPDATE `key`=`key`;
+INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('invoice_prefix', 'INV-', NOW()) ON DUPLICATE KEY UPDATE `key`=`key`;
+INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('tax_rate', '0', NOW()) ON DUPLICATE KEY UPDATE `key`=`key`;
+INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('default_discount', '0', NOW()) ON DUPLICATE KEY UPDATE `key`=`key`;
+INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('low_stock_threshold', '10', NOW()) ON DUPLICATE KEY UPDATE `key`=`key`;
+INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('zakat_rate', '2.5', NOW()) ON DUPLICATE KEY UPDATE `key`=`key`;
+INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('invoice_footer', 'Goods once sold can be exchanged within 7 days with original invoice.', NOW()) ON DUPLICATE KEY UPDATE `key`=`key`;
+INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('email', '', NOW()) ON DUPLICATE KEY UPDATE `key`=`key`;
+INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('owner_name', '', NOW()) ON DUPLICATE KEY UPDATE `key`=`key`;
+INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('address', '', NOW()) ON DUPLICATE KEY UPDATE `key`=`key`;
+INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('phone', '', NOW()) ON DUPLICATE KEY UPDATE `key`=`key`;
+INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('phone_primary', '', NOW()) ON DUPLICATE KEY UPDATE `key`=`key`;
+INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('phone_secondary', '', NOW()) ON DUPLICATE KEY UPDATE `key`=`key`;
+INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('allow_negative_stock', 'false', NOW()) ON DUPLICATE KEY UPDATE `key`=`key`;
+INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('inventory_costing_method', 'FIFO', NOW()) ON DUPLICATE KEY UPDATE `key`=`key`;
 
 SET FOREIGN_KEY_CHECKS = 1;

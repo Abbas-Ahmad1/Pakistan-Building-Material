@@ -100,6 +100,8 @@ export const CustomersView: React.FC = () => {
   const [ledgerSummary, setLedgerSummary] = useState<CustomerLedgerSummary | null>(null);
   const [ledgerError, setLedgerError] = useState('');
   const [isLoadingLedger, setIsLoadingLedger] = useState(false);
+  const [ledgerVisibleCount, setLedgerVisibleCount] = useState(100);
+  const [visibleCount, setVisibleCount] = useState(100);
 
   // Customer Invoices tab (all bills of one customer, by mobile number)
   const [statementTab, setStatementTab] = useState<'ledger' | 'invoices'>('ledger');
@@ -145,7 +147,11 @@ export const CustomersView: React.FC = () => {
   const [voidOpeningResult, setVoidOpeningResult] = useState('');
   const [isVoidingOpening, setIsVoidingOpening] = useState(false);
 
+  const customersSeqRef = useRef(0);
+  const ledgerSeqRef = useRef(0);
+  const invoicesSeqRef = useRef(0);
   const fetchCustomers = async () => {
+    const seq = ++customersSeqRef.current;
     setIsLoading(true);
     try {
       let url = `/api/customers?search=${encodeURIComponent(search)}`;
@@ -157,6 +163,7 @@ export const CustomersView: React.FC = () => {
         apiRequest<Customer[]>(url),
         isFiltered ? apiRequest<Customer[]>('/api/customers') : Promise.resolve(null),
       ]);
+      if (seq !== customersSeqRef.current) return;
       if (res.success && res.data) {
         setCustomers(res.data);
         setListError('');
@@ -183,7 +190,7 @@ export const CustomersView: React.FC = () => {
       console.error('Error fetching customers:', err);
       setListError('Customers could not be loaded. Please try again.');
     } finally {
-      setIsLoading(false);
+      if (seq === customersSeqRef.current) setIsLoading(false);
     }
   };
 
@@ -307,13 +314,15 @@ export const CustomersView: React.FC = () => {
     setLedgerData([]);
     setLedgerSummary(null);
     setLedgerError('');
+    setLedgerVisibleCount(100);
     setIsLoadingLedger(true);
+    const seq = ++ledgerSeqRef.current;
     try {
       const res = await apiRequest<{
         ledger: CustomerLedgerEntry[];
         summary: CustomerLedgerSummary;
       }>(`/api/customers/${customer.id}/ledger`);
-
+      if (seq !== ledgerSeqRef.current) return;
       if (res.success && res.data) {
         setLedgerData(res.data.ledger || []);
         setLedgerSummary(res.data.summary || null);
@@ -324,7 +333,7 @@ export const CustomersView: React.FC = () => {
       console.error('Error fetching ledger:', err);
       setLedgerError('Ledger could not be loaded. Please try again.');
     } finally {
-      setIsLoadingLedger(false);
+      if (seq === ledgerSeqRef.current) setIsLoadingLedger(false);
     }
   };
 
@@ -335,6 +344,7 @@ export const CustomersView: React.FC = () => {
     searchText: string,
     statusFilter: string
   ) => {
+    const seq = ++invoicesSeqRef.current;
     setIsLoadingInvoices(true);
     setInvoicesError('');
     try {
@@ -344,6 +354,7 @@ export const CustomersView: React.FC = () => {
       const res = await apiRequest<CustomerInvoicesResponse>(
         `/api/customers/${customerId}/invoices?${params.toString()}`
       );
+      if (seq !== invoicesSeqRef.current) return;
       if (res.success && res.data) {
         setCustomerInvoices((prev) =>
           offset === 0 ? res.data!.invoices || [] : [...prev, ...(res.data!.invoices || [])]
@@ -358,7 +369,7 @@ export const CustomersView: React.FC = () => {
       console.error('Error fetching customer invoices:', err);
       setInvoicesError('Invoices could not be loaded. Please try again.');
     } finally {
-      setIsLoadingInvoices(false);
+      if (seq === invoicesSeqRef.current) setIsLoadingInvoices(false);
     }
   };
 
@@ -395,6 +406,8 @@ export const CustomersView: React.FC = () => {
       const res = await apiRequest<Branch[]>('/api/branches');
       if (res.success && res.data) {
         setBranchOptions(res.data);
+      } else {
+        setOpeningError(res.message || 'Branches could not be loaded. Please try again.');
       }
     }
     setOpeningCustomer(customer);
@@ -814,7 +827,7 @@ export const CustomersView: React.FC = () => {
                   </td>
                 </tr>
               ) : (
-                customers.map((c) => (
+                customers.slice(0, visibleCount).map((c) => (
                   <tr key={c.id} className="hover:bg-stone-50/70 transition-colors">
                     <td className="py-3 px-4">
                       <div className="font-bold text-stone-900">{c.name}</div>
@@ -953,6 +966,11 @@ export const CustomersView: React.FC = () => {
             </tbody>
           </table>
         </div>
+        {customers.length > visibleCount && (
+          <button type="button" onClick={() => setVisibleCount((v) => v + 100)} className="w-full py-2.5 text-xs font-bold text-amber-800 hover:bg-amber-50 border-t border-stone-200">
+            Show more customers (showing {visibleCount} of {customers.length})
+          </button>
+        )}
       </div>
 
       {/* ================= MODAL: RECEIVE PAYMENT (VASOOLI) ================= */}
@@ -1129,8 +1147,8 @@ export const CustomersView: React.FC = () => {
               </div>
 
               <p className="text-[11px] text-stone-500">
-                Purana register udhaar customer banne ke baad ADMIN &quot;Opening Udhaar&quot; button se
-                branch ke saath add karega.
+                After creating the customer, an ADMIN adds old register udhaar with its
+                branch using the &quot;Opening Udhaar&quot; button.
               </p>
               {createError && (
                 <div className="p-3 bg-rose-50 rounded-lg border border-rose-200 text-xs text-rose-800">
@@ -1237,7 +1255,7 @@ export const CustomersView: React.FC = () => {
                   className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs"
                 />
                 <span className="text-[11px] text-stone-500">
-                  Agar asal date maloom nahi to khali chhor dein, koi date invent nahi hogi.
+                  If the original date is not known, leave this blank — no date will be invented.
                 </span>
               </div>
 
@@ -1311,9 +1329,9 @@ export const CustomersView: React.FC = () => {
             </div>
 
             <p className="text-xs text-stone-600">
-              Poori payment reverse hogi. Jin udhaar/invoices par ye lagi thi woh dobara due ho
-              jayenge, advance khatam ho jayega, aur asal record ledger mein reversed nazar aayega.
-              Cash payment ke liye aap ki OPEN drawer shift lazmi hai.
+              The full payment will be reversed. The udhaar/invoices it was applied to will
+              become due again, any advance will be removed, and the original record will
+              show as reversed in the ledger. A cash payment requires your OPEN drawer shift.
             </p>
 
             {reversalError && (
@@ -1336,7 +1354,7 @@ export const CustomersView: React.FC = () => {
                   type="text"
                   required
                   maxLength={255}
-                  placeholder="e.g. Ghalat amount likha gaya tha"
+                  placeholder="e.g. Wrong amount was entered"
                   value={reversalReason}
                   onChange={(e) => setReversalReason(e.target.value)}
                   className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs"
@@ -1435,7 +1453,7 @@ export const CustomersView: React.FC = () => {
               </div>
               {!isAdmin && (
                 <p className="text-[11px] text-stone-500">
-                  Mobile number aur credit limit sirf ADMIN change kar sakta hai.
+                  Only an ADMIN can change the mobile number and credit limit.
                 </p>
               )}
 
@@ -1506,9 +1524,9 @@ export const CustomersView: React.FC = () => {
             </div>
 
             <p className="text-xs text-stone-600">
-              Ye customer hamesha ke liye delete ho jayega, wapas nahi aayega. Sirf wohi customer
-              delete ho sakta hai jis ki koi bill, payment ya opening udhaar history na ho — history
-              wale customer ko system delete nahi karega.
+              This customer will be deleted permanently and cannot be restored. Only a
+              customer with no bill, payment or opening udhaar history can be deleted —
+              the system will refuse if any history exists.
             </p>
 
             {deleteError && (
@@ -1560,9 +1578,9 @@ export const CustomersView: React.FC = () => {
             </div>
 
             <p className="text-xs text-stone-600">
-              Ye opening udhaar khata se khatam ho jayega aur balance kam ho jayega. Record ledger
-              mein Void nazar aayega. Sirf wohi opening udhaar void ho sakta hai jis par abhi tak
-              koi payment na lagi ho.
+              This opening udhaar will be removed from the khata and the balance will
+              decrease. The record will show as Void in the ledger. Only an opening
+              udhaar with no payment applied yet can be voided.
             </p>
 
             {voidOpeningError && (
@@ -1583,7 +1601,7 @@ export const CustomersView: React.FC = () => {
                   type="text"
                   required
                   maxLength={1000}
-                  placeholder="e.g. Ghalat amount / ghalat customer par lag gaya tha"
+                  placeholder="e.g. Wrong amount / applied to the wrong customer"
                   value={voidOpeningReason}
                   onChange={(e) => setVoidOpeningReason(e.target.value)}
                   className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs"
@@ -1738,7 +1756,7 @@ export const CustomersView: React.FC = () => {
                       {invoicesSummary.advance_amount > 0
                         ? ` • Advance: Rs. ${invoicesSummary.advance_amount.toLocaleString()}`
                         : ''}
-                      {' • Bill par click karein, poora bill khul jayega.'}
+                      {' • Click a bill to open the full invoice.'}
                     </p>
                   )}
 
@@ -1757,7 +1775,7 @@ export const CustomersView: React.FC = () => {
                       placeholder="Search invoice number..."
                       className="flex-1 border border-stone-300 rounded-lg px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-amber-600"
                     />
-                    <select
+                    <select aria-label="Filter invoices by status"
                       value={invoiceStatusFilter}
                       onChange={(e) => {
                         setInvoiceStatusFilter(e.target.value);
@@ -1786,9 +1804,9 @@ export const CustomersView: React.FC = () => {
                     </div>
                   ) : customerInvoices.length === 0 ? (
                     <div className="py-12 text-center text-stone-400 text-xs">
-                      Is customer ka koi bill nahi mila
+                      No bills found for this customer
                       {invoiceSearch || invoiceStatusFilter !== 'ALL'
-                        ? ' (search/filter ki wajah se ho sakta hai).'
+                        ? ' (this may be due to the search/filter).'
                         : '.'}
                     </div>
                   ) : (
@@ -1862,7 +1880,7 @@ export const CustomersView: React.FC = () => {
                       <div className="flex items-center justify-between mt-3 text-[11px] text-stone-500">
                         <span>
                           Showing {customerInvoices.length} of {invoicesFilteredCount} bills
-                          {isLoadingInvoiceSale ? ' • Bill load ho raha hai...' : ''}
+                          {isLoadingInvoiceSale ? ' • Loading bill...' : ''}
                         </span>
                         {invoicesHasMore && (
                           <button
@@ -1908,7 +1926,7 @@ export const CustomersView: React.FC = () => {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-stone-200">
-                    {ledgerData.map((entry, idx) => (
+                    {ledgerData.slice(0, ledgerVisibleCount).map((entry, idx) => (
                       <tr key={idx} className="hover:bg-stone-50">
                         <td className="py-2 text-stone-600 whitespace-nowrap">
                           {entry.original_date_unknown
@@ -1978,6 +1996,11 @@ export const CustomersView: React.FC = () => {
                     ))}
                   </tbody>
                 </table>
+              )}
+              {ledgerData.length > ledgerVisibleCount && (
+                <button type="button" onClick={() => setLedgerVisibleCount((v) => v + 100)} className="w-full py-2.5 mt-2 text-xs font-bold text-amber-800 hover:underline">
+                  Show more ledger entries (showing {ledgerVisibleCount} of {ledgerData.length}; running balance is for the full ledger)
+                </button>
               )}
             </div>
           </div>

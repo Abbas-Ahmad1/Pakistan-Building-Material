@@ -185,6 +185,8 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
       apiRequest('/api/branches').then((res) => {
         if (res.success && Array.isArray(res.data)) {
           setBranches(res.data.filter((b: any) => !b.status || b.status === 'ACTIVE'));
+        } else {
+          setError(res.message || 'Branches could not be loaded for opening stock. Close and reopen to retry.');
         }
       });
     }
@@ -262,7 +264,7 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
       (/\s/.test(imageUrl) || !/^(https?:\/\/|\/|uploads\/)/i.test(imageUrl))
     ) {
       setError(
-        'Product photo link durust nahi hai: full https:// link, ya uploaded photo use karein (ya field khali chhor dein).'
+        'Product photo link is not valid: use a full https:// link or an uploaded photo (or leave the field empty).'
       );
       return;
     }
@@ -875,7 +877,7 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
                     autoComplete="off"
                     value={formData.image_url}
                     onChange={(e) => setFormData({ ...formData, image_url: e.target.value })}
-                    placeholder="https://... photo link, ya Upload Photo button use karein"
+                    placeholder="https://... photo link, or use the Upload Photo button"
                     className="flex-1 px-3 py-2 border border-stone-300 rounded-lg text-xs focus:ring-2 focus:ring-amber-600 focus:outline-none"
                   />
                   {formData.image_url && (

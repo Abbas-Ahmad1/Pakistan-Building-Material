@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { apiRequest } from '../services/api';
 import { useSettings } from '../context/SettingsContext';
+import { useAuth } from '../context/AuthContext';
 import { Product, Customer } from '../types';
 import { idempotencyKeyFor, IdempotencyRef } from '../utils/idempotency';
 
@@ -33,6 +34,8 @@ const escapeHtml = (value: unknown): string =>
 
 export const QuotationsView: React.FC = () => {
   const { settings } = useSettings();
+  const { user } = useAuth();
+  const isAdmin = user?.role === 'ADMIN';
   const createIdempotencyRef = useRef<IdempotencyRef>(null);
   const convertIdempotencyRef = useRef<IdempotencyRef>(null);
 
@@ -112,12 +115,15 @@ export const QuotationsView: React.FC = () => {
   // CONVERTED is set only by convert-to-sale and can never move back.
   const [statusUpdatingId, setStatusUpdatingId] = useState<number | null>(null);
 
+  const quotationsSeqRef = useRef(0);
   const fetchQuotations = async (append = false) => {
+    const seq = ++quotationsSeqRef.current;
     if (append) setIsLoadingMore(true); else setIsLoading(true);
     try {
       let url = `/api/quotations?search=${encodeURIComponent(search)}&limit=${PAGE_SIZE}&offset=${append ? quotations.length : 0}`;
       if (selectedStatus !== 'all') url += `&status=${selectedStatus}`;
       const res = await apiRequest<any[]>(url);
+      if (seq !== quotationsSeqRef.current) return;
       if (res.success && res.data) {
         const merged = append
           ? [...quotations, ...res.data.filter((r: any) => !quotations.some((x: any) => x.id === r.id))]
@@ -134,8 +140,10 @@ export const QuotationsView: React.FC = () => {
       console.error('Error loading quotations:', err);
       setPageError(append ? 'Could not load more quotations. Loaded rows are unchanged.' : 'Quotations could not be loaded. Please try again.');
     } finally {
-      setIsLoading(false);
-      setIsLoadingMore(false);
+      if (seq === quotationsSeqRef.current) {
+        setIsLoading(false);
+        setIsLoadingMore(false);
+      }
     }
   };
 
@@ -199,13 +207,24 @@ export const QuotationsView: React.FC = () => {
 
   const handleUpdateItemQty = (index: number, delta: number) => {
     const copy = [...items];
-    const newQty = copy[index].quantity + delta;
+    const step = copy[index].quantity <= 1 || copy[index].quantity % 1 !== 0 ? 0.5 : 1;
+    const newQty = Math.round((copy[index].quantity + delta * step) * 1000) / 1000;
     if (newQty <= 0) {
       copy.splice(index, 1);
     } else {
       copy[index].quantity = newQty;
     }
     setItems(copy);
+  };
+
+  const handleSetItemQty = (index: number, qty: number) => {
+    if (!Number.isFinite(qty)) return;
+    const rounded = Math.round(qty * 1000) / 1000;
+    setItems((prev) =>
+      prev
+        .map((it, idx) => (idx === index ? (rounded > 0 ? { ...it, quantity: rounded } : null) : it))
+        .filter(Boolean) as typeof prev
+    );
   };
 
   const handleUpdateItemPrice = (index: number, price: number) => {
@@ -233,6 +252,37 @@ export const QuotationsView: React.FC = () => {
     if (items.length === 0) {
       setErrorMessage('Please add at least one product to the quotation.');
       return;
+    }
+    if (items.some((it) => !(it.quantity > 0) || !(it.unit_price >= 0))) {
+      setErrorMessage('Every item needs a quantity greater than 0 and a valid rate.');
+      return;
+    }
+    const discount = Number(discountAmount) || 0;
+    if (discount < 0 || discount > subtotal + 0.005) {
+      setErrorMessage(`Discount cannot be negative or exceed the subtotal (Rs. ${subtotal.toLocaleString()}).`);
+      return;
+    }
+    if (!isAdmin && discount > Math.floor(subtotal * 5) / 100 + 0.005) {
+      setErrorMessage(`Cashier discount limit is 5% (max Rs. ${(Math.floor(subtotal * 5) / 100).toLocaleString()} on this quotation). Ask an ADMIN for a larger discount.`);
+      return;
+    }
+    if (!validUntil || validUntil < new Date().toLocaleDateString('en-CA')) {
+      setErrorMessage('Valid-until date cannot be in the past.');
+      return;
+    }
+    if (customerPhone.trim()) {
+      const digits = customerPhone.replace(/\D+/g, '');
+      const canonical = digits.startsWith('0092')
+        ? '0' + digits.slice(4)
+        : digits.startsWith('92') && digits.length === 12
+        ? '0' + digits.slice(2)
+        : digits.length === 10 && digits.startsWith('3')
+        ? '0' + digits
+        : digits;
+      if (!/^03\d{9}$/.test(canonical)) {
+        setErrorMessage('Enter a valid customer mobile number, e.g. 0300 1234567, or leave it blank.');
+        return;
+      }
     }
 
     setIsSubmitting(true);
@@ -424,7 +474,7 @@ export const QuotationsView: React.FC = () => {
     <tr>
       <td>
         <div class="store-title">${escapeHtml(settings.store_name)}</div>
-        <div><strong>Proprietor:</strong> ${escapeHtml(settings.owner_name)}</div>
+        ${settings.owner_name ? `<div><strong>Proprietor:</strong> ${escapeHtml(settings.owner_name)}</div>` : ''}
         <div>Hardware, Sanitary, Pipes, Paints & Building Materials</div>
         <div>${escapeHtml(settings.address)}</div>
         <div>Phone: ${escapeHtml(settings.phone)} ${settings.email ? `| Email: ${escapeHtml(settings.email)}` : ''}</div>
@@ -449,7 +499,7 @@ export const QuotationsView: React.FC = () => {
       </tr>
       <tr>
         <td><strong>Contact Phone:</strong> ${escapeHtml(q.customer_phone || 'N/A')}</td>
-        <td><strong>Prepared By:</strong> ${escapeHtml(q.creator_name || settings.owner_name || 'Admin')}</td>
+        <td>${q.creator_name ? `<strong>Prepared By:</strong> ${escapeHtml(q.creator_name)}` : ''}${q.branch_name ? `<br><strong>Branch:</strong> ${escapeHtml(q.branch_name)}` : ''}</td>
       </tr>
     </table>
   </div>
@@ -489,7 +539,7 @@ export const QuotationsView: React.FC = () => {
   </table>
 
   <div class="footer">
-    ${escapeHtml(settings.invoice_footer || 'Rates are subject to market fluctuations. Thank you for your business!')}<br>
+    ${escapeHtml(settings.invoice_footer || 'Rates are subject to market fluctuations.')}<br>
     Store Helpline: ${escapeHtml(settings.phone)} • Printed on: ${escapeHtml(fullDateTime)}
     <div style="font-size: 9.5px; color: #6b7280; margin-top: 4px;">Page 1 of 1 • Official Quotation Estimate</div>
   </div>
@@ -553,10 +603,15 @@ export const QuotationsView: React.FC = () => {
     }
   };
 
+  const isExpiredByDate = (q: any): boolean =>
+    q.status !== 'CONVERTED' &&
+    !!q.valid_until &&
+    String(q.valid_until).slice(0, 10) < new Date().toLocaleDateString('en-CA');
+
   const handleOpenConvert = async (q: any) => {
     // Expired estimates must be re-quoted at current rates, and a
     // converted one is already a sale: neither can convert (again).
-    if (q.status === 'EXPIRED' || q.status === 'CONVERTED') return;
+    if (q.status === 'EXPIRED' || q.status === 'CONVERTED' || isExpiredByDate(q)) return;
     setConvertingQuotation(q);
     setConvertPaidAmount(q.grand_total);
     setConvertDeliveryStatus('PENDING_DELIVERY');
@@ -863,6 +918,11 @@ export const QuotationsView: React.FC = () => {
                           ? 'Inquiry / Draft'
                           : 'Active / Sent'}
                       </span>
+                      {isExpiredByDate(q) && q.status !== 'EXPIRED' && (
+                        <span className="block mt-1 text-[11px] font-bold text-rose-700">
+                          Validity date passed — re-quote at current rates
+                        </span>
+                      )}
                       {q.status !== 'CONVERTED' && (
                         <select
                           aria-label="Change quotation status"
@@ -901,7 +961,7 @@ export const QuotationsView: React.FC = () => {
                           <Printer className="w-4 h-4" />
                         </button>
 
-                        {q.status !== 'CONVERTED' && q.status !== 'EXPIRED' && (
+                        {q.status !== 'CONVERTED' && q.status !== 'EXPIRED' && !isExpiredByDate(q) && (
                           <button
                             type="button"
                             onClick={() => handleOpenConvert(q)}
@@ -1058,6 +1118,11 @@ export const QuotationsView: React.FC = () => {
                   </h4>
                 </div>
 
+                {products.length >= 300 && (
+                  <p className="text-[11px] font-semibold text-amber-800">
+                    Only the first 300 products are loaded for this picker — if an item is missing, check the Products screen.
+                  </p>
+                )}
                 <div className="relative">
                   <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-stone-400" />
                   <input
@@ -1131,7 +1196,16 @@ export const QuotationsView: React.FC = () => {
                                 >
                                   -
                                 </button>
-                                <span className="font-bold w-8 text-center">{item.quantity}</span>
+                                <input
+                                  type="number"
+                                  inputMode="decimal"
+                                  step="0.5"
+                                  min="0"
+                                  aria-label={`Quantity for ${item.product_name}`}
+                                  value={item.quantity}
+                                  onChange={(e) => handleSetItemQty(idx, Number(e.target.value))}
+                                  className="font-bold w-16 text-center focus:outline-none"
+                                />
                                 <button
                                   type="button"
                                   onClick={() => handleUpdateItemQty(idx, 1)}
@@ -1146,9 +1220,12 @@ export const QuotationsView: React.FC = () => {
                               <input
                                 type="number"
                                 min="0"
+                                step="any"
+                                disabled={!isAdmin}
+                                title={isAdmin ? undefined : 'Custom quotation rates are ADMIN only; cashiers quote the retail rate'}
                                 value={item.unit_price}
                                 onChange={(e) => handleUpdateItemPrice(idx, Number(e.target.value))}
-                                className="w-24 px-1.5 py-0.5 border border-stone-300 rounded text-right font-bold text-xs"
+                                className="w-24 px-1.5 py-0.5 border border-stone-300 rounded text-right font-bold text-xs disabled:bg-stone-100 disabled:text-stone-500"
                               />
                             </td>
 
@@ -1198,7 +1275,14 @@ export const QuotationsView: React.FC = () => {
                   </div>
 
                   <div className="flex justify-between items-center text-stone-600">
-                    <span>Project Discount (Rs.):</span>
+                    <span>
+                      Project Discount (Rs.):
+                      {!isAdmin && (
+                        <span className="block text-[11px] text-stone-400">
+                          Cashier limit 5% (max Rs. {(Math.floor(subtotal * 5) / 100).toLocaleString()})
+                        </span>
+                      )}
+                    </span>
                     <input
                       type="number"
                       min="0"

@@ -67,7 +67,9 @@ export const ExpensesView: React.FC = () => {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const expenseIdempotencyRef = useRef<IdempotencyRef>(null);
 
+  const expensesSeqRef = useRef(0);
   const fetchExpenses = async (append = false) => {
+    const seq = ++expensesSeqRef.current;
     if (append) setIsLoadingMore(true); else setIsLoading(true);
     try {
       // Backend supports search/category/date_from/date_to plus branch_id
@@ -80,6 +82,7 @@ export const ExpensesView: React.FC = () => {
       if (dateTo) url += `&date_to=${dateTo}`;
 
       const res = await apiRequest<Expense[]>(url);
+      if (seq !== expensesSeqRef.current) return;
       if (res.success && Array.isArray(res.data)) {
         const merged = append
           ? [...expenses, ...res.data.filter((r) => !expenses.some((x) => x.id === r.id))]
@@ -99,8 +102,10 @@ export const ExpensesView: React.FC = () => {
       console.error('Error fetching expenses:', err);
       setPageError(append ? 'Could not load more expenses. Loaded rows are unchanged.' : 'Failed to load expenses.');
     } finally {
-      setIsLoading(false);
-      setIsLoadingMore(false);
+      if (seq === expensesSeqRef.current) {
+        setIsLoading(false);
+        setIsLoadingMore(false);
+      }
     }
   };
 
@@ -173,6 +178,10 @@ export const ExpensesView: React.FC = () => {
 
     if (!formData.amount || Number(formData.amount) <= 0) {
       setErrorMessage('Please enter a valid amount.');
+      return;
+    }
+    if (!isAdmin && formData.payment_method === 'Cash' && Number(formData.amount) > 5000) {
+      setErrorMessage('Cashier cash expense limit is Rs. 5,000 per entry (Rs. 10,000 per day). Ask an ADMIN to record a larger cash expense.');
       return;
     }
 
@@ -366,7 +375,7 @@ export const ExpensesView: React.FC = () => {
 
           <div className="flex flex-wrap items-center gap-2">
             {isAdmin && (
-              <select
+              <select aria-label="Filter by branch"
                 value={selectedBranch}
                 onChange={(e) => setSelectedBranch(e.target.value)}
                 className="px-3 py-2 bg-stone-50 border border-stone-200 rounded-lg text-xs font-semibold focus:outline-none focus:ring-1 focus:ring-amber-500"
@@ -381,7 +390,7 @@ export const ExpensesView: React.FC = () => {
               </select>
             )}
 
-            <select
+            <select aria-label="Filter by category"
               value={selectedCategory}
               onChange={(e) => setSelectedCategory(e.target.value)}
               className="px-3 py-2 bg-stone-50 border border-stone-200 rounded-lg text-xs font-semibold focus:outline-none focus:ring-1 focus:ring-amber-500"
@@ -394,12 +403,12 @@ export const ExpensesView: React.FC = () => {
               ))}
             </select>
 
-            <select
+            <select aria-label="Filter by payment method"
               value={selectedMethod}
               onChange={(e) => setSelectedMethod(e.target.value)}
               className="px-3 py-2 bg-stone-50 border border-stone-200 rounded-lg text-xs font-semibold focus:outline-none focus:ring-1 focus:ring-amber-500"
             >
-              <option value="all">All Payment Methods</option>
+              <option value="all">All Payment Methods (loaded rows)</option>
               <option value="Cash">Cash Drawer</option>
               <option value="Bank Transfer">Bank Account</option>
               <option value="EasyPaisa/JazzCash">EasyPaisa / JazzCash</option>
@@ -626,6 +635,9 @@ export const ExpensesView: React.FC = () => {
                     onChange={(e) => setFormData({ ...formData, amount: e.target.value })}
                     className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs font-bold text-rose-700 focus:ring-1 focus:ring-amber-500"
                   />
+                  {!isAdmin && (
+                    <p className="text-[11px] text-stone-500 mt-1">Cashier cash limit: Rs. 5,000 per entry, Rs. 10,000 per day.</p>
+                  )}
                 </div>
               </div>
 

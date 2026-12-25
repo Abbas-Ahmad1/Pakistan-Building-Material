@@ -342,6 +342,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
 
       const failures: string[] = [];
       if (!productsOk) failures.push('products could not be loaded');
+      if (!settingsRes.success) failures.push('store contact details could not be loaded');
       if (catRes.success && Array.isArray(catRes.data)) {
         setCategories(catRes.data);
       } else {
@@ -440,11 +441,28 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
       prev
         .map((item) => {
           if (item.product.id === productId) {
-            const newQty = item.quantity + delta;
+            const step = item.quantity <= 1 || item.quantity % 1 !== 0 ? 0.5 : 1;
+            const newQty = Math.round((item.quantity + delta * step) * 1000) / 1000;
             return newQty > 0 ? { ...item, quantity: newQty } : null;
           }
           return item;
         })
+        .filter(Boolean) as CartItem[]
+    );
+  };
+
+  const setQuantity = (productId: number, qty: number) => {
+    if (!Number.isFinite(qty)) return;
+    const rounded = Math.round(qty * 1000) / 1000;
+    setCart((prev) =>
+      prev
+        .map((item) =>
+          item.product.id === productId
+            ? rounded > 0
+              ? { ...item, quantity: rounded }
+              : null
+            : item
+        )
         .filter(Boolean) as CartItem[]
     );
   };
@@ -496,6 +514,28 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
   // Generate WhatsApp inquiry link and save quotation to backend
   const sendWhatsAppInquiry = async () => {
     if (cart.length === 0 || isSubmittingInquiry) return;
+    // Name + a valid mobile are required so the shop can reply; a
+    // placeholder phone would make the saved inquiry unreachable.
+    const phoneDigits = customerPhone.replace(/\D+/g, '');
+    const canonicalPhone = phoneDigits.startsWith('0092')
+      ? '0' + phoneDigits.slice(4)
+      : phoneDigits.startsWith('92') && phoneDigits.length === 12
+      ? '0' + phoneDigits.slice(2)
+      : phoneDigits.length === 10 && phoneDigits.startsWith('3')
+      ? '0' + phoneDigits
+      : phoneDigits;
+    if (!customerName.trim()) {
+      setInquiryError('Please enter your name so the shop knows who to reply to.');
+      return;
+    }
+    if (!/^03\d{9}$/.test(canonicalPhone)) {
+      setInquiryError('Please enter a valid mobile / WhatsApp number, e.g. 0300 1234567.');
+      return;
+    }
+    if (cart.some((item) => !(item.quantity > 0))) {
+      setInquiryError('Every item needs a quantity greater than 0.');
+      return;
+    }
     setIsSubmittingInquiry(true);
     setInquiryError(null);
     setInquirySuccessInfo(null);
@@ -512,8 +552,8 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
     try {
       // 1. Save quotation automatically to backend database
       const quotePayload = {
-        customer_name: customerName.trim() || 'Online Customer / Contractor',
-        customer_phone: customerPhone.trim() || 'Website Inquiry',
+        customer_name: customerName.trim(),
+        customer_phone: canonicalPhone,
         project_title: customerAddress.trim() ? `Delivery Site: ${customerAddress.trim()}` : 'Website Material Estimate',
         notes: customerNotes.trim() || 'Submitted via online website catalog cart.',
         // Product + quantity only: the server prices the inquiry from
@@ -820,27 +860,30 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
               <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 pt-2">
                 <div className="flex items-center space-x-2 text-xs text-stone-200 bg-white/5 backdrop-blur-xs p-2.5 rounded-lg border border-white/10">
                   <ShieldCheck className="w-4 h-4 text-amber-400 shrink-0" />
-                  <span>100% Genuine Brands</span>
+                  <span>Building Materials & Sanitary</span>
                 </div>
                 <div className="flex items-center space-x-2 text-xs text-stone-200 bg-white/5 backdrop-blur-xs p-2.5 rounded-lg border border-white/10">
                   <Tag className="w-4 h-4 text-emerald-400 shrink-0" />
-                  <span>Wholesale Contractor Rates</span>
+                  <span>Ask for Contractor Rates</span>
                 </div>
                 <div className="flex items-center space-x-2 text-xs text-stone-200 bg-white/5 backdrop-blur-xs p-2.5 rounded-lg border border-white/10 col-span-2 sm:col-span-1">
                   <Truck className="w-4 h-4 text-amber-400 shrink-0" />
-                  <span>Same-Day Site Loading</span>
+                  <span>Site Loading on Request</span>
                 </div>
               </div>
 
               {/* Action Buttons */}
               <div className="pt-3 flex flex-wrap gap-3">
-                <a
-                  href="#catalog"
+                <button
+                  type="button"
+                  onClick={() =>
+                    document.getElementById('catalog')?.scrollIntoView({ behavior: 'smooth' })
+                  }
                   className="px-5 py-2.5 bg-amber-700 hover:bg-amber-800 text-white rounded-lg text-xs font-bold tracking-wide transition-all shadow-md flex items-center space-x-2"
                 >
                   <span>Explore Product Catalog</span>
                   <ChevronRight className="w-4 h-4" />
-                </a>
+                </button>
 
                 {hasWhatsApp && (
                 <a
@@ -1203,7 +1246,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
               Planning a Plaza, House, or Commercial Project?
             </h3>
             <p className="text-xs sm:text-sm text-amber-200 max-w-2xl">
-              Get special slab discounts on bulk cement, steel, sanitary bathroom sets, Berger paints, and PVC pipelines. Direct site deliveries with flexible payment terms and project khata.
+              Ask the shop for bulk pricing on cement, steel, sanitary sets, paints and PVC pipelines, and for site delivery and project khata terms.
             </p>
           </div>
 
@@ -1258,23 +1301,10 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
               <Clock className="w-5 h-5" />
             </div>
             <h4 className="font-bold text-stone-900 text-sm">Working Hours & Schedule</h4>
-            <div className="space-y-2 text-xs text-stone-600">
-              <div className="flex justify-between items-center bg-emerald-50/70 p-2.5 rounded-lg border border-emerald-200/80">
-                <span className="font-semibold text-emerald-950">Saturday – Thursday (Whole Week):</span>
-                <span className="font-bold text-emerald-800 text-[12px]">8:00 AM – 8:30 PM (Open)</span>
-              </div>
-              <div className="flex justify-between items-center bg-red-50/80 p-2.5 rounded-lg border border-red-200">
-                <span className="font-semibold text-red-950">Friday (جمعہ المبارک):</span>
-                <span className="font-bold text-red-700 uppercase tracking-wide">Weekly OFF / Closed</span>
-              </div>
-              <div className="p-2.5 bg-amber-50 rounded-lg border border-amber-200 text-amber-900 text-[11px] flex items-start space-x-2">
-                <span className="text-base leading-none">🚚</span>
-                <div>
-                  <span className="font-bold block text-amber-950">Friday Emergency Loading Available:</span>
-                  <span className="text-stone-700">Urgent Suzuki/Mazda loading and emergency material supply is available on call even on Friday.</span>
-                </div>
-              </div>
-            </div>
+            <p className="text-xs text-stone-600 leading-relaxed">
+              Please call or WhatsApp the shop to confirm today's opening hours,
+              loading availability and delivery timing before visiting.
+            </p>
           </div>
 
           {/* Card 3: Direct Contact */}
@@ -1512,9 +1542,16 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                               >
                                 <Minus className="w-3 h-3" />
                               </button>
-                              <span className="px-2 text-xs font-bold text-stone-800">
-                                {item.quantity}
-                              </span>
+                              <input
+                                type="number"
+                                inputMode="decimal"
+                                step="0.5"
+                                min="0"
+                                aria-label={`Quantity of ${p.name} (${p.unit || 'unit'})`}
+                                value={item.quantity}
+                                onChange={(e) => setQuantity(p.id, Number(e.target.value))}
+                                className="w-16 px-1 py-1 text-center text-xs font-bold text-stone-800 focus:outline-none"
+                              />
                               <button
                                 type="button"
                                 onClick={() => updateQuantity(p.id, 1)}
@@ -1542,16 +1579,17 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                   {/* Customer Information Form */}
                   <div className="mt-6 pt-4 border-t border-stone-200 space-y-3">
                     <h4 className="font-bold text-xs text-stone-900 uppercase tracking-wider">
-                      Your Contact / Site Details (Optional)
+                      Your Contact / Site Details
                     </h4>
 
                     <div>
                       <label className="block text-[11px] font-semibold text-stone-600 mb-1">
-                        Your Name / Contractor Name
+                        Your Name / Contractor Name *
                       </label>
                       <input
                         type="text"
                         placeholder="e.g. Tariq Contractor / Muhammad Bilal"
+                        maxLength={100}
                         value={customerName}
                         onChange={(e) => setCustomerName(e.target.value)}
                         className="w-full px-3 py-1.5 border border-stone-300 rounded-lg text-xs"
@@ -1565,6 +1603,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                       <input
                         type="text"
                         placeholder="e.g. DHA Phase 5 / Gulberg / Model Town"
+                        maxLength={200}
                         value={customerAddress}
                         onChange={(e) => setCustomerAddress(e.target.value)}
                         className="w-full px-3 py-1.5 border border-stone-300 rounded-lg text-xs"
@@ -1573,13 +1612,28 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
 
                     <div>
                       <label className="block text-[11px] font-semibold text-stone-600 mb-1">
-                        Phone / WhatsApp
+                        Phone / WhatsApp *
                       </label>
                       <input
                         type="text"
                         placeholder="e.g. 0300 1234567"
+                        maxLength={20}
                         value={customerPhone}
                         onChange={(e) => setCustomerPhone(e.target.value)}
+                        className="w-full px-3 py-1.5 border border-stone-300 rounded-lg text-xs"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-[11px] font-semibold text-stone-600 mb-1">
+                        Notes for the Shop (optional)
+                      </label>
+                      <textarea
+                        rows={2}
+                        maxLength={500}
+                        placeholder="e.g. Need delivery this week, please confirm loading charges"
+                        value={customerNotes}
+                        onChange={(e) => setCustomerNotes(e.target.value)}
                         className="w-full px-3 py-1.5 border border-stone-300 rounded-lg text-xs"
                       />
                     </div>

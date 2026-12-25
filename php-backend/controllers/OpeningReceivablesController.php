@@ -6,6 +6,7 @@ namespace App\Controllers;
 use App\Core\Auth;
 use App\Core\CustomerPaymentService;
 use App\Core\Database;
+use App\Core\Idempotency;
 use App\Core\Request;
 use App\Core\Response;
 use DateTimeImmutable;
@@ -81,7 +82,25 @@ class OpeningReceivablesController
             return;
         }
 
+        // F-19: a double-submit / retry must not double the opening
+        // debt. Optional Idempotency-Key (generic idempotency_records,
+        // same contract as branch transfers) replays the original
+        // result; without a key, a repeated non-empty source_reference
+        // for the same customer+branch is refused 409 below.
+        $idempotencyKey = Idempotency::parseKey($request);
+        $idempotencyHash = $idempotencyKey !== null
+            ? Idempotency::requestHash(
+                ['scope' => 'opening_receivable', 'user_id' => (int)$session['userId'], 'customer_id' => $customerId],
+                $request->body()
+            )
+            : null;
         $pdo = Database::getConnection();
+        if ($idempotencyKey !== null) {
+            $record = Idempotency::findRecord($pdo, 'opening_receivable', $idempotencyKey, $idempotencyHash);
+            if ($record !== null) {
+                Idempotency::replayRecord($record, 'Opening debt already recorded. Returning the original entry.');
+            }
+        }
         Database::beginTransaction();
 
         try {
@@ -109,6 +128,23 @@ class OpeningReceivablesController
             }
             if (($branch['status'] ?? '') !== 'ACTIVE') {
                 self::fail(422, 'Selected branch is not active.');
+            }
+
+            $idempotencyRecordId = $idempotencyKey !== null
+                ? Idempotency::claim($pdo, 'opening_receivable', $idempotencyKey, $idempotencyHash, (int)$session['userId'])
+                : null;
+
+            if ($sourceReference !== null) {
+                $dupStmt = $pdo->prepare(
+                    'SELECT id FROM customer_opening_receivables
+                     WHERE customer_id = ? AND branch_id = ?
+                       AND source_reference = ? AND status <> \'VOID\'
+                     LIMIT 1 FOR UPDATE'
+                );
+                $dupStmt->execute([$customerId, $branchId, $sourceReference]);
+                if ($dupStmt->fetchColumn()) {
+                    self::fail(409, 'An opening entry with this source reference already exists for this customer and branch. Void it first if it was entered by mistake.');
+                }
             }
 
             $amount = self::centsToDecimal($amountCents);
@@ -172,18 +208,28 @@ class OpeningReceivablesController
             );
 
             $record = self::fetchRecord($pdo, $receivableId);
-            Database::commit();
-
-            Response::success([
+            $payload = [
                 'opening_receivable' => $record,
                 'customer_id' => $customerId,
                 'new_balance' => $newBalanceCents / 100,
                 'advance_applied' => $advance['advance_applied'],
                 'advance_remaining' => $advance['advance_remaining'],
                 'allocations' => $advance['allocations'],
-            ], 'Opening receivable created successfully.', 201);
+            ];
+            if ($idempotencyRecordId !== null) {
+                Idempotency::complete($pdo, $idempotencyRecordId, 'opening_receivable', $receivableId, $payload);
+            }
+            Database::commit();
+
+            Response::success($payload, 'Opening receivable created successfully.', 201);
         } catch (\Throwable $e) {
             Database::rollBack();
+            if ($idempotencyKey !== null && Idempotency::isUniqueViolation($e)) {
+                $record = Idempotency::findRecord($pdo, 'opening_receivable', $idempotencyKey, $idempotencyHash);
+                if ($record !== null) {
+                    Idempotency::replayRecord($record, 'Opening debt already recorded. Returning the original entry.');
+                }
+            }
             error_log('Failed to create opening receivable: ' . $e->getMessage());
             Response::error('Unable to create opening receivable. Please check details and try again.', 500);
         }

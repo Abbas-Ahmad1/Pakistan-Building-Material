@@ -14,6 +14,29 @@ use PDO;
 
 class ExpensesController
 {
+    /**
+     * F-21: exact expense<->drawer link. The mirror heuristic
+     * (branch+cashier+amount+category+note within 10s) can match
+     * the wrong identical expense. When the
+     * expenses.drawer_expense_id column exists (migration pending,
+     * coordinator note) store() records the exact drawer row and
+     * destroy() uses it; the heuristic remains only for legacy
+     * rows / petty-cash mirrors created before the column.
+     */
+    private static function hasDrawerLinkColumn(PDO $pdo): bool
+    {
+        static $exists = null;
+        if ($exists === null) {
+            try {
+                $exists = (bool)$pdo->query(
+                    "SHOW COLUMNS FROM expenses LIKE 'drawer_expense_id'"
+                )->fetchColumn();
+            } catch (\Throwable $e) {
+                $exists = false;
+            }
+        }
+        return $exists;
+    }
 
     /** Replay response for an already-recorded expense key. */
     private static function replayExpense(PDO $pdo, string $key, array $session, ?string $requestHash = null): bool
@@ -368,6 +391,11 @@ class ExpensesController
                     $category, $amount, $title,
                 ]);
                 $drawerExpenseId = (int)$pdo->lastInsertId();
+                if (self::hasDrawerLinkColumn($pdo)) {
+                    $pdo->prepare(
+                        "UPDATE expenses SET drawer_expense_id = ? WHERE id = ?"
+                    )->execute([$drawerExpenseId, $id]);
+                }
                 $pdo->prepare("
                     UPDATE cash_drawer_shifts
                     SET drawer_expenses_amount = drawer_expenses_amount + ?
@@ -438,7 +466,36 @@ class ExpensesController
 
             $drawerExpenseId = null;
             $shiftId = null;
-            if (strcasecmp((string)$expense['payment_method'], 'Cash') === 0) {
+            if (strcasecmp((string)$expense['payment_method'], 'Cash') === 0
+                && self::hasDrawerLinkColumn($pdo)
+                && !empty($expense['drawer_expense_id'])) {
+                // Exact link (F-21): no heuristic guessing.
+                $linkStmt = $pdo->prepare(
+                    "SELECT de.id, de.shift_id, cds.status AS shift_status
+                     FROM drawer_expenses de
+                     JOIN cash_drawer_shifts cds ON cds.id = de.shift_id
+                     WHERE de.id = ?
+                     FOR UPDATE"
+                );
+                $linkStmt->execute([(int)$expense['drawer_expense_id']]);
+                $mirror = $linkStmt->fetch(PDO::FETCH_ASSOC);
+                if ($mirror) {
+                    if ($mirror['shift_status'] !== 'OPEN') {
+                        Database::rollBack();
+                        Response::error('This cash expense belongs to a closed drawer shift; its Z-report cannot be rewritten. Record a correcting entry instead of deleting.', 409);
+                        return;
+                    }
+                    $drawerExpenseId = (int)$mirror['id'];
+                    $shiftId = (int)$mirror['shift_id'];
+                    $pdo->prepare("DELETE FROM drawer_expenses WHERE id = ?")
+                        ->execute([$drawerExpenseId]);
+                    $pdo->prepare(
+                        "UPDATE cash_drawer_shifts
+                         SET drawer_expenses_amount = GREATEST(0, drawer_expenses_amount - ?)
+                         WHERE id = ?"
+                    )->execute([$expense['amount'], $shiftId]);
+                }
+            } elseif (strcasecmp((string)$expense['payment_method'], 'Cash') === 0) {
                 $title = (string)$expense['title'];
                 $pettyNote = str_starts_with($title, 'Petty Cash: ')
                     ? substr($title, strlen('Petty Cash: ')) : null;
@@ -453,7 +510,7 @@ class ExpensesController
                        AND (de.note = ? OR de.note = ?)
                        AND ABS(TIMESTAMPDIFF(SECOND, de.created_at, ?)) <= 10
                      ORDER BY ABS(TIMESTAMPDIFF(SECOND, de.created_at, ?)) ASC, de.id DESC
-                     LIMIT 1
+                     LIMIT 2
                      FOR UPDATE"
                 );
                 $match->execute([
@@ -466,7 +523,18 @@ class ExpensesController
                     $expense['created_at'],
                     $expense['created_at'],
                 ]);
-                $mirror = $match->fetch(PDO::FETCH_ASSOC);
+                $mirrors = $match->fetchAll(PDO::FETCH_ASSOC);
+                // F-21 ambiguity guard: two identical drawer rows
+                // match this expense (e.g. same amount/title seconds
+                // apart, possibly on different shifts). Deleting a
+                // guessed mirror could rewrite the wrong shift, so
+                // refuse and let an ADMIN reconcile manually.
+                if (count($mirrors) > 1) {
+                    Database::rollBack();
+                    Response::error('Multiple identical drawer entries match this expense; delete refused to avoid removing the wrong drawer entry. Reconcile the drawer entries manually first.', 409);
+                    return;
+                }
+                $mirror = $mirrors[0] ?? null;
                 if ($mirror) {
                     if ($mirror['shift_status'] !== 'OPEN') {
                         Database::rollBack();

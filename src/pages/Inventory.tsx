@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useAuth } from '../context/AuthContext';
 import { useSettings } from '../context/SettingsContext';
 import { apiRequest } from '../services/api';
@@ -86,12 +86,18 @@ export const Inventory: React.FC<InventoryProps> = ({ onNavigate }) => {
     }
   };
 
+  const productsSeqRef = useRef(0);
   const fetchProducts = async (append = false) => {
+    const seq = ++productsSeqRef.current;
     if (append) setIsLoadingMore(true);
     try {
+      const searchParam = searchTerm.trim()
+        ? `&search=${encodeURIComponent(searchTerm.trim())}`
+        : '';
       const res = await apiRequest<Product[]>(
-        `/api/products?limit=${PAGE_SIZE}&offset=${append ? products.length : 0}`
+        `/api/products?limit=${PAGE_SIZE}&offset=${append ? products.length : 0}${searchParam}`
       );
+      if (seq !== productsSeqRef.current) return;
       if (res.success && res.data) {
         const merged = append
           ? [...products, ...res.data.filter((r) => !products.some((x) => x.id === r.id))]
@@ -112,11 +118,13 @@ export const Inventory: React.FC<InventoryProps> = ({ onNavigate }) => {
         setSourceError('products', res.message || 'Failed to load products.');
       }
     } finally {
-      setIsLoadingMore(false);
+      if (seq === productsSeqRef.current) setIsLoadingMore(false);
     }
   };
 
+  const transactionsSeqRef = useRef(0);
   const fetchTransactions = async (append = false) => {
+    const seq = ++transactionsSeqRef.current;
     if (append) setIsLoadingMore(true);
     try {
       let url = `/api/inventory/transactions?limit=${PAGE_SIZE}&offset=${append ? transactions.length : 0}`;
@@ -124,6 +132,7 @@ export const Inventory: React.FC<InventoryProps> = ({ onNavigate }) => {
         url += `&transaction_type=${transTypeFilter}`;
       }
       const res = await apiRequest<InventoryTransaction[]>(url);
+      if (seq !== transactionsSeqRef.current) return;
       if (res.success && res.data) {
         const merged = append
           ? [...transactions, ...res.data.filter((r) => !transactions.some((x) => x.id === r.id))]
@@ -160,14 +169,21 @@ export const Inventory: React.FC<InventoryProps> = ({ onNavigate }) => {
     }
   }, [transTypeFilter, activeTab]);
 
+  // Search runs on the server over the whole catalog (not just the
+  // loaded page), debounced; changing it resets to page 1.
+  const searchReadyRef = useRef(false);
+  useEffect(() => {
+    if (!searchReadyRef.current) {
+      searchReadyRef.current = true;
+      return;
+    }
+    const timer = setTimeout(() => fetchProducts(false), 300);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchTerm]);
+
   // Filtered products list for valuation table
   const filteredProducts = products.filter((p) => {
-    const matchesSearch =
-      p.name.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      p.sku.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      (p.brand && p.brand.toLowerCase().includes(searchTerm.toLowerCase()));
-
-    if (!matchesSearch) return false;
 
     if (stockStatusFilter === 'out') return p.current_stock <= 0;
     if (stockStatusFilter === 'low') return p.current_stock > 0 && p.current_stock <= p.minimum_stock;
@@ -626,7 +642,7 @@ export const Inventory: React.FC<InventoryProps> = ({ onNavigate }) => {
               <span className="text-xs text-stone-500 font-semibold uppercase tracking-wider">
                 Transaction Type Filter:
               </span>
-              <select
+              <select aria-label="Filter by transaction type"
                 value={transTypeFilter}
                 onChange={(e) => setTransTypeFilter(e.target.value)}
                 className="px-3 py-1.5 border border-stone-300 rounded-lg text-xs bg-white focus:ring-2 focus:ring-amber-600 focus:outline-none"

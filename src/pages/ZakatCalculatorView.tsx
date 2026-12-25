@@ -144,11 +144,11 @@ export const ZakatCalculatorView: React.FC = () => {
   const canSaveZakat =
     baselineLoaded && silverRateValid && zakatRateValid && amountsValid && fiscalYear.trim() !== '';
   const saveBlockReason = !baselineLoaded
-    ? 'Store figures load nahi hue — pehle Retry karein, phir save karein.'
+    ? 'Store figures have not loaded — retry first, then save.'
     : !silverRateValid
-      ? 'Silver rate 0 se zyada likhein — is ke baghair Nisab durust nahi banta.'
+      ? 'Enter a silver rate above 0 — Nisab cannot be calculated without it.'
       : !zakatRateValid
-        ? 'Zakat rate durust likhein (0 se zyada, 100 tak).'
+        ? 'Enter a valid Zakat rate (above 0, up to 100).'
         : !amountsValid
           ? 'Tamam amounts 0 ya us se zyada honay chahiyein.'
           : fiscalYear.trim() === ''
@@ -161,7 +161,7 @@ export const ZakatCalculatorView: React.FC = () => {
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!canSaveZakat) {
-      setSaveError(saveBlockReason || 'Zakat record save nahi ho sakta — values check karein.');
+      setSaveError(saveBlockReason || 'Zakat record cannot be saved — please check the values.');
       return;
     }
     setIsSaving(true);
@@ -466,7 +466,7 @@ export const ZakatCalculatorView: React.FC = () => {
                     </span>
                   ) : (
                     <span className="text-[11px] font-bold text-rose-700">
-                      Silver rate 0 se zyada lazmi hai — warna Nisab aur Zakat ghalat banein ge.
+                      A silver rate above 0 is required — otherwise Nisab and Zakat will be wrong.
                     </span>
                   )}
                 </div>

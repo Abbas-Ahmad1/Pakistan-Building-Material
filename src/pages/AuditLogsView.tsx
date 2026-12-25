@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   ShieldAlert,
   Search,
@@ -24,12 +24,15 @@ export const AuditLogsView: React.FC = () => {
   const [search, setSearch] = useState('');
   const [selectedModule, setSelectedModule] = useState('all');
 
+  const logsSeqRef = useRef(0);
   const fetchLogs = async (append = false) => {
+    const seq = ++logsSeqRef.current;
     if (append) setIsLoadingMore(true); else setIsLoading(true);
     try {
       let url = `/api/audit-logs?search=${encodeURIComponent(search)}&limit=${PAGE_SIZE}&offset=${append ? logs.length : 0}`;
       if (selectedModule !== 'all') url += `&module=${encodeURIComponent(selectedModule)}`;
       const res = await apiRequest<any[]>(url);
+      if (seq !== logsSeqRef.current) return;
       if (res.success && res.data) {
         const merged = append
           ? [...logs, ...res.data.filter((r: any) => !logs.some((x: any) => x.id === r.id))]
@@ -46,8 +49,10 @@ export const AuditLogsView: React.FC = () => {
       console.error('Error fetching audit logs:', err);
       setLoadError(append ? 'Could not load more audit logs. Loaded rows are unchanged.' : 'Failed to load audit logs. Please try again.');
     } finally {
-      setIsLoading(false);
-      setIsLoadingMore(false);
+      if (seq === logsSeqRef.current) {
+        setIsLoading(false);
+        setIsLoadingMore(false);
+      }
     }
   };
 
@@ -98,7 +103,7 @@ export const AuditLogsView: React.FC = () => {
         </form>
 
         <div className="flex items-center space-x-2">
-          <select
+          <select aria-label="Filter by module"
             value={selectedModule}
             onChange={(e) => setSelectedModule(e.target.value)}
             className="px-3 py-2 bg-stone-50 border border-stone-200 rounded-lg text-xs font-semibold focus:outline-none focus:ring-1 focus:ring-amber-500"

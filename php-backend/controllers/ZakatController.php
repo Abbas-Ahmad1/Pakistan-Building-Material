@@ -46,8 +46,9 @@ class ZakatController
      *   so the opening figure is not double-counted. Store Credit
      *   and Credit are not bank money and never count.
      * - receivables: customer khata outstanding (> 0) plus supplier
-     *   advances (paid to suppliers beyond allocations — prepaid
-     *   goods are an asset). Breakdown fields are returned too.
+     *   advances (payments AND purchase-return credits beyond
+     *   allocations, F-13 — prepaid goods are an asset). Breakdown
+     *   fields are returned too.
      * - liabilities: supplier payables (> 0) plus customer advances
      *   (khata money held beyond allocations — owed back to
      *   customers as goods or refund).
@@ -95,9 +96,7 @@ class ZakatController
             SELECT COALESCE(SUM(outstanding_balance), 0)
             FROM customers WHERE outstanding_balance > 0
         ")->fetchColumn();
-        $supplierAdvances = self::advanceTotal(
-            $pdo, 'supplier_payments', 'supplier_payment_allocations', 'supplier_id'
-        );
+        $supplierAdvances = self::supplierAdvanceTotal($pdo);
         $receivables = round($customerDue + $supplierAdvances, 2);
 
         // 5. Liabilities: supplier payables + customer advances held.
@@ -418,6 +417,58 @@ class ZakatController
     }
 
     /**
+     * Supplier advance (F-13): advance sources are COMPLETED
+     * supplier payments AND purchase-return credits
+     * (purchase_returns.total_amount), exactly as
+     * SupplierPaymentService::advanceAvailableCents defines it.
+     * Counting payments only understated receivables whenever goods
+     * went back to a supplier beyond the bill's due. Per
+     * (supplier, branch), sources minus net allocations, positive
+     * remainders only.
+     */
+    private static function supplierAdvanceTotal(PDO $pdo): float
+    {
+        try {
+            $rows = $pdo->query("
+                SELECT src.party_id, src.branch_id,
+                       SUM(src.source_amount) AS sources,
+                       COALESCE(alloc.allocated, 0) AS allocated
+                FROM (
+                    SELECT supplier_id AS party_id, branch_id, amount AS source_amount
+                    FROM supplier_payments
+                    WHERE branch_id IS NOT NULL AND status = 'COMPLETED'
+                    UNION ALL
+                    SELECT supplier_id AS party_id, branch_id, total_amount AS source_amount
+                    FROM purchase_returns
+                    WHERE status = 'COMPLETED'
+                ) src
+                LEFT JOIN (
+                    SELECT supplier_id, branch_id,
+                           SUM(CASE WHEN entry_type = 'REVERSAL'
+                                    THEN -amount ELSE amount END) AS allocated
+                    FROM supplier_payment_allocations
+                    GROUP BY supplier_id, branch_id
+                ) alloc ON alloc.supplier_id = src.party_id
+                       AND alloc.branch_id = src.branch_id
+                GROUP BY src.party_id, src.branch_id, alloc.allocated
+            ")->fetchAll(PDO::FETCH_ASSOC);
+        } catch (\Throwable $e) {
+            // Pre-purchase-returns database: payments only.
+            return self::advanceTotal(
+                $pdo, 'supplier_payments', 'supplier_payment_allocations', 'supplier_id'
+            );
+        }
+        $total = 0.00;
+        foreach ($rows as $row) {
+            $remainder = (float)$row['sources'] - (float)$row['allocated'];
+            if ($remainder > 0.005) {
+                $total += $remainder;
+            }
+        }
+        return round($total, 2);
+    }
+
+    /**
      * GET /api/zakat/records or /api/zakat/history
      */
     public function history(Request $request, array $params = []): void
@@ -443,7 +494,7 @@ class ZakatController
         $session = Auth::requireAuth($request);
         Auth::requireAdmin($session);
 
-        $fiscalYear = trim((string)($request->body('fiscal_year') ?: date('Y')));
+        $fiscalYear = substr(trim((string)($request->body('fiscal_year') ?: date('Y'))), 0, 50);
         $invVal = (float)($request->body('inventory_value') ?? 0);
         $cashVal = (float)($request->body('cash_balance') ?? $request->body('cash_value') ?? 0);
         $bankVal = (float)($request->body('bank_balance') ?? 0);
@@ -451,12 +502,47 @@ class ZakatController
         $liabilities = (float)($request->body('liabilities_value') ?? $request->body('liabilities') ?? 0);
         $notes = trim((string)$request->body('notes', ''));
 
-        $totalAssets = $invVal + $cashVal + $bankVal + $receivables;
-        $netWealth = (float)($request->body('net_zakatable_amount') ?? $request->body('net_zakatable_wealth') ?? max(0.00, $totalAssets - $liabilities));
+        // Server-side validation + recalculation (FE-10): component
+        // figures stay owner-editable, but negatives are rejected
+        // and net wealth / zakat are always recomputed here — a
+        // client-sent net or zakat amount that disagrees with the
+        // components is never stored. Below nisab (same silver-rate
+        // rule as calculate()) zakat is 0.
+        foreach ([$invVal, $cashVal, $bankVal, $receivables, $liabilities] as $component) {
+            if (!is_finite($component) || $component < 0) {
+                Response::error('Zakat figures cannot be negative.', 422);
+                return;
+            }
+        }
         $zakatRate = (float)($request->body('zakat_rate') ?? 2.50);
-        $zakatAmount = (float)($request->body('calculated_zakat') ?? $request->body('zakat_amount') ?? round($netWealth * ($zakatRate / 100.0), 2));
+        if (!is_finite($zakatRate) || $zakatRate <= 0 || $zakatRate > 100) {
+            Response::error('Zakat rate must be greater than 0 and at most 100%.', 422);
+            return;
+        }
+        $invVal = round($invVal, 2);
+        $cashVal = round($cashVal, 2);
+        $bankVal = round($bankVal, 2);
+        $receivables = round($receivables, 2);
+        $liabilities = round($liabilities, 2);
+        $totalAssets = round($invVal + $cashVal + $bankVal + $receivables, 2);
+        $netWealth = round(max(0.00, $totalAssets - $liabilities), 2);
 
         $pdo = Database::getConnection();
+        $silverRateGram = 260.00;
+        try {
+            $silverStmt = $pdo->query(
+                "SELECT `value` FROM settings WHERE `key` = 'silver_rate_per_gram' LIMIT 1"
+            );
+            $silverValue = $silverStmt ? (float)$silverStmt->fetchColumn() : 0.0;
+            if ($silverValue > 0) {
+                $silverRateGram = $silverValue;
+            }
+        } catch (\Throwable $e) {
+            // Settings unavailable: default benchmark, as calculate().
+        }
+        $nisabThreshold = round(612.36 * $silverRateGram, 2);
+        $zakatAmount = $netWealth >= $nisabThreshold
+            ? round($netWealth * ($zakatRate / 100.0), 2) : 0.00;
         $stmt = $pdo->prepare("
             INSERT INTO zakat_records (
                 fiscal_year, cash_balance, bank_balance, inventory_value,

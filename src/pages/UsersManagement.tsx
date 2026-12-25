@@ -83,6 +83,8 @@ export const UsersManagement: React.FC<UsersManagementProps> = ({ onBack }) => {
     }
     if (branchRes.success && Array.isArray(branchRes.data)) {
       setBranches(branchRes.data);
+    } else {
+      setListError((prev) => prev || branchRes.message || 'Branches could not be loaded for user assignment.');
     }
     setIsLoading(false);
   };
@@ -331,8 +333,8 @@ export const UsersManagement: React.FC<UsersManagementProps> = ({ onBack }) => {
                       <td className="py-3 px-4 text-stone-600">{u.branch_name || '-'}</td>
                       <td className="py-3 px-4 text-stone-600 text-[11px]">
                         {isAdmin
-                          ? 'Full Store Access, Inventory, P&L, Settings, Audits'
-                          : 'POS Terminal, Invoices, Barcode Lookup, Shift Sales'}
+                          ? 'Full access: catalog, purchases, inventory, reports, settings, audits'
+                          : 'Own branch: POS, sales, customers, quotations, capped expenses'}
                       </td>
                       <td className="py-3 px-4 text-center">
                         <span
@@ -690,11 +692,12 @@ export const UsersManagement: React.FC<UsersManagementProps> = ({ onBack }) => {
               <h3 className="font-bold text-stone-900 text-sm">CASHIER (Counter Staff)</h3>
             </div>
             <ul className="text-xs text-stone-600 space-y-1.5 list-disc list-inside">
-              <li>High-speed Point of Sale (POS) checkout</li>
-              <li>Product search & Barcode scanning</li>
-              <li>Thermal & A4 Invoice printing</li>
-              <li>Today&apos;s shift sales summary</li>
-              <li>Blocked from: Store Profit, Expenses, Supplier Costs, Settings</li>
+              <li>POS checkout, product search & barcode scanning (own branch)</li>
+              <li>Sales register, customer khata and quotations (own branch)</li>
+              <li>Thermal & A4 invoice printing; cash drawer shift</li>
+              <li>Caps: discount max 5%, retail price only, no loading fee or void</li>
+              <li>Cash expenses max Rs. 5,000 per entry and Rs. 10,000 per day</li>
+              <li>Blocked from: profit, purchase/supplier costs, settings, audits</li>
             </ul>
           </div>
         </div>

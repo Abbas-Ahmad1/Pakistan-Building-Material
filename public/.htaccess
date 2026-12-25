@@ -99,6 +99,14 @@ DirectoryIndex index.html
     Header always set X-Content-Type-Options "nosniff"
     Header always set X-Frame-Options "SAMEORIGIN"
     Header always set Referrer-Policy "strict-origin-when-cross-origin"
+    # Camera stays available to this origin only (barcode scanning);
+    # microphone/geolocation/payment are not used by the POS.
+    Header always set Permissions-Policy "camera=(self), microphone=(), geolocation=(), payment=()"
+    # HSTS only on HTTPS responses (direct or via proxy): sending it
+    # over plain HTTP is ignored by browsers, and enabling it before
+    # the certificate is live would lock out the HTTP fallback.
+    # No preload: that is a one-way commitment for the whole domain.
+    Header always set Strict-Transport-Security "max-age=31536000; includeSubDomains" "expr=%{HTTPS} == 'on' || %{HTTP:X-Forwarded-Proto} =~ /https/i"
 </IfModule>
 
 Options -Indexes

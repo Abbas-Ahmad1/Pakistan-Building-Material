@@ -5,6 +5,7 @@ namespace App\Controllers;
 
 use App\Core\Auth;
 use App\Core\Database;
+use App\Core\ImageUrl;
 use App\Core\Request;
 use App\Core\Response;
 use App\Core\SearchHelper;
@@ -445,7 +446,11 @@ class ProductsController
         // [{branch_id, quantity, unit_cost?}]. Legacy current_stock maps to
         // the session branch (never hard-coded branch 1).
         $openingStockInput = $request->body('opening_stock');
-        $openingByBranch = [];
+        // F-16: opening rows are a LIST, not keyed by branch — two
+        // rows for one branch (different costs/prices) each become
+        // their own batch instead of the second silently
+        // overwriting the first.
+        $openingRows = [];
         if (is_array($openingStockInput) && $openingStockInput !== []) {
             foreach ($openingStockInput as $row) {
                 if (!is_array($row)) {
@@ -456,8 +461,9 @@ class ProductsController
                 $qty = (float)($row['quantity'] ?? 0);
                 $cost = isset($row['unit_cost']) && $row['unit_cost'] !== ''
                     ? (float)$row['unit_cost'] : null;
-                if ($bId <= 0 || $qty < 0 || ($cost !== null && $cost < 0)) {
-                    Response::error('Opening stock needs a valid branch, quantity >= 0 and cost >= 0.', 422);
+                if ($bId <= 0 || $qty < 0 || ($cost !== null && $cost < 0)
+                    || abs($qty - round($qty, 2)) > 0.0000001) {
+                    Response::error('Opening stock needs a valid branch, quantity >= 0 with at most 2 decimal places and cost >= 0.', 422);
                     return;
                 }
                 $retailPrice = isset($row['retail_selling_price']) && $row['retail_selling_price'] !== ''
@@ -470,27 +476,48 @@ class ProductsController
                     return;
                 }
                 if ($qty > 0) {
-                    $openingByBranch[$bId] = [
-                        'quantity' => $qty, 'unit_cost' => $cost,
+                    $openingRows[] = [
+                        'branch_id' => $bId,
+                        'quantity' => round($qty, 2), 'unit_cost' => $cost,
                         'retail_selling_price' => $retailPrice,
                         'wholesale_selling_price' => $wholesalePriceRow,
                     ];
                 }
             }
-            $initialStock = array_sum(array_column($openingByBranch, 'quantity'));
+            $initialStock = round(array_sum(array_column($openingRows, 'quantity')), 2);
         } elseif ($initialStock > 0) {
-            $openingByBranch[(int)$session['branchId']] = [
-                'quantity' => $initialStock, 'unit_cost' => null,
+            $openingRows[] = [
+                'branch_id' => (int)$session['branchId'],
+                'quantity' => round($initialStock, 2), 'unit_cost' => null,
                 'retail_selling_price' => null, 'wholesale_selling_price' => null,
             ];
+            $initialStock = round($initialStock, 2);
         }
-        if ($initialStock < 0) {
-            Response::error('Opening stock cannot be negative.', 422);
+        if ($initialStock < 0 || abs($initialStock - round($initialStock, 2)) > 0.0000001) {
+            Response::error('Opening stock cannot be negative and can have at most 2 decimal places.', 422);
             return;
         }
+        $openingByBranch = [];
+        foreach ($openingRows as $openingRow) {
+            $openingByBranch[$openingRow['branch_id']] =
+                round(($openingByBranch[$openingRow['branch_id']] ?? 0) + $openingRow['quantity'], 2);
+        }
         $minStock = (float)$request->body('minimum_stock', 5);
-        $imageUrl = trim((string)$request->body('image_url', '')) ?: null;
-        $status = $request->body('status', 'active');
+        $imageUrlRaw = $request->body('image_url', '');
+        if (!is_string($imageUrlRaw) && $imageUrlRaw !== null) {
+            Response::error('image_url must be a valid image URL.', 422);
+            return;
+        }
+        $imageUrl = trim((string)$imageUrlRaw) ?: null;
+        if ($imageUrl !== null && !ImageUrl::isValid($imageUrl)) {
+            Response::error('image_url must be an https URL or a same-site upload path.', 422);
+            return;
+        }
+        $status = strtolower(trim((string)$request->body('status', 'active')));
+        if (!in_array($status, ['active', 'inactive', 'discontinued'], true)) {
+            Response::error('Status must be active, inactive or discontinued.', 422);
+            return;
+        }
         $pricingMode = in_array($request->body('pricing_mode'), ['FIXED', 'MARKUP', 'MARGIN'], true) ? $request->body('pricing_mode') : 'FIXED';
         $markupPercentage = (float)$request->body('markup_percentage', 0);
         $marginPercentage = (float)$request->body('margin_percentage', 0);
@@ -527,6 +554,19 @@ class ProductsController
             }
         }
 
+        // F-05: opening WAC is the quantity-weighted cost of the
+        // opening rows (rows without a cost use purchase_price),
+        // not blindly purchase_price when row costs differ.
+        $openingWac = $purchasePrice;
+        if ($initialStock > 0) {
+            $openingValue = 0.0;
+            foreach ($openingRows as $openingRow) {
+                $openingValue += $openingRow['quantity']
+                    * ($openingRow['unit_cost'] ?? $purchasePrice);
+            }
+            $openingWac = round($openingValue / $initialStock, 2);
+        }
+
         Database::beginTransaction();
 
         try {
@@ -544,7 +584,7 @@ class ProductsController
                 $sku, $barcode, $name, $categoryId, $subcategoryId, $brand, $description, $unit,
                 $purchasePrice, $purchasePrice, $sellingPrice, $wholesalePrice,
                 $pricingMode, $markupPercentage, $marginPercentage, $autoPriceUpdate,
-                $purchasePrice, $initialStock, $minStock,
+                $openingWac, $initialStock, $minStock,
                 $supplierId, $imageUrl, $status
             ]);
 
@@ -557,21 +597,26 @@ class ProductsController
                 VALUES (?, ?, ?, ?)
             ");
 
-            foreach ($openingByBranch as $bId => $row) {
+            foreach (array_keys($openingByBranch) as $bId) {
                 if (!in_array($bId, array_map('intval', $branches), true)) {
                     throw new \Exception('Opening stock branch must be an ACTIVE branch.');
                 }
             }
             foreach ($branches as $bId) {
-                $stockForBranch = $openingByBranch[(int)$bId]['quantity'] ?? 0.00;
+                $stockForBranch = $openingByBranch[(int)$bId] ?? 0.00;
                 $bsInsert->execute([$bId, $productId, $stockForBranch, $minStock]);
             }
 
-            // Initial batch layer + audit per branch with opening stock.
-            foreach ($openingByBranch as $bId => $row) {
+            // Initial batch layer + audit per opening row (F-16:
+            // duplicate-branch rows each keep their own batch).
+            $openingRowIndex = 0;
+            $openingBranchRunning = [];
+            foreach ($openingRows as $row) {
+                $openingRowIndex++;
+                $bId = (int)$row['branch_id'];
                 $qty = (float)$row['quantity'];
                 $cost = $row['unit_cost'] ?? $purchasePrice;
-                $batchNum = "BATCH-INIT-{$bId}-{$productId}";
+                $batchNum = "BATCH-INIT-{$bId}-{$productId}-{$openingRowIndex}";
                 // Stage G: opening batch carries its own selling prices
                 // (explicit row prices, else the new product's prices).
                 $batchRetail = ($row['retail_selling_price'] ?? null) !== null
@@ -595,12 +640,14 @@ class ProductsController
                         quantity, unit_cost, unit_price, remaining_quantity_after
                     ) VALUES (?, 'PURCHASE', 'OPENING_STOCK', NULL, ?, ?, ?, ?)
                 ")->execute([$batchId, $qty, $cost, $batchRetail, $qty]);
+                $branchStockBefore = $openingBranchRunning[$bId] ?? 0.0;
+                $openingBranchRunning[$bId] = round($branchStockBefore + $qty, 2);
                 $pdo->prepare("
                     INSERT INTO inventory_transactions (
                         product_id, transaction_type, reference_type, reference_id,
                         quantity, unit_cost, stock_before, stock_after, notes, created_by, branch_id
-                    ) VALUES (?, 'ADJUSTMENT_IN', 'OPENING_STOCK', NULL, ?, ?, 0.00, ?, 'Opening initial stock', ?, ?)
-                ")->execute([$productId, $qty, $cost, $qty, $session['userId'], $bId]);
+                    ) VALUES (?, 'ADJUSTMENT_IN', 'OPENING_STOCK', NULL, ?, ?, ?, ?, 'Opening initial stock', ?, ?)
+                ")->execute([$productId, $qty, $cost, $branchStockBefore, $openingBranchRunning[$bId], $session['userId'], $bId]);
             }
 
             // Initial price history record
@@ -656,8 +703,25 @@ class ProductsController
         $sellingPrice = (float)$request->body('selling_price', $prod['selling_price']);
         $wholesalePrice = (float)$request->body('wholesale_price', $prod['wholesale_price']);
         $minStock = (float)$request->body('minimum_stock', $prod['minimum_stock']);
-        $imageUrl = $request->body('image_url', $prod['image_url']);
-        $status = $request->body('status', $prod['status']);
+        $imageUrlRaw = $request->body('image_url', $prod['image_url']);
+        if (!is_string($imageUrlRaw) && $imageUrlRaw !== null) {
+            Response::error('image_url must be a valid image URL.', 422);
+            return;
+        }
+        $imageUrl = trim((string)$imageUrlRaw) ?: null;
+        // Only a CHANGED url is re-validated: a legacy stored value
+        // must not block unrelated edits, but nothing new that fails
+        // the shared rule may be stored.
+        if ($imageUrl !== null && $imageUrl !== $prod['image_url']
+            && !ImageUrl::isValid($imageUrl)) {
+            Response::error('image_url must be an https URL or a same-site upload path.', 422);
+            return;
+        }
+        $status = strtolower(trim((string)$request->body('status', $prod['status'])));
+        if (!in_array($status, ['active', 'inactive', 'discontinued'], true)) {
+            Response::error('Status must be active, inactive or discontinued.', 422);
+            return;
+        }
         $pricingMode = in_array($request->body('pricing_mode'), ['FIXED', 'MARKUP', 'MARGIN'], true) ? $request->body('pricing_mode') : ($prod['pricing_mode'] ?: 'FIXED');
         $markupPercentage = $request->body('markup_percentage') !== null ? (float)$request->body('markup_percentage') : (float)($prod['markup_percentage'] ?? 0);
         $marginPercentage = $request->body('margin_percentage') !== null ? (float)$request->body('margin_percentage') : (float)($prod['margin_percentage'] ?? 0);
@@ -711,8 +775,10 @@ class ProductsController
 
         $oldCost = (float)$prod['purchase_price'];
         $oldSelling = (float)$prod['selling_price'];
+        $oldWholesale = (float)($prod['wholesale_price'] ?? 0);
         $costChanged = abs($purchasePrice - $oldCost) > 0.001;
         $priceChanged = abs($sellingPrice - $oldSelling) > 0.001;
+        $wholesaleChanged = abs($wholesalePrice - $oldWholesale) > 0.001;
 
         $costChangePercent = (float)($prod['cost_change_percent'] ?? 0);
         $previousCost = (float)($prod['previous_cost'] ?? $oldCost);
@@ -722,46 +788,134 @@ class ProductsController
             $costChangePercent = $oldCost > 0 ? round((($purchasePrice - $oldCost) / $oldCost) * 100, 2) : 0.0;
         }
 
-        $update = $pdo->prepare("
-            UPDATE products SET
-                sku = ?, barcode = ?, name = ?, category_id = ?, subcategory_id = ?,
-                brand = ?, description = ?, unit = ?, purchase_price = ?, previous_cost = ?,
-                cost_change_percent = ?, selling_price = ?, wholesale_price = ?,
-                pricing_mode = ?, markup_percentage = ?, margin_percentage = ?, auto_price_update = ?,
-                last_cost_update = " . ($costChanged ? "NOW()" : "last_cost_update") . ",
-                minimum_stock = ?, supplier_id = ?, image_url = ?, status = ?
-            WHERE id = ?
-        ");
-
-        $update->execute([
-            $sku, $barcode, $name, $categoryId, $subcategoryId,
-            $brand, $description, $unit, $purchasePrice, $previousCost,
-            $costChangePercent, $sellingPrice, $wholesalePrice,
-            $pricingMode, $markupPercentage, $marginPercentage, $autoPriceUpdate,
-            $minStock, $supplierId, $imageUrl, $status,
-            $id
-        ]);
-
-        // Audit price or cost history if modified (strictly record only if changed)
-        if ($costChanged || $priceChanged) {
-            $priceChangePercent = ($oldSelling > 0 && $priceChanged) ? round((($sellingPrice - $oldSelling) / $oldSelling) * 100, 2) : 0.0;
-            $reason = trim((string)$request->body('change_reason', 'Manual product catalog update'));
-            $pdo->prepare("
-                INSERT INTO product_price_history (
-                    product_id, branch_id, old_cost, new_cost, cost_change_percent,
-                    old_selling_price, new_selling_price, price_change_percent,
-                    pricing_mode, reason, user_id
-                ) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ")->execute([
-                $id, $oldCost, $purchasePrice, $costChangePercent,
-                $oldSelling, $sellingPrice, $priceChangePercent,
-                $pricingMode, $reason, $session['userId']
+        // F-06: catalog update + remaining-batch reprice in ONE
+        // transaction. POS prices come from the FIFO batches, so a
+        // manual selling/wholesale price change that only updated
+        // the catalog left existing stock selling at the old price
+        // (bulk-price-update already repriced batches; single
+        // update did not). Batch unit_cost is NOT rewritten on a
+        // manual purchase_price change: that price is the last-cost
+        // reference for future inward/legacy valuation, and
+        // rewriting historical batch costs is an owner policy
+        // decision (flagged in the batch report).
+        Database::beginTransaction();
+        try {
+            $lockStmt = $pdo->prepare("SELECT id FROM products WHERE id = ? FOR UPDATE");
+            $lockStmt->execute([$id]);
+            if (!$lockStmt->fetchColumn()) {
+                Database::rollBack();
+                Response::error('Product not found.', 404);
+                return;
+            }
+            $update = $pdo->prepare("
+                UPDATE products SET
+                    sku = ?, barcode = ?, name = ?, category_id = ?, subcategory_id = ?,
+                    brand = ?, description = ?, unit = ?, purchase_price = ?, previous_cost = ?,
+                    cost_change_percent = ?, selling_price = ?, wholesale_price = ?,
+                    pricing_mode = ?, markup_percentage = ?, margin_percentage = ?, auto_price_update = ?,
+                    last_cost_update = " . ($costChanged ? "NOW()" : "last_cost_update") . ",
+                    minimum_stock = ?, supplier_id = ?, image_url = ?, status = ?
+                WHERE id = ?
+            ");
+            $update->execute([
+                $sku, $barcode, $name, $categoryId, $subcategoryId,
+                $brand, $description, $unit, $purchasePrice, $previousCost,
+                $costChangePercent, $sellingPrice, $wholesalePrice,
+                $pricingMode, $markupPercentage, $marginPercentage, $autoPriceUpdate,
+                $minStock, $supplierId, $imageUrl, $status,
+                $id
             ]);
+
+            $batchesRepriced = 0;
+            if ($priceChanged || $wholesaleChanged) {
+                // Retail follows a selling-price change; wholesale
+                // follows an explicit wholesale change, or mirrors
+                // retail when it was only mirroring the old retail
+                // price (same rule as bulk-price-update).
+                $batchUpd = $pdo->prepare(
+                    "UPDATE inventory_batches
+                     SET retail_selling_price = CASE WHEN ? THEN ? ELSE retail_selling_price END,
+                         wholesale_selling_price = CASE
+                             WHEN ? THEN ?
+                             WHEN ? AND (wholesale_selling_price <= 0
+                                  OR ABS(wholesale_selling_price - ?) < 0.005)
+                             THEN ? ELSE wholesale_selling_price END
+                     WHERE product_id = ? AND remaining_quantity > 0"
+                );
+                $batchUpd->execute([
+                    $priceChanged ? 1 : 0, $sellingPrice,
+                    $wholesaleChanged ? 1 : 0,
+                    $wholesalePrice > 0 ? $wholesalePrice : $sellingPrice,
+                    $priceChanged ? 1 : 0, $oldSelling, $sellingPrice,
+                    $id,
+                ]);
+                $batchesRepriced = $batchUpd->rowCount();
+            }
+
+            // F-05: with no remaining batches the WAC reference
+            // follows a manual cost change (next inward blends
+            // against it); with batches present under FIFO it is
+            // re-derived from them. AVCO with stock present keeps
+            // its moving average.
+            if ($costChanged) {
+                $batchQtyStmt = $pdo->prepare(
+                    "SELECT COALESCE(SUM(remaining_quantity), 0),
+                            COALESCE(SUM(remaining_quantity * unit_cost), 0)
+                     FROM inventory_batches
+                     WHERE product_id = ? AND remaining_quantity > 0"
+                );
+                $batchQtyStmt->execute([$id]);
+                [$batchQty, $batchValue] = array_map('floatval', $batchQtyStmt->fetch(PDO::FETCH_NUM));
+                $globalStock = (float)($prod['current_stock'] ?? 0);
+                if ($batchQty <= 0.001) {
+                    $pdo->prepare("UPDATE products SET weighted_avg_cost = ? WHERE id = ?")
+                        ->execute([$purchasePrice, $id]);
+                } else {
+                    $methodStmt = $pdo->query(
+                        "SELECT `value` FROM settings WHERE `key` = 'inventory_costing_method' LIMIT 1"
+                    );
+                    $method = strtoupper(trim((string)($methodStmt ? $methodStmt->fetchColumn() : 'FIFO')));
+                    if (!in_array($method, ['WEIGHTED_AVERAGE', 'AVCO'], true) && $globalStock > 0.001) {
+                        $legacyQty = max(0.0, $globalStock - $batchQty);
+                        $pdo->prepare("UPDATE products SET weighted_avg_cost = ? WHERE id = ?")
+                            ->execute([
+                                round(($batchValue + $legacyQty * $purchasePrice) / $globalStock, 2),
+                                $id,
+                            ]);
+                    }
+                }
+            }
+
+            // Audit price or cost history if modified (strictly record only if changed)
+            if ($costChanged || $priceChanged || $wholesaleChanged) {
+                $priceChangePercent = ($oldSelling > 0 && $priceChanged) ? round((($sellingPrice - $oldSelling) / $oldSelling) * 100, 2) : 0.0;
+                $reason = trim((string)$request->body('change_reason', 'Manual product catalog update'));
+                $pdo->prepare("
+                    INSERT INTO product_price_history (
+                        product_id, branch_id, old_cost, new_cost, cost_change_percent,
+                        old_selling_price, new_selling_price, price_change_percent,
+                        pricing_mode, reason, user_id
+                    ) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ")->execute([
+                    $id, $oldCost, $purchasePrice, $costChangePercent,
+                    $oldSelling, $sellingPrice, $priceChangePercent,
+                    $pricingMode, $reason, $session['userId']
+                ]);
+            }
+
+            Auth::logAudit($session['userId'], 'UPDATE_PRODUCT', 'Products', $id, "Updated product: {$name} ({$sku})" . ($batchesRepriced > 0 ? "; {$batchesRepriced} remaining batches repriced" : ''), $request->getClientIp());
+
+            Database::commit();
+            Response::success(
+                ['batches_repriced' => $batchesRepriced],
+                'Product updated successfully'
+                    . ($batchesRepriced > 0 ? " ({$batchesRepriced} stock batches repriced)." : '')
+            );
+        } catch (\Throwable $e) {
+            Database::rollBack();
+            error_log("Failed to update product: " . $e->getMessage());
+            Response::error('Unable to update product. Please verify inputs and try again.', 400);
         }
-
-        Auth::logAudit($session['userId'], 'UPDATE_PRODUCT', 'Products', $id, "Updated product: {$name} ({$sku})", $request->getClientIp());
-
-        Response::success(null, 'Product updated successfully');
     }
 
     /**

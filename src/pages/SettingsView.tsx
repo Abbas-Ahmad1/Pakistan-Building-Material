@@ -644,8 +644,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack }) => {
               </select>
               {formData.allow_negative_stock === 'true' && (
                 <p className="text-[11px] font-semibold text-amber-800 mt-1">
-                  Warning: stock can go below zero. Sirf tab on karein jab register
-                  stock system se peeche ho.
+                  Warning: stock can go below zero. Only enable this if the physical
+                  register is ahead of the system stock.
                 </p>
               )}
             </div>
@@ -689,7 +689,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack }) => {
                 </h2>
               </div>
               <p className="text-xs text-stone-500 mt-0.5">
-                Admin aur Cashier dono ke password aur branch yahan se tabdeel (change) karein. Username tabdeel nahi ho sakta.
+                Change Admin and Cashier passwords and branch assignments here. Usernames cannot be changed.
               </p>
             </div>
             <span className="text-[11px] font-medium text-stone-500 bg-stone-100 px-2.5 py-1 rounded-full border border-stone-200">

@@ -11,6 +11,18 @@ use PDO;
 
 class UsersController
 {
+    /** Strict positive-int body field: 12 and "12" pass, "12abc"/1.5/true do not. */
+    private static function strictInt(mixed $value): ?int
+    {
+        if (is_int($value)) {
+            return $value;
+        }
+        if (is_string($value) && preg_match('/^-?\d+$/', trim($value))) {
+            return (int)trim($value);
+        }
+        return null;
+    }
+
     /**
      * GET /api/users
      */
@@ -43,15 +55,26 @@ class UsersController
         $session = Auth::requireAuth($request);
         Auth::requireAdmin($session);
 
-        $name = trim((string)$request->body('name', ''));
-        $username = trim((string)$request->body('username', ''));
-        $email = trim((string)$request->body('email', ''));
-        $password = (string)$request->body('password', '');
-        $roleId = (int)$request->body('role_id', 2); // 1 = Admin, 2 = Cashier
-        $branchId = (int)$request->body('branch_id', 1);
+        $name = trim((string)$request->stringBody('name', ''));
+        $username = trim((string)$request->stringBody('username', ''));
+        $email = trim((string)$request->stringBody('email', ''));
+        $password = (string)$request->stringBody('password', '');
+        // No silent defaults (MEDIUM batch): omitting role_id used
+        // to create a Cashier and omitting branch_id assigned
+        // branch 1, which may not be the intended branch at all.
+        $roleId = self::strictInt($request->body('role_id'));
+        $branchId = self::strictInt($request->body('branch_id'));
 
         if ($name === '' || $username === '' || $password === '') {
-            Response::error('Name, username, and password are required.', 400);
+            Response::error('Name, username, and password are required.', 422);
+            return;
+        }
+        if (strlen($name) > 100 || strlen($username) > 50 || strlen($email) > 100) {
+            Response::error('Name, username or email is too long.', 422);
+            return;
+        }
+        if ($roleId === null || $branchId === null || $branchId <= 0) {
+            Response::error('Role and branch are required.', 422);
             return;
         }
         // users.email is NOT NULL UNIQUE and doubles as a login
@@ -85,7 +108,7 @@ class UsersController
         $check = $pdo->prepare("SELECT id FROM users WHERE username = ?");
         $check->execute([$username]);
         if ($check->fetch()) {
-            Response::error('A user with this username already exists.', 400);
+            Response::error('A user with this username already exists.', 409);
             return;
         }
         $emailCheck = $pdo->prepare("SELECT id FROM users WHERE email = ?");
@@ -112,14 +135,31 @@ class UsersController
 
         $hash = password_hash($password, PASSWORD_BCRYPT);
 
-        $stmt = $pdo->prepare("
-            INSERT INTO users (name, username, email, password_hash, role_id, branch_id, status)
-            VALUES (?, ?, ?, ?, ?, ?, 'active')
-        ");
-        $stmt->execute([$name, $username, $email, $hash, $roleId, $branchId]);
-        $id = (int)$pdo->lastInsertId();
-
-        Auth::logAudit($session['userId'], 'CREATE_USER', 'Users', $id, "Created user: {$username}", $request->getClientIp());
+        // Insert + audit in one transaction. The pre-checks above
+        // can race a concurrent create; the UNIQUE indexes are the
+        // backstop and surface as a clean 409, not a raw 500.
+        $pdo->beginTransaction();
+        try {
+            $stmt = $pdo->prepare("
+                INSERT INTO users (name, username, email, password_hash, role_id, branch_id, status)
+                VALUES (?, ?, ?, ?, ?, ?, 'active')
+            ");
+            $stmt->execute([$name, $username, $email, $hash, $roleId, $branchId]);
+            $id = (int)$pdo->lastInsertId();
+            Auth::logAudit($session['userId'], 'CREATE_USER', 'Users', $id, "Created user: {$username}", $request->getClientIp());
+            $pdo->commit();
+        } catch (\Throwable $e) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            if ($e instanceof \PDOException && (string)$e->getCode() === '23000') {
+                Response::error('A user with this username or email already exists.', 409);
+                return;
+            }
+            error_log('Failed to create user: ' . $e->getMessage());
+            Response::error('Unable to create user. Please try again.', 500);
+            return;
+        }
 
         Response::success(['id' => $id, 'username' => $username], 'User created successfully', 201);
     }
@@ -134,95 +174,137 @@ class UsersController
         $id = (int)($params['id'] ?? 0);
 
         $pdo = Database::getConnection();
-        $user = $pdo->prepare("SELECT * FROM users WHERE id = ?");
-        $user->execute([$id]);
-        $existing = $user->fetch(PDO::FETCH_ASSOC);
-
-        if (!$existing) {
-            Response::error('User not found.', 404);
-            return;
-        }
-
-        $name = trim((string)$request->body('name', $existing['name']));
-        $email = trim((string)$request->body('email', (string)$existing['email']));
-        $roleId = (int)$request->body('role_id', $existing['role_id']);
-        $branchId = (int)$request->body('branch_id', $existing['branch_id']);
-        $status = $request->body('status', $existing['status']);
-        $password = (string)$request->body('password', '');
-
-        if (!in_array($roleId, [1, 2], true) || !in_array($status, ['active', 'inactive'], true)) {
-            Response::error('Invalid role or status.', 422);
-            return;
-        }
-        // users.email is NOT NULL UNIQUE (login identifier): clearing
-        // it or reusing another user's email is a clear 422, never a
-        // raw database error.
-        if ($email === '' || !filter_var($email, FILTER_VALIDATE_EMAIL)) {
-            Response::error('A valid email address is required for the user account.', 422);
-            return;
-        }
-        $emailCheck = $pdo->prepare("SELECT id FROM users WHERE email = ? AND id != ?");
-        $emailCheck->execute([$email, $id]);
-        if ($emailCheck->fetch()) {
-            Response::error('Another user with this email address already exists.', 422);
-            return;
-        }
-        // New email must not equal any username (including this
-        // account's own), or login would be ambiguous (major 6).
-        $crossCheck = $pdo->prepare("SELECT id FROM users WHERE username = ?");
-        $crossCheck->execute([$email]);
-        if ($crossCheck->fetch()) {
-            Response::error('Email must not match a username. Choose a different email address.', 422);
-            return;
-        }
-        $branchCheck = $pdo->prepare("SELECT status FROM branches WHERE id = ?");
-        $branchCheck->execute([$branchId]);
-        if ($branchCheck->fetchColumn() !== 'ACTIVE') {
-            Response::error('Assigned branch must exist and be active.', 422);
-            return;
-        }
-        if ($password !== '' && strlen($password) < 8) {
-            Response::error('Password must be at least 8 characters.', 422);
-            return;
-        }
-        // Prevent lockout: an admin cannot demote/deactivate themselves,
-        // and the last active admin cannot be demoted or deactivated.
-        $isSelf = $id === (int)$session['userId'];
-        $losesAdmin = (int)$existing['role_id'] === 1 && ($roleId !== 1 || $status !== 'active');
-        if ($isSelf && $losesAdmin) {
-            Response::error('You cannot demote or deactivate your own administrator account.', 422);
-            return;
-        }
-        if ($losesAdmin) {
-            $adminCount = (int)$pdo->query(
-                "SELECT COUNT(*) FROM users WHERE role_id = 1 AND status = 'active'"
-            )->fetchColumn();
-            if ($adminCount <= 1) {
-                Response::error('The last active administrator cannot be demoted or deactivated.', 422);
+        // One transaction, locking the target row and every ADMIN
+        // row in id order: two admins demoting/deactivating each
+        // other concurrently used to both pass the last-admin count
+        // check and leave zero active admins. Update, session
+        // revocation and audit commit together.
+        $pdo->beginTransaction();
+        try {
+            $lockStmt = $pdo->prepare(
+                "SELECT id, name, username, email, role_id, branch_id, status
+                 FROM users WHERE id = ? OR role_id = 1
+                 ORDER BY id ASC FOR UPDATE"
+            );
+            $lockStmt->execute([$id]);
+            $existing = null;
+            $activeAdmins = 0;
+            foreach ($lockStmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+                if ((int)$row['id'] === $id) {
+                    $existing = $row;
+                }
+                if ((int)$row['role_id'] === 1 && $row['status'] === 'active') {
+                    $activeAdmins++;
+                }
+            }
+            if (!$existing) {
+                $pdo->rollBack();
+                Response::error('User not found.', 404);
                 return;
             }
-        }
 
-        if ($password !== '') {
-            $hash = password_hash($password, PASSWORD_BCRYPT);
-            $stmt = $pdo->prepare("
-                UPDATE users SET name = ?, email = ?, role_id = ?, branch_id = ?, status = ?, password_hash = ?
-                WHERE id = ?
-            ");
-            $stmt->execute([$name, $email, $roleId, $branchId, $status, $hash, $id]);
-        } else {
-            $stmt = $pdo->prepare("
-                UPDATE users SET name = ?, email = ?, role_id = ?, branch_id = ?, status = ?
-                WHERE id = ?
-            ");
-            $stmt->execute([$name, $email, $roleId, $branchId, $status, $id]);
-        }
+            $name = trim((string)$request->stringBody('name', (string)$existing['name']));
+            $email = trim((string)$request->stringBody('email', (string)$existing['email']));
+            $roleId = $request->body('role_id') === null
+                ? (int)$existing['role_id'] : self::strictInt($request->body('role_id'));
+            $branchId = $request->body('branch_id') === null
+                ? (int)$existing['branch_id'] : self::strictInt($request->body('branch_id'));
+            $status = $request->stringBody('status', (string)$existing['status']);
+            $password = (string)$request->stringBody('password', '');
 
-        if ($password !== '' || $status !== $existing['status'] || $roleId !== (int)$existing['role_id'] || $branchId !== (int)$existing['branch_id']) {
-            Auth::revokeAllSessions($id);
-        }
+            $fail = static function (string $message, int $code) use ($pdo): void {
+                $pdo->rollBack();
+                Response::error($message, $code);
+            };
 
-        Auth::logAudit($session['userId'], 'UPDATE_USER', 'Users', $id, "Updated user: {$existing['username']}", $request->getClientIp());
+            if ($name === '' || strlen($name) > 100 || strlen($email) > 100) {
+                $fail('Name is required and name/email must not be too long.', 422);
+                return;
+            }
+            if ($roleId === null || $branchId === null || $branchId <= 0
+                || !in_array($roleId, [1, 2], true)
+                || !in_array($status, ['active', 'inactive'], true)) {
+                $fail('Invalid role, branch or status.', 422);
+                return;
+            }
+            // users.email is NOT NULL UNIQUE (login identifier): clearing
+            // it or reusing another user's email is a clear 422, never a
+            // raw database error.
+            if ($email === '' || !filter_var($email, FILTER_VALIDATE_EMAIL)) {
+                $fail('A valid email address is required for the user account.', 422);
+                return;
+            }
+            $emailCheck = $pdo->prepare("SELECT id FROM users WHERE email = ? AND id != ?");
+            $emailCheck->execute([$email, $id]);
+            if ($emailCheck->fetch()) {
+                $fail('Another user with this email address already exists.', 422);
+                return;
+            }
+            // New email must not equal any username (including this
+            // account's own), or login would be ambiguous (major 6).
+            $crossCheck = $pdo->prepare("SELECT id FROM users WHERE username = ?");
+            $crossCheck->execute([$email]);
+            if ($crossCheck->fetch()) {
+                $fail('Email must not match a username. Choose a different email address.', 422);
+                return;
+            }
+            $branchCheck = $pdo->prepare("SELECT status FROM branches WHERE id = ?");
+            $branchCheck->execute([$branchId]);
+            if ($branchCheck->fetchColumn() !== 'ACTIVE') {
+                $fail('Assigned branch must exist and be active.', 422);
+                return;
+            }
+            if ($password !== '' && strlen($password) < 8) {
+                $fail('Password must be at least 8 characters.', 422);
+                return;
+            }
+            // Prevent lockout: an admin cannot demote/deactivate themselves,
+            // and the last active admin cannot be demoted or deactivated.
+            // $activeAdmins was counted on locked rows above.
+            $isSelf = $id === (int)$session['userId'];
+            $losesAdmin = (int)$existing['role_id'] === 1 && ($roleId !== 1 || $status !== 'active');
+            if ($isSelf && $losesAdmin) {
+                $fail('You cannot demote or deactivate your own administrator account.', 422);
+                return;
+            }
+            if ($losesAdmin && $activeAdmins <= 1) {
+                $fail('The last active administrator cannot be demoted or deactivated.', 422);
+                return;
+            }
+
+            if ($password !== '') {
+                $hash = password_hash($password, PASSWORD_BCRYPT);
+                $stmt = $pdo->prepare("
+                    UPDATE users SET name = ?, email = ?, role_id = ?, branch_id = ?, status = ?, password_hash = ?
+                    WHERE id = ?
+                ");
+                $stmt->execute([$name, $email, $roleId, $branchId, $status, $hash, $id]);
+            } else {
+                $stmt = $pdo->prepare("
+                    UPDATE users SET name = ?, email = ?, role_id = ?, branch_id = ?, status = ?
+                    WHERE id = ?
+                ");
+                $stmt->execute([$name, $email, $roleId, $branchId, $status, $id]);
+            }
+
+            if ($password !== '' || $status !== $existing['status'] || $roleId !== (int)$existing['role_id'] || $branchId !== (int)$existing['branch_id']) {
+                Auth::revokeAllSessions($id);
+            }
+
+            Auth::logAudit($session['userId'], 'UPDATE_USER', 'Users', $id, "Updated user: {$existing['username']}", $request->getClientIp());
+            $pdo->commit();
+        } catch (\Throwable $e) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            if ($e instanceof \PDOException && (string)$e->getCode() === '23000') {
+                Response::error('Another user with this email address already exists.', 409);
+                return;
+            }
+            error_log('Failed to update user: ' . $e->getMessage());
+            Response::error('Unable to update user. Please try again.', 500);
+            return;
+        }
 
         Response::success(null, 'User updated successfully');
     }
@@ -242,25 +324,39 @@ class UsersController
         }
 
         $pdo = Database::getConnection();
-        $existingStmt = $pdo->prepare("SELECT role_id, status FROM users WHERE id = ?");
-        $existingStmt->execute([$id]);
-        $existing = $existingStmt->fetch(PDO::FETCH_ASSOC);
-        if (!$existing) {
-            Response::error('User not found.', 404);
-            return;
-        }
-        if ((int)$existing['role_id'] === 1 && $existing['status'] === 'active') {
-            $adminCount = (int)$pdo->query(
-                "SELECT COUNT(*) FROM users WHERE role_id = 1 AND status = 'active'"
-            )->fetchColumn();
-            if ($adminCount <= 1) {
+        Database::beginTransaction();
+        try {
+            // Lock target + ADMIN rows in id order so the last-admin
+            // check cannot race a concurrent demote/deactivate.
+            $lockStmt = $pdo->prepare(
+                "SELECT id, role_id, status FROM users
+                 WHERE id = ? OR role_id = 1
+                 ORDER BY id ASC FOR UPDATE"
+            );
+            $lockStmt->execute([$id]);
+            $existing = null;
+            $activeAdmins = 0;
+            foreach ($lockStmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+                if ((int)$row['id'] === $id) {
+                    $existing = $row;
+                }
+                if ((int)$row['role_id'] === 1 && $row['status'] === 'active') {
+                    $activeAdmins++;
+                }
+            }
+            if (!$existing) {
+                Database::rollBack();
+                Response::error('User not found.', 404);
+                return;
+            }
+            if ((int)$existing['role_id'] === 1 && $existing['status'] === 'active'
+                && $activeAdmins <= 1) {
+                Database::rollBack();
                 Response::error('The last active administrator cannot be deactivated.', 422);
                 return;
             }
-        }
-        Database::beginTransaction();
-        try {
             $pdo->prepare("UPDATE users SET status = 'inactive' WHERE id = ?")->execute([$id]);
+            Auth::revokeAllSessions($id);
             // Direct audit insert in the same transaction (major 11):
             // every delete/deactivation is audited or it does not happen.
             $pdo->prepare(
@@ -277,7 +373,6 @@ class UsersController
             Response::error('Unable to deactivate user. Please try again.', 500);
             return;
         }
-        Auth::revokeAllSessions($id);
 
         Response::success(null, 'User deactivated successfully');
     }

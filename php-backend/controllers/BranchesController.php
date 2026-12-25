@@ -46,8 +46,9 @@ class BranchesController
         }
 
         $stmt = $pdo->query("
-            SELECT 
-                b.*,
+            SELECT
+                b.id, b.name, b.code, b.address, b.phone, b.manager_name,
+                b.is_main, b.status, b.created_at,
                 (SELECT COUNT(*) FROM branch_stocks WHERE branch_id = b.id AND current_stock > 0) as active_sku_count,
                 (SELECT COALESCE(SUM(current_stock), 0) FROM branch_stocks WHERE branch_id = b.id) as total_units_in_stock
             FROM branches b
@@ -71,7 +72,7 @@ class BranchesController
         }
 
         $pdo = Database::getConnection();
-        $stmt = $pdo->prepare("SELECT * FROM branches WHERE id = ?");
+        $stmt = $pdo->prepare("SELECT id, name, code, address, phone, manager_name, is_main, status, created_at FROM branches WHERE id = ?");
         $stmt->execute([$id]);
         $branch = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -91,16 +92,22 @@ class BranchesController
         $session = Auth::requireAuth($request);
         Auth::requireAdmin($session);
 
-        $name = trim((string)$request->body('name', ''));
-        $code = strtoupper(trim((string)$request->body('code', '')));
-        $phone = trim((string)$request->body('phone', '')) ?: null;
-        $address = trim((string)$request->body('address', '')) ?: null;
-        $managerName = trim((string)$request->body('manager_name', '')) ?: null;
+        $name = trim((string)$request->stringBody('name', ''));
+        $code = strtoupper(trim((string)$request->stringBody('code', '')));
+        $phone = trim((string)$request->stringBody('phone', '')) ?: null;
+        $address = trim((string)$request->stringBody('address', '')) ?: null;
+        $managerName = trim((string)$request->stringBody('manager_name', '')) ?: null;
         $isMain = self::parseIsMain($request->body('is_main', 0));
-        $status = $request->body('status', 'ACTIVE');
+        $status = $request->stringBody('status', 'ACTIVE');
 
         if ($name === '' || $code === '') {
-            Response::error('Branch name and code are required.', 400);
+            Response::error('Branch name and code are required.', 422);
+            return;
+        }
+        if (strlen($name) > 150 || strlen($code) > 50
+            || ($phone !== null && strlen($phone) > 50)
+            || ($address !== null && strlen($address) > 1000)) {
+            Response::error('Branch name, code, phone or address is too long.', 422);
             return;
         }
         if ($isMain === null) {
@@ -126,13 +133,26 @@ class BranchesController
         $check = $pdo->prepare("SELECT id FROM branches WHERE code = ?");
         $check->execute([$code]);
         if ($check->fetch()) {
-            Response::error('A branch with this code already exists.', 400);
+            Response::error('A branch with this code already exists.', 409);
             return;
         }
 
         Database::beginTransaction();
 
         try {
+            // Lock every branch row in id order before touching
+            // is_main: two concurrent "make main" writes otherwise
+            // interleave clear/insert and can leave two mains (or
+            // deadlock). Same lock order as update().
+            $pdo->query("SELECT id FROM branches ORDER BY id ASC FOR UPDATE")->fetchAll();
+            // Re-check code uniqueness under the lock; the UNIQUE
+            // index remains the backstop (409 in the catch below).
+            $check->execute([$code]);
+            if ($check->fetch()) {
+                Database::rollBack();
+                Response::error('A branch with this code already exists.', 409);
+                return;
+            }
             // Exactly one main branch: clear any previous main in the
             // same transaction as the insert.
             if ($isMain) {
@@ -162,8 +182,12 @@ class BranchesController
             Response::success(['id' => $branchId, 'name' => $name, 'code' => $code, 'manager_name' => $managerName, 'is_main' => $isMain ? 1 : 0], 'Branch created successfully', 201);
         } catch (\Throwable $e) {
             Database::rollBack();
+            if ($e instanceof \PDOException && (string)$e->getCode() === '23000') {
+                Response::error('A branch with this name or code already exists.', 409);
+                return;
+            }
             error_log("Failed to create branch: " . $e->getMessage());
-            Response::error('Unable to create branch. Please check input and try again.', 400);
+            Response::error('Unable to create branch. Please check input and try again.', 500);
         }
     }
 
@@ -177,7 +201,7 @@ class BranchesController
         $id = (int)($params['id'] ?? 0);
 
         $pdo = Database::getConnection();
-        $stmt = $pdo->prepare("SELECT * FROM branches WHERE id = ?");
+        $stmt = $pdo->prepare("SELECT id, name, code, address, phone, manager_name, is_main, status, created_at FROM branches WHERE id = ?");
         $stmt->execute([$id]);
         $branch = $stmt->fetch(PDO::FETCH_ASSOC);
 
@@ -186,16 +210,22 @@ class BranchesController
             return;
         }
 
-        $name = trim((string)$request->body('name', $branch['name']));
-        $code = strtoupper(trim((string)$request->body('code', $branch['code'])));
-        $phone = trim((string)$request->body('phone', (string)$branch['phone'])) ?: null;
-        $address = trim((string)$request->body('address', (string)$branch['address'])) ?: null;
-        $managerName = trim((string)$request->body('manager_name', (string)($branch['manager_name'] ?? ''))) ?: null;
+        $name = trim((string)$request->stringBody('name', (string)$branch['name']));
+        $code = strtoupper(trim((string)$request->stringBody('code', (string)$branch['code'])));
+        $phone = trim((string)$request->stringBody('phone', (string)$branch['phone'])) ?: null;
+        $address = trim((string)$request->stringBody('address', (string)$branch['address'])) ?: null;
+        $managerName = trim((string)$request->stringBody('manager_name', (string)($branch['manager_name'] ?? ''))) ?: null;
         $isMain = self::parseIsMain($request->body('is_main', (int)($branch['is_main'] ?? 0)));
-        $status = $request->body('status', $branch['status']);
+        $status = $request->stringBody('status', (string)$branch['status']);
 
         if ($name === '' || $code === '') {
-            Response::error('Branch name and code are required.', 400);
+            Response::error('Branch name and code are required.', 422);
+            return;
+        }
+        if (strlen($name) > 150 || strlen($code) > 50
+            || ($phone !== null && strlen($phone) > 50)
+            || ($address !== null && strlen($address) > 1000)) {
+            Response::error('Branch name, code, phone or address is too long.', 422);
             return;
         }
         if ($isMain === null) {
@@ -215,7 +245,7 @@ class BranchesController
         $check = $pdo->prepare("SELECT id FROM branches WHERE code = ? AND id != ?");
         $check->execute([$code, $id]);
         if ($check->fetch()) {
-            Response::error('Another branch with this code already exists.', 400);
+            Response::error('Another branch with this code already exists.', 409);
             return;
         }
 
@@ -232,11 +262,19 @@ class BranchesController
             // session checks require an ACTIVE branch), so the main
             // branch, the last ACTIVE branch, and a branch with
             // active users can never be deactivated.
-            $lockStmt = $pdo->prepare(
-                "SELECT id, is_main, status FROM branches WHERE id = ? FOR UPDATE"
+            // Lock ALL branch rows in id order (same order as
+            // store()): clearing another branch's is_main while
+            // holding only this row's lock deadlocks against a
+            // concurrent swap in the opposite direction.
+            $lockStmt = $pdo->query(
+                "SELECT id, is_main, status FROM branches ORDER BY id ASC FOR UPDATE"
             );
-            $lockStmt->execute([$id]);
-            $locked = $lockStmt->fetch(PDO::FETCH_ASSOC);
+            $locked = null;
+            foreach ($lockStmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+                if ((int)$row['id'] === $id) {
+                    $locked = $row;
+                }
+            }
             if (!$locked) {
                 Database::rollBack();
                 Response::error('Branch not found.', 404);
@@ -299,8 +337,12 @@ class BranchesController
             Database::commit();
         } catch (\Throwable $e) {
             Database::rollBack();
+            if ($e instanceof \PDOException && (string)$e->getCode() === '23000') {
+                Response::error('Another branch with this name or code already exists.', 409);
+                return;
+            }
             error_log("Failed to update branch: " . $e->getMessage());
-            Response::error('Unable to update branch. Please check input and try again.', 400);
+            Response::error('Unable to update branch. Please check input and try again.', 500);
             return;
         }
 
@@ -482,6 +524,18 @@ class BranchesController
 
         $dateFrom = $request->query('date_from', date('Y-m-01'));
         $dateTo = $request->query('date_to', date('Y-m-d'));
+        $fromDt = is_string($dateFrom) ? \DateTimeImmutable::createFromFormat('!Y-m-d', $dateFrom) : false;
+        $toDt = is_string($dateTo) ? \DateTimeImmutable::createFromFormat('!Y-m-d', $dateTo) : false;
+        if ($fromDt === false || $toDt === false
+            || $fromDt->format('Y-m-d') !== $dateFrom
+            || $toDt->format('Y-m-d') !== $dateTo
+            || $fromDt > $toDt) {
+            Response::error('date_from and date_to must be valid dates (YYYY-MM-DD) with date_from on or before date_to.', 422);
+            return;
+        }
+        // Half-open range on the raw column so idx_sales_date can be
+        // used; DATE(s.sale_date) defeated the index.
+        $dateToExclusive = $toDt->modify('+1 day')->format('Y-m-d');
 
         $pdo = Database::getConnection();
 
@@ -499,13 +553,13 @@ class BranchesController
                 COALESCE(SUM(s.paid_amount), 0) as total_cash_collected,
                 COALESCE(SUM(s.due_amount), 0) as total_credit_due
             FROM branches b
-            LEFT JOIN sales s ON b.id = s.branch_id AND DATE(s.sale_date) >= :d_from AND DATE(s.sale_date) <= :d_to AND s.status = 'COMPLETED'
+            LEFT JOIN sales s ON b.id = s.branch_id AND s.sale_date >= :d_from AND s.sale_date < :d_to AND s.status = 'COMPLETED'
             WHERE b.status = 'ACTIVE'
             GROUP BY b.id, b.name, b.code
             ORDER BY total_revenue DESC
         ");
 
-        $stmt->execute([':d_from' => $dateFrom, ':d_to' => $dateTo]);
+        $stmt->execute([':d_from' => $dateFrom, ':d_to' => $dateToExclusive]);
         $data = $stmt->fetchAll(PDO::FETCH_ASSOC);
         // total_revenue/net_revenue are NET of returns (major 4):
         // net_total already subtracts returned goods, gross_profit
@@ -536,29 +590,48 @@ class BranchesController
         $session = Auth::requireAuth($request);
         Auth::requireAdmin($session);
 
-        $fromBranchId = (int)$request->body('from_branch_id', 0);
-        $toBranchId = (int)$request->body('to_branch_id', 0);
+        $fromRaw = $request->body('from_branch_id', 0);
+        $toRaw = $request->body('to_branch_id', 0);
+        $fromBranchId = is_int($fromRaw) || (is_string($fromRaw) && preg_match('/^\d+$/', trim($fromRaw))) ? (int)$fromRaw : 0;
+        $toBranchId = is_int($toRaw) || (is_string($toRaw) && preg_match('/^\d+$/', trim($toRaw))) ? (int)$toRaw : 0;
         $items = $request->body('items', []);
-        $notes = trim((string)$request->body('notes', ''));
+        $notes = trim((string)$request->stringBody('notes', ''));
+        if (strlen($notes) > 1000) {
+            Response::error('Transfer notes must be 1000 characters or less.', 422);
+            return;
+        }
 
         if ($fromBranchId <= 0 || $toBranchId <= 0 || $fromBranchId === $toBranchId) {
             Response::error('Valid source and target branches must be specified (cannot be identical).', 422);
             return;
         }
-        if (empty($items) || !is_array($items)) {
-            Response::error('At least one item must be transferred.', 422);
+        if (empty($items) || !is_array($items) || count($items) > 500) {
+            Response::error('Transfer needs between 1 and 500 items.', 422);
             return;
         }
         $qtyByProduct = [];
         foreach ($items as $it) {
-            $pId = (int)($it['product_id'] ?? 0);
-            $qty = (float)($it['quantity'] ?? 0);
-            if ($pId <= 0 || $qty <= 0) {
+            if (!is_array($it)) {
+                Response::error('Each transfer item needs a product and quantity greater than zero.', 422);
+                return;
+            }
+            $pRaw = $it['product_id'] ?? 0;
+            $pId = is_int($pRaw) || (is_string($pRaw) && preg_match('/^\d+$/', trim($pRaw))) ? (int)$pRaw : 0;
+            $qRaw = $it['quantity'] ?? 0;
+            // Reject non-numeric, boolean, INF/NAN (JSON 1e999) and
+            // absurd quantities instead of casting them into stock.
+            $qty = (is_int($qRaw) || is_float($qRaw) || (is_string($qRaw) && is_numeric(trim($qRaw))))
+                ? (float)$qRaw : NAN;
+            if ($pId <= 0 || !is_finite($qty) || $qty <= 0 || $qty > 1000000000) {
                 Response::error('Each transfer item needs a product and quantity greater than zero.', 422);
                 return;
             }
             $qtyByProduct[$pId] = ($qtyByProduct[$pId] ?? 0) + $qty;
         }
+        // Deterministic product order: every transfer locks stock
+        // and batches in the same sequence, whatever order the
+        // client sent the lines in.
+        ksort($qtyByProduct);
 
         $pdo = Database::getConnection();
         // Idempotency (major 12): a retried transfer must not move
@@ -581,7 +654,9 @@ class BranchesController
             $idempotencyRecordId = $idempotencyKey !== null
                 ? Idempotency::claim($pdo, 'branch_transfer', $idempotencyKey, $idempotencyHash, (int)$session['userId'])
                 : null;
-            foreach ([$fromBranchId, $toBranchId] as $bid) {
+            $branchLockOrder = [$fromBranchId, $toBranchId];
+            sort($branchLockOrder);
+            foreach ($branchLockOrder as $bid) {
                 $bStmt = $pdo->prepare("SELECT status FROM branches WHERE id = ? FOR UPDATE");
                 $bStmt->execute([$bid]);
                 if ($bStmt->fetchColumn() !== 'ACTIVE') {
@@ -614,15 +689,21 @@ class BranchesController
                 $sourceStock[$pId] = ['available' => $available, 'product' => $prod];
             }
 
-            $transferNumber = 'TRF-' . date('Ymd') . '-' . sprintf('%04d', rand(100, 9999));
+            // Deterministic number from the row id: rand() numbers
+            // collided on the UNIQUE index under volume and failed
+            // whole transfers. Insert with a unique placeholder,
+            // then stamp TRF-<date>-<id> in the same transaction.
             $insTrf = $pdo->prepare("
                 INSERT INTO stock_transfers (
                     transfer_number, from_branch_id, to_branch_id, transfer_date,
                     status, notes, created_by
                 ) VALUES (?, ?, ?, NOW(), 'COMPLETED', ?, ?)
             ");
-            $insTrf->execute([$transferNumber, $fromBranchId, $toBranchId, $notes ?: null, $session['userId']]);
+            $insTrf->execute(['TRF-TMP-' . bin2hex(random_bytes(8)), $fromBranchId, $toBranchId, $notes ?: null, $session['userId']]);
             $transferId = (int)$pdo->lastInsertId();
+            $transferNumber = 'TRF-' . date('Ymd') . '-' . sprintf('%06d', $transferId);
+            $pdo->prepare("UPDATE stock_transfers SET transfer_number = ? WHERE id = ?")
+                ->execute([$transferNumber, $transferId]);
 
             $insTrfItem = $pdo->prepare("
                 INSERT INTO stock_transfer_items (transfer_id, product_id, quantity)
@@ -648,7 +729,10 @@ class BranchesController
                 ) VALUES (?, ?, 'TRANSFER', ?, ?, ?, ?, ?, ?, ?, ?)
             ");
             $batchStmt = $pdo->prepare("
-                SELECT * FROM inventory_batches
+                SELECT id, supplier_id, purchase_id, batch_number, unit_cost,
+                       retail_selling_price, wholesale_selling_price,
+                       remaining_quantity, received_date
+                FROM inventory_batches
                 WHERE product_id = ? AND branch_id = ? AND remaining_quantity > 0
                 ORDER BY received_date ASC, id ASC
                 FOR UPDATE
@@ -758,7 +842,12 @@ class BranchesController
                 return;
             }
             error_log("Failed to complete stock transfer: " . $msg);
-            Response::error('Unable to complete stock transfer. Please verify stock quantities and try again.', 400);
+            if ($e instanceof \PDOException && isset($e->errorInfo[1])
+                && in_array((int)$e->errorInfo[1], [1205, 1213], true)) {
+                Response::error('Stock is being updated by another operation. Please retry the transfer.', 409);
+                return;
+            }
+            Response::error('Unable to complete stock transfer. Please verify stock quantities and try again.', 500);
         }
     }
 
@@ -772,8 +861,9 @@ class BranchesController
         $pdo = Database::getConnection();
 
         $stmt = $pdo->query("
-            SELECT 
-                st.*,
+            SELECT
+                st.id, st.transfer_number, st.from_branch_id, st.to_branch_id,
+                st.transfer_date, st.status, st.notes, st.created_by, st.created_at,
                 b1.name as from_branch_name,
                 b2.name as to_branch_name,
                 u.name as created_by_name,
@@ -789,8 +879,8 @@ class BranchesController
         $transfers = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
         $itemStmt = $pdo->prepare("
-            SELECT 
-                sti.*,
+            SELECT
+                sti.id, sti.transfer_id, sti.product_id, sti.quantity, sti.created_at,
                 p.name as product_name,
                 p.sku,
                 p.unit

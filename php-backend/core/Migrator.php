@@ -204,6 +204,19 @@ class Migrator
                 }
                 continue; // Already applied in an earlier (failed) run.
             }
+            if (preg_match('/^\s*INSERT\s+INTO/i', $statement)
+                && !preg_match('/\bON\s+DUPLICATE\s+KEY\b/i', $statement)
+                && !preg_match('/^\s*INSERT\s+IGNORE\b/i', $statement)) {
+                // A crash between this INSERT committing and its
+                // tracking row being written replays it on rerun and
+                // can duplicate data. Migrations must write data
+                // idempotently (ON DUPLICATE KEY UPDATE / INSERT
+                // IGNORE / guarded UPDATE); warn loudly when they
+                // do not, instead of discovering it after a crash.
+                $warnings[] = "{$migrationFile} statement " . ($index + 1)
+                    . " is a plain INSERT: a crash-replay could duplicate its rows. "
+                    . "Make data statements idempotent.";
+            }
             try {
                 $this->pdo->exec($statement);
             } catch (PDOException $e) {
@@ -213,11 +226,30 @@ class Migrator
                 // The statement's effect already exists: either a run
                 // before statement tracking existed applied it and then
                 // failed later in the file, or a crash hit between the
-                // DDL commit and recording it. A single MySQL DDL
+                // DDL commit and recording it. A single-action DDL
                 // statement is atomic, so "already exists" means the
                 // whole statement applied; skipping it loses nothing.
-                $warnings[] = "{$migrationFile} statement " . ($index + 1)
-                    . " already applied, skipped ({$e->getMessage()})";
+                // A multi-action ALTER is NOT atomic in that sense:
+                // "ADD COLUMN a, ADD COLUMN b" fails on a alone and
+                // b never lands, so retry each action on its own and
+                // skip only the ones already in place.
+                $actions = self::splitAlterActions($statement);
+                if (count($actions) > 1) {
+                    foreach ($actions as $actionSql) {
+                        try {
+                            $this->pdo->exec($actionSql);
+                        } catch (PDOException $actionError) {
+                            if (!self::isAlreadyAppliedError($actionError)) {
+                                throw $actionError;
+                            }
+                        }
+                    }
+                    $warnings[] = "{$migrationFile} statement " . ($index + 1)
+                        . " partially applied earlier; remaining ALTER actions applied individually.";
+                } else {
+                    $warnings[] = "{$migrationFile} statement " . ($index + 1)
+                        . " already applied, skipped ({$e->getMessage()})";
+                }
             }
             $recordStmt->execute([$migrationFile, $index, $hash]);
         }
@@ -228,58 +260,177 @@ class Migrator
      * in place": 1050 table exists, 1060 duplicate column, 1061
      * duplicate key name, 1068 multiple primary key, 1091 cannot drop
      * (already dropped), 1826 duplicate foreign-key constraint name,
-     * 1359 trigger already exists.
+     * 1359 trigger already exists, 3822 duplicate CHECK constraint name.
      */
     private static function isAlreadyAppliedError(PDOException $e): bool
     {
         $code = isset($e->errorInfo[1]) ? (int)$e->errorInfo[1] : 0;
-        return in_array($code, [1050, 1060, 1061, 1068, 1091, 1359, 1826], true);
+        return in_array($code, [1050, 1060, 1061, 1068, 1091, 1359, 1826, 3822], true);
     }
 
     /**
-     * Split a migration file into statements. Comment lines are
-     * stripped and semicolons inside single-quoted strings do not
-     * split (the old explode(';') broke on such strings).
+     * Split a migration file into statements with a real scanner:
+     * semicolons and comment markers inside single/double-quoted
+     * strings or backtick identifiers do not split or strip, ''
+     * and \' escapes are honoured, -- and # line comments and
+     * block comments are removed only outside strings, and
+     * DELIMITER directives (triggers/procedures) are supported.
+     * The previous regex stripper silently mangled strings that
+     * contained "--" or "/*" and split on quoted semicolons in
+     * double-quoted text.
      *
      * @return string[]
      */
     public static function splitStatements(string $sql): array
     {
-        $cleaned = preg_replace('/--.*$/m', '', $sql);
-        $cleaned = preg_replace('/\/\*.*?\*\//s', '', $cleaned ?? '') ?? '';
-
         $statements = [];
         $buffer = '';
-        $inString = false;
-        $length = strlen($cleaned);
-        for ($i = 0; $i < $length; $i++) {
-            $ch = $cleaned[$i];
-            if ($ch === "'") {
-                // '' is an escaped quote inside a string.
-                if ($inString && $i + 1 < $length && $cleaned[$i + 1] === "'") {
-                    $buffer .= "''";
-                    $i++;
-                    continue;
-                }
-                $inString = !$inString;
-                $buffer .= $ch;
+        $delimiter = ';';
+        $length = strlen($sql);
+        $i = 0;
+        while ($i < $length) {
+            // DELIMITER directive at the start of a line, only
+            // between statements.
+            if (trim($buffer) === ''
+                && ($i === 0 || $sql[$i - 1] === "\n")
+                && preg_match('/\G[ \t]*DELIMITER[ \t]+(\S+)[ \t]*(\r?\n|$)/i', $sql, $m, 0, $i)) {
+                $delimiter = $m[1];
+                $i += strlen($m[0]);
                 continue;
             }
-            if ($ch === ';' && !$inString) {
+            $ch = $sql[$i];
+            $next = $i + 1 < $length ? $sql[$i + 1] : '';
+
+            // Comments (outside strings; strings are consumed below
+            // as whole units before their contents are examined).
+            if (($ch === '-' && $next === '-'
+                    && ($i + 2 >= $length || ctype_space($sql[$i + 2])))
+                || $ch === '#') {
+                while ($i < $length && $sql[$i] !== "\n") {
+                    $i++;
+                }
+                continue;
+            }
+            if ($ch === '/' && $next === '*') {
+                $end = strpos($sql, '*/', $i + 2);
+                $i = $end === false ? $length : $end + 2;
+                continue;
+            }
+
+            // Quoted string / identifier: copy verbatim.
+            if ($ch === "'" || $ch === '"' || $ch === '`') {
+                $quote = $ch;
+                $buffer .= $ch;
+                $i++;
+                while ($i < $length) {
+                    $c = $sql[$i];
+                    $buffer .= $c;
+                    $i++;
+                    if ($c === '\\' && $quote !== '`' && $i < $length) {
+                        $buffer .= $sql[$i];
+                        $i++;
+                        continue;
+                    }
+                    if ($c === $quote) {
+                        if ($i < $length && $sql[$i] === $quote) {
+                            // Doubled quote = escaped quote, stay inside.
+                            $buffer .= $sql[$i];
+                            $i++;
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                continue;
+            }
+
+            if (substr($sql, $i, strlen($delimiter)) === $delimiter) {
                 $stmt = trim($buffer);
                 if ($stmt !== '') {
                     $statements[] = $stmt;
                 }
                 $buffer = '';
+                $i += strlen($delimiter);
                 continue;
             }
+
             $buffer .= $ch;
+            $i++;
         }
         $stmt = trim($buffer);
         if ($stmt !== '') {
             $statements[] = $stmt;
         }
         return $statements;
+    }
+
+    /**
+     * Split a multi-action ALTER TABLE into one statement per
+     * action (top-level commas only). Returns the original
+     * statement as a single-element list when it is not a
+     * multi-action ALTER.
+     *
+     * @return string[]
+     */
+    public static function splitAlterActions(string $statement): array
+    {
+        if (!preg_match('/^\s*ALTER\s+TABLE\s+(`[^`]+`(?:\s*\.\s*`[^`]+`)?|[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)?)\s+(.+)$/is', $statement, $m)) {
+            return [$statement];
+        }
+        $table = $m[1];
+        $rest = $m[2];
+        $actions = [];
+        $buffer = '';
+        $depth = 0;
+        $length = strlen($rest);
+        for ($i = 0; $i < $length; $i++) {
+            $ch = $rest[$i];
+            if ($ch === "'" || $ch === '"' || $ch === '`') {
+                $quote = $ch;
+                $buffer .= $ch;
+                $i++;
+                while ($i < $length) {
+                    $c = $rest[$i];
+                    $buffer .= $c;
+                    $i++;
+                    if ($c === '\\' && $quote !== '`' && $i < $length) {
+                        $buffer .= $rest[$i];
+                        $i++;
+                        continue;
+                    }
+                    if ($c === $quote) {
+                        if ($i < $length && $rest[$i] === $quote) {
+                            $buffer .= $rest[$i];
+                            $i++;
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                $i--; // outer loop advances past the closing quote
+                continue;
+            }
+            if ($ch === '(') {
+                $depth++;
+            } elseif ($ch === ')') {
+                $depth = max(0, $depth - 1);
+            } elseif ($ch === ',' && $depth === 0) {
+                $actions[] = trim($buffer);
+                $buffer = '';
+                continue;
+            }
+            $buffer .= $ch;
+        }
+        if (trim($buffer) !== '') {
+            $actions[] = trim($buffer);
+        }
+        if (count($actions) <= 1) {
+            return [$statement];
+        }
+        return array_map(
+            static fn(string $action): string => "ALTER TABLE {$table} {$action}",
+            $actions
+        );
     }
 
     /**
@@ -292,12 +443,76 @@ class Migrator
         $appliedNames = array_column($applied, 'migration');
         $pending = array_values(array_diff($all, $appliedNames));
 
+        // Applied migrations whose file was deleted/renamed, and
+        // applied files edited after the fact (statement hashes no
+        // longer match what ran). Both mean the recorded history
+        // cannot be trusted as-is; surface them instead of silently
+        // reporting "0 pending".
+        $missingFiles = array_values(array_diff($appliedNames, $all));
+        $drifted = [];
+        $trackedStmt = $this->pdo->prepare(
+            "SELECT statement_index, statement_hash
+             FROM `schema_migration_statements` WHERE `migration` = ?"
+        );
+        foreach ($appliedNames as $name) {
+            if (!in_array($name, $all, true)) {
+                continue;
+            }
+            $trackedStmt->execute([$name]);
+            $tracked = $trackedStmt->fetchAll(PDO::FETCH_ASSOC);
+            if ($tracked === []) {
+                continue; // Baseline-recorded (fresh install): nothing ran here.
+            }
+            $sql = file_get_contents($this->migrationsDir . '/' . $name);
+            if ($sql === false) {
+                continue;
+            }
+            $statements = self::splitStatements($sql);
+            foreach ($tracked as $row) {
+                $index = (int)$row['statement_index'];
+                if (!isset($statements[$index])
+                    || !hash_equals((string)$row['statement_hash'], hash('sha256', $statements[$index]))) {
+                    $drifted[] = $name;
+                    break;
+                }
+            }
+        }
+
+        // Migration 017 deliberately skips its unique index when
+        // duplicate mobiles exist, so "applied" does not prove the
+        // index is there. Surface that silent skip in status until
+        // an ADMIN merges duplicates and adds the index manually
+        // (instructions in the 017 file header).
+        $warnings = [];
+        try {
+            $indexStmt = $this->pdo->query(
+                "SELECT COUNT(*) FROM information_schema.STATISTICS
+                 WHERE TABLE_SCHEMA = DATABASE()
+                   AND TABLE_NAME = 'customers'
+                   AND INDEX_NAME = 'uq_customers_phone_canonical'"
+            );
+            $customersExist = (int)$this->pdo->query(
+                "SELECT COUNT(*) FROM information_schema.TABLES
+                 WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'customers'"
+            )->fetchColumn() > 0;
+            if ($customersExist && (int)$indexStmt->fetchColumn() === 0) {
+                $warnings[] = 'uq_customers_phone_canonical index is missing (migration 017 skipped it, '
+                    . 'likely duplicate customer mobiles). Merge duplicates and add the index manually; '
+                    . 'see migrations/017_customer_mobile_unique.sql header.';
+            }
+        } catch (\Throwable $ignored) {
+            // Status must still answer if information_schema is odd.
+        }
+
         return [
+            'warnings' => $warnings,
             'total_files' => count($all),
             'applied_count' => count($applied),
             'pending_count' => count($pending),
             'applied' => $applied,
             'pending' => $pending,
+            'missing_files' => $missingFiles,
+            'drifted' => $drifted,
         ];
     }
 }

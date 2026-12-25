@@ -8,6 +8,11 @@ class Request
     private array $queryParams;
     private array $bodyParams;
     private array $headers;
+    private bool $jsonInvalid = false;
+    private bool $bodyTooLarge = false;
+
+    /** JSON bodies are small form payloads; uploads are multipart. */
+    private const MAX_JSON_BYTES = 1048576;
 
     public function __construct()
     {
@@ -36,6 +41,39 @@ class Request
             return $this->bodyParams;
         }
         return $this->bodyParams[$key] ?? $default;
+    }
+
+    /** True when a JSON body was sent but could not be parsed. */
+    public function hasInvalidJson(): bool
+    {
+        return $this->jsonInvalid;
+    }
+
+    /** True when the JSON body exceeded the size cap. */
+    public function isBodyTooLarge(): bool
+    {
+        return $this->bodyTooLarge;
+    }
+
+    /**
+     * Body field as text, or null when it is present but not a
+     * scalar (array/object/bool). Prevents (string) casts of arrays
+     * turning into the literal "Array" with a PHP warning, which
+     * used to reach validation and the database as real input.
+     */
+    public function stringBody(string $key, ?string $default = null): ?string
+    {
+        if (!array_key_exists($key, $this->bodyParams)) {
+            return $default;
+        }
+        $value = $this->bodyParams[$key];
+        if ($value === null) {
+            return $default;
+        }
+        if (is_string($value) || is_int($value) || is_float($value)) {
+            return (string)$value;
+        }
+        return null;
     }
 
     /**
@@ -132,12 +170,25 @@ class Request
         $contentType = $this->header('content-type', '');
 
         if (str_contains($contentType, 'application/json')) {
+            $declared = (int)($_SERVER['CONTENT_LENGTH'] ?? 0);
+            if ($declared > self::MAX_JSON_BYTES) {
+                $this->bodyTooLarge = true;
+                return [];
+            }
             $rawInput = file_get_contents('php://input');
+            if ($rawInput !== false && strlen($rawInput) > self::MAX_JSON_BYTES) {
+                $this->bodyTooLarge = true;
+                return [];
+            }
             if (!empty($rawInput)) {
                 $data = json_decode($rawInput, true);
                 if (json_last_error() === JSON_ERROR_NONE && is_array($data)) {
                     return $data;
                 }
+                // Malformed JSON used to become an empty body, so the
+                // caller reported misleading "field required" errors.
+                // Router turns this flag into an honest 422.
+                $this->jsonInvalid = true;
             }
             return [];
         }

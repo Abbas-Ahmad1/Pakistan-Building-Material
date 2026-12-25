@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useAuth } from '../context/AuthContext';
 import { useSettings } from '../context/SettingsContext';
 import { apiRequest } from '../services/api';
@@ -65,6 +65,8 @@ export const Products: React.FC<ProductsProps> = ({ onNavigate }) => {
   const [isBulkPriceOpen, setIsBulkPriceOpen] = useState(false);
 
   const [alertMessage, setAlertMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [totalCount, setTotalCount] = useState<number | null>(null);
+  const [visibleCount, setVisibleCount] = useState(100);
 
   // Load auxiliary meta. There is no products brands-meta route, so the
   // brand list is derived from the product catalog itself.
@@ -80,7 +82,11 @@ export const Products: React.FC<ProductsProps> = ({ onNavigate }) => {
     ]);
 
     if (catRes.success && catRes.data) setCategories(catRes.data);
-    if (supRes.success && supRes.data) setSuppliers(supRes.data);
+    else setAlertMessage({ type: 'error', text: catRes.message || 'Categories could not be loaded.' });
+    if (isAdmin) {
+      if (supRes.success && supRes.data) setSuppliers(supRes.data);
+      else setAlertMessage({ type: 'error', text: (supRes as any).message || 'Suppliers could not be loaded.' });
+    }
     if (prodRes.success && prodRes.data) {
       const derived = Array.from(
         new Set(prodRes.data.map((p) => (p.brand || '').trim()).filter(Boolean))
@@ -90,7 +96,9 @@ export const Products: React.FC<ProductsProps> = ({ onNavigate }) => {
   };
 
   // Load products list with current filters
+  const productsSeqRef = useRef(0);
   const fetchProducts = async () => {
+    const seq = ++productsSeqRef.current;
     setIsLoading(true);
     let url = `/api/products?limit=250`;
     if (search.trim()) url += `&search=${encodeURIComponent(search.trim())}`;
@@ -106,7 +114,10 @@ export const Products: React.FC<ProductsProps> = ({ onNavigate }) => {
     if (statusFilter !== 'all') url += `&status=${statusFilter}`;
 
     const res = await apiRequest<Product[]>(url);
+    if (seq !== productsSeqRef.current) return;
     if (res.success && res.data) {
+      setTotalCount(res.total !== undefined && res.total !== null ? Number(res.total) : null);
+      setVisibleCount(100);
       // Keep the brand dropdown complete as new brands appear in results.
       setBrands((prev) =>
         Array.from(
@@ -128,7 +139,7 @@ export const Products: React.FC<ProductsProps> = ({ onNavigate }) => {
       // e.g. a 403: show the reason instead of a misleading empty catalog.
       setAlertMessage({ type: 'error', text: res.message || 'Failed to load products.' });
     }
-    setIsLoading(false);
+    if (seq === productsSeqRef.current) setIsLoading(false);
   };
 
   useEffect(() => {
@@ -243,7 +254,7 @@ export const Products: React.FC<ProductsProps> = ({ onNavigate }) => {
 
           {/* Category Filter */}
           <div>
-            <select
+            <select aria-label="Filter by category"
               value={selectedCategory}
               onChange={(e) => setSelectedCategory(e.target.value)}
               className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs focus:ring-2 focus:ring-amber-600 focus:outline-none bg-white"
@@ -259,7 +270,7 @@ export const Products: React.FC<ProductsProps> = ({ onNavigate }) => {
 
           {/* Brand Filter */}
           <div>
-            <select
+            <select aria-label="Filter by brand"
               value={selectedBrand}
               onChange={(e) => setSelectedBrand(e.target.value)}
               className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs focus:ring-2 focus:ring-amber-600 focus:outline-none bg-white"
@@ -275,7 +286,7 @@ export const Products: React.FC<ProductsProps> = ({ onNavigate }) => {
 
           {/* Stock Status Filter */}
           <div>
-            <select
+            <select aria-label="Filter by stock status"
               value={stockFilter}
               onChange={(e) => setStockFilter(e.target.value)}
               className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs focus:ring-2 focus:ring-amber-600 focus:outline-none bg-white"
@@ -291,7 +302,13 @@ export const Products: React.FC<ProductsProps> = ({ onNavigate }) => {
         {/* Quick summary strip */}
         <div className="flex items-center justify-between text-[11px] text-stone-500 pt-2 border-t border-stone-100">
           <span>
-            Found <strong className="text-stone-800">{products.length}</strong> matching products
+            Showing <strong className="text-stone-800">{Math.min(visibleCount, products.length)}</strong> of{' '}
+            <strong className="text-stone-800">{products.length}</strong> loaded products
+            {totalCount !== null && totalCount > products.length
+              ? ` — ${totalCount} match in total; only the first 250 are loaded, refine search/filter to see the rest`
+              : products.length >= 250
+              ? ' — list may be truncated at 250, refine search/filter'
+              : ''}
           </span>
           <div className="flex items-center space-x-3">
             <span className="flex items-center space-x-1">
@@ -335,7 +352,7 @@ export const Products: React.FC<ProductsProps> = ({ onNavigate }) => {
                 </tr>
               </thead>
               <tbody className="divide-y divide-stone-100">
-                {products.map((p) => {
+                {products.slice(0, visibleCount).map((p) => {
                   const isOutOfStock = p.current_stock <= 0;
                   const isLowStock = p.current_stock > 0 && p.current_stock <= p.minimum_stock;
                   const margin =
@@ -554,6 +571,16 @@ export const Products: React.FC<ProductsProps> = ({ onNavigate }) => {
           </div>
         )}
       </div>
+
+      {products.length > visibleCount && (
+        <button
+          type="button"
+          onClick={() => setVisibleCount((v) => v + 100)}
+          className="w-full py-2.5 bg-white border border-stone-200 rounded-lg text-xs font-bold text-amber-800 hover:bg-amber-50"
+        >
+          Show more products ({products.length - visibleCount} more loaded)
+        </button>
+      )}
 
       {/* Modals */}
       <ProductFormModal

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useAuth } from '../context/AuthContext';
 import { useSettings } from '../context/SettingsContext';
 import { apiRequest } from '../services/api';
@@ -44,7 +44,9 @@ export const Dashboard: React.FC<DashboardProps> = ({ onNavigate }) => {
   const [selectedBranch, setSelectedBranch] = useState<string>('all');
   const [branchError, setBranchError] = useState<string | null>(null);
 
+  const metricsSeqRef = useRef(0);
   const fetchMetrics = async (selectedRange = range, branchId = selectedBranch) => {
+    const seq = ++metricsSeqRef.current;
     setIsLoading(true);
     setError(null);
     // ADMIN may filter by branch_id; cashiers are scoped to their own
@@ -52,12 +54,13 @@ export const Dashboard: React.FC<DashboardProps> = ({ onNavigate }) => {
     let url = `/api/dashboard/metrics?range=${selectedRange}`;
     if (isAdmin && branchId !== 'all') url += `&branch_id=${encodeURIComponent(branchId)}`;
     const res = await apiRequest<DashboardMetrics>(url);
+    if (seq !== metricsSeqRef.current) return; // superseded by newer range/branch
     if (res.success && res.data) {
       setMetrics(res.data);
     } else {
       setError(res.message || 'Failed to load dynamic database metrics.');
     }
-    setIsLoading(false);
+    if (seq === metricsSeqRef.current) setIsLoading(false);
   };
 
   useEffect(() => {
@@ -101,14 +104,21 @@ export const Dashboard: React.FC<DashboardProps> = ({ onNavigate }) => {
             <span>{isAdmin ? 'Executive Business Dashboard' : 'Cashier Terminal Dashboard'}</span>
           </h1>
           <p className="text-xs text-stone-500 mt-0.5">
-            Real-time ledger summary for{' '}
+            Ledger summary for{' '}
             <span className="font-semibold text-stone-700">{settings.store_name}</span>
+            {' — '}
+            {isAdmin
+              ? selectedBranch === 'all'
+                ? 'all branches'
+                : branches.find((b) => String(b.id) === selectedBranch)?.name || 'selected branch'
+              : 'your branch'}
+            . Cards show today / current balances; the chart range applies to the chart only.
           </p>
         </div>
 
         <div className="flex items-center space-x-3">
           {isAdmin && (
-            <select
+            <select aria-label="Select branch"
               value={selectedBranch}
               onChange={(e) => setSelectedBranch(e.target.value)}
               className="px-3 py-2 bg-white border border-stone-200 rounded-lg text-xs font-semibold text-stone-700 shadow-xs focus:outline-none focus:ring-1 focus:ring-amber-500"
@@ -236,7 +246,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ onNavigate }) => {
           <StatCard
             title="Catalog Items"
             value={`${metrics?.totalProducts || 0} SKUs`}
-            subtitle="Active hardware & sanitary items"
+            subtitle="Active catalog items (all branches)"
             icon={Package}
             variant="default"
           />
@@ -244,7 +254,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ onNavigate }) => {
           <StatCard
             title="Customer Credit Due"
             value={formatCurrency(metrics?.customerOutstandingBalance || 0)}
-            subtitle={`Across ${metrics?.totalCustomers || 0} registered trade customers`}
+            subtitle={`${metrics?.totalCustomers || 0} registered customers (all branches)`}
             icon={Users}
             variant="warning"
           />
@@ -252,7 +262,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ onNavigate }) => {
           <StatCard
             title="Supplier Payables"
             value={formatCurrency(metrics?.supplierPayableBalance || 0)}
-            subtitle={`Due to ${metrics?.totalSuppliers || 0} product manufacturers`}
+            subtitle={`${metrics?.totalSuppliers || 0} suppliers (all branches)`}
             icon={Truck}
             variant="danger"
           />
