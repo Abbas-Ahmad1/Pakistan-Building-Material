@@ -4,17 +4,12 @@ import {
   Plus,
   Search,
   Printer,
-  ArrowRight,
   CheckCircle,
-  Clock,
   Trash2,
   X,
   AlertCircle,
-  User,
-  ShoppingBag,
   RefreshCw,
   Eye,
-  FileText,
 } from 'lucide-react';
 import { apiRequest } from '../services/api';
 import { useSettings } from '../context/SettingsContext';
@@ -795,6 +790,7 @@ export const QuotationsView: React.FC = () => {
           <input
             type="text"
             placeholder="Search estimates by quotation #, contractor, phone, or project title..."
+            aria-label="Search estimates by quotation #, contractor, phone, or project title"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             onKeyDown={(e) => e.key === 'Enter' && fetchQuotations()}
@@ -832,6 +828,7 @@ export const QuotationsView: React.FC = () => {
       {/* Quotations Table */}
       <div className="bg-white rounded-xl border border-stone-200 shadow-xs overflow-hidden">
         <div className="overflow-x-auto">
+          <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse text-xs">
             <thead>
               <tr className="bg-stone-50 text-stone-600 font-bold uppercase border-b border-stone-200 text-[11px] tracking-wider">
@@ -989,6 +986,7 @@ export const QuotationsView: React.FC = () => {
               )}
             </tbody>
           </table>
+          </div>
         </div>
       </div>
 
@@ -1078,6 +1076,7 @@ export const QuotationsView: React.FC = () => {
                   <input
                     type="text"
                     placeholder="0300-1234567"
+                    aria-label="0300-1234567"
                     value={customerPhone}
                     onChange={(e) => setCustomerPhone(e.target.value)}
                     className="w-full px-3 py-1.5 bg-white border border-stone-300 rounded-lg text-xs"
@@ -1128,6 +1127,7 @@ export const QuotationsView: React.FC = () => {
                   <input
                     type="text"
                     placeholder="Search product by name, brand, SKU or pipe/fitting size..."
+                    aria-label="Search product by name, brand, SKU or pipe/fitting size"
                     value={productSearch}
                     onChange={(e) => setProductSearch(e.target.value)}
                     className="w-full pl-9 pr-4 py-2 bg-stone-50 border border-stone-300 rounded-lg text-xs"
@@ -1136,10 +1136,11 @@ export const QuotationsView: React.FC = () => {
                   {filteredProducts.length > 0 && (
                     <div className="absolute left-0 right-0 top-full mt-1 bg-white border border-stone-300 rounded-lg shadow-lg z-20 overflow-hidden divide-y divide-stone-100">
                       {filteredProducts.map((p) => (
-                        <div
+                        <button
+                          type="button"
                           key={p.id}
                           onClick={() => handleAddItem(p)}
-                          className="p-2.5 hover:bg-amber-50 cursor-pointer flex justify-between items-center text-xs"
+                          className="w-full p-2.5 hover:bg-amber-50 cursor-pointer flex justify-between items-center text-xs text-left"
                         >
                           <div>
                             <span className="font-bold text-stone-900">{p.name}</span>
@@ -1155,14 +1156,15 @@ export const QuotationsView: React.FC = () => {
                               Stock: {p.current_stock} {p.unit}
                             </span>
                           </div>
-                        </div>
+                        </button>
                       ))}
                     </div>
                   )}
                 </div>
 
                 {/* Items Table */}
-                <div className="border border-stone-200 rounded-lg overflow-hidden">
+                <div className="border border-stone-200 rounded-lg overflow-x-auto">
+                  <div className="overflow-x-auto">
                   <table className="w-full text-left border-collapse text-xs">
                     <thead>
                       <tr className="bg-stone-100 text-stone-600 font-bold uppercase text-[11px]">
@@ -1249,6 +1251,7 @@ export const QuotationsView: React.FC = () => {
                       )}
                     </tbody>
                   </table>
+                  </div>
                 </div>
               </div>
 
@@ -1398,6 +1401,7 @@ export const QuotationsView: React.FC = () => {
               </div>
 
               {/* Items */}
+              <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse text-xs">
                 <thead>
                   <tr className="border-b-2 border-stone-300 font-bold uppercase text-[11px]">
@@ -1425,6 +1429,7 @@ export const QuotationsView: React.FC = () => {
                   ))}
                 </tbody>
               </table>
+              </div>
 
               {/* Total Box */}
               <div className="border-t-2 border-stone-300 pt-3 space-y-1.5 text-right font-medium">

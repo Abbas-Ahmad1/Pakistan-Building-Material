@@ -10,20 +10,15 @@ import {
   DollarSign,
   TrendingUp,
   CreditCard,
-  ShoppingBag,
   Package,
   Boxes,
   AlertTriangle,
-  PackageX,
   Users,
   Truck,
   ArrowUpRight,
-  ArrowDownRight,
   RefreshCw,
-  PlusCircle,
   Receipt,
   ShoppingCart,
-  Calendar,
   Building2,
 } from 'lucide-react';
 
@@ -190,9 +185,13 @@ export const Dashboard: React.FC<DashboardProps> = ({ onNavigate }) => {
           <StatCard
             title="Today's Gross Profit"
             value={formatCurrency(metrics?.todayProfit || 0)}
-            subtitle="Based on actual COGS purchase costs"
+            subtitle={
+              (metrics?.todayProfit || 0) < 0
+                ? 'Loss today — COGS is above sales revenue'
+                : 'Based on actual COGS purchase costs'
+            }
             icon={TrendingUp}
-            variant="default"
+            variant={(metrics?.todayProfit || 0) < 0 ? 'danger' : 'default'}
           />
         ) : (
           <StatCard
@@ -346,7 +345,6 @@ export const Dashboard: React.FC<DashboardProps> = ({ onNavigate }) => {
           <LowStockAlert
             products={metrics?.lowStockProducts || []}
             onNavigateToProducts={() => onNavigate('products')}
-            isAdmin={isAdmin}
           />
         </div>
       </div>

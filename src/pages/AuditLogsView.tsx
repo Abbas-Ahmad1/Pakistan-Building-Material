@@ -3,12 +3,7 @@ import {
   ShieldAlert,
   Search,
   RefreshCw,
-  Clock,
-  User,
-  Filter,
   Activity,
-  CheckCircle,
-  FileText,
 } from 'lucide-react';
 import { apiRequest } from '../services/api';
 
@@ -96,6 +91,7 @@ export const AuditLogsView: React.FC = () => {
           <input
             type="text"
             placeholder="Search audit trail by keyword, staff user, action or details..."
+            aria-label="Search audit trail by keyword, staff user, action or details"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             className="w-full pl-9 pr-4 py-2 bg-stone-50 border border-stone-200 rounded-lg text-xs focus:outline-none focus:ring-1 focus:ring-amber-500 focus:bg-white"

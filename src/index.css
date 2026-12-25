@@ -45,6 +45,46 @@
   }
 }
 
+/* ================= ACCESSIBILITY / MOBILE ================= */
+/* Visible keyboard focus everywhere, including controls that set
+   focus:outline-none for mouse use (focus-visible only fires for
+   keyboard-style focus). */
+:focus-visible {
+  outline: 2px solid #b45309;
+  outline-offset: 2px;
+}
+
+/* Touch targets: dense table/icon buttons are ~28-32px; on coarse
+   pointers give every button a 36px minimum hit area. */
+@media (pointer: coarse) {
+  button {
+    min-height: 36px;
+    min-width: 36px;
+  }
+}
+
+/* iOS Safari zooms the page when a focused field's font is under
+   16px; most fields here are text-xs. Keep the small look on larger
+   screens, stop the zoom-jump on phones. */
+@media (max-width: 640px) {
+  input,
+  select,
+  textarea {
+    font-size: 16px !important;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
 /* ================= PRINT / PDF GENERATION STYLES ================= */
 @media print {
   html, body {

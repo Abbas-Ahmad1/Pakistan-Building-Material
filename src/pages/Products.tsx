@@ -12,27 +12,18 @@ import {
   Package,
   Search,
   Plus,
-  Filter,
   Eye,
   Edit2,
   Trash2,
-  AlertTriangle,
   Boxes,
   RefreshCw,
-  CheckCircle2,
   TrendingUp,
   TrendingDown,
-  Tag,
   SlidersHorizontal,
   History,
-  Calculator,
 } from 'lucide-react';
 
-interface ProductsProps {
-  onNavigate?: (view: string) => void;
-}
-
-export const Products: React.FC<ProductsProps> = ({ onNavigate }) => {
+export const Products: React.FC = () => {
   const { user } = useAuth();
   const { formatCurrency } = useSettings();
   const isAdmin = user?.role === 'ADMIN';
@@ -186,7 +177,7 @@ export const Products: React.FC<ProductsProps> = ({ onNavigate }) => {
             onClick={fetchProducts}
             title="Refresh list"
             className="p-2 bg-white border border-stone-200 text-stone-600 hover:text-stone-900 rounded-lg hover:bg-stone-100 transition-colors shadow-xs"
-          >
+           aria-label="Refresh list">
             <RefreshCw className={`w-4 h-4 ${isLoading ? 'animate-spin text-amber-700' : ''}`} />
           </button>
 
@@ -239,7 +230,7 @@ export const Products: React.FC<ProductsProps> = ({ onNavigate }) => {
 
       {/* Filter and Search Bar */}
       <div className="bg-white p-4 rounded-xl border border-stone-200 shadow-xs space-y-3">
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3">
           {/* Search Box */}
           <div className="lg:col-span-2 relative">
             <Search className="w-4 h-4 text-stone-400 absolute left-3 top-2.5" />
@@ -248,6 +239,7 @@ export const Products: React.FC<ProductsProps> = ({ onNavigate }) => {
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder="Search by SKU, Barcode, Product Name, Brand..."
+              aria-label="Search by SKU, Barcode, Product Name, Brand"
               className="w-full pl-9 pr-3 py-2 border border-stone-300 rounded-lg text-xs focus:ring-2 focus:ring-amber-600 focus:outline-none"
             />
           </div>
@@ -295,6 +287,21 @@ export const Products: React.FC<ProductsProps> = ({ onNavigate }) => {
               <option value="in_stock">In Stock (&gt; Min)</option>
               <option value="low_stock">Low Stock Alert (&le; Min)</option>
               <option value="out_of_stock">Out of Stock (0)</option>
+            </select>
+          </div>
+
+          {/* Product Status Filter (backend: active/inactive/discontinued;
+              'all' still excludes discontinued) */}
+          <div>
+            <select aria-label="Filter by product status"
+              value={statusFilter}
+              onChange={(e) => setStatusFilter(e.target.value)}
+              className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs focus:ring-2 focus:ring-amber-600 focus:outline-none bg-white"
+            >
+              <option value="all">Status: Active + Inactive</option>
+              <option value="active">Active only</option>
+              <option value="inactive">Inactive only</option>
+              <option value="discontinued">Discontinued</option>
             </select>
           </div>
         </div>
@@ -485,8 +492,16 @@ export const Products: React.FC<ProductsProps> = ({ onNavigate }) => {
                       {/* Margin % & Strategy (Admin) */}
                       {isAdmin && (
                         <td className="py-3 px-4 text-center">
-                          <span className="text-[11px] font-bold font-mono text-emerald-700 bg-emerald-50 px-1.5 py-0.5 rounded">
-                            +{margin}%
+                          <span
+                            className={`text-[11px] font-bold font-mono px-1.5 py-0.5 rounded ${
+                              Number(margin) < 0
+                                ? 'text-rose-800 bg-rose-100'
+                                : 'text-emerald-700 bg-emerald-50'
+                            }`}
+                            title={Number(margin) < 0 ? 'Selling below purchase cost' : undefined}
+                          >
+                            {Number(margin) > 0 ? '+' : ''}
+                            {margin}%
                           </span>
                           <span className="text-[11px] text-stone-400 uppercase font-mono block mt-0.5">
                             {p.pricing_mode === 'MARKUP'

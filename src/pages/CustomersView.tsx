@@ -3,17 +3,11 @@ import {
   Users,
   Search,
   UserPlus,
-  ArrowDownLeft,
-  FileText,
   DollarSign,
   AlertCircle,
   Phone,
   MapPin,
   CheckCircle2,
-  Calendar,
-  CreditCard,
-  Building2,
-  Receipt,
   Pencil,
   Trash2,
   X,
@@ -778,6 +772,7 @@ export const CustomersView: React.FC = () => {
           <input
             type="text"
             placeholder="Search customer by name, phone number, or project address..."
+            aria-label="Search customer by name, phone number, or project address"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             className="w-full pl-9 pr-4 py-2 bg-stone-50 border border-stone-200 rounded-lg text-xs focus:outline-none focus:ring-1 focus:ring-amber-500 focus:bg-white"
@@ -1019,6 +1014,7 @@ export const CustomersView: React.FC = () => {
                   min="1"
                   required
                   placeholder="Enter amount"
+                  aria-label="Enter amount"
                   value={paymentAmount}
                   onChange={(e) => setPaymentAmount(e.target.value)}
                   className="w-full px-3 py-2 border border-stone-300 rounded-lg text-sm font-bold text-stone-900 focus:ring-1 focus:ring-amber-500"
@@ -1116,6 +1112,7 @@ export const CustomersView: React.FC = () => {
                   <input
                     type="text"
                     placeholder="0300-1234567"
+                    aria-label="0300-1234567"
                     value={newCustomer.phone}
                     onChange={(e) => setNewCustomer({ ...newCustomer, phone: e.target.value })}
                     className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs"
@@ -1140,6 +1137,7 @@ export const CustomersView: React.FC = () => {
                 <input
                   type="text"
                   placeholder="Project site or office address"
+                  aria-label="Project site or office address"
                   value={newCustomer.address}
                   onChange={(e) => setNewCustomer({ ...newCustomer, address: e.target.value })}
                   className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs"
@@ -1217,6 +1215,7 @@ export const CustomersView: React.FC = () => {
                   step="0.01"
                   required
                   placeholder="Enter amount"
+                  aria-label="Enter amount"
                   value={openingForm.amount}
                   onChange={(e) => setOpeningForm({ ...openingForm, amount: e.target.value })}
                   className="w-full px-3 py-2 border border-stone-300 rounded-lg text-sm font-bold text-stone-900 focus:ring-1 focus:ring-amber-500"
@@ -1279,6 +1278,7 @@ export const CustomersView: React.FC = () => {
                 <input
                   type="text"
                   placeholder="Optional note"
+                  aria-label="Optional note"
                   value={openingForm.notes}
                   onChange={(e) => setOpeningForm({ ...openingForm, notes: e.target.value })}
                   className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs"
@@ -1430,6 +1430,7 @@ export const CustomersView: React.FC = () => {
                   <input
                     type="text"
                     placeholder="0300-1234567"
+                    aria-label="0300-1234567"
                     disabled={!isAdmin}
                     value={editForm.phone}
                     onChange={(e) => setEditForm({ ...editForm, phone: e.target.value })}
@@ -1462,6 +1463,7 @@ export const CustomersView: React.FC = () => {
                 <input
                   type="email"
                   placeholder="customer@example.com"
+                  aria-label="customer@example.com"
                   value={editForm.email}
                   onChange={(e) => setEditForm({ ...editForm, email: e.target.value })}
                   className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs"
@@ -1475,6 +1477,7 @@ export const CustomersView: React.FC = () => {
                 <input
                   type="text"
                   placeholder="Project site or office address"
+                  aria-label="Project site or office address"
                   value={editForm.address}
                   onChange={(e) => setEditForm({ ...editForm, address: e.target.value })}
                   className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs"
@@ -1773,6 +1776,7 @@ export const CustomersView: React.FC = () => {
                       value={invoiceSearch}
                       onChange={(e) => setInvoiceSearch(e.target.value)}
                       placeholder="Search invoice number..."
+                      aria-label="Search invoice number"
                       className="flex-1 border border-stone-300 rounded-lg px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-amber-600"
                     />
                     <select aria-label="Filter invoices by status"
@@ -1811,6 +1815,7 @@ export const CustomersView: React.FC = () => {
                     </div>
                   ) : (
                     <>
+                      <div className="overflow-x-auto">
                       <table className="w-full text-left text-xs border-collapse">
                         <thead>
                           <tr className="border-b border-stone-300 text-[11px] font-bold uppercase text-stone-600">
@@ -1834,9 +1839,17 @@ export const CustomersView: React.FC = () => {
                                 {new Date(inv.sale_date).toLocaleDateString('en-PK')}
                               </td>
                               <td className="py-2">
-                                <span className="font-mono font-semibold text-stone-800">
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    openInvoiceReceipt(inv.id);
+                                  }}
+                                  className="font-mono font-semibold text-stone-800 hover:text-amber-800 hover:underline"
+                                  aria-label={`Open bill ${inv.invoice_number}`}
+                                >
                                   {inv.invoice_number}
-                                </span>
+                                </button>
                                 <span className="block text-[11px] text-stone-500">
                                   {inv.items_count} item{inv.items_count === 1 ? '' : 's'}
                                   {inv.branch_name ? ` • ${inv.branch_name}` : ''}
@@ -1877,6 +1890,7 @@ export const CustomersView: React.FC = () => {
                           ))}
                         </tbody>
                       </table>
+                      </div>
                       <div className="flex items-center justify-between mt-3 text-[11px] text-stone-500">
                         <span>
                           Showing {customerInvoices.length} of {invoicesFilteredCount} bills
@@ -1915,6 +1929,7 @@ export const CustomersView: React.FC = () => {
                   No billing or payment entries on record yet.
                 </div>
               ) : (
+                <div className="overflow-x-auto">
                 <table className="w-full text-left text-xs border-collapse">
                   <thead>
                     <tr className="border-b border-stone-300 text-[11px] font-bold uppercase text-stone-600">
@@ -1996,6 +2011,7 @@ export const CustomersView: React.FC = () => {
                     ))}
                   </tbody>
                 </table>
+                </div>
               )}
               {ledgerData.length > ledgerVisibleCount && (
                 <button type="button" onClick={() => setLedgerVisibleCount((v) => v + 100)} className="w-full py-2.5 mt-2 text-xs font-bold text-amber-800 hover:underline">

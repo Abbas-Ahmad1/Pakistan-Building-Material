@@ -1,5 +1,6 @@
 import React, { useRef, useState } from 'react';
-import { X, ArrowRight, Plus, Trash2, AlertCircle, CheckCircle2, RefreshCw, Boxes, ArrowLeftRight } from 'lucide-react';
+import { useEscapeKey } from '../../hooks/useEscapeKey';
+import { X, ArrowRight, Plus, Trash2, AlertCircle, CheckCircle2, RefreshCw, ArrowLeftRight } from 'lucide-react';
 import { Branch, ProductBranchStockMatrix } from '../../types';
 import { apiRequest } from '../../services/api';
 import { isTruthyFlag } from '../../utils/format';
@@ -22,6 +23,7 @@ export const StockTransferModal: React.FC<StockTransferModalProps> = ({
   onClose,
   onTransferSuccess,
 }) => {
+  useEscapeKey(onClose);
   const [fromBranchId, setFromBranchId] = useState<number>(branches[0]?.id || 1);
   const [toBranchId, setToBranchId] = useState<number>(branches[1]?.id || (branches[0]?.id === 1 ? 2 : 1));
   const [rows, setRows] = useState<TransferRow[]>([
@@ -147,7 +149,7 @@ export const StockTransferModal: React.FC<StockTransferModalProps> = ({
   const toBranch = branches.find((b) => b.id === toBranchId);
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/70 backdrop-blur-xs p-4 overflow-y-auto">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/70 backdrop-blur-xs p-4 overflow-y-auto" role="dialog" aria-modal="true" aria-label="Stock transfer">
       <div className="bg-white rounded-xl shadow-2xl max-w-2xl w-full overflow-hidden flex flex-col max-h-[92vh] border border-stone-200 animate-in fade-in zoom-in-95">
         {/* Header */}
         <div className="bg-stone-900 text-white px-5 py-3.5 flex items-center justify-between shrink-0">
@@ -166,7 +168,7 @@ export const StockTransferModal: React.FC<StockTransferModalProps> = ({
             type="button"
             onClick={onClose}
             className="p-2 rounded-lg text-stone-400 hover:text-white hover:bg-stone-800 transition-colors"
-          >
+           aria-label="Close">
             <X className="w-5 h-5" />
           </button>
         </div>
@@ -259,7 +261,7 @@ export const StockTransferModal: React.FC<StockTransferModalProps> = ({
               </button>
             </div>
 
-            <div className="border border-stone-200 rounded-lg overflow-hidden">
+            <div className="border border-stone-200 rounded-lg overflow-x-auto">
               <table className="w-full text-left">
                 <thead className="bg-stone-100 text-stone-700 font-bold text-[11px] uppercase border-b border-stone-200">
                   <tr>

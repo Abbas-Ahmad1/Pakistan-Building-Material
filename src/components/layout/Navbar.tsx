@@ -2,13 +2,10 @@ import React, { useState, useEffect } from 'react';
 import { useAuth } from '../../context/AuthContext';
 import { useSettings } from '../../context/SettingsContext';
 import { apiRequest } from '../../services/api';
+import { useEscapeKey } from '../../hooks/useEscapeKey';
 import {
   LogOut,
-  ShieldCheck,
-  User as UserIcon,
   Store,
-  RefreshCw,
-  Bell,
   Clock,
   Globe,
   Menu,
@@ -39,6 +36,7 @@ export const Navbar: React.FC<NavbarProps> = ({
   const [confirmPassword, setConfirmPassword] = useState('');
   const [passwordFeedback, setPasswordFeedback] = useState<string | null>(null);
   const [passwordSubmitting, setPasswordSubmitting] = useState(false);
+  useEscapeKey(() => setShowPasswordModal(false), showPasswordModal);
 
   const handleChangePassword = async () => {
     setPasswordFeedback(null);
@@ -122,7 +120,7 @@ export const Navbar: React.FC<NavbarProps> = ({
         </span>
       </div>
 
-      {/* Right: Live Clock, Role Quick Switcher, User Profile & Logout */}
+      {/* Right: Live Clock, Website Preview, User Profile & Logout */}
       <div className="flex items-center gap-1.5 sm:gap-4 shrink-0">
         {/* Real-time Clock */}
         <div className="hidden md:flex items-center space-x-1.5 text-stone-500 text-xs font-mono bg-stone-50 px-3 py-1.5 rounded-lg border border-stone-200">
@@ -180,26 +178,42 @@ export const Navbar: React.FC<NavbarProps> = ({
 
       {showPasswordModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 px-4">
-          <div className="w-full max-w-sm rounded-2xl bg-white p-6 shadow-xl">
+          <div className="w-full max-w-sm rounded-2xl bg-white p-6 shadow-xl" role="dialog" aria-modal="true" aria-label="Change password">
             <div className="mb-4 flex items-center justify-between">
               <h3 className="text-sm font-bold text-stone-900">Change Password</h3>
-              <button type="button" onClick={() => setShowPasswordModal(false)} className="text-stone-400 hover:text-stone-700">
+              <button type="button" onClick={() => setShowPasswordModal(false)} className="p-2 text-stone-400 hover:text-stone-700" aria-label="Close">
                 <X className="w-4 h-4" />
               </button>
             </div>
             {passwordFeedback && (
-              <div className="mb-3 rounded-lg border border-red-300 bg-red-50 p-3 text-xs font-medium text-red-800">
+              <div className="mb-3 rounded-lg border border-red-300 bg-red-50 p-3 text-xs font-medium text-red-800" role="alert">
                 {passwordFeedback}
               </div>
             )}
-            <div className="space-y-3">
-              <input type="password" value={currentPassword} onChange={(e) => setCurrentPassword(e.target.value)} placeholder="Current password" autoComplete="current-password" className="w-full rounded-lg border border-stone-300 px-3 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-amber-600" />
-              <input type="password" value={newPassword} onChange={(e) => setNewPassword(e.target.value)} placeholder="New password (min 8 characters)" autoComplete="new-password" className="w-full rounded-lg border border-stone-300 px-3 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-amber-600" />
-              <input type="password" value={confirmPassword} onChange={(e) => setConfirmPassword(e.target.value)} placeholder="Confirm new password" autoComplete="new-password" className="w-full rounded-lg border border-stone-300 px-3 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-amber-600" />
-            </div>
-            <button type="button" disabled={passwordSubmitting} onClick={handleChangePassword} className="mt-4 w-full rounded-lg bg-amber-800 py-2.5 text-sm font-semibold text-white hover:bg-amber-900 disabled:opacity-50">
-              {passwordSubmitting ? 'Changing...' : 'Change Password'}
-            </button>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                handleChangePassword();
+              }}
+            >
+              <div className="space-y-3">
+                <div>
+                  <label htmlFor="navbar-current-password" className="mb-1 block text-xs font-semibold text-stone-700">Current password</label>
+                  <input id="navbar-current-password" type="password" value={currentPassword} onChange={(e) => setCurrentPassword(e.target.value)} autoComplete="current-password" className="w-full rounded-lg border border-stone-300 px-3 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-amber-600" />
+                </div>
+                <div>
+                  <label htmlFor="navbar-new-password" className="mb-1 block text-xs font-semibold text-stone-700">New password (min 8 characters)</label>
+                  <input id="navbar-new-password" type="password" value={newPassword} onChange={(e) => setNewPassword(e.target.value)} autoComplete="new-password" className="w-full rounded-lg border border-stone-300 px-3 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-amber-600" />
+                </div>
+                <div>
+                  <label htmlFor="navbar-confirm-password" className="mb-1 block text-xs font-semibold text-stone-700">Confirm new password</label>
+                  <input id="navbar-confirm-password" type="password" value={confirmPassword} onChange={(e) => setConfirmPassword(e.target.value)} autoComplete="new-password" className="w-full rounded-lg border border-stone-300 px-3 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-amber-600" />
+                </div>
+              </div>
+              <button type="submit" disabled={passwordSubmitting} className="mt-4 w-full rounded-lg bg-amber-800 py-2.5 text-sm font-semibold text-white hover:bg-amber-900 disabled:opacity-50">
+                {passwordSubmitting ? 'Changing...' : 'Change Password'}
+              </button>
+            </form>
             <p className="mt-2 text-center text-[11px] text-stone-500">Other signed-in sessions will be signed out.</p>
           </div>
         </div>

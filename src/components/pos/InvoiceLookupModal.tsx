@@ -1,4 +1,5 @@
 import React, { useRef, useState } from 'react';
+import { useEscapeKey } from '../../hooks/useEscapeKey';
 import {
   X,
   Search,
@@ -6,26 +7,22 @@ import {
   AlertTriangle,
   RotateCcw,
   CreditCard,
-  Banknote,
   Printer,
   History,
-  ArrowRight,
   Package,
   User,
   Calendar,
   DollarSign,
   ShieldCheck,
   Building,
-  Layers,
   AlertCircle,
   Truck,
   Ban
 } from 'lucide-react';
-import { Sale, SaleItem, SalesReturn } from '../../types';
+import { Sale } from '../../types';
 import { apiRequest } from '../../services/api';
 import { useAuth } from '../../context/AuthContext';
 import { BarcodeSvg } from '../common/BarcodeSvg';
-import { QrCodeSvg } from '../common/QrCodeSvg';
 import { ReceiptModal } from './ReceiptModal';
 import { idempotencyKeyFor, IdempotencyRef } from '../../utils/idempotency';
 import { VoidSaleModal } from './VoidSaleModal';
@@ -69,6 +66,7 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
   onClose,
   onInvoiceUpdated,
 }) => {
+  useEscapeKey(onClose);
   const { user } = useAuth();
   const isAdmin = user?.role === 'ADMIN';
 
@@ -519,15 +517,17 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
         returnIdempotencyRef.current = null;
         setExternalRefundReference('');
         setReturnError(null);
-        setLatestReturnSlip({
+        const slip = {
           returnNumber: res.data.return_number,
           totalRefund: Number(res.data.total_refund_amount || 0),
           cashRefund: Number(res.data.cash_refund_amount || 0),
           ledgerCredit: Number(res.data.ledger_credit || 0),
           refundType,
-        });
-        // Reload full invoice details (response has no nested invoice)
+        };
+        // Reload full invoice details (response has no nested invoice).
+        // handleLookup clears the slip, so set it after the reload.
         const refreshed = await handleLookup(currentSale.invoice_number);
+        setLatestReturnSlip(slip);
         setSuccessMessage(
           `Return ${res.data.return_number} processed! Stock replenished in database. Total adjusted: Rs. ${Number(res.data.total_refund_amount || 0).toLocaleString()}`
         );
@@ -586,7 +586,7 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
 
   return (
     <>
-      <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/70 backdrop-blur-xs p-3 md:p-6 overflow-y-auto">
+      <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/70 backdrop-blur-xs p-3 md:p-6 overflow-y-auto" role="dialog" aria-modal="true" aria-label="Invoice lookup and returns">
         <div className="bg-white rounded-xl shadow-2xl max-w-4xl w-full overflow-hidden flex flex-col max-h-[95vh] border border-stone-200 animate-in fade-in zoom-in-95 duration-150">
           {/* Header */}
           <div className="bg-stone-900 text-white px-5 py-3.5 flex items-center justify-between shrink-0">
@@ -608,7 +608,7 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
               type="button"
               onClick={onClose}
               className="p-2 rounded-lg text-stone-400 hover:text-white hover:bg-stone-800 transition-colors"
-            >
+             aria-label="Close">
               <X className="w-5 h-5" />
             </button>
           </div>
@@ -628,6 +628,7 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                   type="text"
                   autoFocus
                   placeholder="Scan receipt barcode with scanner gun OR type invoice # (e.g. INV-2026-1001)..."
+                  aria-label="Scan receipt barcode with scanner gun OR type invoice # (e.g. INV-2026-1001)"
                   value={searchInput}
                   onChange={(e) => setSearchInput(e.target.value)}
                   className="w-full pl-9 pr-4 py-2.5 bg-white border-2 border-amber-500/40 rounded-lg text-xs md:text-sm font-medium focus:outline-none focus:ring-2 focus:ring-amber-500 focus:border-amber-600 shadow-xs"
@@ -659,9 +660,28 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
 
             {/* Success Message */}
             {successMessage && (
-              <div className="mt-3 p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-emerald-800 text-xs flex items-center space-x-2">
+              <div className="mt-3 p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-emerald-800 text-xs flex items-center space-x-2" role="status">
                 <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600" />
                 <span>{successMessage}</span>
+              </div>
+            )}
+
+            {/* Return slip summary (cash handed back vs khata credit) */}
+            {latestReturnSlip && (
+              <div className="mt-3 p-3 bg-white border border-emerald-300 rounded-lg text-xs text-stone-800" role="status">
+                <div className="font-bold text-emerald-900">
+                  Return {latestReturnSlip.returnNumber} — total Rs.{' '}
+                  {latestReturnSlip.totalRefund.toLocaleString()}
+                </div>
+                <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1 text-stone-600">
+                  <span>
+                    Cash refund: <strong className="text-stone-900">Rs. {latestReturnSlip.cashRefund.toLocaleString()}</strong>
+                  </span>
+                  <span>
+                    Khata credit: <strong className="text-stone-900">Rs. {latestReturnSlip.ledgerCredit.toLocaleString()}</strong>
+                  </span>
+                  <span>Refund type: {latestReturnSlip.refundType.replace(/_/g, ' ')}</span>
+                </div>
               </div>
             )}
           </div>
@@ -944,7 +964,7 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                   <h4 className="text-xs font-bold uppercase tracking-wider text-stone-600 mb-2">
                     Purchased Items & Delivery Breakdown
                   </h4>
-                  <div className="border border-stone-200 rounded-lg overflow-hidden">
+                  <div className="border border-stone-200 rounded-lg overflow-x-auto">
                     <table className="w-full text-left text-xs">
                       <thead className="bg-stone-100 text-stone-700 font-bold border-b border-stone-200">
                         <tr>
@@ -1198,7 +1218,7 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                   </div>
 
                   {/* Item Delivery Table */}
-                  <div className="border border-stone-200 rounded-lg overflow-hidden bg-white shadow-xs">
+                  <div className="border border-stone-200 rounded-lg overflow-x-auto bg-white shadow-xs">
                     <table className="w-full text-left text-xs">
                       <thead className="bg-stone-100 text-stone-700 font-bold border-b border-stone-200 uppercase text-[11px]">
                         <tr>
@@ -1387,7 +1407,7 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                   </div>
 
                   {/* Return Table */}
-                  <div className="border border-stone-200 rounded-lg overflow-hidden bg-white">
+                  <div className="border border-stone-200 rounded-lg overflow-x-auto bg-white">
                     <table className="w-full text-left text-xs">
                       <thead className="bg-stone-100 text-stone-700 font-bold border-b border-stone-200">
                         <tr>

@@ -1,6 +1,5 @@
 import React from 'react';
-import { AlertTriangle, PackageX, ArrowRight } from 'lucide-react';
-import { useSettings } from '../../context/SettingsContext';
+import { AlertTriangle, ArrowRight } from 'lucide-react';
 
 interface LowStockAlertProps {
   products: {
@@ -15,16 +14,12 @@ interface LowStockAlertProps {
     selling_price: number;
   }[];
   onNavigateToProducts?: () => void;
-  isAdmin: boolean;
 }
 
 export const LowStockAlert: React.FC<LowStockAlertProps> = ({
   products,
   onNavigateToProducts,
-  isAdmin,
 }) => {
-  const { formatCurrency } = useSettings();
-
   return (
     <div className="bg-white rounded-xl border border-stone-200 p-5 shadow-xs flex flex-col h-full">
       <div className="flex items-center justify-between mb-4">

@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { useEscapeKey } from '../../hooks/useEscapeKey';
 import { Printer, X, CheckCircle2, FileDown, Share2, Copy, Check, ExternalLink } from 'lucide-react';
 import { Sale } from '../../types';
 import { BarcodeSvg } from '../common/BarcodeSvg';
@@ -35,6 +36,7 @@ interface ReceiptModalProps {
 }
 
 export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => {
+  useEscapeKey(onClose);
   const [printFormat, setPrintFormat] = useState<'thermal' | 'a4'>('thermal');
   const [loadingFee, setLoadingFee] = useState<number>(Number(sale.loading_fee || 0));
   // Draft fee typed in the editor. Typing never saves: the fee (and
@@ -135,7 +137,6 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
       minute: '2-digit',
       hour12: true,
     });
-    const fullDateTime = `${escapeHtml(invoiceDate)} ${escapeHtml(invoiceTime)}`;
     const printedDateTime = new Date().toLocaleString('en-PK', { dateStyle: 'medium', timeStyle: 'short' });
     const voidedAtText = sale.voided_at
       ? new Date(sale.voided_at).toLocaleString('en-PK')
@@ -1035,7 +1036,7 @@ _Store Contact: ${storePhone}_`;
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/70 backdrop-blur-xs p-2 sm:p-4 overflow-y-auto">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/70 backdrop-blur-xs p-2 sm:p-4 overflow-y-auto" role="dialog" aria-modal="true" aria-label="Receipt">
       <div className="bg-white rounded-xl shadow-2xl max-w-2xl w-full max-w-full overflow-hidden flex flex-col max-h-[96dvh] sm:max-h-[92dvh]">
         {/* Modal Top Bar */}
         <div className="bg-stone-900 text-white px-3 sm:px-5 py-3 flex flex-wrap items-center justify-between gap-2 shrink-0 no-print">
@@ -1080,7 +1081,7 @@ _Store Contact: ${storePhone}_`;
               onClick={handleSaveAsPdf}
               className="px-3 py-1.5 bg-stone-800 hover:bg-stone-700 text-amber-300 rounded-lg text-xs font-semibold flex items-center space-x-1.5 shadow-sm transition-colors cursor-pointer"
               title="Save bill as PDF (selected format)" disabled={isSavingPdf}
-            >
+             aria-label="Save bill as PDF (selected format)">
               <FileDown className="w-3.5 h-3.5 text-amber-400" />
               <span>{isSavingPdf ? 'Saving...' : 'Save PDF'}</span>
             </button>
@@ -1092,7 +1093,7 @@ _Store Contact: ${storePhone}_`;
               disabled={isSharingWhatsApp}
               className="px-3 py-1.5 bg-[#25D366] hover:bg-[#20ba59] text-white rounded-lg text-xs font-semibold flex items-center space-x-1.5 shadow-sm transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-wait"
               title="Share bill PDF on WhatsApp"
-            >
+             aria-label="Share bill PDF on WhatsApp">
               <Share2 className="w-3.5 h-3.5 text-white" />
               <span>{isSharingWhatsApp ? 'Preparing bill...' : 'WhatsApp Bill'}</span>
             </button>
@@ -1111,7 +1112,7 @@ _Store Contact: ${storePhone}_`;
               type="button"
               onClick={onClose}
               className="p-2 rounded-lg text-stone-400 hover:text-white hover:bg-stone-800 transition-colors cursor-pointer"
-            >
+             aria-label="Close">
               <X className="w-5 h-5" />
             </button>
           </div>
@@ -1852,6 +1853,7 @@ _Store Contact: ${storePhone}_`;
                 type="number"
                 min="0"
                 placeholder="0 (Optional)"
+                aria-label="0 (Optional)"
                 value={feeDraft}
                 disabled={isVoidSale || !isAdmin || isSavingFee}
                 title={
@@ -1927,7 +1929,7 @@ _Store Contact: ${storePhone}_`;
               onClick={handleSaveAsPdf}
               className="px-3.5 py-2 bg-stone-900 hover:bg-black text-white rounded-xl text-xs font-bold flex items-center space-x-1.5 shadow-sm transition-all hover:scale-[1.02] active:scale-[0.98] cursor-pointer"
               title="Save bill as PDF (selected format)" disabled={isSavingPdf}
-            >
+             aria-label="Save bill as PDF (selected format)">
               <FileDown className="w-4 h-4 text-amber-400" />
               <span>{isSavingPdf ? 'Saving PDF...' : 'Save as PDF'}</span>
             </button>
@@ -1939,7 +1941,7 @@ _Store Contact: ${storePhone}_`;
               disabled={isSharingWhatsApp}
               className="px-3.5 py-2 bg-[#25D366] hover:bg-[#20ba59] text-white rounded-xl text-xs font-bold flex items-center space-x-1.5 shadow-sm transition-all hover:scale-[1.02] active:scale-[0.98] cursor-pointer disabled:opacity-60 disabled:cursor-wait"
               title="Share bill PDF on WhatsApp"
-            >
+             aria-label="Share bill PDF on WhatsApp">
               <Share2 className="w-4 h-4" />
               <span>{isSharingWhatsApp ? 'Preparing bill...' : 'Share on WhatsApp'}</span>
             </button>
@@ -1950,7 +1952,7 @@ _Store Contact: ${storePhone}_`;
               onClick={handleCopyWhatsAppText}
               className="px-3 py-2 bg-white border border-stone-300 hover:bg-stone-100 text-stone-700 rounded-xl text-xs font-semibold flex items-center space-x-1 transition-colors cursor-pointer"
               title="Copy formatted invoice text to clipboard"
-            >
+             aria-label="Copy formatted invoice text to clipboard">
               {showCopiedToast ? (
                 <>
                   <Check className="w-3.5 h-3.5 text-emerald-600" />

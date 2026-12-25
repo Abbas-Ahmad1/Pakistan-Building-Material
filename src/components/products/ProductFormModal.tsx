@@ -1,9 +1,10 @@
 import React, { useState, useEffect, useRef } from 'react';
+import { useEscapeKey } from '../../hooks/useEscapeKey';
 import { idempotencyKeyFor, IdempotencyRef } from '../../utils/idempotency';
 import { Product, Category, Supplier, ProductUnit } from '../../types';
 import { apiRequest } from '../../services/api';
 import { useSettings } from '../../context/SettingsContext';
-import { X, Save, AlertCircle, RefreshCw, Wand2, Package, DollarSign, Barcode, Image as ImageIcon, Upload, Trash2 } from 'lucide-react';
+import { X, Save, AlertCircle, RefreshCw, Wand2, Package, Barcode, Upload, Trash2 } from 'lucide-react';
 
 interface ProductFormModalProps {
   isOpen: boolean;
@@ -48,6 +49,7 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
   categories,
   suppliers,
 }) => {
+  useEscapeKey(onClose, isOpen);
   const { settings } = useSettings();
   const isEditing = Boolean(productToEdit);
 
@@ -324,7 +326,7 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/50 backdrop-blur-xs p-4 overflow-y-auto">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/50 backdrop-blur-xs p-4 overflow-y-auto" role="dialog" aria-modal="true" aria-label="Product form">
       <div className="bg-white rounded-2xl border border-stone-200 shadow-xl w-full max-w-2xl max-h-[90vh] flex flex-col overflow-hidden animate-in fade-in zoom-in-95 duration-150">
         {/* Header */}
         <div className="px-6 py-4 border-b border-stone-200 flex items-center justify-between bg-stone-50/70">
@@ -347,7 +349,7 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
             type="button"
             onClick={onClose}
             className="text-stone-400 hover:text-stone-600 p-1.5 rounded-lg hover:bg-stone-100 transition-colors"
-          >
+           aria-label="Close">
             <X className="w-5 h-5" />
           </button>
         </div>
@@ -685,15 +687,29 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
               {Number(formData.purchase_price) > 0 && Number(formData.selling_price) > 0 && (
                 <div className="flex items-center justify-between text-[11px] pt-2 border-t border-stone-200">
                   <span className="text-stone-600">
-                    Gross Profit:{' '}
-                    <strong className="text-stone-900 font-mono">
+                    {Number(formData.selling_price) - Number(formData.purchase_price) < 0
+                      ? 'Gross Loss: '
+                      : 'Gross Profit: '}
+                    <strong
+                      className={`font-mono ${
+                        Number(formData.selling_price) - Number(formData.purchase_price) < 0
+                          ? 'text-rose-700'
+                          : 'text-stone-900'
+                      }`}
+                    >
                       {settings.currency}{' '}
                       {(Number(formData.selling_price) - Number(formData.purchase_price)).toFixed(2)}
                     </strong>
                   </span>
                   <span className="text-stone-600">
                     Gross Margin:{' '}
-                    <strong className="text-emerald-700 font-mono">
+                    <strong
+                      className={`font-mono ${
+                        Number(formData.selling_price) - Number(formData.purchase_price) < 0
+                          ? 'text-rose-700'
+                          : 'text-emerald-700'
+                      }`}
+                    >
                       {(
                         ((Number(formData.selling_price) - Number(formData.purchase_price)) /
                           Number(formData.selling_price)) *
@@ -759,6 +775,7 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
                     value={formData.selling_price}
                     onChange={(e) => setFormData({ ...formData, selling_price: e.target.value })}
                     placeholder="0.00"
+                    aria-label="0.00"
                     className="w-full pl-8 pr-3 py-2 border border-stone-300 rounded-lg text-xs font-mono font-bold text-stone-900 focus:ring-2 focus:ring-amber-600 focus:outline-none"
                   />
                 </div>
@@ -779,6 +796,7 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
                     value={formData.wholesale_price}
                     onChange={(e) => setFormData({ ...formData, wholesale_price: e.target.value })}
                     placeholder="Same as retail if empty"
+                    aria-label="Same as retail if empty"
                     className="w-full pl-8 pr-3 py-2 border border-stone-300 rounded-lg text-xs font-mono focus:ring-2 focus:ring-amber-600 focus:outline-none"
                   />
                 </div>
@@ -878,6 +896,7 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
                     value={formData.image_url}
                     onChange={(e) => setFormData({ ...formData, image_url: e.target.value })}
                     placeholder="https://... photo link, or use the Upload Photo button"
+                    aria-label="https:// photo link, or use the Upload Photo button"
                     className="flex-1 px-3 py-2 border border-stone-300 rounded-lg text-xs focus:ring-2 focus:ring-amber-600 focus:outline-none"
                   />
                   {formData.image_url && (
@@ -949,6 +968,7 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
                   value={formData.description}
                   onChange={(e) => setFormData({ ...formData, description: e.target.value })}
                   placeholder="Material specs, pressure rating, thread type, standards..."
+                  aria-label="Material specs, pressure rating, thread type, standards"
                   className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs focus:ring-2 focus:ring-amber-600 focus:outline-none"
                 />
               </div>

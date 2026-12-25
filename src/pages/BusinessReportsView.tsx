@@ -8,21 +8,18 @@ import {
   CreditCard,
   Printer,
   Download,
-  DollarSign,
   TrendingUp,
   TrendingDown,
   AlertCircle,
   RefreshCw,
-  ExternalLink,
   MessageCircle,
-  SlidersHorizontal,
-  History,
   Calendar,
   Building2,
 } from 'lucide-react';
 import { apiRequest } from '../services/api';
-import { Customer, Supplier, Product, DailyBranchReport } from '../types';
+import { Customer, Supplier, DailyBranchReport } from '../types';
 import { useAuth } from '../context/AuthContext';
+import { useSettings } from '../context/SettingsContext';
 import { downloadCsv } from '../utils/csv';
 import { formatMoney, normalizeWhatsAppNumber } from '../utils/format';
 
@@ -37,6 +34,7 @@ const fmtRs = (v: any) => `Rs. ${formatMoney(v)}`;
 
 export const BusinessReportsView: React.FC = () => {
   const { user } = useAuth();
+  const { settings } = useSettings();
   const isAdmin = (user as any)?.role === 'ADMIN' || (user as any)?.role_name === 'ADMIN';
   const [activeTab, setActiveTab] = useState<'summary' | 'inventory' | 'receivables' | 'payables' | 'price_alerts'>('summary');
   const [isLoading, setIsLoading] = useState(true);
@@ -404,8 +402,15 @@ export const BusinessReportsView: React.FC = () => {
                   <div className="mt-2 text-2xl font-black text-amber-700">
                     Rs. {formatMoney(summaryData.valuation?.total_retail_value)}
                   </div>
-                  <span className="text-[11px] text-emerald-600 font-bold">
-                    +Rs. {formatMoney(summaryData.valuation?.potential_profit)} Gross Potential
+                  <span
+                    className={`text-[11px] font-bold ${
+                      (Number(summaryData.valuation?.potential_profit) || 0) < 0
+                        ? 'text-rose-700'
+                        : 'text-emerald-600'
+                    }`}
+                  >
+                    {(Number(summaryData.valuation?.potential_profit) || 0) > 0 ? '+' : ''}Rs.{' '}
+                    {formatMoney(summaryData.valuation?.potential_profit)} Gross Potential
                   </span>
                 </div>
 
@@ -484,7 +489,7 @@ export const BusinessReportsView: React.FC = () => {
                     <Calendar className="w-4 h-4 text-stone-400" />
                     <input
                       type="date"
-                      value={dailyDate}
+                      value={dailyDate} aria-label="Report date"
                       onChange={(e) => setDailyDate(e.target.value)}
                       className="px-2 py-1.5 bg-white border border-stone-300 rounded text-xs font-semibold focus:outline-none focus:ring-1 focus:ring-amber-500"
                     />
@@ -647,12 +652,42 @@ export const BusinessReportsView: React.FC = () => {
                   <span className="text-[11px] text-stone-400">Expected counter sales realization</span>
                 </div>
 
-                <div className="p-4 bg-emerald-50 border border-emerald-200 rounded-lg">
-                  <span className="text-[11px] uppercase font-bold text-emerald-700">Projected Margin</span>
-                  <div className="text-xl font-black text-emerald-800 mt-1">
+                <div
+                  className={`p-4 border rounded-lg ${
+                    (Number(summaryData.valuation?.potential_profit) || 0) < 0
+                      ? 'bg-rose-50 border-rose-200'
+                      : 'bg-emerald-50 border-emerald-200'
+                  }`}
+                >
+                  <span
+                    className={`text-[11px] uppercase font-bold ${
+                      (Number(summaryData.valuation?.potential_profit) || 0) < 0
+                        ? 'text-rose-700'
+                        : 'text-emerald-700'
+                    }`}
+                  >
+                    Projected Margin
+                  </span>
+                  <div
+                    className={`text-xl font-black mt-1 ${
+                      (Number(summaryData.valuation?.potential_profit) || 0) < 0
+                        ? 'text-rose-800'
+                        : 'text-emerald-800'
+                    }`}
+                  >
                     Rs. {formatMoney(summaryData.valuation?.potential_profit)}
                   </div>
-                  <span className="text-[11px] text-emerald-600">Unrealized retail gross profit</span>
+                  <span
+                    className={`text-[11px] ${
+                      (Number(summaryData.valuation?.potential_profit) || 0) < 0
+                        ? 'text-rose-700 font-semibold'
+                        : 'text-emerald-600'
+                    }`}
+                  >
+                    {(Number(summaryData.valuation?.potential_profit) || 0) < 0
+                      ? 'Retail value below cost at current prices'
+                      : 'Unrealized retail gross profit'}
+                  </span>
                 </div>
               </div>
 
@@ -737,7 +772,7 @@ export const BusinessReportsView: React.FC = () => {
                             {c.phone && (
                               <a
                                 href={`https://wa.me/${normalizeWhatsAppNumber(c.phone)}?text=${encodeURIComponent(
-                                  `Assalam-o-Alaikum ${c.name}, this is a gentle reminder from Pakistan Building Materials & Paint Store regarding your outstanding balance of Rs. ${formatMoney(
+                                  `Assalam-o-Alaikum ${c.name}, this is a gentle reminder from ${settings.store_name || 'our store'} regarding your outstanding balance of ${settings.currency || 'Rs.'} ${formatMoney(
                                     c.outstanding_balance
                                   )}. Kindly arrange payment at your earliest convenience.`
                                 )}`}

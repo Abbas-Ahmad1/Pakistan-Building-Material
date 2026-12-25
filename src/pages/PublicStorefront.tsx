@@ -31,7 +31,6 @@ import {
   Sparkles,
   Building2,
   Send,
-  HelpCircle,
   BrickWall,
   AlertCircle,
   RefreshCw,
@@ -221,7 +220,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
   onGoToDashboard,
 }) => {
   const { settings } = useSettings();
-  const { isAuthenticated, user } = useAuth();
+  const { isAuthenticated } = useAuth();
 
   const [products, setProducts] = useState<PublicProduct[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
@@ -768,6 +767,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                 <input
                   type="text"
                   placeholder="Search Berger paint, Sonex mixer, PPRC pipe, cement..."
+                  aria-label="Search Berger paint, Sonex mixer, PPRC pipe, cement"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   className="w-full pl-9 pr-4 py-2 border border-stone-300 rounded-lg text-xs bg-stone-50 focus:bg-white focus:ring-2 focus:ring-amber-600 focus:outline-none transition-all"
@@ -827,6 +827,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
               <input
                 type="text"
                 placeholder="Search paints, sanitary, valves, pipes..."
+                aria-label="Search paints, sanitary, valves, pipes"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 className="w-full pl-9 pr-4 py-2 border border-stone-300 rounded-lg text-xs bg-stone-50 focus:bg-white focus:ring-2 focus:ring-amber-600 focus:outline-none"

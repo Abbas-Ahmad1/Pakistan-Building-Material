@@ -129,6 +129,8 @@ class Auth
         }
         $lifetime = max(300, min(604800, $lifetime));
         $expiresAt = date('Y-m-d H:i:s', time() + $lifetime);
+        // Opportunistic cleanup so expired sessions do not pile up.
+        $pdo->exec('DELETE FROM user_sessions WHERE expires_at < NOW()');
 
         $stmt = $pdo->prepare("
             INSERT INTO user_sessions (token, user_id, branch_id, ip_address, user_agent, expires_at)

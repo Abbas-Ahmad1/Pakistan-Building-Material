@@ -8,6 +8,7 @@ import {
   CartesianGrid,
   Tooltip,
   Legend,
+  ReferenceLine,
 } from 'recharts';
 import { useSettings } from '../../context/SettingsContext';
 
@@ -75,6 +76,7 @@ export const SalesChart: React.FC<SalesChartProps> = ({
               key={r.id}
               type="button"
               onClick={() => onRangeChange(r.id)}
+              aria-pressed={range === r.id}
               className={`px-3 py-1 text-xs font-medium rounded-md transition-all ${
                 range === r.id
                   ? 'bg-white text-stone-900 shadow-xs font-semibold'
@@ -115,8 +117,13 @@ export const SalesChart: React.FC<SalesChartProps> = ({
               tickLine={false}
               axisLine={{ stroke: '#e5e7eb' }}
               tick={{ fill: '#6b7280', fontSize: 11 }}
-              tickFormatter={(val) => `${val >= 1000 ? `${(val / 1000).toFixed(0)}k` : val}`}
+              domain={['auto', 'auto']}
+              tickFormatter={(val) =>
+                `${Math.abs(val) >= 1000 ? `${(val / 1000).toFixed(0)}k` : val}`
+              }
             />
+            {/* Zero line so a loss-making day (negative profit) reads as below zero */}
+            <ReferenceLine y={0} stroke="#9ca3af" />
             <Tooltip content={<CustomTooltip />} />
             <Legend
               wrapperStyle={{ paddingTop: '16px', fontSize: '12px' }}

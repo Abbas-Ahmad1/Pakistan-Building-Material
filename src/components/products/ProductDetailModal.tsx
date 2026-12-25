@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { useEscapeKey } from '../../hooks/useEscapeKey';
 import { Product, ProductPriceHistory, InventoryBatch, InventoryTransaction } from '../../types';
 import { apiRequest } from '../../services/api';
 import { useSettings } from '../../context/SettingsContext';
@@ -6,19 +7,9 @@ import { useAuth } from '../../context/AuthContext';
 import {
   X,
   Package,
-  Barcode,
-  Tag,
-  Building,
-  DollarSign,
-  TrendingUp,
-  TrendingDown,
   History,
   Layers,
-  ArrowDownRight,
-  ArrowUpRight,
-  Clock,
   ArrowRight,
-  User,
   Boxes,
   Calculator,
   RefreshCw,
@@ -40,7 +31,8 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
   onAdjustStock,
   onEditProduct,
 }) => {
-  const { formatCurrency, settings } = useSettings();
+  useEscapeKey(onClose, isOpen);
+  const { formatCurrency } = useSettings();
   const { user } = useAuth();
   const isAdmin = user?.role === 'ADMIN';
 
@@ -156,7 +148,7 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
       : '0';
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/50 backdrop-blur-xs p-4 overflow-y-auto">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/50 backdrop-blur-xs p-4 overflow-y-auto" role="dialog" aria-modal="true" aria-label="Product details">
       <div className="bg-white rounded-2xl border border-stone-200 shadow-xl w-full max-w-3xl max-h-[90vh] flex flex-col overflow-hidden animate-in fade-in zoom-in-95 duration-150">
         {/* Header */}
         <div className="px-6 py-4 border-b border-stone-200 flex items-center justify-between bg-stone-50/70">
@@ -177,7 +169,7 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
             type="button"
             onClick={onClose}
             className="text-stone-400 hover:text-stone-600 p-1.5 rounded-lg hover:bg-stone-100 transition-colors"
-          >
+           aria-label="Close">
             <X className="w-5 h-5" />
           </button>
         </div>
@@ -302,9 +294,19 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
                 {isAdmin && (
                   <div className="p-3.5 rounded-xl bg-stone-50 border border-stone-200">
                     <span className="text-[11px] uppercase font-bold text-stone-500 tracking-wider">Gross Margin</span>
-                    <div className="text-xl font-bold font-mono text-emerald-700 mt-1">
-                      +{grossMargin}%
+                    <div
+                      className={`text-xl font-bold font-mono mt-1 ${
+                        currentSelling - currentCost < 0 ? 'text-rose-700' : 'text-emerald-700'
+                      }`}
+                    >
+                      {Number(grossMargin) > 0 ? '+' : ''}
+                      {grossMargin}%
                     </div>
+                    {currentSelling - currentCost < 0 && (
+                      <span className="text-[11px] text-rose-700 font-semibold mt-1 block">
+                        Selling below cost: {formatCurrency(currentSelling - currentCost)} per unit
+                      </span>
+                    )}
                     <span className="text-[11px] text-stone-500 mt-1 block">
                       Cost: {formatCurrency(product.purchase_price)}
                     </span>
@@ -480,7 +482,7 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
                   </p>
                 </div>
               ) : (
-                <div className="border border-stone-200 rounded-xl overflow-hidden shadow-xs">
+                <div className="border border-stone-200 rounded-xl overflow-x-auto shadow-xs">
                   <table className="w-full text-left text-xs border-collapse">
                     <thead>
                       <tr className="border-b border-stone-200 text-stone-500 uppercase tracking-wider text-[11px] bg-stone-50">
@@ -595,7 +597,7 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
                   </p>
                 </div>
               ) : (
-                <div className="border border-stone-200 rounded-xl overflow-hidden shadow-xs">
+                <div className="border border-stone-200 rounded-xl overflow-x-auto shadow-xs">
                   <table className="w-full text-left text-xs border-collapse">
                     <thead>
                       <tr className="border-b border-stone-200 text-stone-500 uppercase tracking-wider text-[11px] bg-stone-50">
@@ -671,7 +673,7 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
                   No stock movements recorded yet for this product.
                 </div>
               ) : (
-                <div className="border border-stone-200 rounded-xl overflow-hidden shadow-xs">
+                <div className="border border-stone-200 rounded-xl overflow-x-auto shadow-xs">
                   <table className="w-full text-left text-xs border-collapse">
                     <thead>
                       <tr className="border-b border-stone-200 text-stone-500 uppercase tracking-wider text-[11px] bg-stone-50">

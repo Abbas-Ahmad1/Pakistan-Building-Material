@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# DISPOSABLE test database + seed-demo.sql ONLY. Never run against production.
+# Requires an open cash drawer shift for cash flows; financial POSTs send
+# Idempotency-Key headers automatically below.
+import uuid
 import json
 import time
 import urllib.request
@@ -35,6 +39,8 @@ def api_call(method, endpoint, data=None, token=None):
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
+    if method == "POST":
+        headers["Idempotency-Key"] = uuid.uuid4().hex
     
     req_body = json.dumps(data).encode("utf-8") if data is not None else None
     req = urllib.request.Request(url, data=req_body, headers=headers, method=method)
@@ -85,7 +91,7 @@ try:
 
     # Test /api/auth/me
     st, res = api_call("GET", "/api/auth/me", token=admin_token)
-    assert st == 200 and res["data"]["username"] == "admin", f"auth/me failed: {res}"
+    assert st == 200 and res["data"]["username"] == ADMIN_USERNAME, f"auth/me failed: {res}"
     record_pass("Verify active session (/api/auth/me)")
 except Exception as e:
     record_fail("Login/Logout Suite", e)

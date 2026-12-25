@@ -1,5 +1,6 @@
 import React from 'react';
-import { Printer, X, CheckCircle, AlertTriangle, Building2, User, Clock, Wallet, DollarSign } from 'lucide-react';
+import { useEscapeKey } from '../../hooks/useEscapeKey';
+import { Printer, X } from 'lucide-react';
 import { CashDrawerShift } from '../../types';
 import { useAuth } from '../../context/AuthContext';
 
@@ -10,6 +11,7 @@ interface ShiftThermalSlipProps {
 }
 
 export const ShiftThermalSlip: React.FC<ShiftThermalSlipProps> = ({ shift, settings, onClose }) => {
+  useEscapeKey(onClose);
   const { user, branches } = useAuth();
   // Real branch identity only: the shift row (branch_name from the API;
   // branch_code when the backend sends it), else the matching branch
@@ -35,7 +37,7 @@ export const ShiftThermalSlip: React.FC<ShiftThermalSlipProps> = ({ shift, setti
       ? `${branchName} (${branchCode})`
       : branchName || branchCode || '—';
   const cashierName = shift.cashier_name || shift.cashier_full_name || '—';
-  const storeName = settings?.store_name || 'Pakistan Building Materials & paint store';
+  const storeName = settings?.store_name || 'Store';
   const storeAddress =
     shift.branch_address || (apiBranch as any)?.address || settings?.address || '';
   const storePhone = shift.branch_phone || (apiBranch as any)?.phone || settings?.phone || '';
@@ -58,7 +60,7 @@ export const ShiftThermalSlip: React.FC<ShiftThermalSlipProps> = ({ shift, setti
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/70 backdrop-blur-xs p-4 overflow-y-auto">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/70 backdrop-blur-xs p-4 overflow-y-auto" role="dialog" aria-modal="true" aria-label="Shift report">
       {/* Container Dialog */}
       <div className="bg-white rounded-2xl shadow-2xl max-w-lg w-full overflow-hidden flex flex-col max-h-[95vh]">
         {/* Top Control Header (Hidden when printing) */}
@@ -86,7 +88,7 @@ export const ShiftThermalSlip: React.FC<ShiftThermalSlipProps> = ({ shift, setti
               type="button"
               onClick={onClose}
               className="p-1.5 text-stone-400 hover:text-white rounded-lg hover:bg-stone-800 transition-colors"
-            >
+             aria-label="Close">
               <X className="w-4 h-4" />
             </button>
           </div>

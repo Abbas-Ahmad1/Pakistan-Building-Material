@@ -2,12 +2,10 @@ import React, { useState, useEffect, useRef } from 'react';
 import { idempotencyKeyFor, IdempotencyRef } from '../utils/idempotency';
 import {
   Moon,
-  Coins,
   Calculator,
   Save,
   Printer,
   History,
-  Info,
   CheckCircle2,
   AlertCircle,
   RefreshCw,

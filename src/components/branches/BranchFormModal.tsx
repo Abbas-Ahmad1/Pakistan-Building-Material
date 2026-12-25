@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { useEscapeKey } from '../../hooks/useEscapeKey';
 import { X, Building2, CheckCircle2, AlertCircle, RefreshCw, Trash2 } from 'lucide-react';
 import { Branch } from '../../types';
 import { apiRequest } from '../../services/api';
@@ -11,6 +12,7 @@ interface BranchFormModalProps {
 }
 
 export const BranchFormModal: React.FC<BranchFormModalProps> = ({ branch, onClose, onSuccess }) => {
+  useEscapeKey(onClose);
   const isEditing = !!branch;
   const [name, setName] = useState(branch?.name || '');
   const [code, setCode] = useState(branch?.code || '');
@@ -90,7 +92,7 @@ export const BranchFormModal: React.FC<BranchFormModalProps> = ({ branch, onClos
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/70 backdrop-blur-xs p-4 overflow-y-auto">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/70 backdrop-blur-xs p-4 overflow-y-auto" role="dialog" aria-modal="true" aria-label="Branch form">
       <div className="bg-white rounded-xl shadow-2xl max-w-lg w-full overflow-hidden flex flex-col border border-stone-200 animate-in fade-in zoom-in-95">
         {/* Header */}
         <div className="bg-stone-900 text-white px-5 py-3.5 flex items-center justify-between shrink-0">
@@ -104,7 +106,7 @@ export const BranchFormModal: React.FC<BranchFormModalProps> = ({ branch, onClos
             type="button"
             onClick={onClose}
             className="p-2 rounded-lg text-stone-400 hover:text-white hover:bg-stone-800 transition-colors"
-          >
+           aria-label="Close">
             <X className="w-5 h-5" />
           </button>
         </div>

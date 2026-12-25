@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { useEscapeKey } from '../../hooks/useEscapeKey';
 import { ProductPriceHistory, Product } from '../../types';
 import { apiRequest } from '../../services/api';
 import { useSettings } from '../../context/SettingsContext';
@@ -9,12 +10,7 @@ import {
   TrendingDown,
   ArrowRight,
   User,
-  Calendar,
-  Layers,
-  DollarSign,
   AlertCircle,
-  FileText,
-  Clock,
   RefreshCw,
 } from 'lucide-react';
 
@@ -33,6 +29,7 @@ export const PriceHistoryModal: React.FC<PriceHistoryModalProps> = ({
   productName,
   productSku,
 }) => {
+  useEscapeKey(onClose, isOpen);
   const { formatCurrency } = useSettings();
   const [history, setHistory] = useState<ProductPriceHistory[]>([]);
   const [product, setProduct] = useState<Product | null>(null);
@@ -88,7 +85,7 @@ export const PriceHistoryModal: React.FC<PriceHistoryModalProps> = ({
     currentPrice > 0 ? (((currentPrice - currentCost) / currentPrice) * 100).toFixed(1) : '0';
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/50 backdrop-blur-xs p-4 overflow-y-auto">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/50 backdrop-blur-xs p-4 overflow-y-auto" role="dialog" aria-modal="true" aria-label="Price and cost history">
       <div className="bg-white rounded-2xl border border-stone-200 shadow-2xl w-full max-w-3xl max-h-[90vh] flex flex-col overflow-hidden animate-in fade-in zoom-in-95 duration-150">
         {/* Header */}
         <div className="px-6 py-4 border-b border-stone-200 flex items-center justify-between bg-stone-50/70">
@@ -114,14 +111,14 @@ export const PriceHistoryModal: React.FC<PriceHistoryModalProps> = ({
               onClick={fetchHistory}
               title="Refresh"
               className="p-2 text-stone-400 hover:text-stone-700 hover:bg-stone-100 rounded-lg transition-colors"
-            >
+             aria-label="Refresh">
               <RefreshCw className={`w-4 h-4 ${isLoading ? 'animate-spin' : ''}`} />
             </button>
             <button
               type="button"
               onClick={onClose}
               className="text-stone-400 hover:text-stone-600 p-1.5 rounded-lg hover:bg-stone-100 transition-colors"
-            >
+             aria-label="Close">
               <X className="w-5 h-5" />
             </button>
           </div>
@@ -188,11 +185,21 @@ export const PriceHistoryModal: React.FC<PriceHistoryModalProps> = ({
             <span className="text-[11px] uppercase font-bold text-stone-500 tracking-wider block">
               Current Margin
             </span>
-            <div className="text-lg font-bold font-mono text-emerald-700 mt-0.5">
-              +{currentMargin}%
+            <div
+              className={`text-lg font-bold font-mono mt-0.5 ${
+                currentPrice - currentCost < 0 ? 'text-rose-700' : 'text-emerald-700'
+              }`}
+            >
+              {Number(currentMargin) > 0 ? '+' : ''}
+              {currentMargin}%
             </div>
-            <span className="text-[11px] text-stone-500 block mt-0.5">
-              Profit: {formatCurrency(Math.max(0, currentPrice - currentCost))}
+            <span
+              className={`text-[11px] block mt-0.5 ${
+                currentPrice - currentCost < 0 ? 'text-rose-700 font-semibold' : 'text-stone-500'
+              }`}
+            >
+              {currentPrice - currentCost < 0 ? 'Loss per unit: ' : 'Profit: '}
+              {formatCurrency(currentPrice - currentCost)}
             </span>
           </div>
 
@@ -233,7 +240,7 @@ export const PriceHistoryModal: React.FC<PriceHistoryModalProps> = ({
               </p>
             </div>
           ) : (
-            <div className="border border-stone-200 rounded-xl overflow-hidden shadow-xs">
+            <div className="border border-stone-200 rounded-xl overflow-x-auto shadow-xs">
               <table className="w-full text-left text-xs border-collapse">
                 <thead>
                   <tr className="border-b border-stone-200 text-stone-500 uppercase tracking-wider text-[11px] bg-stone-50">

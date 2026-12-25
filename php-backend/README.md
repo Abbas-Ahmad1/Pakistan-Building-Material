@@ -42,6 +42,9 @@ php-backend/
 │   ├── Migrator.php        # Schema migration runner (CLI / ADMIN API)
 │   ├── PhoneNumber.php     # Mobile normalisation (03/+92 = one customer)
 │   ├── InvoiceHelper.php   # Invoice numbering helpers
+│   ├── RateLimiter.php     # Login/general throttling
+│   ├── SearchHelper.php    # LIKE escaping for search
+│   ├── ImageUrl.php        # Product image URL validation
 │   ├── InventoryBatchHelper.php     # Batch allocation helpers
 │   ├── CustomerPaymentService.php   # Khata payment allocation/reversal
 │   ├── CustomerPaymentException.php
@@ -65,7 +68,7 @@ php-backend/
    and recreates every table — never re-import it over a live database
    (use migrations for updates, backups for restores).
 2. Import `seed.sql` (clean fresh-start seed). For disposable test databases only, additionally import `seed-demo.sql` for demo products/customers.
-3. Verify the fresh install: `cd php-backend && php migrate_schema.php --status` — migrations 001–024 are pre-applied by `database.sql`/`seed.sql` and should show as applied with 0 pending.
+3. Verify the fresh install: `cd php-backend && php migrate_schema.php --status` — migrations 001–024 are pre-applied by `database.sql` and should show as applied with 0 pending.
 4. Configure database credentials in `.env` (see `.env.example`); with
    `APP_ENV=production`, `DB_NAME`, `DB_USER` and `DB_PASS` are required.
 5. Open the app and create the first administrator via the one-time setup
@@ -75,8 +78,9 @@ php-backend/
 7. Backups: `php scripts/backup.php` writes a timestamped dump plus a
    `.sql.sha256` checksum sidecar outside the web root (default
    `~/backups`, 14-day prune). Check a dump before restoring with
-   `php scripts/backup.php --verify <dump>.sql`. Dumps are plain SQL,
-   not encrypted — keep off-server copies in encrypted storage.
+   `php scripts/backup.php --verify <dump>.sql`. Dumps are plain SQL by default;
+   set BACKUP_ENCRYPTION_PASSPHRASE for optional AES encryption, and
+   keep off-server copies in encrypted storage.
 8. See `DEPLOYMENT_CPANEL.md` in the project root for full deployment
    details (frontend build there is Bun: `bun install
    --frozen-lockfile && bun run build`, which type-checks first).

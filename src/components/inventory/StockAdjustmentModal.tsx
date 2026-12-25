@@ -1,7 +1,8 @@
 import React, { useRef, useState, useEffect } from 'react';
+import { useEscapeKey } from '../../hooks/useEscapeKey';
 import { Product } from '../../types';
 import { apiRequest } from '../../services/api';
-import { X, AlertCircle, CheckCircle2, ArrowRight, Boxes, Plus, Minus } from 'lucide-react';
+import { X, AlertCircle, ArrowRight, Boxes, Plus, Minus } from 'lucide-react';
 
 interface StockAdjustmentModalProps {
   isOpen: boolean;
@@ -18,6 +19,7 @@ export const StockAdjustmentModal: React.FC<StockAdjustmentModalProps> = ({
   product,
   allProducts = [],
 }) => {
+  useEscapeKey(onClose, isOpen);
   const [selectedProductId, setSelectedProductId] = useState<number | ''>(product?.id || '');
   const [adjustmentType, setAdjustmentType] = useState<'ADJUSTMENT_IN' | 'ADJUSTMENT_OUT'>('ADJUSTMENT_IN');
   const [quantity, setQuantity] = useState<string>('');
@@ -100,7 +102,7 @@ export const StockAdjustmentModal: React.FC<StockAdjustmentModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/50 backdrop-blur-xs p-4 overflow-y-auto">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/50 backdrop-blur-xs p-4 overflow-y-auto" role="dialog" aria-modal="true" aria-label="Stock adjustment">
       <div className="bg-white rounded-2xl border border-stone-200 shadow-xl w-full max-w-md flex flex-col overflow-hidden animate-in fade-in zoom-in-95 duration-150">
         {/* Header */}
         <div className="px-6 py-4 border-b border-stone-200 flex items-center justify-between bg-stone-50/70">
@@ -117,7 +119,7 @@ export const StockAdjustmentModal: React.FC<StockAdjustmentModalProps> = ({
             type="button"
             onClick={onClose}
             className="text-stone-400 hover:text-stone-600 p-1.5 rounded-lg hover:bg-stone-100 transition-colors"
-          >
+           aria-label="Close">
             <X className="w-5 h-5" />
           </button>
         </div>

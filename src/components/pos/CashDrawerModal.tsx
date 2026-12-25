@@ -1,17 +1,12 @@
 import React, { useState, useEffect, useRef } from 'react';
+import { useEscapeKey } from '../../hooks/useEscapeKey';
 import {
   Wallet,
-  DollarSign,
   PlusCircle,
   X,
   CheckCircle2,
   AlertTriangle,
-  Receipt,
   ArrowDownRight,
-  ArrowUpRight,
-  Clock,
-  Building2,
-  User,
   Printer,
   History,
   Coins,
@@ -36,6 +31,7 @@ export const CashDrawerModal: React.FC<CashDrawerModalProps> = ({
   onClose,
   onShiftStatusChange,
 }) => {
+  useEscapeKey(onClose);
   const { user } = useAuth();
   const isAdmin = user?.role === 'ADMIN';
   const [isLoading, setIsLoading] = useState(true);
@@ -387,7 +383,7 @@ export const CashDrawerModal: React.FC<CashDrawerModalProps> = ({
   const liveDifference = Math.round((countedCashNumber - expectedCash) * 100) / 100;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/70 backdrop-blur-xs p-4 overflow-y-auto">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/70 backdrop-blur-xs p-4 overflow-y-auto" role="dialog" aria-modal="true" aria-label="Cash drawer">
       <div className="bg-white rounded-2xl shadow-2xl max-w-2xl w-full overflow-hidden flex flex-col max-h-[90vh]">
         {/* Header */}
         <div className="px-6 py-4 bg-stone-900 text-white flex items-center justify-between border-b border-stone-800 shrink-0">
@@ -416,14 +412,14 @@ export const CashDrawerModal: React.FC<CashDrawerModalProps> = ({
               onClick={loadShiftData}
               title="Refresh Shift Data"
               className="p-2 text-stone-400 hover:text-white rounded-lg hover:bg-stone-800 transition-colors"
-            >
+             aria-label="Refresh Shift Data">
               <RefreshCw className={`w-4 h-4 ${isLoading ? 'animate-spin' : ''}`} />
             </button>
             <button
               type="button"
               onClick={onClose}
               className="p-2 text-stone-400 hover:text-white rounded-lg hover:bg-stone-800 transition-colors"
-            >
+             aria-label="Close">
               <X className="w-5 h-5" />
             </button>
           </div>
@@ -536,6 +532,7 @@ export const CashDrawerModal: React.FC<CashDrawerModalProps> = ({
                         value={openingBalance}
                         onChange={(e) => setOpeningBalance(e.target.value)}
                         placeholder="5000"
+                        aria-label="5000"
                         className="w-full pl-10 pr-4 py-2.5 bg-white border border-stone-300 rounded-xl text-sm font-black text-stone-900 focus:outline-none focus:ring-2 focus:ring-amber-500/20 focus:border-amber-600 shadow-xs"
                       />
                     </div>
@@ -871,6 +868,7 @@ export const CashDrawerModal: React.FC<CashDrawerModalProps> = ({
                       value={actualCashCount}
                       onChange={(e) => setActualCashCount(e.target.value)}
                       placeholder="Enter counted cash..."
+                      aria-label="Enter counted cash"
                       className="w-full pl-10 pr-3 py-2.5 bg-white border border-stone-300 rounded-xl text-base font-black text-stone-900 focus:outline-none focus:ring-2 focus:ring-amber-500/20 focus:border-amber-600 shadow-xs"
                     />
                   </div>

@@ -4,8 +4,6 @@ import {
   Search,
   Plus,
   Trash2,
-  Package,
-  Truck,
   CheckCircle2,
   AlertCircle,
   TrendingDown,
@@ -13,7 +11,6 @@ import {
   X,
   FileText,
   DollarSign,
-  Layers,
   RotateCcw,
 } from 'lucide-react';
 import { apiRequest } from '../services/api';
@@ -617,6 +614,12 @@ export const PurchasesView: React.FC = () => {
         </div>
       )}
 
+      {isLoadingDetails && (
+        <div className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-amber-900 text-xs font-semibold" role="status" aria-live="polite">
+          Loading purchase bill details...
+        </div>
+      )}
+
       {/* KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="p-4 bg-white rounded-xl border border-stone-200 shadow-xs">
@@ -669,6 +672,7 @@ export const PurchasesView: React.FC = () => {
           <input
             type="text"
             placeholder="Search by purchase bill number (e.g. PO-2026-1001) or supplier name..."
+            aria-label="Search by purchase bill number (e.g. PO-2026-1001) or supplier name"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             className="w-full pl-9 pr-4 py-2 bg-stone-50 border border-stone-200 rounded-lg text-xs focus:outline-none focus:ring-1 focus:ring-amber-500 focus:bg-white"
@@ -1216,6 +1220,7 @@ export const PurchasesView: React.FC = () => {
               )}
             </div>
 
+            <div className="overflow-x-auto">
             <table className="w-full text-left text-xs border border-stone-200">
               <thead className="bg-stone-100 text-stone-700 font-bold uppercase text-[11px]">
                 <tr>
@@ -1236,6 +1241,7 @@ export const PurchasesView: React.FC = () => {
                 ))}
               </tbody>
             </table>
+            </div>
 
             <div className="space-y-1 text-xs border-t border-stone-200 pt-2">
               <div className="flex justify-between font-black text-sm">
@@ -1358,6 +1364,7 @@ export const PurchasesView: React.FC = () => {
                           No batch of this bill has remaining quantity.
                         </p>
                       ) : (
+                        <div className="overflow-x-auto">
                         <table className="w-full text-left text-xs">
                           <thead className="text-stone-500 font-bold uppercase text-[11px]">
                             <tr>
@@ -1408,6 +1415,7 @@ export const PurchasesView: React.FC = () => {
                             })}
                           </tbody>
                         </table>
+                        </div>
                       )}
                     </div>
                   ))}
@@ -1432,6 +1440,7 @@ export const PurchasesView: React.FC = () => {
               )}
 
               {!returnBatches && !isLoadingBatches && (
+              <div className="overflow-x-auto">
               <table className="w-full text-left text-xs border border-stone-200">
                 <thead className="bg-stone-100 text-stone-700 font-bold uppercase text-[11px]">
                   <tr>
@@ -1497,6 +1506,7 @@ export const PurchasesView: React.FC = () => {
                   )}
                 </tbody>
               </table>
+              </div>
               )}
 
               <div>

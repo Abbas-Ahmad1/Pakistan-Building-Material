@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { useEscapeKey } from '../../hooks/useEscapeKey';
 import { idempotencyKeyFor, IdempotencyRef } from '../../utils/idempotency';
 import { X, Ban, AlertCircle, AlertTriangle, RefreshCw } from 'lucide-react';
 import { Sale, SaleVoidPreview } from '../../types';
@@ -77,6 +78,7 @@ const formatApiError = (res: any, fallback: string): string => {
 };
 
 export const VoidSaleModal: React.FC<VoidSaleModalProps> = ({ sale, onClose, onVoided }) => {
+  useEscapeKey(onClose);
   const voidIdempotencyRef = useRef<IdempotencyRef>(null);
   const [preview, setPreview] = useState<SaleVoidPreview | null>(null);
   const [isLoadingPreview, setIsLoadingPreview] = useState(true);
@@ -244,7 +246,7 @@ export const VoidSaleModal: React.FC<VoidSaleModalProps> = ({ sale, onClose, onV
   ];
 
   return (
-    <div className="fixed inset-0 z-[60] flex items-center justify-center bg-stone-900/70 backdrop-blur-xs p-3 md:p-6 overflow-y-auto">
+    <div className="fixed inset-0 z-[60] flex items-center justify-center bg-stone-900/70 backdrop-blur-xs p-3 md:p-6 overflow-y-auto" role="dialog" aria-modal="true" aria-label="Void sale">
       <div className="bg-white rounded-xl shadow-2xl max-w-lg w-full overflow-hidden flex flex-col max-h-[95vh] border border-stone-200">
         {/* Header */}
         <div className="bg-rose-800 text-white px-5 py-3.5 flex items-center justify-between shrink-0">
@@ -262,7 +264,7 @@ export const VoidSaleModal: React.FC<VoidSaleModalProps> = ({ sale, onClose, onV
             onClick={onClose}
             disabled={isSubmitting}
             className="p-2 rounded-lg text-rose-200 hover:text-white hover:bg-rose-700 disabled:opacity-50 transition-colors"
-          >
+           aria-label="Close">
             <X className="w-5 h-5" />
           </button>
         </div>

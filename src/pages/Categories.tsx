@@ -4,14 +4,10 @@ import { apiRequest } from '../services/api';
 import { Category, Subcategory } from '../types';
 import {
   Layers,
+  ArrowLeft,
   Plus,
   Edit2,
   Trash2,
-  AlertCircle,
-  CheckCircle2,
-  ChevronRight,
-  FolderPlus,
-  ArrowLeft,
   X,
   Package,
   RefreshCw,
@@ -150,6 +146,16 @@ export const Categories: React.FC<CategoriesProps> = ({ onBack }) => {
       {/* Top Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
+          {onBack && (
+            <button
+              type="button"
+              onClick={onBack}
+              className="mb-1 inline-flex items-center space-x-1 text-xs font-semibold text-amber-800 hover:text-amber-950"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              <span>Back to Products</span>
+            </button>
+          )}
           <h1 className="text-xl font-bold text-stone-900 tracking-tight flex items-center space-x-2">
             <span>Category & Subcategory Hierarchy</span>
           </h1>
@@ -375,6 +381,7 @@ export const Categories: React.FC<CategoriesProps> = ({ onBack }) => {
                   value={catForm.description}
                   onChange={(e) => setCatForm({ ...catForm, description: e.target.value })}
                   placeholder="Department details..."
+                  aria-label="Department details"
                   className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs focus:ring-2 focus:ring-amber-600 focus:outline-none"
                 />
               </div>

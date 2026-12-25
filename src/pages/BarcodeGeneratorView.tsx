@@ -4,14 +4,9 @@ import {
   Printer,
   Plus,
   Trash2,
-  Search,
-  Filter,
-  Layers,
   Settings,
   RefreshCw,
   Tag,
-  CheckSquare,
-  Square,
 } from 'lucide-react';
 import { apiRequest } from '../services/api';
 import { useSettings } from '../context/SettingsContext';

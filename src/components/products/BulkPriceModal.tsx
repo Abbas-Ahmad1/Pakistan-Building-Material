@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { useEscapeKey } from '../../hooks/useEscapeKey';
 import { idempotencyKeyFor, IdempotencyRef } from '../../utils/idempotency';
 import { Category, Product, Supplier } from '../../types';
 import { apiRequest } from '../../services/api';
@@ -10,9 +11,7 @@ import {
   TrendingDown,
   Calculator,
   AlertCircle,
-  CheckCircle2,
   RefreshCw,
-  Layers,
   DollarSign,
 } from 'lucide-react';
 
@@ -31,6 +30,7 @@ export const BulkPriceModal: React.FC<BulkPriceModalProps> = ({
   categories = [],
   suppliers = [],
 }) => {
+  useEscapeKey(onClose, isOpen);
   const { settings } = useSettings();
   const bulkIdempotencyRef = useRef<IdempotencyRef>(null);
 
@@ -202,7 +202,7 @@ export const BulkPriceModal: React.FC<BulkPriceModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/50 backdrop-blur-xs p-4 overflow-y-auto">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/50 backdrop-blur-xs p-4 overflow-y-auto" role="dialog" aria-modal="true" aria-label="Bulk price adjustment">
       <div className="bg-white rounded-2xl border border-stone-200 shadow-2xl w-full max-w-lg overflow-hidden animate-in fade-in zoom-in-95 duration-150">
         {/* Header */}
         <div className="px-6 py-4 border-b border-stone-200 flex items-center justify-between bg-stone-50/70">
@@ -221,7 +221,7 @@ export const BulkPriceModal: React.FC<BulkPriceModalProps> = ({
             type="button"
             onClick={onClose}
             className="text-stone-400 hover:text-stone-600 p-1.5 rounded-lg hover:bg-stone-100 transition-colors"
-          >
+           aria-label="Close">
             <X className="w-5 h-5" />
           </button>
         </div>

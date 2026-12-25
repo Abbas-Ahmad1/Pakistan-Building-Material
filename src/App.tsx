@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef, Suspense, lazy } from 'react';
 import { AuthProvider, useAuth } from './context/AuthContext';
-import { SettingsProvider } from './context/SettingsContext';
+import { SettingsProvider, useSettings } from './context/SettingsContext';
 // Eager: public visitors and the cashier counter must open instantly,
 // so the storefront, login, dashboard and POS stay in the main bundle.
 import { Login } from './pages/Login';
@@ -109,6 +109,7 @@ const writeHash = (route: string, replace = false) => {
 
 const MainLayout: React.FC = () => {
   const { user, isAuthenticated, isLoading } = useAuth();
+  const { settings } = useSettings();
   const initialRoute = parseHash();
   const [currentView, setCurrentView] = useState<string>(
     initialRoute && initialRoute !== 'login' && initialRoute !== 'store' ? initialRoute : 'dashboard'
@@ -249,7 +250,7 @@ const MainLayout: React.FC = () => {
         <div className="flex flex-col items-center space-y-3">
           <RefreshCw className="w-8 h-8 animate-spin text-amber-800" />
           <span className="text-xs font-semibold text-stone-600 tracking-wide uppercase">
-            Loading Pakistan Building Materials & Paint Store...
+            Loading {settings.store_name || 'Store'}...
           </span>
         </div>
       </div>
@@ -323,7 +324,7 @@ const MainLayout: React.FC = () => {
       case 'pos':
         return <PosTerminal />;
       case 'products':
-        return <Products onNavigate={navigate} />;
+        return <Products />;
       case 'categories':
         return <Categories onBack={() => navigate('products')} />;
       case 'inventory':

@@ -240,13 +240,17 @@ class DashboardController
             $expenseMap[$exp['day']] = (float)$exp['expenses'];
         }
 
+        $salesMap = [];
+        foreach ($rawSales as $s) { $salesMap[(string)$s['day']] = $s; }
         $chartData = [];
-        foreach ($rawSales as $s) {
-            $day = (string)$s['day'];
+        // Full date range: zero-sale and expense-only days stay visible.
+        for ($i = $daysCount - 1; $i >= 0; $i--) {
+            $day = date('Y-m-d', strtotime("-{$i} days"));
+            $s = $salesMap[$day] ?? null;
             $chartData[] = [
                 'label'    => $day,
-                'sales'    => round((float)$s['sales']),
-                'profit'   => $isCashier ? 0 : round((float)$s['profit']),
+                'sales'    => round((float)($s['sales'] ?? 0)),
+                'profit'   => $isCashier ? 0 : round((float)($s['profit'] ?? 0)),
                 'expenses' => round($expenseMap[$day] ?? 0.0),
             ];
         }
@@ -279,8 +283,9 @@ class DashboardController
             JOIN users u ON s.cashier_id = u.id
         ";
         $recBindings = [];
+        $recentSalesQuery .= " WHERE s.status = 'COMPLETED'";
         if ($scopeBranchId !== null) {
-            $recentSalesQuery .= " WHERE s.branch_id = :branch_id";
+            $recentSalesQuery .= " AND s.branch_id = :branch_id";
             $recBindings[':branch_id'] = $scopeBranchId;
         }
         $recentSalesQuery .= " ORDER BY s.sale_date DESC LIMIT 6";

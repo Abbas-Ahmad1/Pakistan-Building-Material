@@ -5,13 +5,11 @@ import {
   Search,
   Trash2,
   Calendar,
-  DollarSign,
   TrendingDown,
   PieChart,
   RefreshCw,
   X,
   AlertCircle,
-  Tag,
   CreditCard,
 } from 'lucide-react';
 import { apiRequest } from '../services/api';
@@ -367,6 +365,7 @@ export const ExpensesView: React.FC = () => {
             <input
               type="text"
               placeholder="Search expenses by title or details..."
+              aria-label="Search expenses by title or details"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               className="w-full pl-9 pr-4 py-2 bg-stone-50 border border-stone-200 rounded-lg text-xs focus:outline-none focus:ring-1 focus:ring-amber-500 focus:bg-white"
@@ -418,14 +417,14 @@ export const ExpensesView: React.FC = () => {
             <div className="flex items-center space-x-1 text-xs">
               <input
                 type="date"
-                value={dateFrom}
+                value={dateFrom} aria-label="From date"
                 onChange={(e) => setDateFrom(e.target.value)}
                 className="px-2 py-1.5 bg-stone-50 border border-stone-200 rounded text-xs"
               />
               <span className="text-stone-400">to</span>
               <input
                 type="date"
-                value={dateTo}
+                value={dateTo} aria-label="To date"
                 onChange={(e) => setDateTo(e.target.value)}
                 className="px-2 py-1.5 bg-stone-50 border border-stone-200 rounded text-xs"
               />

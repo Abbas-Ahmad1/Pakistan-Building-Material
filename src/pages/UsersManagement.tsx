@@ -3,14 +3,12 @@ import { useAuth } from '../context/AuthContext';
 import { apiRequest } from '../services/api';
 import { User } from '../types';
 import {
-  UserCheck,
   ShieldCheck,
   User as UserIcon,
   Plus,
   CheckCircle,
   ArrowLeft,
   Key,
-  Edit2,
   X,
   Eye,
   EyeOff,
@@ -389,7 +387,7 @@ export const UsersManagement: React.FC<UsersManagementProps> = ({ onBack }) => {
                   type="button"
                   onClick={closeEditModal}
                   className="p-2 text-stone-400 hover:text-stone-700 rounded-lg"
-                >
+                 aria-label="Close">
                   <X className="w-4 h-4" />
                 </button>
               </div>
@@ -490,6 +488,7 @@ export const UsersManagement: React.FC<UsersManagementProps> = ({ onBack }) => {
                       value={editPassword}
                       onChange={(e) => setEditPassword(e.target.value)}
                       placeholder="Leave blank if keeping same password"
+                      aria-label="Leave blank if keeping same password"
                       className="w-full px-3 py-2 pr-9 border border-stone-300 rounded-lg text-xs focus:ring-2 focus:ring-amber-600 focus:outline-none"
                     />
                     <button
@@ -512,6 +511,7 @@ export const UsersManagement: React.FC<UsersManagementProps> = ({ onBack }) => {
                       value={confirmPassword}
                       onChange={(e) => setConfirmPassword(e.target.value)}
                       placeholder="Re-enter new password"
+                      aria-label="Re-enter new password"
                       className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs focus:ring-2 focus:ring-amber-600 focus:outline-none"
                     />
                   </div>

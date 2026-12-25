@@ -89,11 +89,12 @@ class InvoiceHelper
 
     private static function generate(PDO $pdo, string $table, string $column, string $tag): string
     {
-        $prefix = $tag . '-' . date('Ymd') . '-';
+        $today = date('Ymd');
+        $prefix = $tag . '-' . $today . '-';
 
         // Serialize allocation for this document type/day. Held until
         // the connection closes (request end) — see class docblock.
-        $lockName = 'doc_number_' . strtolower($tag) . '_' . date('Ymd');
+        $lockName = 'doc_number_' . strtolower($tag) . '_' . $today;
         $lockStmt = $pdo->prepare('SELECT GET_LOCK(?, 30)');
         $lockStmt->execute([$lockName]);
         if ((int)$lockStmt->fetchColumn() !== 1) {

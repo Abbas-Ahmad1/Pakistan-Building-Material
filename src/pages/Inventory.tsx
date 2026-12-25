@@ -9,20 +9,11 @@ import { BulkPriceModal } from '../components/products/BulkPriceModal';
 import { PriceHistoryModal } from '../components/products/PriceHistoryModal';
 import {
   Boxes,
-  TrendingUp,
   AlertTriangle,
-  PackageX,
   History,
   RefreshCw,
-  Plus,
-  ArrowUpRight,
-  ArrowDownRight,
-  Filter,
   Eye,
   SlidersHorizontal,
-  CheckCircle2,
-  DollarSign,
-  Package,
   Building2,
 } from 'lucide-react';
 
@@ -211,7 +202,7 @@ export const Inventory: React.FC<InventoryProps> = ({ onNavigate }) => {
             onClick={refreshAll}
             title="Refresh database records"
             className="p-2 bg-white border border-stone-200 text-stone-600 hover:text-stone-900 rounded-lg hover:bg-stone-100 transition-colors shadow-xs"
-          >
+           aria-label="Refresh database records">
             <RefreshCw className={`w-4 h-4 ${isLoading ? 'animate-spin text-amber-700' : ''}`} />
           </button>
 
@@ -328,11 +319,21 @@ export const Inventory: React.FC<InventoryProps> = ({ onNavigate }) => {
             <span className="text-[11px] uppercase font-bold text-stone-500 tracking-wider">
               Potential Gross Profit
             </span>
-            <div className="text-xl font-bold font-mono text-emerald-700 mt-1">
+            <div
+              className={`text-xl font-bold font-mono mt-1 ${
+                (summary?.potential_profit || 0) < 0 ? 'text-rose-700' : 'text-emerald-700'
+              }`}
+            >
               {loadErrors.summary ? '—' : formatCurrency(summary?.potential_profit || 0)}
             </div>
-            <p className="text-[11px] text-emerald-600 mt-1">
-              Margin on current inventory liquidation
+            <p
+              className={`text-[11px] mt-1 ${
+                (summary?.potential_profit || 0) < 0 ? 'text-rose-700 font-semibold' : 'text-emerald-600'
+              }`}
+            >
+              {(summary?.potential_profit || 0) < 0
+                ? 'Retail value is below cost — selling at current prices loses money'
+                : 'Margin on current inventory liquidation'}
             </p>
           </div>
         )}
@@ -425,6 +426,7 @@ export const Inventory: React.FC<InventoryProps> = ({ onNavigate }) => {
                 value={searchTerm}
                 onChange={(e) => setSearchTerm(e.target.value)}
                 placeholder="Search products by SKU or name..."
+                aria-label="Search products by SKU or name"
                 className="w-full px-3 py-1.5 border border-stone-300 rounded-lg text-xs focus:ring-2 focus:ring-amber-600 focus:outline-none bg-white"
               />
             </div>

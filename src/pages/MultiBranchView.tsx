@@ -6,21 +6,9 @@ import {
   TrendingUp,
   Plus,
   Search,
-  Filter,
   RefreshCw,
   Edit2,
-  CheckCircle2,
   AlertTriangle,
-  FileText,
-  DollarSign,
-  User,
-  ShieldCheck,
-  Package,
-  Calendar,
-  Layers,
-  ArrowUpRight,
-  Printer,
-  ChevronRight,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useSettings } from '../context/SettingsContext';
@@ -297,7 +285,7 @@ export const MultiBranchView: React.FC = () => {
               onClick={loadAll}
               title="Refresh All Data"
               className="p-2 border border-stone-300 rounded-lg text-stone-600 hover:text-stone-900 hover:bg-stone-100 transition-colors"
-            >
+             aria-label="Refresh All Data">
               <RefreshCw className={`w-4 h-4 ${isLoading ? 'animate-spin' : ''}`} />
             </button>
           </div>
@@ -407,6 +395,7 @@ export const MultiBranchView: React.FC = () => {
                   <input
                     type="text"
                     placeholder="Search by product name, SKU or category (e.g. Falcon, Cement, PVC)..."
+                    aria-label="Search by product name, SKU or category (e.g. Falcon, Cement, PVC)"
                     value={matrixSearch}
                     onChange={(e) => setMatrixSearch(e.target.value)}
                     className="w-full pl-9 pr-3 py-1.5 bg-stone-50 border border-stone-300 rounded-lg text-xs focus:ring-2 focus:ring-amber-500 focus:bg-white focus:outline-none"
@@ -442,7 +431,7 @@ export const MultiBranchView: React.FC = () => {
             </div>
 
             {/* Matrix Table */}
-            <div className="bg-white rounded-xl border border-stone-200 shadow-xs overflow-hidden">
+            <div className="bg-white rounded-xl border border-stone-200 shadow-xs overflow-x-auto">
               <div className="overflow-x-auto">
                 <table className="w-full text-left text-xs">
                   <thead className="bg-stone-900 text-white uppercase text-[11px] font-bold">
@@ -481,7 +470,7 @@ export const MultiBranchView: React.FC = () => {
                           </td>
                           <td className="py-3 px-3">
                             <span className="font-semibold text-stone-800">{item.category_name || 'General'}</span>
-                            <div className="text-[11px] text-stone-500">Rs. {Number(item.selling_price || 0).toLocaleString()} / {item.unit}</div>
+                            <div className="text-[11px] text-stone-500">{formatCurrency(Number(item.selling_price || 0))} / {item.unit}</div>
                           </td>
                           <td className="py-3 px-3 text-center bg-stone-50/60 font-mono font-black text-sm text-stone-900">
                             {item.total_stock} <span className="text-[11px] font-normal text-stone-500">{item.unit}</span>
@@ -555,7 +544,7 @@ export const MultiBranchView: React.FC = () => {
               </button>
             </div>
 
-            <div className="bg-white rounded-xl border border-stone-200 shadow-xs overflow-hidden">
+            <div className="bg-white rounded-xl border border-stone-200 shadow-xs overflow-x-auto">
               <table className="w-full text-left text-xs">
                 <thead className="bg-stone-100 text-stone-700 uppercase font-bold text-[11px] border-b border-stone-200">
                   <tr>
@@ -667,7 +656,7 @@ export const MultiBranchView: React.FC = () => {
                             <div className="bg-stone-50 p-2 rounded-lg">
                               <span className="text-[11px] text-stone-500 font-bold uppercase">Revenue (MTD)</span>
                               <div className="font-black text-stone-900 text-sm">
-                                Rs. {bp.total_revenue.toLocaleString()}
+                                {formatCurrency(bp.total_revenue)}
                               </div>
                               <span className="text-[11px] text-stone-500">{bp.total_invoices} invoices</span>
                             </div>
@@ -675,7 +664,7 @@ export const MultiBranchView: React.FC = () => {
                             <div className="bg-emerald-50 p-2 rounded-lg">
                               <span className="text-[11px] text-emerald-700 font-bold uppercase">Cash Collected</span>
                               <div className="font-black text-emerald-900 text-sm">
-                                Rs. {bp.total_cash_collected.toLocaleString()}
+                                {formatCurrency(bp.total_cash_collected)}
                               </div>
                               <span className="text-[11px] text-emerald-600">Paid amount (MTD)</span>
                             </div>
@@ -683,24 +672,24 @@ export const MultiBranchView: React.FC = () => {
 
                           <div className="pt-2 border-t border-stone-100 flex items-center justify-between text-xs text-stone-600">
                             <span>Gross Profit:</span>
-                            <strong className="text-stone-900">Rs. {bp.total_gross_profit.toLocaleString()}</strong>
+                            <strong className={bp.total_gross_profit < 0 ? 'text-rose-700' : 'text-stone-900'}>{formatCurrency(bp.total_gross_profit)}</strong>
                           </div>
 
                           <div className="flex items-center justify-between text-xs text-stone-600">
                             <span>Credit Due (Khata):</span>
-                            <strong className="text-rose-700">Rs. {bp.total_credit_due.toLocaleString()}</strong>
+                            <strong className="text-rose-700">{formatCurrency(bp.total_credit_due)}</strong>
                           </div>
 
                           <div className="flex items-center justify-between text-xs text-stone-600">
                             <span>Returns:</span>
-                            <strong className="text-stone-900">Rs. {bp.total_returns.toLocaleString()}</strong>
+                            <strong className="text-stone-900">{formatCurrency(bp.total_returns)}</strong>
                           </div>
                         </div>
                       );
                     })}
                   </div>
 
-                  <div className="bg-white rounded-xl border border-stone-200 shadow-xs overflow-hidden mt-6">
+                  <div className="bg-white rounded-xl border border-stone-200 shadow-xs overflow-x-auto mt-6">
                     <table className="w-full text-left text-xs">
                       <thead className="bg-stone-900 text-white uppercase font-bold text-[11px]">
                         <tr>
@@ -722,19 +711,19 @@ export const MultiBranchView: React.FC = () => {
                             </td>
                             <td className="py-3 px-3 text-center font-bold font-mono">{bp.total_invoices}</td>
                             <td className="py-3 px-3 text-right font-mono font-bold text-stone-800">
-                              Rs. {bp.total_revenue.toLocaleString()}
+                              {formatCurrency(bp.total_revenue)}
                             </td>
-                            <td className="py-3 px-3 text-right font-mono text-emerald-700 font-bold">
-                              Rs. {bp.total_gross_profit.toLocaleString()}
+                            <td className={`py-3 px-3 text-right font-mono font-bold ${bp.total_gross_profit < 0 ? 'text-rose-700' : 'text-emerald-700'}`}>
+                              {formatCurrency(bp.total_gross_profit)}
                             </td>
                             <td className="py-3 px-3 text-right font-mono text-stone-600">
-                              Rs. {bp.total_cash_collected.toLocaleString()}
+                              {formatCurrency(bp.total_cash_collected)}
                             </td>
                             <td className="py-3 px-3 text-right font-mono text-rose-700">
-                              Rs. {bp.total_credit_due.toLocaleString()}
+                              {formatCurrency(bp.total_credit_due)}
                             </td>
                             <td className="py-3 px-4 text-right font-mono text-stone-600">
-                              Rs. {bp.total_returns.toLocaleString()}
+                              {formatCurrency(bp.total_returns)}
                             </td>
                           </tr>
                         ))}

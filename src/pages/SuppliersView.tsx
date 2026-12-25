@@ -4,13 +4,10 @@ import {
   Truck,
   Search,
   Plus,
-  ArrowUpRight,
   FileText,
   DollarSign,
   AlertCircle,
   Phone,
-  Mail,
-  Building,
   CheckCircle2,
   X,
   RefreshCw,
@@ -655,6 +652,7 @@ export const SuppliersView: React.FC = () => {
           <input
             type="text"
             placeholder="Search vendor by name, factory, or company..."
+            aria-label="Search vendor by name, factory, or company"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             className="w-full pl-9 pr-4 py-2 bg-stone-50 border border-stone-200 rounded-lg text-xs focus:outline-none focus:ring-1 focus:ring-amber-500 focus:bg-white"
@@ -851,6 +849,7 @@ export const SuppliersView: React.FC = () => {
                   min="1"
                   required
                   placeholder="Enter amount"
+                  aria-label="Enter amount"
                   value={paymentAmount}
                   onChange={(e) => setPaymentAmount(e.target.value)}
                   className="w-full px-3 py-2 border border-stone-300 rounded-lg text-sm font-bold text-stone-900 focus:ring-1 focus:ring-amber-500"
@@ -959,6 +958,7 @@ export const SuppliersView: React.FC = () => {
                   <input
                     type="text"
                     placeholder="042-3589012"
+                    aria-label="042-3589012"
                     value={newSupplier.phone}
                     onChange={(e) => setNewSupplier({ ...newSupplier, phone: e.target.value })}
                     className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs"
@@ -969,6 +969,7 @@ export const SuppliersView: React.FC = () => {
                   <input
                     type="email"
                     placeholder="vendor@example.com"
+                    aria-label="vendor@example.com"
                     value={newSupplier.email}
                     onChange={(e) => setNewSupplier({ ...newSupplier, email: e.target.value })}
                     className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs"
@@ -981,6 +982,7 @@ export const SuppliersView: React.FC = () => {
                 <input
                   type="text"
                   placeholder="Industrial Area, Multan Road, Lahore"
+                  aria-label="Industrial Area, Multan Road, Lahore"
                   value={newSupplier.address}
                   onChange={(e) => setNewSupplier({ ...newSupplier, address: e.target.value })}
                   className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs"
@@ -1141,6 +1143,7 @@ export const SuppliersView: React.FC = () => {
                   step="0.01"
                   required
                   placeholder="Enter amount"
+                  aria-label="Enter amount"
                   value={openingForm.amount}
                   onChange={(e) => setOpeningForm({ ...openingForm, amount: e.target.value })}
                   className="w-full px-3 py-2 border border-stone-300 rounded-lg text-sm font-bold text-stone-900 focus:ring-1 focus:ring-amber-500"
@@ -1203,6 +1206,7 @@ export const SuppliersView: React.FC = () => {
                 <input
                   type="text"
                   placeholder="Optional note"
+                  aria-label="Optional note"
                   value={openingForm.notes}
                   onChange={(e) => setOpeningForm({ ...openingForm, notes: e.target.value })}
                   className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs"
@@ -1445,6 +1449,7 @@ export const SuppliersView: React.FC = () => {
                   No purchase, payment or opening payable entries on record yet.
                 </div>
               ) : (
+                <div className="overflow-x-auto">
                 <table className="w-full text-left text-xs border-collapse">
                   <thead>
                     <tr className="border-b border-stone-300 text-[11px] font-bold uppercase text-stone-600">
@@ -1550,6 +1555,7 @@ export const SuppliersView: React.FC = () => {
                     })}
                   </tbody>
                 </table>
+                </div>
               )}
               {ledgerData.length > ledgerVisibleCount && (
                 <button type="button" onClick={() => setLedgerVisibleCount((v) => v + 100)} className="w-full py-2.5 mt-2 text-xs font-bold text-amber-800 hover:underline">

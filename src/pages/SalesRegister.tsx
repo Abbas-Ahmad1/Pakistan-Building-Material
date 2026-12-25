@@ -2,19 +2,11 @@ import React, { useState, useEffect, useRef } from 'react';
 import {
   Receipt,
   Search,
-  Filter,
-  Calendar,
-  Eye,
   Printer,
-  Download,
   CheckCircle2,
-  Clock,
   AlertCircle,
   TrendingUp,
-  CreditCard,
   Banknote,
-  DollarSign,
-  ArrowUpDown,
   RefreshCw,
   RotateCcw,
   ScanLine,
@@ -221,6 +213,12 @@ export const SalesRegister: React.FC = () => {
         </div>
       )}
 
+      {isLoadingInvoiceDetails && (
+        <div className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-amber-900 text-xs font-semibold" role="status" aria-live="polite">
+          Loading invoice details...
+        </div>
+      )}
+
       {/* Summary KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="p-4 bg-white rounded-xl border border-stone-200 shadow-xs">
@@ -275,6 +273,7 @@ export const SalesRegister: React.FC = () => {
           <input
             type="text"
             placeholder="Search invoice number, customer name, or phone..."
+            aria-label="Search invoice number, customer name, or phone"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             className="w-full pl-9 pr-4 py-2 bg-stone-50 border border-stone-200 rounded-lg text-xs focus:outline-none focus:ring-1 focus:ring-amber-500 focus:bg-white"
@@ -429,7 +428,11 @@ export const SalesRegister: React.FC = () => {
                     </td>
 
                     {isAdmin && (
-                      <td className="py-3 px-4 text-right font-bold text-amber-700">
+                      <td
+                        className={`py-3 px-4 text-right font-bold ${
+                          (Number(sale.gross_profit) || 0) < 0 ? 'text-rose-700' : 'text-amber-700'
+                        }`}
+                      >
                         Rs. {(Number(sale.gross_profit) || 0).toLocaleString()}
                       </td>
                     )}

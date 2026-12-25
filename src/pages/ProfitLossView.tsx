@@ -2,16 +2,10 @@ import React, { useState, useEffect, useRef } from 'react';
 import {
   TrendingUp,
   TrendingDown,
-  DollarSign,
-  Calendar,
-  Filter,
-  PieChart,
   ShoppingBag,
   Wallet,
   Receipt,
   Printer,
-  RefreshCw,
-  ArrowRight,
   Percent,
 } from 'lucide-react';
 import { apiRequest } from '../services/api';
@@ -189,14 +183,14 @@ export const ProfitLossView: React.FC = () => {
             <span className="font-semibold text-stone-600">From:</span>
             <input
               type="date"
-              value={dateFrom}
+              value={dateFrom} aria-label="From date"
               onChange={(e) => setDateFrom(e.target.value)}
               className="px-2 py-1 bg-stone-50 border border-stone-300 rounded text-xs"
             />
             <span className="font-semibold text-stone-600">To:</span>
             <input
               type="date"
-              value={dateTo}
+              value={dateTo} aria-label="To date"
               onChange={(e) => setDateTo(e.target.value)}
               className="px-2 py-1 bg-stone-50 border border-stone-300 rounded text-xs"
             />
@@ -246,10 +240,18 @@ export const ProfitLossView: React.FC = () => {
             <span>Gross Profit</span>
             <TrendingUp className="w-4 h-4 text-emerald-600" />
           </div>
-          <div className="mt-2 text-2xl font-black text-emerald-700">
+          <div
+            className={`mt-2 text-2xl font-black ${
+              summary.gross_profit < 0 ? 'text-rose-700' : 'text-emerald-700'
+            }`}
+          >
             Rs. {Number(summary.gross_profit).toLocaleString()}
           </div>
-          <div className="text-[11px] text-emerald-600 font-semibold mt-0.5 flex items-center space-x-1">
+          <div
+            className={`text-[11px] font-semibold mt-0.5 flex items-center space-x-1 ${
+              summary.gross_profit < 0 ? 'text-rose-700' : 'text-emerald-600'
+            }`}
+          >
             <Percent className="w-3 h-3" />
             <span>{summary.gross_margin_pct}% Gross Margin</span>
           </div>
@@ -362,9 +364,17 @@ export const ProfitLossView: React.FC = () => {
                 - Rs. {Number(summary.total_cogs).toLocaleString()}
               </span>
             </div>
-            <div className="flex justify-between items-center font-black text-sm text-stone-900 pl-4 pt-1 bg-emerald-50 p-2 rounded border border-emerald-200">
-              <span className="text-emerald-900">GROSS PROFIT</span>
-              <span className="text-emerald-700">
+            <div
+              className={`flex justify-between items-center font-black text-sm text-stone-900 pl-4 pt-1 p-2 rounded border ${
+                summary.gross_profit < 0
+                  ? 'bg-rose-50 border-rose-200'
+                  : 'bg-emerald-50 border-emerald-200'
+              }`}
+            >
+              <span className={summary.gross_profit < 0 ? 'text-rose-900' : 'text-emerald-900'}>
+                {summary.gross_profit < 0 ? 'GROSS LOSS' : 'GROSS PROFIT'}
+              </span>
+              <span className={summary.gross_profit < 0 ? 'text-rose-700' : 'text-emerald-700'}>
                 Rs. {Number(summary.gross_profit).toLocaleString()} ({summary.gross_margin_pct}%)
               </span>
             </div>

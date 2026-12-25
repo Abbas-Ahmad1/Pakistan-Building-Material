@@ -3,13 +3,7 @@ import {
   Flame,
   AlertTriangle,
   Clock,
-  TrendingUp,
-  Package,
-  Boxes,
   RefreshCw,
-  ShoppingBag,
-  ArrowUpRight,
-  DollarSign,
 } from 'lucide-react';
 import { apiRequest } from '../services/api';
 import { Branch } from '../types';

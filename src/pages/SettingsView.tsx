@@ -1,6 +1,5 @@
 import React, { useState, useEffect } from 'react';
 import { useSettings } from '../context/SettingsContext';
-import { useAuth } from '../context/AuthContext';
 import { apiRequest } from '../services/api';
 import { User } from '../types';
 import {
@@ -10,7 +9,6 @@ import {
   AlertCircle,
   ShieldCheck,
   User as UserIcon,
-  Lock,
   Key,
   Eye,
   EyeOff,
@@ -38,7 +36,6 @@ interface UserEditState {
 
 export const SettingsView: React.FC<SettingsViewProps> = ({ onBack }) => {
   const { refreshSettings } = useSettings();
-  const { user: currentAuthUser } = useAuth();
   // Audit item 14: the form is NEVER seeded from context defaults. It
   // starts empty and disabled, and is initialized only from the settings
   // actually loaded from the database below — so Save can never overwrite
@@ -490,8 +487,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack }) => {
                 value={formData.phone_secondary || ''}
                 onChange={handleChange}
                 placeholder="Optional second contact number"
-                className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs focus:ring-2 focus:ring-amber-600 focus:outline-none"
-              />
+                className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs focus:ring-2 focus:ring-amber-600 focus:outline-none" aria-label="Optional second contact number" />
             </div>
 
             <div className="md:col-span-2">
@@ -506,8 +502,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack }) => {
                   value={formData.store_logo || ''}
                   onChange={handleChange}
                   placeholder="https://.../logo.png or /uploads/logo.png (empty = no logo)"
-                  className="flex-1 px-3 py-2 border border-stone-300 rounded-lg text-xs focus:ring-2 focus:ring-amber-600 focus:outline-none"
-                />
+                  className="flex-1 px-3 py-2 border border-stone-300 rounded-lg text-xs focus:ring-2 focus:ring-amber-600 focus:outline-none" aria-label="https:///logo.png or /uploads/logo.png (empty = no logo)" />
                 {formData.store_logo && (
                   <img
                     src={formData.store_logo}
@@ -608,8 +603,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack }) => {
                 value={formData.tax_rate ?? ''}
                 onChange={handleChange}
                 placeholder="0 = no tax shown"
-                className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs focus:ring-2 focus:ring-amber-600 focus:outline-none"
-              />
+                className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs focus:ring-2 focus:ring-amber-600 focus:outline-none" aria-label="0 = no tax shown" />
             </div>
 
             <div>
@@ -625,8 +619,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack }) => {
                 value={formData.default_discount ?? ''}
                 onChange={handleChange}
                 placeholder="0 = none"
-                className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs focus:ring-2 focus:ring-amber-600 focus:outline-none"
-              />
+                className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs focus:ring-2 focus:ring-amber-600 focus:outline-none" aria-label="0 = none" />
             </div>
 
             <div className="md:col-span-2">
@@ -786,8 +779,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack }) => {
                             readOnly
                             title="Username cannot be changed"
                             className="w-full px-3 py-2 border border-stone-200 rounded-lg text-xs bg-stone-100 text-stone-500 font-mono focus:outline-none"
-                            placeholder="Username"
-                          />
+                            placeholder="Username" aria-label="Username" />
                         </div>
 
                         <div>
@@ -835,6 +827,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack }) => {
                               value={u.newPassword}
                               onChange={(e) => handleUserInputChange(u.id, 'newPassword', e.target.value)}
                               placeholder="Leave blank if not changing"
+                              aria-label="Leave blank if not changing"
                               className="w-full px-3 py-2 pr-9 border border-stone-300 rounded-lg text-xs bg-white focus:ring-2 focus:ring-amber-600 focus:outline-none"
                             />
                             <button
@@ -858,6 +851,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack }) => {
                               value={u.confirmPassword}
                               onChange={(e) => handleUserInputChange(u.id, 'confirmPassword', e.target.value)}
                               placeholder="Re-enter new password"
+                              aria-label="Re-enter new password"
                               className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs bg-white focus:ring-2 focus:ring-amber-600 focus:outline-none"
                             />
                           </div>

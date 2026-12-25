@@ -15,8 +15,6 @@ import {
   Check,
   AlertCircle,
   Package,
-  Layers,
-  Sparkles,
   RefreshCw,
   RotateCcw,
   QrCode,
@@ -36,7 +34,6 @@ import { Product, Customer, CartItem, Sale, Category, CashDrawerShift } from '..
 import { ReceiptModal } from '../components/pos/ReceiptModal';
 import { InvoiceLookupModal } from '../components/pos/InvoiceLookupModal';
 import { CashDrawerModal } from '../components/pos/CashDrawerModal';
-import { BarcodeSvg } from '../components/common/BarcodeSvg';
 import { useAuth } from '../context/AuthContext';
 import { useSettings } from '../context/SettingsContext';
 
@@ -1405,7 +1402,7 @@ export const PosTerminal: React.FC = () => {
     if (!win) return;
     win.document.write(`<!DOCTYPE html><html><head><title>Estimate ${escapeHtml(estimateSuccess.quotation_number)}</title>
       <style>body{font-family:Arial,sans-serif;padding:24px;color:#1c1917}table{width:100%;border-collapse:collapse;margin-top:16px}th,td{border:1px solid #d6d3d1;padding:8px;font-size:13px;text-align:left}th{background:#f5f5f4}</style></head><body>
-      <h2>${escapeHtml(settings.store_name || 'Building Materials Store')}</h2>
+      <h2>${escapeHtml(settings.store_name || 'Store')}</h2>
       <p><strong>Estimate / Quotation:</strong> ${escapeHtml(estimateSuccess.quotation_number)}<br/>
       <strong>Customer:</strong> ${escapeHtml(estimateSuccess.customer_name)}${estimateSuccess.customer_phone ? ` (${escapeHtml(estimateSuccess.customer_phone)})` : ''}<br/>
       <strong>Date:</strong> ${escapeHtml(new Date().toLocaleDateString('en-PK'))}</p>
@@ -1468,6 +1465,7 @@ export const PosTerminal: React.FC = () => {
         inputMode="tel"
         autoComplete="tel"
         placeholder="03001234567"
+        aria-label="03001234567"
         value={customerMobile}
         onChange={(e) => setCustomerMobile(e.target.value)}
         className="w-full px-3 py-2.5 bg-white border border-stone-300 rounded-lg text-sm font-bold tracking-wide text-stone-900 placeholder-stone-400 focus:outline-none focus:border-amber-600 focus:ring-2 focus:ring-amber-600/20"
@@ -1497,6 +1495,7 @@ export const PosTerminal: React.FC = () => {
             type="text"
             autoComplete="name"
             placeholder="Customer ka naam *"
+            aria-label="Customer ka naam *"
             value={customerNameInput}
             onChange={(e) => {
               setCustomerNameInput(e.target.value);
@@ -1543,6 +1542,7 @@ export const PosTerminal: React.FC = () => {
                 ref={barcodeInputRef}
                 type="text"
                 placeholder="Scan product barcode (cart mein add) ya receipt barcode / Invoice # (Ctrl+B)..."
+                aria-label="Scan product barcode (cart mein add) ya receipt barcode / Invoice # (Ctrl+B)"
                 value={barcodeScanInput}
                 onChange={(e) => setBarcodeScanInput(e.target.value)}
                 className="w-full pl-8 pr-3 py-1.5 bg-stone-800/90 border border-stone-700 focus:border-amber-500 focus:ring-1 focus:ring-amber-500 rounded-lg text-xs text-white placeholder-stone-400 font-medium"
@@ -1701,6 +1701,7 @@ export const PosTerminal: React.FC = () => {
             <input
               type="text"
               placeholder="Search by product name, SKU, barcode — scan + Enter adds to cart"
+              aria-label="Search by product name, SKU, barcode — scan + Enter adds to cart"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               onKeyDown={(e) => {
@@ -1726,7 +1727,7 @@ export const PosTerminal: React.FC = () => {
             onClick={fetchData}
             title="Refresh Inventory"
             className="p-2 border border-stone-300 rounded-lg text-stone-600 hover:text-stone-900 hover:bg-stone-100 transition-colors shrink-0"
-          >
+           aria-label="Refresh Inventory">
             <RefreshCw className={`w-4 h-4 ${isLoadingProducts ? 'animate-spin' : ''}`} />
           </button>
         </div>
@@ -2016,6 +2017,7 @@ export const PosTerminal: React.FC = () => {
                     <input
                       type="text"
                       placeholder="Search contractor name, phone number, or project site..."
+                      aria-label="Search contractor name, phone number, or project site"
                       value={contractorSearchQuery}
                       onChange={(e) => setContractorSearchQuery(e.target.value)}
                       autoFocus
@@ -2427,6 +2429,7 @@ export const PosTerminal: React.FC = () => {
                     value={creditOverrideReason}
                     onChange={(e) => setCreditOverrideReason(e.target.value)}
                     placeholder="ADMIN override reason (required, audit logged)"
+                    aria-label="ADMIN override reason (required, audit logged)"
                     className="w-full px-2.5 py-1.5 bg-white border border-rose-300 rounded-lg text-xs font-semibold focus:outline-none focus:ring-1 focus:ring-rose-500"
                   />
                 ) : (
@@ -2686,6 +2689,7 @@ export const PosTerminal: React.FC = () => {
                         <input
                           type="text"
                           placeholder="Search contractor..."
+                          aria-label="Search contractor"
                           value={contractorSearchQuery}
                           onChange={(e) => setContractorSearchQuery(e.target.value)}
                           className="w-full pl-8 pr-7 py-2 bg-stone-50 border border-stone-300 rounded-lg text-xs font-medium text-stone-900 placeholder-stone-400 focus:outline-none focus:ring-2 focus:ring-amber-500"
@@ -2944,6 +2948,7 @@ export const PosTerminal: React.FC = () => {
                         value={creditOverrideReason}
                         onChange={(e) => setCreditOverrideReason(e.target.value)}
                         placeholder="ADMIN override reason (required)"
+                        aria-label="ADMIN override reason (required)"
                         className="w-full px-2.5 py-1.5 bg-white border border-rose-300 rounded-lg text-xs font-semibold"
                       />
                     ) : (
@@ -3134,6 +3139,7 @@ export const PosTerminal: React.FC = () => {
                 <input
                   type="text"
                   placeholder="0300-1234567"
+                  aria-label="0300-1234567"
                   value={newCustomerForm.phone}
                   onChange={(e) => setNewCustomerForm({ ...newCustomerForm, phone: e.target.value })}
                   className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs"
@@ -3200,7 +3206,7 @@ export const PosTerminal: React.FC = () => {
             setShowInvoiceLookupModal(false);
             setActiveInvoiceForLookup(null);
           }}
-          onInvoiceUpdated={(updatedSale) => {
+          onInvoiceUpdated={() => {
             fetchData();
           }}
         />
