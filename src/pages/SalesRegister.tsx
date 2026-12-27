@@ -280,12 +280,12 @@ export const SalesRegister: React.FC = () => {
           />
         </form>
 
-        <div className="flex items-center space-x-2 w-full md:w-auto">
+        <div className="grid grid-cols-2 gap-2 w-full md:flex md:items-center md:w-auto">
           {/* Status Filter */}
           <select aria-label="Filter by payment status"
             value={paymentStatus}
             onChange={(e) => setPaymentStatus(e.target.value)}
-            className="px-3 py-2 bg-stone-50 border border-stone-200 rounded-lg text-xs font-semibold text-stone-700 focus:outline-none"
+            className="w-full min-w-0 px-3 py-2 bg-stone-50 border border-stone-200 rounded-lg text-xs font-semibold text-stone-700 focus:outline-none"
           >
             <option value="ALL">All Statuses</option>
             <option value="PAID">Fully Paid</option>
@@ -297,7 +297,7 @@ export const SalesRegister: React.FC = () => {
           <select aria-label="Filter by payment method"
             value={paymentMethod}
             onChange={(e) => setPaymentMethod(e.target.value)}
-            className="px-3 py-2 bg-stone-50 border border-stone-200 rounded-lg text-xs font-semibold text-stone-700 focus:outline-none"
+            className="w-full min-w-0 px-3 py-2 bg-stone-50 border border-stone-200 rounded-lg text-xs font-semibold text-stone-700 focus:outline-none"
           >
             <option value="ALL">All Payment Types</option>
             <option value="Cash">Cash</option>
@@ -310,7 +310,7 @@ export const SalesRegister: React.FC = () => {
           <select aria-label="Filter by sale status"
             value={saleStatus}
             onChange={(e) => setSaleStatus(e.target.value)}
-            className="px-3 py-2 bg-stone-50 border border-stone-200 rounded-lg text-xs font-semibold text-stone-700 focus:outline-none"
+            className="col-span-2 md:col-span-1 w-full min-w-0 px-3 py-2 bg-stone-50 border border-stone-200 rounded-lg text-xs font-semibold text-stone-700 focus:outline-none"
             title="Filter by sale status"
           >
             <option value="ALL">All Sales</option>
@@ -323,7 +323,7 @@ export const SalesRegister: React.FC = () => {
       {/* Invoices Table */}
       <div className="bg-white rounded-xl border border-stone-200 shadow-xs overflow-hidden">
         <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse text-xs">
+          <table className="w-full min-w-[760px] text-left border-collapse text-xs">
             <thead>
               <tr className="bg-stone-50 text-stone-600 font-bold uppercase border-b border-stone-200 text-[11px] tracking-wider">
                 <th className="py-3 px-4">Invoice #</th>
