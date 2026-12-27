@@ -1659,7 +1659,7 @@ export const CustomersView: React.FC = () => {
               </button>
             </div>
 
-            <div className="p-4 bg-stone-50 border-b border-stone-200 flex justify-between items-center text-xs shrink-0">
+            <div className="p-4 bg-stone-50 border-b border-stone-200 grid grid-cols-2 gap-3 sm:flex sm:justify-between sm:items-center text-xs shrink-0">
               <div>
                 <span className="text-stone-500 block">Total Purchases:</span>
                 <span className="font-bold text-stone-900">Rs. {ledgerCustomer.total_purchases?.toLocaleString()}</span>
@@ -1765,7 +1765,7 @@ export const CustomersView: React.FC = () => {
 
                   {/* Invoice search / filter */}
                   <form
-                    className="flex gap-2 mb-3"
+                    className="flex flex-wrap gap-2 mb-3"
                     onSubmit={(e) => {
                       e.preventDefault();
                       fetchCustomerInvoices(ledgerCustomer.id, 0, invoiceSearch, invoiceStatusFilter);
@@ -1777,7 +1777,7 @@ export const CustomersView: React.FC = () => {
                       onChange={(e) => setInvoiceSearch(e.target.value)}
                       placeholder="Search invoice number..."
                       aria-label="Search invoice number"
-                      className="flex-1 border border-stone-300 rounded-lg px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-amber-600"
+                      className="flex-1 min-w-[160px] border border-stone-300 rounded-lg px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-amber-600"
                     />
                     <select aria-label="Filter invoices by status"
                       value={invoiceStatusFilter}
@@ -1785,7 +1785,7 @@ export const CustomersView: React.FC = () => {
                         setInvoiceStatusFilter(e.target.value);
                         fetchCustomerInvoices(ledgerCustomer.id, 0, invoiceSearch, e.target.value);
                       }}
-                      className="border border-stone-300 rounded-lg px-2 py-1.5 text-xs bg-white"
+                      className="shrink-0 border border-stone-300 rounded-lg px-2 py-1.5 text-xs bg-white"
                     >
                       <option value="ALL">All Bills</option>
                       <option value="COMPLETED">Completed</option>
@@ -1793,7 +1793,7 @@ export const CustomersView: React.FC = () => {
                     </select>
                     <button
                       type="submit"
-                      className="px-3 py-1.5 bg-stone-900 hover:bg-stone-800 text-white rounded-lg text-xs font-bold"
+                      className="shrink-0 px-3 py-1.5 bg-stone-900 hover:bg-stone-800 text-white rounded-lg text-xs font-bold"
                     >
                       Search
                     </button>
@@ -1816,7 +1816,7 @@ export const CustomersView: React.FC = () => {
                   ) : (
                     <>
                       <div className="overflow-x-auto">
-                      <table className="w-full text-left text-xs border-collapse">
+                      <table className="w-full min-w-[520px] text-left text-xs border-collapse">
                         <thead>
                           <tr className="border-b border-stone-300 text-[11px] font-bold uppercase text-stone-600">
                             <th className="pb-2">Bill Date</th>
@@ -1930,7 +1930,7 @@ export const CustomersView: React.FC = () => {
                 </div>
               ) : (
                 <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs border-collapse">
+                <table className="w-full min-w-[520px] text-left text-xs border-collapse">
                   <thead>
                     <tr className="border-b border-stone-300 text-[11px] font-bold uppercase text-stone-600">
                       <th className="pb-2">Date</th>
