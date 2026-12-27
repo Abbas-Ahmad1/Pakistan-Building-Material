@@ -148,9 +148,9 @@ export const ZakatCalculatorView: React.FC = () => {
       : !zakatRateValid
         ? 'Enter a valid Zakat rate (above 0, up to 100).'
         : !amountsValid
-          ? 'Tamam amounts 0 ya us se zyada honay chahiyein.'
+          ? 'All amounts must be 0 or greater.'
           : fiscalYear.trim() === ''
-            ? 'Fiscal / Hijri year likhein.'
+            ? 'Enter the fiscal / Hijri year.'
             : null;
   const isNisabReached = silverRateValid && netZakatable >= nisabSilver;
   const calculatedZakat = isNisabReached ? (netZakatable * (zakatRate / 100)) : 0;

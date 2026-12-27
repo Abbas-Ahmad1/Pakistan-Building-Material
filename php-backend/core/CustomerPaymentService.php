@@ -931,7 +931,7 @@ class CustomerPaymentService
 
     private static function lockActiveBranch(PDO $pdo, int $branchId): void
     {
-        $stmt = $pdo->prepare('SELECT id, status FROM branches WHERE id = ? FOR SHARE');
+        $stmt = $pdo->prepare('SELECT id, status FROM branches WHERE id = ? LOCK IN SHARE MODE');
         $stmt->execute([$branchId]);
         $branch = $stmt->fetch(PDO::FETCH_ASSOC);
         if (!$branch) {

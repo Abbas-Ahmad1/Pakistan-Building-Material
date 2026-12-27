@@ -114,7 +114,7 @@ class OpeningPayablesController
                 self::fail(404, 'Supplier not found.');
             }
             $branchStmt = $pdo->prepare(
-                'SELECT id, name, code, status FROM branches WHERE id = ? FOR SHARE'
+                'SELECT id, name, code, status FROM branches WHERE id = ? LOCK IN SHARE MODE'
             );
             $branchStmt->execute([$branchId]);
             $branch = $branchStmt->fetch(PDO::FETCH_ASSOC);

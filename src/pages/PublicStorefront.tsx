@@ -1036,7 +1036,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
               <button
                 type="button"
                 onClick={() => setSelectedCategory('all')}
-                className={`px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap transition-colors ${
+                className={`shrink-0 px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap transition-colors ${
                   selectedCategory === 'all'
                     ? 'bg-stone-900 text-white'
                     : 'bg-stone-100 text-stone-700 hover:bg-stone-200'
@@ -1060,7 +1060,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                   key={c.id}
                   type="button"
                   onClick={() => setSelectedCategory(c.id.toString())}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap transition-colors ${
+                  className={`shrink-0 px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap transition-colors ${
                     isPillActive
                       ? 'bg-stone-900 text-white'
                       : 'bg-stone-100 text-stone-700 hover:bg-stone-200'

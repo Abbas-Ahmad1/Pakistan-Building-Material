@@ -33,7 +33,8 @@
     # strip it; the backend .htaccess repeats this for direct hits).
     SetEnvIf Authorization "(.*)" HTTP_AUTHORIZATION=$1
     <IfModule mod_authz_core.c>
-        CGIPassAuth On
+        # CGIPassAuth On -- disabled: LiteSpeed (Hostinger) returns 403 for
+        # this directive; SetEnvIf above still forwards Authorization.
     </IfModule>
 
     # --- Deny sensitive files even if uploaded to the web root ---

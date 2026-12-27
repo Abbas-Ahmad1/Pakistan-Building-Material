@@ -692,7 +692,7 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
               {/* Invoice Status Banner */}
               <div className="p-4 bg-white border-b border-stone-200">
                 <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
-                  <div className="flex items-start space-x-3">
+                  <div className="flex flex-col sm:flex-row sm:items-start gap-3 min-w-0">
                     {/* Barcode & QR Box */}
                     <div className="bg-stone-50 p-2 rounded-lg border border-stone-200 flex flex-col items-center">
                       <BarcodeSvg value={currentSale.invoice_number} width={130} height={36} showText={false} />
@@ -763,7 +763,7 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                   </div>
 
                   {/* Financial Stats Cards */}
-                  <div className="flex items-center space-x-2 bg-stone-50 p-2 rounded-lg border border-stone-200">
+                  <div className="grid grid-cols-2 sm:flex sm:items-center gap-2 bg-stone-50 p-2 rounded-lg border border-stone-200">
                     <div className="px-3 py-1 text-center">
                       <div className="text-[11px] uppercase font-bold text-stone-500">
                         {(currentSale.returned_amount || 0) > 0 ? 'Net Total' : 'Total Bill'}
@@ -777,21 +777,21 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                         </div>
                       )}
                     </div>
-                    <div className="w-px h-8 bg-stone-300" />
+                    <div className="hidden sm:block w-px h-8 bg-stone-300" />
                     <div className="px-3 py-1 text-center">
                       <div className="text-[11px] uppercase font-bold text-stone-500">Paid</div>
                       <div className="text-sm font-black text-emerald-700">
                         Rs. {currentSale.paid_amount?.toLocaleString()}
                       </div>
                     </div>
-                    <div className="w-px h-8 bg-stone-300" />
+                    <div className="hidden sm:block w-px h-8 bg-stone-300" />
                     <div className="px-3 py-1 text-center">
                       <div className="text-[11px] uppercase font-bold text-stone-500">Pending Due</div>
                       <div className={`text-sm font-black ${currentSale.due_amount > 0 ? 'text-rose-700' : 'text-stone-400'}`}>
                         Rs. {currentSale.due_amount?.toLocaleString()}
                       </div>
                     </div>
-                    <div className="w-px h-8 bg-stone-300" />
+                    <div className="hidden sm:block w-px h-8 bg-stone-300" />
                     <div className="px-3 py-1 text-center">
                       <div className="text-[11px] uppercase font-bold text-stone-500">Delivery Status</div>
                       <div className={`text-xs font-black ${totalRemainingDelivery > 0 ? 'text-amber-700' : 'text-emerald-700'}`}>
@@ -822,11 +822,11 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                 )}
 
                 {/* Sub Tabs */}
-                <div className="flex items-center space-x-2 mt-4 pt-3 border-t border-stone-200">
+                <div className="flex items-center gap-2 mt-4 pt-3 border-t border-stone-200 overflow-x-auto pb-1 no-scrollbar touch-pan-x">
                   <button
                     type="button"
                     onClick={() => setActiveTab('details')}
-                    className={`px-3.5 py-1.5 rounded-lg text-xs font-bold flex items-center space-x-1.5 transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
+                    className={`shrink-0 whitespace-nowrap px-3.5 py-1.5 rounded-lg text-xs font-bold flex items-center space-x-1.5 transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
                       activeTab === 'details'
                         ? 'bg-amber-700 text-white shadow-xs'
                         : 'bg-stone-100 text-stone-700 hover:bg-stone-200'
@@ -841,7 +841,7 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                     disabled={isVoidSale}
                     title={isVoidSale ? 'Disabled: this sale is VOID' : undefined}
                     onClick={() => setActiveTab('delivery')}
-                    className={`px-3.5 py-1.5 rounded-lg text-xs font-bold flex items-center space-x-1.5 transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
+                    className={`shrink-0 whitespace-nowrap px-3.5 py-1.5 rounded-lg text-xs font-bold flex items-center space-x-1.5 transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
                       activeTab === 'delivery'
                         ? 'bg-amber-700 text-white shadow-xs'
                         : 'bg-stone-100 text-stone-700 hover:bg-stone-200'
@@ -867,7 +867,7 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                     disabled={isVoidSale}
                     title={isVoidSale ? 'Disabled: this sale is VOID' : undefined}
                     onClick={() => setActiveTab('payment')}
-                    className={`px-3.5 py-1.5 rounded-lg text-xs font-bold flex items-center space-x-1.5 transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
+                    className={`shrink-0 whitespace-nowrap px-3.5 py-1.5 rounded-lg text-xs font-bold flex items-center space-x-1.5 transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
                       activeTab === 'payment'
                         ? 'bg-amber-700 text-white shadow-xs'
                         : 'bg-stone-100 text-stone-700 hover:bg-stone-200'
@@ -889,7 +889,7 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                     disabled={isVoidSale}
                     title={isVoidSale ? 'Disabled: this sale is VOID' : undefined}
                     onClick={() => setActiveTab('returns')}
-                    className={`px-3.5 py-1.5 rounded-lg text-xs font-bold flex items-center space-x-1.5 transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
+                    className={`shrink-0 whitespace-nowrap px-3.5 py-1.5 rounded-lg text-xs font-bold flex items-center space-x-1.5 transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
                       activeTab === 'returns'
                         ? 'bg-amber-700 text-white shadow-xs'
                         : 'bg-stone-100 text-stone-700 hover:bg-stone-200'
@@ -903,7 +903,7 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                     <button
                       type="button"
                       onClick={() => setActiveTab('history')}
-                      className={`px-3.5 py-1.5 rounded-lg text-xs font-bold flex items-center space-x-1.5 transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
+                      className={`shrink-0 whitespace-nowrap px-3.5 py-1.5 rounded-lg text-xs font-bold flex items-center space-x-1.5 transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
                         activeTab === 'history'
                           ? 'bg-amber-700 text-white shadow-xs'
                           : 'bg-stone-100 text-stone-700 hover:bg-stone-200'
@@ -914,14 +914,14 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                     </button>
                   )}
 
-                  <div className="flex-1" />
+                  <div className="flex-1 min-w-2" />
 
                   {/* ADMIN-only sale void; hidden entirely for cashiers */}
                   {isAdmin && !isVoidSale && (
                     <button
                       type="button"
                       onClick={() => setShowVoidModal(true)}
-                      className="px-3 py-1.5 bg-white hover:bg-rose-50 text-rose-700 border border-rose-300 rounded-lg text-xs font-bold flex items-center space-x-1.5 transition-colors"
+                      className="shrink-0 whitespace-nowrap px-3 py-1.5 bg-white hover:bg-rose-50 text-rose-700 border border-rose-300 rounded-lg text-xs font-bold flex items-center space-x-1.5 transition-colors"
                       title="Void this sale (Admin only)"
                     >
                       <Ban className="w-3.5 h-3.5" />
@@ -932,7 +932,7 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                   <button
                     type="button"
                     onClick={() => setShowReceiptModal(true)}
-                    className="px-3 py-1.5 bg-stone-800 hover:bg-stone-900 text-white rounded-lg text-xs font-semibold flex items-center space-x-1.5 transition-colors"
+                    className="shrink-0 whitespace-nowrap px-3 py-1.5 bg-stone-800 hover:bg-stone-900 text-white rounded-lg text-xs font-semibold flex items-center space-x-1.5 transition-colors"
                   >
                     <Printer className="w-3.5 h-3.5" />
                     <span>Print Receipt</span>
@@ -965,7 +965,7 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                     Purchased Items & Delivery Breakdown
                   </h4>
                   <div className="border border-stone-200 rounded-lg overflow-x-auto">
-                    <table className="w-full text-left text-xs">
+                    <table className="w-full min-w-[560px] text-left text-xs">
                       <thead className="bg-stone-100 text-stone-700 font-bold border-b border-stone-200">
                         <tr>
                           <th className="py-2.5 px-3">Item / SKU</th>
@@ -1219,7 +1219,7 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
 
                   {/* Item Delivery Table */}
                   <div className="border border-stone-200 rounded-lg overflow-x-auto bg-white shadow-xs">
-                    <table className="w-full text-left text-xs">
+                    <table className="w-full min-w-[560px] text-left text-xs">
                       <thead className="bg-stone-100 text-stone-700 font-bold border-b border-stone-200 uppercase text-[11px]">
                         <tr>
                           <th className="py-2.5 px-3">Item Description</th>
@@ -1408,7 +1408,7 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
 
                   {/* Return Table */}
                   <div className="border border-stone-200 rounded-lg overflow-x-auto bg-white">
-                    <table className="w-full text-left text-xs">
+                    <table className="w-full min-w-[560px] text-left text-xs">
                       <thead className="bg-stone-100 text-stone-700 font-bold border-b border-stone-200">
                         <tr>
                           <th className="py-2.5 px-3">Product Name & SKU</th>

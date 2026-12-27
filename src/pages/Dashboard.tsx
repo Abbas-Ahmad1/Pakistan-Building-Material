@@ -111,12 +111,12 @@ export const Dashboard: React.FC<DashboardProps> = ({ onNavigate }) => {
           </p>
         </div>
 
-        <div className="flex items-center space-x-3">
+        <div className="flex flex-wrap items-center gap-2 sm:gap-3">
           {isAdmin && (
             <select aria-label="Select branch"
               value={selectedBranch}
               onChange={(e) => setSelectedBranch(e.target.value)}
-              className="px-3 py-2 bg-white border border-stone-200 rounded-lg text-xs font-semibold text-stone-700 shadow-xs focus:outline-none focus:ring-1 focus:ring-amber-500"
+              className="flex-1 min-w-[140px] px-3 py-2 bg-white border border-stone-200 rounded-lg text-xs font-semibold text-stone-700 shadow-xs focus:outline-none focus:ring-1 focus:ring-amber-500"
               title="Filter dashboard by branch"
             >
               <option value="all">All Branches</option>
@@ -132,7 +132,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ onNavigate }) => {
             type="button"
             onClick={() => fetchMetrics(range, selectedBranch)}
             title="Refresh database records"
-            className="p-2 bg-white border border-stone-200 text-stone-600 hover:text-stone-900 rounded-lg hover:bg-stone-100 transition-colors shadow-xs"
+            className="shrink-0 p-2 bg-white border border-stone-200 text-stone-600 hover:text-stone-900 rounded-lg hover:bg-stone-100 transition-colors shadow-xs"
           >
             <RefreshCw className={`w-4 h-4 ${isLoading ? 'animate-spin text-amber-700' : ''}`} />
           </button>
@@ -141,7 +141,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ onNavigate }) => {
             <button
               type="button"
               onClick={() => onNavigate('branches')}
-              className="flex items-center space-x-1.5 px-3 py-2 bg-stone-900 hover:bg-stone-800 text-white rounded-lg text-xs font-semibold shadow-xs transition-colors"
+              className="shrink-0 whitespace-nowrap flex items-center space-x-1.5 px-3 py-2 bg-stone-900 hover:bg-stone-800 text-white rounded-lg text-xs font-semibold shadow-xs transition-colors"
             >
               <Building2 className="w-4 h-4 text-amber-400" />
               <span>Multi-Branch Hub</span>
@@ -151,7 +151,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ onNavigate }) => {
           <button
             type="button"
             onClick={() => onNavigate('pos')}
-            className="flex items-center space-x-2 px-4 py-2 bg-amber-800 hover:bg-amber-900 text-white rounded-lg text-xs font-semibold shadow-xs transition-colors"
+            className="shrink-0 whitespace-nowrap flex items-center space-x-2 px-4 py-2 bg-amber-800 hover:bg-amber-900 text-white rounded-lg text-xs font-semibold shadow-xs transition-colors"
           >
             <ShoppingCart className="w-4 h-4" />
             <span>Open POS Terminal</span>

@@ -106,7 +106,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
       {/* Sidebar Drawer */}
       <aside
-        className={`bg-stone-900 text-stone-300 flex flex-col h-screen shrink-0 border-r border-stone-800 transition-all duration-300 ease-in-out ${
+        className={`bg-stone-900 text-stone-300 flex flex-col h-[100dvh] shrink-0 border-r border-stone-800 transition-all duration-300 ease-in-out ${
           isPinned
             ? 'w-64 relative z-20'
             : `fixed top-0 left-0 bottom-0 z-50 w-72 shadow-2xl ${
@@ -117,7 +117,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         {/* Brand Header */}
         <div className="p-4 border-b border-stone-800 space-y-3">
           <div className="flex items-center justify-between">
-            <div className="flex items-center space-x-3">
+            <div className="flex items-center space-x-3 min-w-0 flex-1">
               <div className="w-9 h-9 rounded-lg bg-amber-700 flex items-center justify-center text-white font-bold shadow-sm shrink-0" aria-hidden="true">
                 {storeInitials}
               </div>
@@ -171,7 +171,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               className="w-full flex items-center justify-center space-x-2 py-1.5 px-3 bg-emerald-950/60 hover:bg-emerald-900/80 border border-emerald-700/60 rounded-lg text-xs text-emerald-300 font-bold transition-all shadow-xs"
             >
               <Globe className="w-3.5 h-3.5 text-emerald-400" />
-              <span>🌐 View Customer Website</span>
+              <span>View Customer Website</span>
             </button>
           )}
         </div>

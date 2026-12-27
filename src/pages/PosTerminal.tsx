@@ -1056,12 +1056,22 @@ export const PosTerminal: React.FC = () => {
     }
 
     if (!canonicalMobile) {
-      setErrorMsg('Customer mobile number is required (e.g. 03001234567). The bill is recorded on the customer khata.');
+      setErrorMsg('Customer mobile number is required (e.g. 03001234567). The bill is recorded on the customer account.');
+      const mobileInput = document.getElementById(
+        isMobileCartOpen ? 'customer-mobile-mobile' : 'customer-mobile-desktop'
+      );
+      mobileInput?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      mobileInput?.focus({ preventScroll: true });
       return;
     }
 
     if (isNewMobileCustomer && !effectiveNewCustomerName) {
       setErrorMsg('New number: customer name is required to create the account.');
+      const nameInput = document.getElementById(
+        isMobileCartOpen ? 'customer-name-mobile' : 'customer-name-desktop'
+      );
+      nameInput?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      nameInput?.focus({ preventScroll: true });
       return;
     }
 
@@ -1541,8 +1551,8 @@ export const PosTerminal: React.FC = () => {
               <input
                 ref={barcodeInputRef}
                 type="text"
-                placeholder="Scan product barcode (cart mein add) ya receipt barcode / Invoice # (Ctrl+B)..."
-                aria-label="Scan product barcode (cart mein add) ya receipt barcode / Invoice # (Ctrl+B)"
+                placeholder="Scan product barcode (adds to cart) or receipt barcode / Invoice # (Ctrl+B)..."
+                aria-label="Scan product barcode (adds to cart) or receipt barcode / Invoice # (Ctrl+B)"
                 value={barcodeScanInput}
                 onChange={(e) => setBarcodeScanInput(e.target.value)}
                 className="w-full pl-8 pr-3 py-1.5 bg-stone-800/90 border border-stone-700 focus:border-amber-500 focus:ring-1 focus:ring-amber-500 rounded-lg text-xs text-white placeholder-stone-400 font-medium"
@@ -1567,7 +1577,7 @@ export const PosTerminal: React.FC = () => {
         </div>
 
         {/* Right: Quick Action Buttons, Branch/Cashier info, & Recent Invoices */}
-        <div className="flex items-center space-x-2">
+        <div className="flex flex-wrap items-center gap-2">
           {/* Daily Cash Drawer & Shift Closing (Cash-in-Hand Register) */}
           <button
             type="button"
@@ -1663,7 +1673,7 @@ export const PosTerminal: React.FC = () => {
               setActiveInvoiceForLookup(null);
               setShowInvoiceLookupModal(true);
             }}
-            className="px-3 py-1.5 bg-stone-800 hover:bg-stone-700 text-stone-200 hover:text-white rounded-lg text-xs font-bold border border-stone-700 flex items-center space-x-1.5 transition-colors"
+            className="shrink-0 whitespace-nowrap px-3 py-1.5 bg-stone-800 hover:bg-stone-700 text-stone-200 hover:text-white rounded-lg text-xs font-bold border border-stone-700 flex items-center space-x-1.5 transition-colors"
           >
             <RotateCcw className="w-3.5 h-3.5 text-rose-400" />
             <span>Return Items & Restock</span>
@@ -1737,7 +1747,7 @@ export const PosTerminal: React.FC = () => {
           <button
             type="button"
             onClick={() => setSelectedCategory('ALL')}
-            className={`px-3 py-1.5 rounded-full text-xs font-semibold whitespace-nowrap transition-colors ${
+            className={`shrink-0 px-3 py-1.5 rounded-full text-xs font-semibold whitespace-nowrap transition-colors ${
               selectedCategory === 'ALL'
                 ? 'bg-amber-700 text-white shadow-xs'
                 : 'bg-white border border-stone-200 text-stone-700 hover:bg-stone-100'
@@ -1750,7 +1760,7 @@ export const PosTerminal: React.FC = () => {
               key={cat.id}
               type="button"
               onClick={() => setSelectedCategory(cat.id)}
-              className={`px-3 py-1.5 rounded-full text-xs font-semibold whitespace-nowrap transition-colors ${
+              className={`shrink-0 px-3 py-1.5 rounded-full text-xs font-semibold whitespace-nowrap transition-colors ${
                 selectedCategory === cat.id
                   ? 'bg-amber-700 text-white shadow-xs'
                   : 'bg-white border border-stone-200 text-stone-700 hover:bg-stone-100'
@@ -1978,14 +1988,14 @@ export const PosTerminal: React.FC = () => {
                         </span>
                       ) : (
                         <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-stone-200 text-stone-700">
-                          Mobile likhein
+                          Enter mobile number
                         </span>
                       )}
                     </div>
                     <p className="text-[11px] text-stone-500 mt-0.5 truncate">
                       {selectedCustomer
                         ? `${selectedCustomer.phone || 'No phone recorded'}${selectedCustomer.address ? ` • ${selectedCustomer.address}` : ''}`
-                        : 'Customer mobile number se khata select hoga'}
+                        : 'The account is selected by customer mobile number'}
                     </p>
                   </div>
                 </div>
@@ -2523,7 +2533,7 @@ export const PosTerminal: React.FC = () => {
             disabled={cart.length === 0 || isSubmitting || isCreatingEstimate}
             onClick={handleCreateEstimate}
             className="px-3 py-3 bg-amber-50 hover:bg-amber-100 border border-amber-300 disabled:opacity-40 text-amber-900 font-bold rounded-xl text-xs transition-colors shrink-0 flex flex-col items-center justify-center min-w-[64px] min-h-[56px]"
-            title="Create estimate (kaccha bill) instead of a sale"
+            title="Create an estimate instead of a sale"
           >
             {isCreatingEstimate ? (
               <RefreshCw className="w-4 h-4 mb-0.5 animate-spin" />
@@ -2582,6 +2592,13 @@ export const PosTerminal: React.FC = () => {
                 <X className="w-5 h-5" />
               </button>
             </div>
+
+            {errorMsg && (
+              <div className="p-3 bg-rose-50 border-b border-rose-200 text-rose-800 text-xs flex items-center space-x-2 shrink-0" role="alert">
+                <AlertCircle className="w-4 h-4 shrink-0 text-rose-600" />
+                <span className="flex-1 font-semibold">{errorMsg}</span>
+              </div>
+            )}
 
             {/* Entire Modal Scrollable Body */}
             <div className="flex-1 overflow-y-auto min-h-0 flex flex-col divide-y divide-stone-200/80">
@@ -2657,12 +2674,12 @@ export const PosTerminal: React.FC = () => {
                             </span>
                           ) : (
                             <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-stone-200 text-stone-700">
-                              Mobile likhein
+                              Enter mobile number
                             </span>
                           )}
                         </div>
                         <p className="text-[11px] text-stone-500 mt-0.5 truncate">
-                          {selectedCustomer?.phone || 'Customer mobile se khata select hoga'}
+                          {selectedCustomer?.phone || 'The account is selected by customer mobile number'}
                         </p>
                       </div>
                     </div>
@@ -3018,7 +3035,7 @@ export const PosTerminal: React.FC = () => {
                 disabled={cart.length === 0 || isSubmitting || isCreatingEstimate}
                 onClick={handleCreateEstimate}
                 className="px-2 py-3 bg-amber-50 hover:bg-amber-100 border border-amber-300 disabled:opacity-40 text-amber-900 font-bold rounded-xl text-xs transition-colors shrink-0 flex flex-col items-center justify-center min-w-[56px] min-h-[56px]"
-                title="Create estimate (kaccha bill) instead of a sale"
+                title="Create an estimate instead of a sale"
               >
                 {isCreatingEstimate ? (
                   <RefreshCw className="w-4 h-4 mb-0.5 animate-spin" />

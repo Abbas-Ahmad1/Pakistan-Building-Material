@@ -28,7 +28,8 @@
     # (cPanel/Hostinger/GoDaddy strip it otherwise; Bearer auth breaks).
     SetEnvIf Authorization "(.*)" HTTP_AUTHORIZATION=$1
     <IfModule mod_authz_core.c>
-        CGIPassAuth On
+        # CGIPassAuth On -- disabled: LiteSpeed (Hostinger) returns 403 for
+        # this directive; SetEnvIf above still forwards Authorization.
     </IfModule>
 
     # --- Deny sensitive files/directories (before any pass-through) ---

@@ -365,7 +365,7 @@ const MainLayout: React.FC = () => {
   };
 
   return (
-    <div className="flex h-screen min-h-[100dvh] w-full bg-stone-100 text-stone-900 font-sans overflow-x-hidden md:overflow-hidden relative">
+    <div className="flex h-[100dvh] w-full bg-stone-100 text-stone-900 font-sans overflow-x-hidden md:overflow-hidden relative">
       {/* Sidebar Navigation */}
       <Sidebar
         currentView={currentView}
