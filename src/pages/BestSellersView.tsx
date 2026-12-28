@@ -101,12 +101,12 @@ export const BestSellersView: React.FC = () => {
           </p>
         </div>
 
-        <div className="flex items-center space-x-2">
+        <div className="flex flex-wrap items-center gap-2">
           <select
             aria-label="Filter best sellers by branch"
             value={selectedBranch}
             onChange={(e) => setSelectedBranch(e.target.value)}
-            className="px-3 py-2 bg-white border border-stone-200 rounded-lg text-xs font-semibold focus:outline-none focus:ring-1 focus:ring-amber-500"
+            className="flex-1 min-w-0 w-full sm:w-auto px-3 py-2 bg-white border border-stone-200 rounded-lg text-xs font-semibold focus:outline-none focus:ring-1 focus:ring-amber-500"
             title="Filter by branch"
           >
             <option value="all">All Branches</option>
@@ -119,7 +119,7 @@ export const BestSellersView: React.FC = () => {
         <button
           type="button"
           onClick={fetchData}
-          className="inline-flex items-center space-x-1.5 px-3 py-2 bg-stone-200 hover:bg-stone-300 text-stone-800 rounded-lg text-xs font-bold transition-colors"
+          className="shrink-0 whitespace-nowrap inline-flex items-center space-x-1.5 px-3 py-2 bg-stone-200 hover:bg-stone-300 text-stone-800 rounded-lg text-xs font-bold transition-colors"
         >
           <RefreshCw className="w-3.5 h-3.5" />
           <span>Refresh Analysis</span>
@@ -142,7 +142,7 @@ export const BestSellersView: React.FC = () => {
         <div className="space-y-6">
           {/* SECTION 1: TOP BEST SELLERS */}
           <div className="bg-white rounded-xl border border-stone-200 shadow-xs overflow-hidden">
-            <div className="p-4 bg-stone-900 text-white flex justify-between items-center">
+            <div className="p-4 bg-stone-900 text-white flex flex-col gap-2 sm:flex-row sm:justify-between sm:items-center">
               <div className="flex items-center space-x-2">
                 <Flame className="w-5 h-5 text-amber-500" />
                 <h2 className="font-bold text-sm">Top 15 Fast-Moving & Highest Revenue Products</h2>
@@ -151,7 +151,7 @@ export const BestSellersView: React.FC = () => {
             </div>
 
             <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse text-xs">
+              <table className="w-full min-w-[640px] text-left border-collapse text-xs">
                 <thead>
                   <tr className="bg-stone-50 text-stone-600 font-bold uppercase border-b border-stone-200 text-[11px] tracking-wider">
                     <th className="py-3 px-4 text-center">Rank</th>
