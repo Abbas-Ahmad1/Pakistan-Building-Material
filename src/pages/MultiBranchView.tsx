@@ -211,7 +211,7 @@ export const MultiBranchView: React.FC = () => {
   return (
     <div className="flex-1 flex flex-col h-full bg-stone-100 overflow-hidden">
       {/* Top Banner / Navigation */}
-      <div className="bg-white border-b border-stone-200 px-6 py-4 shrink-0 shadow-xs">
+      <div className="bg-white border-b border-stone-200 px-4 sm:px-6 py-4 shrink-0 shadow-xs">
         <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4">
           <div>
             <div className="flex items-center space-x-2.5">
@@ -219,7 +219,7 @@ export const MultiBranchView: React.FC = () => {
                 <Building2 className="w-5 h-5" />
               </div>
               <div>
-                <h1 className="text-lg font-black text-stone-900 tracking-tight flex items-center space-x-2">
+                <h1 className="text-lg font-black text-stone-900 tracking-tight flex flex-wrap items-center gap-2">
                   <span>Multi-Branch & Cashier Shift Tracking</span>
                   <span className="px-2 py-0.5 bg-amber-100 text-amber-800 text-[11px] font-bold rounded uppercase tracking-wider">
                     {branches.length} Stores Online
@@ -235,8 +235,8 @@ export const MultiBranchView: React.FC = () => {
           {/* Quick Actions & Active Terminal Switcher */}
           <div className="flex flex-wrap items-center gap-2.5">
             {/* Active Switcher */}
-            <div className="flex items-center bg-stone-50 border border-stone-300 rounded-lg px-2.5 py-1 text-xs">
-              <span className="text-[11px] font-bold text-stone-500 mr-2">Operating Branch:</span>
+            <div className="flex items-center w-full sm:w-auto min-w-0 bg-stone-50 border border-stone-300 rounded-lg px-2.5 py-1.5 text-xs">
+              <span className="shrink-0 whitespace-nowrap text-[11px] font-bold text-stone-500 mr-2">Operating Branch:</span>
               <select
                 value={user?.branch_id || currentBranch?.id || 1}
                 onChange={async (e) => {
@@ -249,7 +249,7 @@ export const MultiBranchView: React.FC = () => {
                   setSourceError('switch', null);
                   loadAll();
                 }}
-                className="bg-transparent font-bold text-stone-900 focus:outline-none cursor-pointer"
+                className="flex-1 min-w-0 truncate bg-transparent font-bold text-stone-900 focus:outline-none cursor-pointer"
               >
                 {branches.map((b) => (
                   <option key={b.id} value={b.id}>
@@ -262,7 +262,7 @@ export const MultiBranchView: React.FC = () => {
             <button
               type="button"
               onClick={() => setShowTransferModal(true)}
-              className="px-3.5 py-2 bg-amber-700 hover:bg-amber-800 text-white rounded-lg text-xs font-bold flex items-center space-x-1.5 shadow-xs transition-colors"
+              className="shrink-0 whitespace-nowrap px-3.5 py-2 bg-amber-700 hover:bg-amber-800 text-white rounded-lg text-xs font-bold flex items-center space-x-1.5 shadow-xs transition-colors"
             >
               <ArrowLeftRight className="w-4 h-4" />
               <span>Transfer Stock</span>
@@ -274,7 +274,7 @@ export const MultiBranchView: React.FC = () => {
                 setEditingBranch(null);
                 setShowBranchModal(true);
               }}
-              className="px-3.5 py-2 bg-stone-900 hover:bg-stone-800 text-white rounded-lg text-xs font-bold flex items-center space-x-1.5 shadow-xs transition-colors"
+              className="shrink-0 whitespace-nowrap px-3.5 py-2 bg-stone-900 hover:bg-stone-800 text-white rounded-lg text-xs font-bold flex items-center space-x-1.5 shadow-xs transition-colors"
             >
               <Plus className="w-4 h-4" />
               <span>Add Branch</span>
@@ -292,11 +292,11 @@ export const MultiBranchView: React.FC = () => {
         </div>
 
         {/* Navigation Tabs */}
-        <div className="flex items-center space-x-2 mt-4 pt-3 border-t border-stone-200">
+        <div className="flex items-center gap-2 mt-4 pt-3 border-t border-stone-200 overflow-x-auto pb-1">
           <button
             type="button"
             onClick={() => setActiveTab('matrix')}
-            className={`px-4 py-1.5 rounded-lg text-xs font-bold flex items-center space-x-2 transition-colors ${
+            className={`shrink-0 whitespace-nowrap px-4 py-1.5 rounded-lg text-xs font-bold flex items-center space-x-2 transition-colors ${
               activeTab === 'matrix'
                 ? 'bg-amber-800 text-white shadow-xs'
                 : 'text-stone-600 hover:text-stone-900 hover:bg-stone-100'
@@ -309,7 +309,7 @@ export const MultiBranchView: React.FC = () => {
           <button
             type="button"
             onClick={() => setActiveTab('transfers')}
-            className={`px-4 py-1.5 rounded-lg text-xs font-bold flex items-center space-x-2 transition-colors ${
+            className={`shrink-0 whitespace-nowrap px-4 py-1.5 rounded-lg text-xs font-bold flex items-center space-x-2 transition-colors ${
               activeTab === 'transfers'
                 ? 'bg-amber-800 text-white shadow-xs'
                 : 'text-stone-600 hover:text-stone-900 hover:bg-stone-100'
@@ -322,7 +322,7 @@ export const MultiBranchView: React.FC = () => {
           <button
             type="button"
             onClick={() => setActiveTab('analytics')}
-            className={`px-4 py-1.5 rounded-lg text-xs font-bold flex items-center space-x-2 transition-colors ${
+            className={`shrink-0 whitespace-nowrap px-4 py-1.5 rounded-lg text-xs font-bold flex items-center space-x-2 transition-colors ${
               activeTab === 'analytics'
                 ? 'bg-amber-800 text-white shadow-xs'
                 : 'text-stone-600 hover:text-stone-900 hover:bg-stone-100'
@@ -335,7 +335,7 @@ export const MultiBranchView: React.FC = () => {
           <button
             type="button"
             onClick={() => setActiveTab('branches')}
-            className={`px-4 py-1.5 rounded-lg text-xs font-bold flex items-center space-x-2 transition-colors ${
+            className={`shrink-0 whitespace-nowrap px-4 py-1.5 rounded-lg text-xs font-bold flex items-center space-x-2 transition-colors ${
               activeTab === 'branches'
                 ? 'bg-amber-800 text-white shadow-xs'
                 : 'text-stone-600 hover:text-stone-900 hover:bg-stone-100'
@@ -348,7 +348,7 @@ export const MultiBranchView: React.FC = () => {
       </div>
 
       {/* Main Content Area */}
-      <div className="flex-1 overflow-y-auto p-6">
+      <div className="flex-1 overflow-y-auto p-4 sm:p-6">
         {loadError && (
           <div role="alert" className="mb-4 p-3 bg-rose-50 border border-rose-200 rounded-xl text-xs font-semibold text-rose-800 flex items-center justify-between gap-3">
             <span className="flex items-center space-x-2">
