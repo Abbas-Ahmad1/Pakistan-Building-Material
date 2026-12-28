@@ -414,9 +414,9 @@ export const PaintCardsView: React.FC = () => {
 
       {/* Claim by company */}
       <div className="bg-white rounded-xl border border-stone-200 shadow-xs overflow-hidden">
-        <div className="p-4 bg-stone-900 text-white">
+        <div className="p-4 bg-[#ead9bd] border-b border-amber-300/70 border-l-4 border-l-amber-700 text-stone-900">
           <h2 className="font-bold text-sm">Claim by Company</h2>
-          <p className="text-[11px] text-stone-400">How much each paint company still has to pay back.</p>
+          <p className="text-[11px] text-stone-500">How much each paint company still has to pay back.</p>
         </div>
         {claims.length === 0 ? (
           <div className="py-10 text-center text-stone-400 text-xs px-4">
@@ -452,9 +452,9 @@ export const PaintCardsView: React.FC = () => {
 
       {/* Card returns list */}
       <div className="bg-white rounded-xl border border-stone-200 shadow-xs overflow-hidden">
-        <div className="p-4 bg-stone-900 text-white">
+        <div className="p-4 bg-[#ead9bd] border-b border-amber-300/70 border-l-4 border-l-amber-700 text-stone-900">
           <h2 className="font-bold text-sm">Card Returns</h2>
-          <p className="text-[11px] text-stone-400">Every card paid out, newest first.</p>
+          <p className="text-[11px] text-stone-500">Every card paid out, newest first.</p>
         </div>
         {isLoading && returns.length === 0 ? (
           <div className="py-12 text-center text-stone-400 text-xs">
@@ -517,9 +517,9 @@ export const PaintCardsView: React.FC = () => {
 
       {/* Claim receipts */}
       <div className="bg-white rounded-xl border border-stone-200 shadow-xs overflow-hidden">
-        <div className="p-4 bg-stone-900 text-white">
+        <div className="p-4 bg-[#ead9bd] border-b border-amber-300/70 border-l-4 border-l-amber-700 text-stone-900">
           <h2 className="font-bold text-sm">Claim Received from Companies</h2>
-          <p className="text-[11px] text-stone-400">Money paid back by paint companies, newest first.</p>
+          <p className="text-[11px] text-stone-500">Money paid back by paint companies, newest first.</p>
         </div>
         {settlements.length === 0 ? (
           <div className="py-10 text-center text-stone-400 text-xs px-4">No claim money received yet.</div>

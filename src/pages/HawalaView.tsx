@@ -714,9 +714,9 @@ export const HawalaView: React.FC = () => {
 
       {/* Orders with receiver checklist */}
       <div className="bg-white rounded-xl border border-stone-200 shadow-xs overflow-hidden">
-        <div className="p-4 bg-stone-900 text-white">
+        <div className="p-4 bg-[#ead9bd] border-b border-amber-300/70 border-l-4 border-l-amber-700 text-stone-900">
           <h2 className="font-bold text-sm">Hawala Orders</h2>
-          <p className="text-[11px] text-stone-400">
+          <p className="text-[11px] text-stone-500">
             One order, many receivers. Tick the checkbox when you hand a person the cash and enter their CNIC as proof — it goes out of your open drawer shift.
           </p>
         </div>
@@ -837,9 +837,9 @@ export const HawalaView: React.FC = () => {
 
       {/* Payments list */}
       <div className="bg-white rounded-xl border border-stone-200 shadow-xs overflow-hidden">
-        <div className="p-4 bg-stone-900 text-white">
+        <div className="p-4 bg-[#ead9bd] border-b border-amber-300/70 border-l-4 border-l-amber-700 text-stone-900">
           <h2 className="font-bold text-sm">Payments to Receivers</h2>
-          <p className="text-[11px] text-stone-400">Every hawala payout from shop cash, newest first.</p>
+          <p className="text-[11px] text-stone-500">Every hawala payout from shop cash, newest first.</p>
         </div>
         {isLoading && payments.length === 0 ? (
           <div className="py-12 text-center text-stone-400 text-xs">
@@ -926,9 +926,9 @@ export const HawalaView: React.FC = () => {
 
       {/* Client funds */}
       <div className="bg-white rounded-xl border border-stone-200 shadow-xs overflow-hidden">
-        <div className="p-4 bg-stone-900 text-white">
+        <div className="p-4 bg-[#ead9bd] border-b border-amber-300/70 border-l-4 border-l-amber-700 text-stone-900">
           <h2 className="font-bold text-sm">Client Money Received</h2>
-          <p className="text-[11px] text-stone-400">Advance kept with the shop and settlements sent by the client, newest first.</p>
+          <p className="text-[11px] text-stone-500">Advance kept with the shop and settlements sent by the client, newest first.</p>
         </div>
         {funds.length === 0 ? (
           <div className="py-10 text-center text-stone-400 text-xs px-4">No client money received yet.</div>
