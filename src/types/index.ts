@@ -110,6 +110,7 @@ export interface Product {
   supplier_id?: number | null;
   supplier_name?: string | null;
   image_url?: string;
+  show_on_storefront?: boolean | number;
   status: 'active' | 'inactive' | 'discontinued';
   created_at: string;
   updated_at?: string;

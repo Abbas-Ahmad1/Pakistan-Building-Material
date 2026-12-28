@@ -78,6 +78,7 @@ class ProductsController
                 p.supplier_id,
                 s.company as supplier_name,
                 p.image_url,
+                p.show_on_storefront,
                 p.status,
                 p.created_at,
                 p.updated_at
@@ -163,6 +164,7 @@ class ProductsController
             $prod['markup_percentage'] = (float)($prod['markup_percentage'] ?? 0);
             $prod['margin_percentage'] = (float)($prod['margin_percentage'] ?? 0);
             $prod['auto_price_update'] = (bool)($prod['auto_price_update'] ?? 0);
+            $prod['show_on_storefront'] = (int)($prod['show_on_storefront'] ?? 1);
             $prod['current_stock'] = (float)$prod['current_stock'];
             $prod['global_stock'] = $isAdmin ? (float)$prod['global_stock'] : 0.0;
             if (!$isAdmin) {
@@ -396,6 +398,19 @@ class ProductsController
     /**
      * POST /api/products (ADMIN only)
      */
+
+    /** Parse show_on_storefront: null = not provided, -1 = invalid. */
+    private static function parseStorefrontFlag(mixed $raw): ?int
+    {
+        if ($raw === null) return null;
+        if (is_bool($raw)) return $raw ? 1 : 0;
+        if (is_int($raw) && ($raw === 0 || $raw === 1)) return $raw;
+        if (is_string($raw) && in_array(strtolower(trim($raw)), ['0','1','true','false'], true)) {
+            return in_array(strtolower(trim($raw)), ['1','true'], true) ? 1 : 0;
+        }
+        return -1;
+    }
+
     public function store(Request $request, array $params = []): void
     {
         $session = Auth::requireAuth($request);
@@ -520,6 +535,12 @@ class ProductsController
             Response::error('Status must be active, inactive or discontinued.', 422);
             return;
         }
+        $showOnStorefront = self::parseStorefrontFlag($request->body('show_on_storefront'));
+        if ($showOnStorefront === -1) {
+            Response::error('show_on_storefront must be true or false.', 422);
+            return;
+        }
+        $showOnStorefront = $showOnStorefront ?? 1;
         $pricingMode = in_array($request->body('pricing_mode'), ['FIXED', 'MARKUP', 'MARGIN'], true) ? $request->body('pricing_mode') : 'FIXED';
         $markupPercentage = (float)$request->body('markup_percentage', 0);
         $marginPercentage = (float)$request->body('margin_percentage', 0);
@@ -578,8 +599,8 @@ class ProductsController
                     purchase_price, previous_cost, cost_change_percent, selling_price, wholesale_price,
                     pricing_mode, markup_percentage, margin_percentage, auto_price_update,
                     last_cost_update, weighted_avg_cost, current_stock, minimum_stock,
-                    supplier_id, image_url, status
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.00, ?, ?, ?, ?, ?, ?, NOW(), ?, ?, ?, ?, ?, ?)
+                    supplier_id, image_url, show_on_storefront, status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.00, ?, ?, ?, ?, ?, ?, NOW(), ?, ?, ?, ?, ?, ?, ?)
             ");
 
             $insert->execute([
@@ -587,7 +608,7 @@ class ProductsController
                 $purchasePrice, $purchasePrice, $sellingPrice, $wholesalePrice,
                 $pricingMode, $markupPercentage, $marginPercentage, $autoPriceUpdate,
                 $openingWac, $initialStock, $minStock,
-                $supplierId, $imageUrl, $status
+                $supplierId, $imageUrl, $showOnStorefront, $status
             ]);
 
             $productId = (int)$pdo->lastInsertId();
@@ -728,6 +749,12 @@ class ProductsController
         $markupPercentage = $request->body('markup_percentage') !== null ? (float)$request->body('markup_percentage') : (float)($prod['markup_percentage'] ?? 0);
         $marginPercentage = $request->body('margin_percentage') !== null ? (float)$request->body('margin_percentage') : (float)($prod['margin_percentage'] ?? 0);
         $autoPriceUpdate = $request->body('auto_price_update') !== null ? ($request->body('auto_price_update') ? 1 : 0) : (int)($prod['auto_price_update'] ?? 0);
+        $showOnStorefront = self::parseStorefrontFlag($request->body('show_on_storefront'));
+        if ($showOnStorefront === -1) {
+            Response::error('show_on_storefront must be true or false.', 422);
+            return;
+        }
+        $showOnStorefront = $showOnStorefront ?? (int)($prod['show_on_storefront'] ?? 1);
 
         // Validation: price values must be non-negative
         if ($purchasePrice < 0 || $sellingPrice < 0 || $wholesalePrice < 0) {
@@ -816,7 +843,7 @@ class ProductsController
                     cost_change_percent = ?, selling_price = ?, wholesale_price = ?,
                     pricing_mode = ?, markup_percentage = ?, margin_percentage = ?, auto_price_update = ?,
                     last_cost_update = " . ($costChanged ? "NOW()" : "last_cost_update") . ",
-                    minimum_stock = ?, supplier_id = ?, image_url = ?, status = ?
+                    minimum_stock = ?, supplier_id = ?, image_url = ?, show_on_storefront = ?, status = ?
                 WHERE id = ?
             ");
             $update->execute([
@@ -824,7 +851,7 @@ class ProductsController
                 $brand, $description, $unit, $purchasePrice, $previousCost,
                 $costChangePercent, $sellingPrice, $wholesalePrice,
                 $pricingMode, $markupPercentage, $marginPercentage, $autoPriceUpdate,
-                $minStock, $supplierId, $imageUrl, $status,
+                $minStock, $supplierId, $imageUrl, $showOnStorefront, $status,
                 $id
             ]);
 

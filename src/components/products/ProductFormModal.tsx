@@ -69,6 +69,7 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
     minimum_stock: '5',
     supplier_id: '' as string | number,
     image_url: '',
+    show_on_storefront: true,
     status: 'active' as 'active' | 'inactive',
     pricing_mode: 'FIXED' as 'FIXED' | 'MARKUP' | 'MARGIN',
     markup_percentage: '',
@@ -150,6 +151,7 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
         minimum_stock: productToEdit.minimum_stock?.toString() || '5',
         supplier_id: productToEdit.supplier_id || '',
         image_url: productToEdit.image_url || '',
+        show_on_storefront: productToEdit.show_on_storefront === undefined ? true : Boolean(Number(productToEdit.show_on_storefront)),
         status: (productToEdit.status as 'active' | 'inactive') || 'active',
         pricing_mode: productToEdit.pricing_mode || 'FIXED',
         markup_percentage: productToEdit.markup_percentage ? productToEdit.markup_percentage.toString() : '',
@@ -173,6 +175,7 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
         minimum_stock: settings.low_stock_threshold?.toString() || '5',
         supplier_id: suppliers.length > 0 ? suppliers[0].id : '',
         image_url: '',
+        show_on_storefront: true,
         status: 'active',
         pricing_mode: 'FIXED',
         markup_percentage: '20',
@@ -300,6 +303,7 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
       markup_percentage: formData.markup_percentage ? Number(formData.markup_percentage) : null,
       margin_percentage: formData.margin_percentage ? Number(formData.margin_percentage) : null,
       auto_price_update: Boolean(formData.auto_price_update),
+      show_on_storefront: Boolean(formData.show_on_storefront),
     };
 
     const endpoint = isEditing ? `/api/products/${productToEdit?.id}` : '/api/products';
@@ -957,6 +961,18 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
                   <option value="active">Active (Available for sale)</option>
                   <option value="inactive">Inactive (Temporarily hidden)</option>
                 </select>
+                <label className="flex items-start space-x-2 mt-3 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={formData.show_on_storefront}
+                    onChange={(e) => setFormData({ ...formData, show_on_storefront: e.target.checked })}
+                    className="mt-0.5 w-4 h-4 accent-amber-700"
+                  />
+                  <span>
+                    <span className="block text-xs font-semibold text-stone-700">Show on public storefront</span>
+                    <span className="block text-[11px] text-stone-500">Off = POS only. Customers will not see this item on the website.</span>
+                  </span>
+                </label>
               </div>
 
               <div className="sm:col-span-2">

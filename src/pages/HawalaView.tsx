@@ -10,9 +10,11 @@ import {
   ClipboardList,
   Trash2,
   CheckCircle2,
+  Printer,
 } from 'lucide-react';
 import { apiRequest } from '../services/api';
 import { useAuth } from '../context/AuthContext';
+import { useSettings } from '../context/SettingsContext';
 import { idempotencyKeyFor, IdempotencyRef } from '../utils/idempotency';
 
 // Hawala Hundi: a person in Saudi Arabia sends money through the
@@ -27,8 +29,10 @@ interface HawalaPayment {
   sender_name: string;
   receiver_name: string;
   receiver_mobile: string;
+  receiver_cnic?: string | null;
   amount: number;
   payment_date: string;
+  created_at?: string;
   status: 'ACTIVE' | 'VOID';
   note: string | null;
   created_by_name?: string;
@@ -67,6 +71,7 @@ interface HawalaOrder {
   order_date: string;
   note: string | null;
   status: 'ACTIVE' | 'VOID';
+  branch_name?: string | null;
   receivers: OrderReceiver[];
   receivers_count: number;
   paid_count: number;
@@ -104,11 +109,31 @@ const formatCnic = (v: string) => {
   if (d.length <= 12) return `${d.slice(0, 5)}-${d.slice(5)}`;
   return `${d.slice(0, 5)}-${d.slice(5, 12)}-${d.slice(12)}`;
 };
+const maskCnic = (v?: string | null) => {
+  if (!v) return '—';
+  if (v.includes('*')) return v;
+  const d = cnicDigits(v);
+  return d.length === 13 ? `${d.slice(0, 5)}-*******-${d.slice(12)}` : v;
+};
+interface HawalaReceipt {
+  title: string;
+  sender_name: string;
+  receiver_name: string;
+  receiver_mobile: string;
+  receiver_cnic?: string | null;
+  amount: number;
+  date_time: string;
+  paid_by?: string | null;
+  branch_name?: string | null;
+  note?: string | null;
+}
 const todayLocal = () => new Date().toLocaleDateString('en-CA');
 const currentMonth = () => todayLocal().slice(0, 7);
 
 export const HawalaView: React.FC = () => {
   const { user } = useAuth();
+  const { settings } = useSettings();
+  const [receipt, setReceipt] = useState<HawalaReceipt | null>(null);
   const isAdmin = user?.role === 'ADMIN';
 
   const [payments, setPayments] = useState<HawalaPayment[]>([]);
@@ -147,6 +172,7 @@ export const HawalaView: React.FC = () => {
     sender_name: '',
     receiver_name: '',
     receiver_mobile: '',
+    receiver_cnic: '',
     amount: '',
     note: '',
   });
@@ -246,6 +272,11 @@ export const HawalaView: React.FC = () => {
       focusField('hawala-payment-mobile');
       return;
     }
+    if (paymentForm.receiver_cnic.trim() && !isValidCnic(paymentForm.receiver_cnic)) {
+      setPaymentError('Receiver CNIC must be 13 digits, e.g. 35202-1234567-1, or leave it empty.');
+      focusField('hawala-payment-cnic');
+      return;
+    }
     const amount = Number(paymentForm.amount);
     if (!amount || amount <= 0) {
       setPaymentError('Enter the amount paid to the receiver.');
@@ -257,6 +288,7 @@ export const HawalaView: React.FC = () => {
       sender_name: paymentForm.sender_name.trim(),
       receiver_name: paymentForm.receiver_name.trim(),
       receiver_mobile: paymentForm.receiver_mobile.trim(),
+      receiver_cnic: paymentForm.receiver_cnic.trim() ? formatCnic(paymentForm.receiver_cnic) : undefined,
       amount,
       payment_date: todayLocal(),
       note: paymentForm.note.trim() || undefined,
@@ -273,7 +305,7 @@ export const HawalaView: React.FC = () => {
       if (res.success) {
         paymentIdempotencyRef.current = null;
         setShowPaymentModal(false);
-        setPaymentForm({ sender_name: '', receiver_name: '', receiver_mobile: '', amount: '', note: '' });
+        setPaymentForm({ sender_name: '', receiver_name: '', receiver_mobile: '', receiver_cnic: '', amount: '', note: '' });
         setSuccessMessage(res.message || 'Hawala payment recorded.');
         fetchData();
       } else {
@@ -770,7 +802,29 @@ export const HawalaView: React.FC = () => {
                             </p>
                           )}
                         </div>
-                        <span className="shrink-0 whitespace-nowrap text-xs font-black text-stone-900">{rs(r.amount)}</span>
+                        <div className="shrink-0 text-right space-y-1">
+                          <span className="block whitespace-nowrap text-xs font-black text-stone-900">{rs(r.amount)}</span>
+                          {paid && (
+                            <button
+                              type="button"
+                              onClick={() => setReceipt({
+                                title: 'Hawala Payment Receipt',
+                                sender_name: order.sender_name,
+                                receiver_name: r.receiver_name,
+                                receiver_mobile: r.receiver_mobile,
+                                receiver_cnic: r.receiver_cnic,
+                                amount: r.amount,
+                                date_time: r.paid_at || order.order_date,
+                                paid_by: r.paid_by_name,
+                                branch_name: order.branch_name,
+                                note: order.note,
+                              })}
+                              className="inline-flex items-center gap-1 px-2 py-1 border border-stone-300 text-stone-700 hover:bg-stone-50 rounded-lg text-[11px] font-bold"
+                            >
+                              <Printer className="w-3.5 h-3.5" /> Receipt
+                            </button>
+                          )}
+                        </div>
                       </li>
                     );
                   })}
@@ -807,7 +861,7 @@ export const HawalaView: React.FC = () => {
                   <th className="py-3 px-4">Note</th>
                   <th className="py-3 px-4 text-right">Amount</th>
                   <th className="py-3 px-4">Status</th>
-                  {isAdmin && <th className="py-3 px-4 text-right">Action</th>}
+                  <th className="py-3 px-4 text-right">Action</th>
                 </tr>
               </thead>
               <tbody>
@@ -818,6 +872,7 @@ export const HawalaView: React.FC = () => {
                     <td className="py-3 px-4">
                       <span className="font-semibold text-stone-900">{p.receiver_name}</span>
                       <span className="block text-stone-500">{p.receiver_mobile}</span>
+                      {p.receiver_cnic && <span className="block text-stone-500">CNIC {p.receiver_cnic}</span>}
                     </td>
                     <td className="py-3 px-4 text-stone-500">{p.note || '—'}</td>
                     <td className="py-3 px-4 text-right font-black text-stone-900">{rs(p.amount)}</td>
@@ -826,9 +881,30 @@ export const HawalaView: React.FC = () => {
                         {p.status}
                       </span>
                     </td>
-                    {isAdmin && (
-                      <td className="py-3 px-4 text-right">
+                    <td className="py-3 px-4 text-right">
+                      <div className="flex items-center justify-end gap-1.5">
                         {p.status === 'ACTIVE' && (
+                          <button
+                            type="button"
+                            onClick={() => setReceipt({
+                              title: 'Hawala Payment Receipt',
+                              sender_name: p.sender_name,
+                              receiver_name: p.receiver_name,
+                              receiver_mobile: p.receiver_mobile,
+                              receiver_cnic: p.receiver_cnic,
+                              amount: p.amount,
+                              date_time: p.created_at || p.payment_date,
+                              paid_by: p.created_by_name,
+                              branch_name: p.branch_name,
+                              note: p.note,
+                            })}
+                            className="shrink-0 whitespace-nowrap inline-flex items-center gap-1 px-2.5 py-1.5 border border-stone-300 text-stone-700 hover:bg-stone-50 rounded-lg text-[11px] font-bold transition-colors"
+                          >
+                            <Printer className="w-3.5 h-3.5" />
+                            <span>Receipt</span>
+                          </button>
+                        )}
+                        {isAdmin && p.status === 'ACTIVE' && (
                           <button
                             type="button"
                             onClick={() => { setVoidError(null); setVoidTarget(p); }}
@@ -838,8 +914,8 @@ export const HawalaView: React.FC = () => {
                             <span>Void</span>
                           </button>
                         )}
-                      </td>
-                    )}
+                      </div>
+                    </td>
                   </tr>
                 ))}
               </tbody>
@@ -1195,6 +1271,64 @@ export const HawalaView: React.FC = () => {
         </div>
       )}
 
+
+      {/* ================= MODAL: HAWALA RECEIPT ================= */}
+      {receipt && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/60 backdrop-blur-xs p-4">
+          <div className="bg-white rounded-xl shadow-2xl max-w-sm w-full max-h-[90dvh] overflow-y-auto p-5 space-y-4">
+            <div data-print-area className="text-stone-900">
+              <div className="text-center border-b border-dashed border-stone-300 pb-3">
+                <h3 className="text-base font-black">{settings.store_name || 'Store'}</h3>
+                {settings.address && <p className="text-[11px] text-stone-500">{settings.address}</p>}
+                <p className="text-xs font-bold mt-1">{receipt.title}</p>
+              </div>
+              <dl className="text-xs space-y-1.5 py-3">
+                <div className="flex justify-between gap-3"><dt className="text-stone-500">Sender</dt><dd className="font-semibold text-right">{receipt.sender_name}</dd></div>
+                <div className="flex justify-between gap-3"><dt className="text-stone-500">Receiver</dt><dd className="font-semibold text-right">{receipt.receiver_name}</dd></div>
+                <div className="flex justify-between gap-3"><dt className="text-stone-500">Mobile</dt><dd className="font-semibold text-right">{receipt.receiver_mobile}</dd></div>
+                <div className="flex justify-between gap-3"><dt className="text-stone-500">CNIC</dt><dd className="font-semibold text-right">{maskCnic(receipt.receiver_cnic)}</dd></div>
+                <div className="flex justify-between gap-3"><dt className="text-stone-500">Date / Time</dt><dd className="font-semibold text-right">{receipt.date_time}</dd></div>
+                {receipt.branch_name && (
+                  <div className="flex justify-between gap-3"><dt className="text-stone-500">Branch</dt><dd className="font-semibold text-right">{receipt.branch_name}</dd></div>
+                )}
+                {receipt.paid_by && (
+                  <div className="flex justify-between gap-3"><dt className="text-stone-500">Paid by</dt><dd className="font-semibold text-right">{receipt.paid_by}</dd></div>
+                )}
+                {receipt.note && (
+                  <div className="flex justify-between gap-3"><dt className="text-stone-500">Note / Token</dt><dd className="font-semibold text-right">{receipt.note}</dd></div>
+                )}
+              </dl>
+              <div className="border-t border-dashed border-stone-300 pt-3 flex justify-between items-center">
+                <span className="text-xs font-bold">Amount Paid</span>
+                <span className="text-base font-black">{rs(receipt.amount)}</span>
+              </div>
+              <p className="text-center text-[11px] text-stone-500 mt-4">
+                Received by: ____________________
+              </p>
+              <p className="text-center text-[10px] text-stone-400 mt-3">
+                Software design and develop by Abbas | WhatsApp: 0307 007 0074
+              </p>
+            </div>
+            <div className="flex flex-wrap justify-end gap-2 no-print">
+              <button
+                type="button"
+                onClick={() => setReceipt(null)}
+                className="shrink-0 whitespace-nowrap px-4 py-2 border border-stone-300 text-stone-700 rounded-lg text-xs font-semibold hover:bg-stone-50"
+              >
+                Close
+              </button>
+              <button
+                type="button"
+                onClick={() => window.print()}
+                className="shrink-0 whitespace-nowrap inline-flex items-center gap-1.5 px-4 py-2 bg-amber-700 hover:bg-amber-800 text-white rounded-lg text-xs font-bold"
+              >
+                <Printer className="w-4 h-4" /> Print Receipt
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* ================= MODAL: PAY RECEIVER ================= */}
       {showPaymentModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/60 backdrop-blur-xs p-4">
@@ -1261,6 +1395,23 @@ export const HawalaView: React.FC = () => {
                   onChange={(e) => { setPaymentForm({ ...paymentForm, receiver_mobile: e.target.value }); setPaymentError(null); }}
                   className={inputClass}
                 />
+              </div>
+
+              <div>
+                <label htmlFor="hawala-payment-cnic" className={labelClass}>
+                  Receiver CNIC (optional)
+                </label>
+                <input
+                  id="hawala-payment-cnic"
+                  type="text"
+                  inputMode="numeric"
+                  autoComplete="off"
+                  placeholder="35202-1234567-1"
+                  value={paymentForm.receiver_cnic}
+                  onChange={(e) => { setPaymentForm({ ...paymentForm, receiver_cnic: formatCnic(e.target.value) }); setPaymentError(null); }}
+                  className={inputClass}
+                />
+                <p className="text-[11px] text-stone-500 mt-1">Optional proof that this person received the cash.</p>
               </div>
 
               <div>

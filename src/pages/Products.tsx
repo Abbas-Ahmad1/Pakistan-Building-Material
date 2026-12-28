@@ -21,6 +21,8 @@ import {
   TrendingDown,
   SlidersHorizontal,
   History,
+  Globe,
+  EyeOff,
 } from 'lucide-react';
 
 export const Products: React.FC = () => {
@@ -143,6 +145,20 @@ export const Products: React.FC = () => {
     }, 200);
     return () => clearTimeout(timer);
   }, [search, selectedCategory, selectedBrand, stockFilter, statusFilter]);
+
+  const handleStorefrontToggle = async (product: Product) => {
+    const next = !(product.show_on_storefront === undefined ? true : Boolean(Number(product.show_on_storefront)));
+    const res = await apiRequest(`/api/products/${product.id}`, {
+      method: 'PUT',
+      body: JSON.stringify({ show_on_storefront: next }),
+    });
+    if (res.success) {
+      setProducts((prev) => prev.map((x) => x.id === product.id ? { ...x, show_on_storefront: next ? 1 : 0 } : x));
+      setAlertMessage({ type: 'success', text: next ? `"${product.name}" is now shown on the public storefront.` : `"${product.name}" is now POS only (hidden from storefront).` });
+    } else {
+      setAlertMessage({ type: 'error', text: res.message || 'Storefront visibility could not be changed.' });
+    }
+  };
 
   const handleDelete = async (product: Product) => {
     if (!window.confirm(`Are you sure you want to remove/discontinue "${product.name}"?`)) {
@@ -564,6 +580,16 @@ export const Products: React.FC = () => {
                                 className="p-2 text-stone-600 hover:text-stone-800 hover:bg-stone-50 rounded transition-colors"
                               >
                                 <Edit2 className="w-3.5 h-3.5" />
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={() => handleStorefrontToggle(p)}
+                                title={(p.show_on_storefront === undefined ? true : Boolean(Number(p.show_on_storefront))) ? 'Shown on public storefront - click to hide (POS only)' : 'POS only - click to show on public storefront'}
+                                aria-label={(p.show_on_storefront === undefined ? true : Boolean(Number(p.show_on_storefront))) ? 'Hide from public storefront' : 'Show on public storefront'}
+                                className={`p-2 rounded transition-colors ${(p.show_on_storefront === undefined ? true : Boolean(Number(p.show_on_storefront))) ? 'text-emerald-700 hover:bg-emerald-50' : 'text-stone-400 hover:bg-stone-100'}`}
+                              >
+                                {(p.show_on_storefront === undefined ? true : Boolean(Number(p.show_on_storefront))) ? <Globe className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
                               </button>
 
                               <button

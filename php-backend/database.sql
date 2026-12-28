@@ -1188,7 +1188,7 @@ CREATE TABLE `paint_card_claim_settlements` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 
--- 32d. HAWALA HUNDI (migration 027)
+-- 32d. HAWALA HUNDI (migrations 027, 030)
 DROP TABLE IF EXISTS `hawala_payments`;
 CREATE TABLE `hawala_payments` (
   `id` INT AUTO_INCREMENT PRIMARY KEY,
@@ -1197,6 +1197,7 @@ CREATE TABLE `hawala_payments` (
   `sender_name` VARCHAR(150) NOT NULL,
   `receiver_name` VARCHAR(150) NOT NULL,
   `receiver_mobile` VARCHAR(20) NOT NULL,
+  `receiver_cnic` VARCHAR(15) DEFAULT NULL,
   `amount` DECIMAL(12,2) NOT NULL,
   `payment_date` DATE NOT NULL,
   `status` ENUM('ACTIVE', 'VOID') NOT NULL DEFAULT 'ACTIVE',
@@ -1212,6 +1213,7 @@ CREATE TABLE `hawala_payments` (
   INDEX `idx_hawala_payments_branch_date` (`branch_id`, `payment_date`),
   INDEX `idx_hawala_payments_status` (`status`),
   INDEX `idx_hawala_payments_shift` (`shift_id`),
+  INDEX `idx_hawala_payments_cnic` (`receiver_cnic`),
   UNIQUE INDEX `uq_hawala_payments_idempotency` (`idempotency_key`),
   CONSTRAINT `fk_hawala_payments_branch` FOREIGN KEY (`branch_id`) REFERENCES `branches` (`id`),
   CONSTRAINT `fk_hawala_payments_shift` FOREIGN KEY (`shift_id`) REFERENCES `cash_drawer_shifts` (`id`) ON DELETE SET NULL,
@@ -1303,7 +1305,7 @@ CREATE TABLE `hawala_order_receivers` (
 
 
 -- 33. SCHEMA MIGRATIONS (Migration tracking)
--- NOTE: Migrations 001-029 are pre-applied in fresh installs: their schema changes
+-- NOTE: Migrations 001-030 are pre-applied in fresh installs: their schema changes
 -- are already reflected in the table definitions above and their data changes in
 -- seed.sql, so they are recorded here as applied to keep the migrator in sync.
 CREATE TABLE IF NOT EXISTS `schema_migrations` (
@@ -1350,7 +1352,8 @@ INSERT INTO `schema_migrations` (`migration`) VALUES
   ('026_product_storefront_visibility.sql'),
   ('027_hawala_hundi.sql'),
   ('028_hawala_orders.sql'),
-  ('029_hawala_receiver_cnic.sql')
+  ('029_hawala_receiver_cnic.sql'),
+  ('030_hawala_payment_cnic.sql')
 ON DUPLICATE KEY UPDATE `migration` = `migration`;
 
 SET FOREIGN_KEY_CHECKS = 1;

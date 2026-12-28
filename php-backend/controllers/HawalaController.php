@@ -136,6 +136,22 @@ class HawalaController
         return $exists;
     }
 
+    /** Whether migration 030 has run on this database. */
+    private static function paymentCnicColumnExists(PDO $pdo): bool
+    {
+        static $exists = null;
+        if ($exists === null) {
+            try {
+                $exists = (bool)$pdo->query(
+                    "SHOW COLUMNS FROM hawala_payments LIKE 'receiver_cnic'"
+                )->fetchColumn();
+            } catch (\Throwable $e) {
+                $exists = false;
+            }
+        }
+        return $exists;
+    }
+
     /**
      * GET /api/hawala
      * Query: status (ACTIVE|VOID|ALL), month (YYYY-MM),
@@ -195,6 +211,7 @@ class HawalaController
             $p['id'] = (int)$p['id'];
             $p['branch_id'] = (int)$p['branch_id'];
             $p['amount'] = (float)$p['amount'];
+            $p['receiver_cnic'] = self::cnicForRole($p['receiver_cnic'] ?? null, $isAdmin);
         }
         unset($p);
 
@@ -407,7 +424,7 @@ class HawalaController
             $existing = self::findByIdempotencyKey($pdo, 'hawala_payments', $idempotencyKey);
             if ($existing) {
                 Idempotency::assertHashMatches($existing['idempotency_request_hash'] ?? null, $idempotencyHash);
-                Response::success(self::paymentPayload($existing, true), 'Hawala payment already recorded. Returning the original entry.', 200);
+                Response::success(self::paymentPayload($existing, true, $isAdmin), 'Hawala payment already recorded. Returning the original entry.', 200);
                 return;
             }
         }
@@ -415,6 +432,11 @@ class HawalaController
         $senderName = trim((string)$request->body('sender_name', ''));
         $receiverName = trim((string)$request->body('receiver_name', ''));
         $receiverMobile = PhoneNumber::normalizePkMobile((string)$request->body('receiver_mobile', ''));
+        $rawCnic = $request->body('receiver_cnic', $request->body('cnic'));
+        $receiverCnic = ($rawCnic === null || trim((string)$rawCnic) === '')
+            ? null
+            : self::normalizeCnic($rawCnic);
+        $cnicProvided = $rawCnic !== null && trim((string)$rawCnic) !== '';
         $amount = round((float)$request->body('amount', 0), 2);
         $note = trim((string)$request->body('note', '')) ?: null;
         $today = date('Y-m-d');
@@ -437,6 +459,14 @@ class HawalaController
             Response::error('Enter a valid receiver mobile number, e.g. 03001234567.', 422);
             return;
         }
+        if ($cnicProvided && $receiverCnic === null) {
+            Response::error('Receiver CNIC must be 13 digits, e.g. 35202-1234567-1, or leave it empty.', 422);
+            return;
+        }
+        if ($receiverCnic !== null && !self::paymentCnicColumnExists($pdo)) {
+            Response::error('Hawala payment CNIC is not set up on this server yet. Please run migration 030 first.', 409);
+            return;
+        }
         if ($amount <= 0) {
             Response::error('Enter the amount paid to the receiver.', 422);
             return;
@@ -455,18 +485,33 @@ class HawalaController
                 return;
             }
 
-            $stmt = $pdo->prepare(
-                "INSERT INTO hawala_payments
-                    (branch_id, shift_id, sender_name, receiver_name, receiver_mobile,
-                     amount, payment_date, note, created_by,
-                     idempotency_key, idempotency_request_hash)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-            );
-            $stmt->execute([
-                $branchId, $shiftId, $senderName, $receiverName, $receiverMobile,
-                $amount, $paymentDate, $note, (int)$session['userId'],
-                $idempotencyKey, $idempotencyKey !== null ? $idempotencyHash : null,
-            ]);
+            if (self::paymentCnicColumnExists($pdo)) {
+                $stmt = $pdo->prepare(
+                    "INSERT INTO hawala_payments
+                        (branch_id, shift_id, sender_name, receiver_name, receiver_mobile,
+                         receiver_cnic, amount, payment_date, note, created_by,
+                         idempotency_key, idempotency_request_hash)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                );
+                $stmt->execute([
+                    $branchId, $shiftId, $senderName, $receiverName, $receiverMobile,
+                    $receiverCnic, $amount, $paymentDate, $note, (int)$session['userId'],
+                    $idempotencyKey, $idempotencyKey !== null ? $idempotencyHash : null,
+                ]);
+            } else {
+                $stmt = $pdo->prepare(
+                    "INSERT INTO hawala_payments
+                        (branch_id, shift_id, sender_name, receiver_name, receiver_mobile,
+                         amount, payment_date, note, created_by,
+                         idempotency_key, idempotency_request_hash)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                );
+                $stmt->execute([
+                    $branchId, $shiftId, $senderName, $receiverName, $receiverMobile,
+                    $amount, $paymentDate, $note, (int)$session['userId'],
+                    $idempotencyKey, $idempotencyKey !== null ? $idempotencyHash : null,
+                ]);
+            }
             $id = (int)$pdo->lastInsertId();
 
             Auth::logAudit(
@@ -474,7 +519,7 @@ class HawalaController
                 'CREATE_HAWALA_PAYMENT',
                 'Hawala',
                 $id,
-                "Paid hawala Rs. " . number_format($amount, 2) . " to {$receiverName} ({$receiverMobile}), sent by {$senderName}, drawer shift #{$shiftId}",
+                "Paid hawala Rs. " . number_format($amount, 2) . " to {$receiverName} ({$receiverMobile}" . ($receiverCnic !== null ? ", CNIC " . self::cnicForRole($receiverCnic, false) : "") . "), sent by {$senderName}, drawer shift #{$shiftId}",
                 $request->getClientIp()
             );
 
@@ -486,7 +531,7 @@ class HawalaController
                 $existing = self::findByIdempotencyKey($pdo, 'hawala_payments', $idempotencyKey);
                 if ($existing) {
                     Idempotency::assertHashMatches($existing['idempotency_request_hash'] ?? null, $idempotencyHash);
-                    Response::success(self::paymentPayload($existing, true), 'Hawala payment already recorded. Returning the original entry.', 200);
+                    Response::success(self::paymentPayload($existing, true, $isAdmin), 'Hawala payment already recorded. Returning the original entry.', 200);
                     return;
                 }
             }
@@ -503,6 +548,7 @@ class HawalaController
             'sender_name' => $senderName,
             'receiver_name' => $receiverName,
             'receiver_mobile' => $receiverMobile,
+            'receiver_cnic' => self::cnicForRole($receiverCnic, $isAdmin),
             'amount' => $amount,
             'payment_date' => $paymentDate,
             'status' => 'ACTIVE',
@@ -1253,7 +1299,7 @@ class HawalaController
         return $row ?: null;
     }
 
-    private static function paymentPayload(array $row, bool $replay): array
+    private static function paymentPayload(array $row, bool $replay, bool $isAdmin = true): array
     {
         return [
             'id' => (int)$row['id'],
@@ -1262,6 +1308,7 @@ class HawalaController
             'sender_name' => $row['sender_name'],
             'receiver_name' => $row['receiver_name'],
             'receiver_mobile' => $row['receiver_mobile'],
+            'receiver_cnic' => self::cnicForRole($row['receiver_cnic'] ?? null, $isAdmin),
             'amount' => (float)$row['amount'],
             'payment_date' => $row['payment_date'],
             'status' => $row['status'],
