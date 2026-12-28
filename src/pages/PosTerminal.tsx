@@ -2653,6 +2653,8 @@ export const PosTerminal: React.FC = () => {
                   </button>
                 </div>
 
+                {renderCustomerMobileFields('mobile')}
+
                 <div className="relative">
                   <button
                     type="button"
@@ -2894,7 +2896,6 @@ export const PosTerminal: React.FC = () => {
               {/* Checkout Breakdown (Mobile) */}
               <div className="p-4 bg-white space-y-3">
                 {renderQuotePriceWarning()}
-                {renderCustomerMobileFields('mobile')}
                 <div className="space-y-1.5 text-xs text-stone-600 bg-stone-50 p-3 rounded-xl border border-stone-200">
                   <div className="flex justify-between">
                     <span>Subtotal:</span>
