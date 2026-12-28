@@ -767,6 +767,97 @@ class CashDrawerController
         );
         $expStmt->execute([$shiftId]);
 
+        // Paint card claims (migration 025): cash paid out for a
+        // returned prize card leaves this drawer; cash claim money
+        // received back from the company enters it. VOID returns are
+        // excluded (void is only allowed while the shift is OPEN, so
+        // a closed report never changes). Tables may not exist until
+        // migration 025 runs, so guard instead of breaking the drawer.
+        $paintCardOut = 0.0;
+        $paintCardIn = 0.0;
+        static $paintTablesExist = null;
+        if ($paintTablesExist === null) {
+            try {
+                $paintTablesExist = (bool)$pdo->query(
+                    "SHOW TABLES LIKE 'paint_card_returns'"
+                )->fetchColumn();
+            } catch (\Throwable $e) {
+                $paintTablesExist = false;
+            }
+        }
+        if ($paintTablesExist) {
+            $paintOutStmt = $pdo->prepare(
+                "SELECT COALESCE(SUM(card_amount), 0) FROM paint_card_returns
+                 WHERE shift_id = ? AND status = 'ACTIVE'"
+            );
+            $paintOutStmt->execute([$shiftId]);
+            $paintCardOut = (float)$paintOutStmt->fetchColumn();
+
+            $paintInStmt = $pdo->prepare(
+                "SELECT COALESCE(SUM(amount), 0) FROM paint_card_claim_settlements
+                 WHERE shift_id = ? AND method = 'Cash'"
+            );
+            $paintInStmt->execute([$shiftId]);
+            $paintCardIn = (float)$paintInStmt->fetchColumn();
+        }
+
+        // Hawala Hundi (migration 027): cash paid to a receiver
+        // leaves this drawer; cash advance/settlement received from
+        // the client enters it. VOID payments are excluded (void is
+        // only allowed while the shift is OPEN). Guarded until the
+        // migration runs, like paint cards above.
+        $hawalaOut = 0.0;
+        $hawalaIn = 0.0;
+        static $hawalaTablesExist = null;
+        if ($hawalaTablesExist === null) {
+            try {
+                $hawalaTablesExist = (bool)$pdo->query(
+                    "SHOW TABLES LIKE 'hawala_payments'"
+                )->fetchColumn();
+            } catch (\Throwable $e) {
+                $hawalaTablesExist = false;
+            }
+        }
+        if ($hawalaTablesExist) {
+            $hawalaOutStmt = $pdo->prepare(
+                "SELECT COALESCE(SUM(amount), 0) FROM hawala_payments
+                 WHERE shift_id = ? AND status = 'ACTIVE'"
+            );
+            $hawalaOutStmt->execute([$shiftId]);
+            $hawalaOut = (float)$hawalaOutStmt->fetchColumn();
+
+            $hawalaInStmt = $pdo->prepare(
+                "SELECT COALESCE(SUM(amount), 0) FROM hawala_client_funds
+                 WHERE shift_id = ? AND method = 'Cash'"
+            );
+            $hawalaInStmt->execute([$shiftId]);
+            $hawalaIn = (float)$hawalaInStmt->fetchColumn();
+        }
+
+        // Hawala orders (migration 028): ticking a receiver pays cash
+        // out of this drawer, exactly like a direct hawala payment,
+        // so PAID receivers keyed to the shift add to hawala cash
+        // out. Unticking (ADMIN, shift OPEN) flips back to PENDING
+        // and the term drops out. Guarded until migration 028 runs.
+        static $hawalaOrderTablesExist = null;
+        if ($hawalaOrderTablesExist === null) {
+            try {
+                $hawalaOrderTablesExist = (bool)$pdo->query(
+                    "SHOW TABLES LIKE 'hawala_order_receivers'"
+                )->fetchColumn();
+            } catch (\Throwable $e) {
+                $hawalaOrderTablesExist = false;
+            }
+        }
+        if ($hawalaOrderTablesExist) {
+            $hawalaOrderOutStmt = $pdo->prepare(
+                "SELECT COALESCE(SUM(amount), 0) FROM hawala_order_receivers
+                 WHERE shift_id = ? AND status = 'PAID'"
+            );
+            $hawalaOrderOutStmt->execute([$shiftId]);
+            $hawalaOut += (float)$hawalaOrderOutStmt->fetchColumn();
+        }
+
         // Cash refunds out of THIS shift: sales-return refunds keyed to
         // the refund shift that paid them (sales_returns.shift_id,
         // migration 016; legacy NULL rows keep the original sale shift)
@@ -790,6 +881,10 @@ class CashDrawerController
             'supplier_reversal_cash_in_amount' => self::decimalToCents((string)$supplierReversalStmt->fetchColumn()) / 100,
             'settlement_allocations_on_cash_sales_amount' => self::decimalToCents((string)$settlementStmt->fetchColumn()) / 100,
             'drawer_expenses_amount' => self::decimalToCents((string)$expStmt->fetchColumn()) / 100,
+            'paint_card_cash_out_amount' => $paintCardOut,
+            'paint_card_claim_cash_in_amount' => $paintCardIn,
+            'hawala_cash_out_amount' => $hawalaOut,
+            'hawala_client_cash_in_amount' => $hawalaIn,
             'cash_refunds_amount' => self::decimalToCents((string)$refStmt->fetchColumn()) / 100,
         ];
     }
@@ -804,7 +899,11 @@ class CashDrawerController
             - (int)round(($metrics['supplier_cash_payments_amount'] ?? 0) * 100)
             + (int)round(($metrics['supplier_reversal_cash_in_amount'] ?? 0) * 100)
             - (int)round($metrics['cash_refunds_amount'] * 100)
-            - (int)round($metrics['drawer_expenses_amount'] * 100);
+            - (int)round($metrics['drawer_expenses_amount'] * 100)
+            - (int)round(($metrics['paint_card_cash_out_amount'] ?? 0) * 100)
+            + (int)round(($metrics['paint_card_claim_cash_in_amount'] ?? 0) * 100)
+            - (int)round(($metrics['hawala_cash_out_amount'] ?? 0) * 100)
+            + (int)round(($metrics['hawala_client_cash_in_amount'] ?? 0) * 100);
         return $cents / 100;
     }
 

@@ -1,0 +1,728 @@
+<?php
+declare(strict_types=1);
+
+namespace App\Controllers;
+
+use App\Core\Auth;
+use App\Core\Database;
+use App\Core\Idempotency;
+use App\Core\PhoneNumber;
+use App\Core\Request;
+use App\Core\Response;
+use PDO;
+
+/**
+ * Paint Card Claims (migration 025).
+ *
+ * Paint companies hide prize cards (Rs. 100/150/200) in paint cans.
+ * The painter/customer returns the card, the shop pays cash from the
+ * drawer, and the amount becomes a receivable (claim) against the
+ * supplier/company until the company pays it back (cash / bank /
+ * adjusted in a purchase bill). It is NOT an expense.
+ *
+ * Drawer rules mirror cash expenses/payments: a cash payout or cash
+ * claim receipt needs the signed-in user's own OPEN shift in the
+ * branch, and CashDrawerController::drawerCashMetrics counts these
+ * rows keyed to that shift, so expected closing cash moves with
+ * them. Voiding a return is ADMIN-only and refused once the shift
+ * is closed (a closed Z-report is never rewritten) or when the
+ * supplier's settlements already cover the money (voiding would
+ * make the outstanding claim negative).
+ */
+class PaintCardsController
+{
+    /** Own OPEN shift in the branch, locked; null when none. */
+    private static function lockOpenShift(PDO $pdo, int $userId, int $branchId): ?int
+    {
+        $stmt = $pdo->prepare(
+            "SELECT id FROM cash_drawer_shifts
+             WHERE status = 'OPEN' AND cashier_id = ? AND branch_id = ?
+             ORDER BY id DESC LIMIT 1 FOR UPDATE"
+        );
+        $stmt->execute([$userId, $branchId]);
+        $id = $stmt->fetchColumn();
+        return $id ? (int)$id : null;
+    }
+
+    /** Strict Y-m-d date or null (no strtotime rollovers). */
+    private static function parseDate(mixed $raw): ?string
+    {
+        if (!is_scalar($raw)) {
+            return null;
+        }
+        $raw = trim((string)$raw);
+        $candidate = \DateTimeImmutable::createFromFormat('!Y-m-d', $raw);
+        if ($candidate === false || $candidate->format('Y-m-d') !== $raw) {
+            return null;
+        }
+        return $raw;
+    }
+
+    /** Outstanding claim for a supplier inside the caller's branch scope. */
+    private static function outstandingClaim(PDO $pdo, int $supplierId, ?int $branchScope): float
+    {
+        $branchSql = $branchScope !== null ? ' AND branch_id = ?' : '';
+        $bindings = $branchScope !== null ? [$supplierId, $branchScope] : [$supplierId];
+
+        $paidStmt = $pdo->prepare(
+            "SELECT COALESCE(SUM(card_amount), 0) FROM paint_card_returns
+             WHERE supplier_id = ? AND status = 'ACTIVE'" . $branchSql
+        );
+        $paidStmt->execute($bindings);
+        $paidOut = (float)$paidStmt->fetchColumn();
+
+        $settledStmt = $pdo->prepare(
+            "SELECT COALESCE(SUM(amount), 0) FROM paint_card_claim_settlements
+             WHERE supplier_id = ?" . $branchSql
+        );
+        $settledStmt->execute($bindings);
+        $settled = (float)$settledStmt->fetchColumn();
+
+        return round($paidOut - $settled, 2);
+    }
+
+    /**
+     * GET /api/paint-cards
+     * Query: supplier_id, status (ACTIVE|VOID|all), month (YYYY-MM),
+     * branch_id (ADMIN only; cashier is pinned to their branch).
+     * Returns card returns + recent settlements + per-supplier claim
+     * summary + monthly summary + minimal supplier options (id/name/
+     * company only: the full suppliers list stays ADMIN-only, but a
+     * cashier paying cards needs the company dropdown).
+     */
+    public function index(Request $request, array $params = []): void
+    {
+        $session = Auth::requireAuth($request);
+        $isAdmin = ($session['role'] ?? '') === 'ADMIN';
+        $pdo = Database::getConnection();
+
+        $branchScope = null;
+        if (!$isAdmin) {
+            $branchScope = (int)$session['branchId'];
+        } elseif ($request->query('branch_id') !== null && $request->query('branch_id') !== ''
+            && $request->query('branch_id') !== 'all') {
+            $branchScope = (int)$request->query('branch_id');
+        }
+
+        $supplierId = (int)($request->query('supplier_id', 0));
+        $status = strtoupper(trim((string)$request->query('status', 'ACTIVE')));
+        if (!in_array($status, ['ACTIVE', 'VOID', 'ALL'], true)) {
+            $status = 'ACTIVE';
+        }
+        $month = trim((string)$request->query('month', date('Y-m')));
+        if (preg_match('/^\d{4}-\d{2}$/', $month) !== 1) {
+            $month = date('Y-m');
+        }
+        $limit = max(1, min(500, (int)$request->query('limit', 200)));
+
+        $where = ' WHERE 1=1';
+        $bindings = [];
+        if ($branchScope !== null) {
+            $where .= ' AND r.branch_id = :branch_scope';
+            $bindings[':branch_scope'] = $branchScope;
+        }
+        if ($supplierId > 0) {
+            $where .= ' AND r.supplier_id = :supplier_id';
+            $bindings[':supplier_id'] = $supplierId;
+        }
+        if ($status !== 'ALL') {
+            $where .= ' AND r.status = :status COLLATE utf8mb4_unicode_ci';
+            $bindings[':status'] = $status;
+        }
+
+        $stmt = $pdo->prepare(
+            "SELECT r.*, s.company AS supplier_company, s.name AS supplier_name,
+                    b.name AS branch_name, u.name AS created_by_name
+             FROM paint_card_returns r
+             JOIN suppliers s ON s.id = r.supplier_id
+             LEFT JOIN branches b ON b.id = r.branch_id
+             LEFT JOIN users u ON u.id = r.created_by"
+            . $where .
+            " ORDER BY r.return_date DESC, r.id DESC LIMIT :limit"
+        );
+        foreach ($bindings as $k => $v) {
+            $stmt->bindValue($k, $v);
+        }
+        $stmt->bindValue(':limit', $limit, PDO::PARAM_INT);
+        $stmt->execute();
+        $returns = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        foreach ($returns as &$r) {
+            $r['id'] = (int)$r['id'];
+            $r['supplier_id'] = (int)$r['supplier_id'];
+            $r['branch_id'] = (int)$r['branch_id'];
+            $r['card_amount'] = (float)$r['card_amount'];
+        }
+        unset($r);
+
+        // Per-supplier claim position in scope (all-time).
+        $claimWhere = $branchScope !== null ? ' WHERE r.branch_id = :branch_scope' : '';
+        $claimBindings = $branchScope !== null ? [':branch_scope' => $branchScope] : [];
+        $claimStmt = $pdo->prepare(
+            "SELECT s.id AS supplier_id, s.company, s.name,
+                    COUNT(r.id) AS cards_count,
+                    COALESCE(SUM(r.card_amount), 0) AS total_paid_out,
+                    COALESCE((SELECT SUM(st.amount) FROM paint_card_claim_settlements st
+                              WHERE st.supplier_id = s.id"
+                    . ($branchScope !== null ? ' AND st.branch_id = :branch_scope2' : '') .
+                    "), 0) AS claim_received
+             FROM paint_card_returns r
+             JOIN suppliers s ON s.id = r.supplier_id"
+            . $claimWhere .
+            ($claimWhere === '' ? ' WHERE' : ' AND') . " r.status = 'ACTIVE'
+             GROUP BY s.id, s.company, s.name
+             ORDER BY s.company ASC"
+        );
+        foreach ($claimBindings as $k => $v) {
+            $claimStmt->bindValue($k, $v);
+        }
+        if ($branchScope !== null) {
+            $claimStmt->bindValue(':branch_scope2', $branchScope);
+        }
+        $claimStmt->execute();
+        $claims = $claimStmt->fetchAll(PDO::FETCH_ASSOC);
+        foreach ($claims as &$c) {
+            $c['supplier_id'] = (int)$c['supplier_id'];
+            $c['cards_count'] = (int)$c['cards_count'];
+            $c['total_paid_out'] = (float)$c['total_paid_out'];
+            $c['claim_received'] = (float)$c['claim_received'];
+            $c['claim_outstanding'] = round($c['total_paid_out'] - $c['claim_received'], 2);
+        }
+        unset($c);
+        // MariaDB cannot ORDER BY an expression over aggregate aliases,
+        // so sort by outstanding claim here instead.
+        usort($claims, static fn($a, $b) => $b['claim_outstanding'] <=> $a['claim_outstanding']);
+
+        // Monthly summary for the requested month, same branch scope.
+        $monthBindings = [':month' => $month];
+        $monthBranch = '';
+        if ($branchScope !== null) {
+            $monthBranch = ' AND branch_id = :branch_scope';
+            $monthBindings[':branch_scope'] = $branchScope;
+        }
+        $monthReturnsStmt = $pdo->prepare(
+            "SELECT COUNT(*) AS cards, COALESCE(SUM(card_amount), 0) AS paid_out
+             FROM paint_card_returns
+             WHERE status = 'ACTIVE' AND DATE_FORMAT(return_date, '%Y-%m') COLLATE utf8mb4_unicode_ci = :month" . $monthBranch
+        );
+        $monthReturnsStmt->execute($monthBindings);
+        $monthReturns = $monthReturnsStmt->fetch(PDO::FETCH_ASSOC);
+
+        $monthSettledStmt = $pdo->prepare(
+            "SELECT COALESCE(SUM(amount), 0) AS received
+             FROM paint_card_claim_settlements
+             WHERE DATE_FORMAT(settlement_date, '%Y-%m') COLLATE utf8mb4_unicode_ci = :month" . $monthBranch
+        );
+        $monthSettledStmt->execute($monthBindings);
+        $monthReceived = (float)$monthSettledStmt->fetchColumn();
+
+        $totalOutstanding = 0.0;
+        foreach ($claims as $c) {
+            $totalOutstanding += $c['claim_outstanding'];
+        }
+
+        // Recent settlements (same supplier filter when given).
+        $settleWhere = ' WHERE 1=1';
+        $settleBindings = [];
+        if ($branchScope !== null) {
+            $settleWhere .= ' AND st.branch_id = :branch_scope';
+            $settleBindings[':branch_scope'] = $branchScope;
+        }
+        if ($supplierId > 0) {
+            $settleWhere .= ' AND st.supplier_id = :supplier_id';
+            $settleBindings[':supplier_id'] = $supplierId;
+        }
+        $settleStmt = $pdo->prepare(
+            "SELECT st.*, s.company AS supplier_company, s.name AS supplier_name,
+                    b.name AS branch_name, u.name AS created_by_name
+             FROM paint_card_claim_settlements st
+             JOIN suppliers s ON s.id = st.supplier_id
+             LEFT JOIN branches b ON b.id = st.branch_id
+             LEFT JOIN users u ON u.id = st.created_by"
+            . $settleWhere .
+            " ORDER BY st.settlement_date DESC, st.id DESC LIMIT 100"
+        );
+        $settleStmt->execute($settleBindings);
+        $settlements = $settleStmt->fetchAll(PDO::FETCH_ASSOC);
+        foreach ($settlements as &$st) {
+            $st['id'] = (int)$st['id'];
+            $st['supplier_id'] = (int)$st['supplier_id'];
+            $st['branch_id'] = (int)$st['branch_id'];
+            $st['amount'] = (float)$st['amount'];
+        }
+        unset($st);
+
+        $suppliers = $pdo->query(
+            "SELECT id, name, company FROM suppliers
+             WHERE status = 'ACTIVE' ORDER BY company ASC, name ASC"
+        )->fetchAll(PDO::FETCH_ASSOC);
+        foreach ($suppliers as &$s) {
+            $s['id'] = (int)$s['id'];
+        }
+        unset($s);
+
+        Response::success($returns, '', 200, [
+            'claims_by_supplier' => $claims,
+            'settlements' => $settlements,
+            'suppliers' => $suppliers,
+            'summary' => [
+                'month' => $month,
+                'cards_returned' => (int)$monthReturns['cards'],
+                'paid_out' => (float)$monthReturns['paid_out'],
+                'claim_received' => $monthReceived,
+                'claim_outstanding' => round($totalOutstanding, 2),
+            ],
+        ]);
+    }
+
+    /**
+     * POST /api/paint-cards — record a card return + cash payout.
+     * Cash always leaves the signed-in user's OPEN shift in the
+     * branch today, so return_date must be today (a backdated payout
+     * cannot come out of a live drawer). ADMIN may pick the branch,
+     * but still needs their own open shift there.
+     */
+    public function store(Request $request, array $params = []): void
+    {
+        $session = Auth::requireAuth($request);
+        $isAdmin = ($session['role'] ?? '') === 'ADMIN';
+        $idempotencyKey = Idempotency::parseKey($request);
+        $idempotencyHash = $idempotencyKey !== null
+            ? Idempotency::requestHash(
+                ['scope' => 'paint_card_return', 'user_id' => (int)$session['userId']],
+                $request->body()
+            )
+            : null;
+        $pdo = Database::getConnection();
+
+        if ($idempotencyKey !== null) {
+            $existing = self::findByIdempotencyKey($pdo, 'paint_card_returns', $idempotencyKey);
+            if ($existing) {
+                Idempotency::assertHashMatches($existing['idempotency_request_hash'] ?? null, $idempotencyHash);
+                Response::success(self::returnPayload($existing, true), 'Card return already recorded. Returning the original entry.', 200);
+                return;
+            }
+        }
+
+        $supplierId = (int)$request->body('supplier_id', 0);
+        $amount = round((float)$request->body('card_amount', 0), 2);
+        $cardNumber = trim((string)$request->body('card_number', '')) ?: null;
+        $paidToName = trim((string)$request->body('paid_to_name', ''));
+        $paidToMobile = PhoneNumber::normalizePkMobile((string)$request->body('paid_to_mobile', ''));
+        $today = date('Y-m-d');
+        $returnDate = self::parseDate($request->body('return_date', $today));
+
+        $branchId = (int)$session['branchId'];
+        $requestedBranch = $request->body('branch_id');
+        if ($requestedBranch !== null && $requestedBranch !== '' && (int)$requestedBranch !== $branchId) {
+            if (!$isAdmin) {
+                Response::error('Card return branch must be your session branch. Switch branch first.', 422);
+                return;
+            }
+            $branchId = (int)$requestedBranch;
+        }
+
+        if ($supplierId <= 0) {
+            Response::error('Select the paint company / supplier for this card.', 422);
+            return;
+        }
+        if ($amount <= 0) {
+            Response::error('Enter the card amount (for example 100, 150 or 200).', 422);
+            return;
+        }
+        if ($paidToName === '') {
+            Response::error('Enter the name of the person the card money was paid to.', 422);
+            return;
+        }
+        if ($paidToMobile === null) {
+            Response::error('Enter a valid mobile number for the person paid, e.g. 03001234567.', 422);
+            return;
+        }
+        if ($returnDate === null || $returnDate !== $today) {
+            Response::error('Card payout is cash from today\'s drawer, so the date must be today.', 422);
+            return;
+        }
+        if ($cardNumber !== null && strlen($cardNumber) > 100) {
+            Response::error('Card number is too long.', 422);
+            return;
+        }
+
+        Database::beginTransaction();
+        try {
+            $supplierStmt = $pdo->prepare(
+                "SELECT id, company, name FROM suppliers WHERE id = ? AND status = 'ACTIVE' LOCK IN SHARE MODE"
+            );
+            $supplierStmt->execute([$supplierId]);
+            $supplier = $supplierStmt->fetch(PDO::FETCH_ASSOC);
+            if (!$supplier) {
+                Database::rollBack();
+                Response::error('Selected paint company / supplier was not found.', 422);
+                return;
+            }
+
+            if ($cardNumber !== null) {
+                $dupStmt = $pdo->prepare(
+                    "SELECT id FROM paint_card_returns
+                     WHERE supplier_id = ? AND status = 'ACTIVE' AND card_number = ? COLLATE utf8mb4_unicode_ci
+                     LIMIT 1 FOR UPDATE"
+                );
+                $dupStmt->execute([$supplierId, $cardNumber]);
+                if ($dupStmt->fetchColumn()) {
+                    Database::rollBack();
+                    Response::error('This card number is already recorded for this company. The same card cannot be paid twice.', 409);
+                    return;
+                }
+            }
+
+            $shiftId = self::lockOpenShift($pdo, (int)$session['userId'], $branchId);
+            if ($shiftId === null) {
+                Database::rollBack();
+                Response::error('No open cash drawer shift found for your branch. Please open a shift before paying card money.', 409);
+                return;
+            }
+
+            $stmt = $pdo->prepare(
+                "INSERT INTO paint_card_returns
+                    (supplier_id, branch_id, shift_id, card_amount, card_number,
+                     paid_to_name, paid_to_mobile, return_date, created_by,
+                     idempotency_key, idempotency_request_hash)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            );
+            $stmt->execute([
+                $supplierId, $branchId, $shiftId, $amount, $cardNumber,
+                $paidToName, $paidToMobile, $returnDate, (int)$session['userId'],
+                $idempotencyKey, $idempotencyKey !== null ? $idempotencyHash : null,
+            ]);
+            $id = (int)$pdo->lastInsertId();
+
+            Auth::logAudit(
+                (int)$session['userId'],
+                'CREATE_PAINT_CARD_RETURN',
+                'PaintCards',
+                $id,
+                "Paid paint card Rs. " . number_format($amount, 2) . " to {$paidToName} ({$paidToMobile}) for {$supplier['company']}"
+                    . ($cardNumber !== null ? ", card {$cardNumber}" : '')
+                    . ", drawer shift #{$shiftId}",
+                $request->getClientIp()
+            );
+
+            Database::commit();
+        } catch (\PDOException $e) {
+            Database::rollBack();
+            if ($idempotencyKey !== null
+                && ((string)$e->getCode() === '23000' || str_contains($e->getMessage(), '1062'))) {
+                $existing = self::findByIdempotencyKey($pdo, 'paint_card_returns', $idempotencyKey);
+                if ($existing) {
+                    Idempotency::assertHashMatches($existing['idempotency_request_hash'] ?? null, $idempotencyHash);
+                    Response::success(self::returnPayload($existing, true), 'Card return already recorded. Returning the original entry.', 200);
+                    return;
+                }
+                Response::error('This card number is already recorded for this company. The same card cannot be paid twice.', 409);
+                return;
+            }
+            throw $e;
+        } catch (\Throwable $e) {
+            Database::rollBack();
+            throw $e;
+        }
+
+        Response::success([
+            'id' => $id,
+            'supplier_id' => $supplierId,
+            'branch_id' => $branchId,
+            'shift_id' => $shiftId,
+            'card_amount' => $amount,
+            'card_number' => $cardNumber,
+            'paid_to_name' => $paidToName,
+            'paid_to_mobile' => $paidToMobile,
+            'return_date' => $returnDate,
+            'status' => 'ACTIVE',
+        ], 'Card return recorded. The amount is now claimable from the company.', 201);
+    }
+
+    /**
+     * POST /api/paint-cards/{id}/void (ADMIN only)
+     * Reverses the drawer payout by flipping status to VOID (the
+     * drawer metric counts ACTIVE rows only). Refused when the
+     * payout shift is already closed, or when settlements against
+     * this supplier already cover the money.
+     */
+    public function voidReturn(Request $request, array $params = []): void
+    {
+        $session = Auth::requireAuth($request);
+        Auth::requireAdmin($session);
+        $id = (int)($params['id'] ?? 0);
+        $reason = trim((string)$request->body('reason', '')) ?: null;
+        $pdo = Database::getConnection();
+
+        Database::beginTransaction();
+        try {
+            $stmt = $pdo->prepare("SELECT * FROM paint_card_returns WHERE id = ? FOR UPDATE");
+            $stmt->execute([$id]);
+            $row = $stmt->fetch(PDO::FETCH_ASSOC);
+            if (!$row) {
+                Database::rollBack();
+                Response::error('Card return entry not found.', 404);
+                return;
+            }
+            if ($row['status'] === 'VOID') {
+                Database::rollBack();
+                Response::error('This card return is already void.', 409);
+                return;
+            }
+
+            if (!empty($row['shift_id'])) {
+                $shiftStmt = $pdo->prepare(
+                    "SELECT status FROM cash_drawer_shifts WHERE id = ? FOR UPDATE"
+                );
+                $shiftStmt->execute([(int)$row['shift_id']]);
+                if ($shiftStmt->fetchColumn() !== 'OPEN') {
+                    Database::rollBack();
+                    Response::error('This card was paid from a closed drawer shift; its Z-report cannot be rewritten. Record a correcting entry instead of voiding.', 409);
+                    return;
+                }
+            }
+
+            // Settlements are supplier-level: voiding must not push
+            // the outstanding claim below zero.
+            $outstanding = self::outstandingClaim($pdo, (int)$row['supplier_id'], null);
+            if (round($outstanding - (float)$row['card_amount'], 2) < 0) {
+                Database::rollBack();
+                Response::error('This card cannot be voided because claim money has already been received against this company. Settle the difference with the company instead.', 409);
+                return;
+            }
+
+            $pdo->prepare(
+                "UPDATE paint_card_returns
+                 SET status = 'VOID', void_reason = ?, voided_by = ?, voided_at = NOW()
+                 WHERE id = ?"
+            )->execute([$reason, (int)$session['userId'], $id]);
+
+            Auth::logAudit(
+                (int)$session['userId'],
+                'VOID_PAINT_CARD_RETURN',
+                'PaintCards',
+                $id,
+                "Voided paint card return #{$id} (Rs. " . number_format((float)$row['card_amount'], 2) . ")"
+                    . ($reason !== null ? ": {$reason}" : ''),
+                $request->getClientIp()
+            );
+
+            Database::commit();
+        } catch (\Throwable $e) {
+            Database::rollBack();
+            throw $e;
+        }
+
+        Response::success(['id' => $id, 'status' => 'VOID'], 'Card return voided. Drawer cash and company claim are reversed.');
+    }
+
+    /**
+     * POST /api/paint-cards/settlements — claim money received back
+     * from the supplier. Cash goes into the signed-in user's OPEN
+     * shift today; Bank / Adjusted in Purchase Bill never touch the
+     * drawer (ADMIN may backdate those, cashier today only). The
+     * supplier row is locked so concurrent settlements cannot claim
+     * more than the outstanding amount.
+     */
+    public function storeSettlement(Request $request, array $params = []): void
+    {
+        $session = Auth::requireAuth($request);
+        $isAdmin = ($session['role'] ?? '') === 'ADMIN';
+        $idempotencyKey = Idempotency::parseKey($request);
+        $idempotencyHash = $idempotencyKey !== null
+            ? Idempotency::requestHash(
+                ['scope' => 'paint_card_settlement', 'user_id' => (int)$session['userId']],
+                $request->body()
+            )
+            : null;
+        $pdo = Database::getConnection();
+
+        if ($idempotencyKey !== null) {
+            $existing = self::findByIdempotencyKey($pdo, 'paint_card_claim_settlements', $idempotencyKey);
+            if ($existing) {
+                Idempotency::assertHashMatches($existing['idempotency_request_hash'] ?? null, $idempotencyHash);
+                Response::success(self::settlementPayload($existing, true), 'Claim receipt already recorded. Returning the original entry.', 200);
+                return;
+            }
+        }
+
+        $supplierId = (int)$request->body('supplier_id', 0);
+        $amount = round((float)$request->body('amount', 0), 2);
+        $methodRaw = strtolower(trim((string)$request->body('method', 'Cash')));
+        $methods = [
+            'cash' => 'Cash',
+            'bank' => 'Bank',
+            'bank transfer' => 'Bank',
+            'adjusted in purchase bill' => 'Adjusted in Purchase Bill',
+            'adjusted' => 'Adjusted in Purchase Bill',
+            'purchase bill' => 'Adjusted in Purchase Bill',
+        ];
+        $method = $methods[$methodRaw] ?? null;
+        $note = trim((string)$request->body('note', '')) ?: null;
+        $today = date('Y-m-d');
+        $settlementDate = self::parseDate($request->body('settlement_date', $today));
+
+        $branchId = (int)$session['branchId'];
+        $requestedBranch = $request->body('branch_id');
+        if ($requestedBranch !== null && $requestedBranch !== '' && (int)$requestedBranch !== $branchId) {
+            if (!$isAdmin) {
+                Response::error('Claim receipt branch must be your session branch. Switch branch first.', 422);
+                return;
+            }
+            $branchId = (int)$requestedBranch;
+        }
+
+        if ($supplierId <= 0) {
+            Response::error('Select the paint company / supplier the claim was received from.', 422);
+            return;
+        }
+        if ($amount <= 0) {
+            Response::error('Enter the claim amount received.', 422);
+            return;
+        }
+        if ($method === null) {
+            Response::error('Method must be Cash, Bank, or Adjusted in Purchase Bill.', 422);
+            return;
+        }
+        if ($settlementDate === null || $settlementDate > $today) {
+            Response::error('Settlement date must be a valid date and cannot be in the future.', 422);
+            return;
+        }
+        if ($method === 'Cash' && $settlementDate !== $today) {
+            Response::error('Cash claim money goes into today\'s drawer, so the date must be today.', 422);
+            return;
+        }
+        if (!$isAdmin && $settlementDate !== $today) {
+            Response::error('Cashiers can only record claim receipts dated today. Ask an ADMIN for a backdated entry.', 422);
+            return;
+        }
+
+        Database::beginTransaction();
+        try {
+            // Lock the supplier row: serializes settlements (and the
+            // outstanding check) per company.
+            $supplierStmt = $pdo->prepare(
+                "SELECT id, company, name FROM suppliers WHERE id = ? AND status = 'ACTIVE' FOR UPDATE"
+            );
+            $supplierStmt->execute([$supplierId]);
+            $supplier = $supplierStmt->fetch(PDO::FETCH_ASSOC);
+            if (!$supplier) {
+                Database::rollBack();
+                Response::error('Selected paint company / supplier was not found.', 422);
+                return;
+            }
+
+            $outstanding = self::outstandingClaim($pdo, $supplierId, null);
+            if ($amount > $outstanding) {
+                Database::rollBack();
+                Response::error(
+                    'Claim received (Rs. ' . number_format($amount, 2) . ') is more than the outstanding claim from this company (Rs. '
+                    . number_format($outstanding, 2) . '). Check the amount.',
+                    422
+                );
+                return;
+            }
+
+            $shiftId = null;
+            if ($method === 'Cash') {
+                $shiftId = self::lockOpenShift($pdo, (int)$session['userId'], $branchId);
+                if ($shiftId === null) {
+                    Database::rollBack();
+                    Response::error('No open cash drawer shift found for your branch. Please open a shift before recording a cash claim receipt.', 409);
+                    return;
+                }
+            }
+
+            $stmt = $pdo->prepare(
+                "INSERT INTO paint_card_claim_settlements
+                    (supplier_id, branch_id, shift_id, amount, method,
+                     settlement_date, note, created_by,
+                     idempotency_key, idempotency_request_hash)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            );
+            $stmt->execute([
+                $supplierId, $branchId, $shiftId, $amount, $method,
+                $settlementDate, $note, (int)$session['userId'],
+                $idempotencyKey, $idempotencyKey !== null ? $idempotencyHash : null,
+            ]);
+            $id = (int)$pdo->lastInsertId();
+
+            Auth::logAudit(
+                (int)$session['userId'],
+                'CREATE_PAINT_CARD_SETTLEMENT',
+                'PaintCards',
+                $id,
+                "Received paint card claim Rs. " . number_format($amount, 2) . " from {$supplier['company']} via {$method}"
+                    . ($shiftId !== null ? ", drawer shift #{$shiftId}" : ''),
+                $request->getClientIp()
+            );
+
+            Database::commit();
+        } catch (\PDOException $e) {
+            Database::rollBack();
+            if ($idempotencyKey !== null
+                && ((string)$e->getCode() === '23000' || str_contains($e->getMessage(), '1062'))) {
+                $existing = self::findByIdempotencyKey($pdo, 'paint_card_claim_settlements', $idempotencyKey);
+                if ($existing) {
+                    Idempotency::assertHashMatches($existing['idempotency_request_hash'] ?? null, $idempotencyHash);
+                    Response::success(self::settlementPayload($existing, true), 'Claim receipt already recorded. Returning the original entry.', 200);
+                    return;
+                }
+            }
+            throw $e;
+        } catch (\Throwable $e) {
+            Database::rollBack();
+            throw $e;
+        }
+
+        Response::success([
+            'id' => $id,
+            'supplier_id' => $supplierId,
+            'branch_id' => $branchId,
+            'shift_id' => $shiftId,
+            'amount' => $amount,
+            'method' => $method,
+            'settlement_date' => $settlementDate,
+            'claim_outstanding' => round($outstanding - $amount, 2),
+        ], 'Claim receipt recorded.', 201);
+    }
+
+    private static function findByIdempotencyKey(PDO $pdo, string $table, string $key): ?array
+    {
+        $stmt = $pdo->prepare("SELECT * FROM {$table} WHERE idempotency_key = ? COLLATE utf8mb4_unicode_ci LIMIT 1");
+        $stmt->execute([$key]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        return $row ?: null;
+    }
+
+    private static function returnPayload(array $row, bool $replay): array
+    {
+        return [
+            'id' => (int)$row['id'],
+            'supplier_id' => (int)$row['supplier_id'],
+            'branch_id' => (int)$row['branch_id'],
+            'shift_id' => $row['shift_id'] !== null ? (int)$row['shift_id'] : null,
+            'card_amount' => (float)$row['card_amount'],
+            'card_number' => $row['card_number'],
+            'paid_to_name' => $row['paid_to_name'],
+            'paid_to_mobile' => $row['paid_to_mobile'],
+            'return_date' => $row['return_date'],
+            'status' => $row['status'],
+            'idempotent_replay' => $replay,
+        ];
+    }
+
+    private static function settlementPayload(array $row, bool $replay): array
+    {
+        return [
+            'id' => (int)$row['id'],
+            'supplier_id' => (int)$row['supplier_id'],
+            'branch_id' => (int)$row['branch_id'],
+            'shift_id' => $row['shift_id'] !== null ? (int)$row['shift_id'] : null,
+            'amount' => (float)$row['amount'],
+            'method' => $row['method'],
+            'settlement_date' => $row['settlement_date'],
+            'idempotent_replay' => $replay,
+        ];
+    }
+}

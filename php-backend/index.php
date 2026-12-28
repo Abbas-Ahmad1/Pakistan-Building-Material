@@ -74,6 +74,8 @@ use App\Controllers\CategoriesController;
 use App\Controllers\QuotationsController;
 use App\Controllers\InventoryController;
 use App\Controllers\ExpensesController;
+use App\Controllers\PaintCardsController;
+use App\Controllers\HawalaController;
 use App\Controllers\ReportsController;
 use App\Controllers\ZakatController;
 use App\Controllers\AuditLogsController;
@@ -265,6 +267,22 @@ $router->get('/api/expenses/categories', [ExpensesController::class, 'categories
 $router->get('/api/expenses', [ExpensesController::class, 'index']);
 $router->post('/api/expenses', [ExpensesController::class, 'store']);
 $router->delete('/api/expenses/{id}', [ExpensesController::class, 'destroy']);
+
+// Paint Card Claims Routes (card payout = supplier receivable, not expense)
+$router->get('/api/paint-cards', [PaintCardsController::class, 'index']);
+$router->post('/api/paint-cards', [PaintCardsController::class, 'store']);
+$router->post('/api/paint-cards/settlements', [PaintCardsController::class, 'storeSettlement']);
+$router->post('/api/paint-cards/{id}/void', [PaintCardsController::class, 'voidReturn']);
+
+// Hawala Hundi Routes (receiver payout = client receivable, not expense)
+$router->get('/api/hawala', [HawalaController::class, 'index']);
+$router->post('/api/hawala/payments', [HawalaController::class, 'storePayment']);
+$router->post('/api/hawala/funds', [HawalaController::class, 'storeFund']);
+$router->post('/api/hawala/payments/{id}/void', [HawalaController::class, 'voidPayment']);
+$router->post('/api/hawala/orders', [HawalaController::class, 'storeOrder']);
+$router->post('/api/hawala/orders/{id}/void', [HawalaController::class, 'voidOrder']);
+$router->post('/api/hawala/receivers/{id}/pay', [HawalaController::class, 'payReceiver']);
+$router->post('/api/hawala/receivers/{id}/unpay', [HawalaController::class, 'unpayReceiver']);
 
 // Reports & Financial Analytics Routes
 $router->get('/api/reports/profit-loss', [ReportsController::class, 'profitLoss']);

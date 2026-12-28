@@ -1,0 +1,1487 @@
+import React, { useState, useEffect, useRef, useCallback } from 'react';
+import {
+  ArrowLeftRight,
+  Plus,
+  RefreshCw,
+  X,
+  AlertCircle,
+  HandCoins,
+  Ban,
+  ClipboardList,
+  Trash2,
+  CheckCircle2,
+} from 'lucide-react';
+import { apiRequest } from '../services/api';
+import { useAuth } from '../context/AuthContext';
+import { idempotencyKeyFor, IdempotencyRef } from '../utils/idempotency';
+
+// Hawala Hundi: a person in Saudi Arabia sends money through the
+// client (hawala operator); the shop pays the receiver here from
+// shop cash. The client settles later or keeps advance money with
+// the shop. Client balance = advance + settlement - paid out.
+
+interface HawalaPayment {
+  id: number;
+  branch_id: number;
+  branch_name?: string;
+  sender_name: string;
+  receiver_name: string;
+  receiver_mobile: string;
+  amount: number;
+  payment_date: string;
+  status: 'ACTIVE' | 'VOID';
+  note: string | null;
+  created_by_name?: string;
+}
+
+interface ClientFund {
+  id: number;
+  branch_id: number;
+  type: 'ADVANCE' | 'SETTLEMENT';
+  amount: number;
+  method: string;
+  fund_date: string;
+  note: string | null;
+  branch_name?: string;
+  created_by_name?: string;
+}
+
+interface OrderReceiver {
+  id: number;
+  order_id: number;
+  receiver_name: string;
+  receiver_mobile: string;
+  receiver_cnic: string | null;
+  receiver_address: string | null;
+  amount: number;
+  status: 'PENDING' | 'PAID' | 'VOID';
+  paid_at: string | null;
+  paid_by_name?: string | null;
+}
+
+interface HawalaOrder {
+  id: number;
+  branch_id: number;
+  sender_name: string;
+  total_amount: number;
+  order_date: string;
+  note: string | null;
+  status: 'ACTIVE' | 'VOID';
+  receivers: OrderReceiver[];
+  receivers_count: number;
+  paid_count: number;
+  paid_amount: number;
+  pending_count: number;
+  pending_amount: number;
+}
+
+interface HawalaSummary {
+  month: string;
+  total_paid_out: number;
+  total_advance: number;
+  total_settlement: number;
+  total_received_from_client: number;
+  client_balance: number;
+  pending_receivable: number;
+  payments_count: number;
+  month_paid_out: number;
+  total_orders_count: number;
+  total_orders_amount: number;
+  order_paid_out: number;
+  order_receivers_paid_count: number;
+  pending_receivers_amount: number;
+  pending_receivers_count: number;
+}
+
+const rs = (n: number) => `Rs. ${Number(n || 0).toLocaleString()}`;
+// CNIC: 13 digits, shown as 35202-1234567-1. Cashiers receive it masked
+// from the server (35202-*******-1); a masked value means one is recorded.
+const cnicDigits = (v: string) => v.replace(/\D/g, '');
+const isValidCnic = (v: string) => cnicDigits(v).length === 13;
+const formatCnic = (v: string) => {
+  const d = cnicDigits(v).slice(0, 13);
+  if (d.length <= 5) return d;
+  if (d.length <= 12) return `${d.slice(0, 5)}-${d.slice(5)}`;
+  return `${d.slice(0, 5)}-${d.slice(5, 12)}-${d.slice(12)}`;
+};
+const todayLocal = () => new Date().toLocaleDateString('en-CA');
+const currentMonth = () => todayLocal().slice(0, 7);
+
+export const HawalaView: React.FC = () => {
+  const { user } = useAuth();
+  const isAdmin = user?.role === 'ADMIN';
+
+  const [payments, setPayments] = useState<HawalaPayment[]>([]);
+  const [funds, setFunds] = useState<ClientFund[]>([]);
+  const [orders, setOrders] = useState<HawalaOrder[]>([]);
+  const [ordersError, setOrdersError] = useState<string | null>(null);
+  const [togglingReceiverId, setTogglingReceiverId] = useState<number | null>(null);
+  const [summary, setSummary] = useState<HawalaSummary>({
+    month: currentMonth(),
+    total_paid_out: 0,
+    total_advance: 0,
+    total_settlement: 0,
+    total_received_from_client: 0,
+    client_balance: 0,
+    pending_receivable: 0,
+    payments_count: 0,
+    month_paid_out: 0,
+    total_orders_count: 0,
+    total_orders_amount: 0,
+    order_paid_out: 0,
+    order_receivers_paid_count: 0,
+    pending_receivers_amount: 0,
+    pending_receivers_count: 0,
+  });
+  const [isLoading, setIsLoading] = useState(true);
+  const [pageError, setPageError] = useState<string | null>(null);
+  const [successMessage, setSuccessMessage] = useState<string | null>(null);
+
+  // Filters
+  const [filterStatus, setFilterStatus] = useState('ACTIVE');
+  const [filterMonth, setFilterMonth] = useState(currentMonth());
+
+  // Payment modal
+  const [showPaymentModal, setShowPaymentModal] = useState(false);
+  const [paymentForm, setPaymentForm] = useState({
+    sender_name: '',
+    receiver_name: '',
+    receiver_mobile: '',
+    amount: '',
+    note: '',
+  });
+  const [paymentError, setPaymentError] = useState<string | null>(null);
+  const [isSavingPayment, setIsSavingPayment] = useState(false);
+  const paymentIdempotencyRef = useRef<IdempotencyRef>(null);
+
+  // Client money modal
+  const [showFundModal, setShowFundModal] = useState(false);
+  const [fundForm, setFundForm] = useState({
+    type: 'ADVANCE',
+    amount: '',
+    method: 'Cash',
+    fund_date: todayLocal(),
+    note: '',
+  });
+  const [fundError, setFundError] = useState<string | null>(null);
+  const [isSavingFund, setIsSavingFund] = useState(false);
+  const fundIdempotencyRef = useRef<IdempotencyRef>(null);
+
+  // Order modal (sender + receiver checklist)
+  const emptyReceiverRow = () => ({ name: '', mobile: '', cnic: '', address: '', amount: '' });
+  const [showOrderModal, setShowOrderModal] = useState(false);
+  const [orderForm, setOrderForm] = useState({
+    sender_name: '',
+    order_date: todayLocal(),
+    note: '',
+    receivers: [emptyReceiverRow()],
+  });
+  const [orderError, setOrderError] = useState<string | null>(null);
+  const [isSavingOrder, setIsSavingOrder] = useState(false);
+  const orderIdempotencyRef = useRef<IdempotencyRef>(null);
+  const [voidOrderTarget, setVoidOrderTarget] = useState<HawalaOrder | null>(null);
+  // Pay-confirm modal: ticking a receiver asks for their CNIC first
+  // (proof of who received the cash) before any money moves.
+  const [payTarget, setPayTarget] = useState<OrderReceiver | null>(null);
+  const [payCnic, setPayCnic] = useState('');
+  const [payError, setPayError] = useState<string | null>(null);
+  const [isPayingReceiver, setIsPayingReceiver] = useState(false);
+  const [isVoidingOrder, setIsVoidingOrder] = useState(false);
+
+  // Void confirm
+  const [voidTarget, setVoidTarget] = useState<HawalaPayment | null>(null);
+  const [voidError, setVoidError] = useState<string | null>(null);
+  const [isVoiding, setIsVoiding] = useState(false);
+
+  const fetchData = useCallback(async () => {
+    setIsLoading(true);
+    try {
+      const params = new URLSearchParams({
+        status: filterStatus,
+        month: filterMonth,
+      });
+      const res = await apiRequest<HawalaPayment[]>(`/api/hawala?${params.toString()}`);
+      if (res.success) {
+        setPayments(Array.isArray(res.data) ? res.data : []);
+        setFunds(res.funds || []);
+        setOrders(Array.isArray(res.orders) ? res.orders : []);
+        if (res.summary) setSummary(res.summary);
+        setPageError(null);
+      } else {
+        setPageError(res.message || 'Could not load hawala hundi record. Please try again.');
+      }
+    } catch (err: any) {
+      setPageError(err?.message || 'Could not load hawala hundi record. Please try again.');
+    } finally {
+      setIsLoading(false);
+    }
+  }, [filterStatus, filterMonth]);
+
+  useEffect(() => {
+    fetchData();
+  }, [fetchData]);
+
+  const focusField = (id: string) => {
+    window.setTimeout(() => document.getElementById(id)?.focus(), 50);
+  };
+
+  const submitPayment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPaymentError(null);
+    setSuccessMessage(null);
+
+    if (!paymentForm.sender_name.trim()) {
+      setPaymentError('Enter the sender name (the person who sent money from Saudi Arabia).');
+      focusField('hawala-payment-sender');
+      return;
+    }
+    if (!paymentForm.receiver_name.trim()) {
+      setPaymentError('Enter the receiver name (the person being paid here).');
+      focusField('hawala-payment-receiver');
+      return;
+    }
+    const mobileDigits = paymentForm.receiver_mobile.replace(/\D/g, '');
+    if (mobileDigits.length < 10) {
+      setPaymentError('Enter a valid receiver mobile number, e.g. 03001234567.');
+      focusField('hawala-payment-mobile');
+      return;
+    }
+    const amount = Number(paymentForm.amount);
+    if (!amount || amount <= 0) {
+      setPaymentError('Enter the amount paid to the receiver.');
+      focusField('hawala-payment-amount');
+      return;
+    }
+
+    const payload = {
+      sender_name: paymentForm.sender_name.trim(),
+      receiver_name: paymentForm.receiver_name.trim(),
+      receiver_mobile: paymentForm.receiver_mobile.trim(),
+      amount,
+      payment_date: todayLocal(),
+      note: paymentForm.note.trim() || undefined,
+    };
+
+    setIsSavingPayment(true);
+    try {
+      const key = idempotencyKeyFor(paymentIdempotencyRef, payload, 'hawala-payment');
+      const res = await apiRequest('/api/hawala/payments', {
+        method: 'POST',
+        headers: { 'Idempotency-Key': key },
+        body: JSON.stringify(payload),
+      });
+      if (res.success) {
+        paymentIdempotencyRef.current = null;
+        setShowPaymentModal(false);
+        setPaymentForm({ sender_name: '', receiver_name: '', receiver_mobile: '', amount: '', note: '' });
+        setSuccessMessage(res.message || 'Hawala payment recorded.');
+        fetchData();
+      } else {
+        setPaymentError(res.message || 'Could not record the hawala payment. Please check the details and try again.');
+      }
+    } catch (err: any) {
+      setPaymentError(err?.message || 'Could not record the hawala payment. Please try again.');
+    } finally {
+      setIsSavingPayment(false);
+    }
+  };
+
+  const submitFund = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setFundError(null);
+    setSuccessMessage(null);
+
+    const amount = Number(fundForm.amount);
+    if (!amount || amount <= 0) {
+      setFundError('Enter the amount received from the client.');
+      focusField('hawala-fund-amount');
+      return;
+    }
+    if (!fundForm.fund_date) {
+      setFundError('Select the date the client money was received.');
+      focusField('hawala-fund-date');
+      return;
+    }
+
+    const payload = {
+      type: fundForm.type,
+      amount,
+      method: fundForm.method,
+      fund_date: fundForm.fund_date,
+      note: fundForm.note.trim() || undefined,
+    };
+
+    setIsSavingFund(true);
+    try {
+      const key = idempotencyKeyFor(fundIdempotencyRef, payload, 'hawala-fund');
+      const res = await apiRequest('/api/hawala/funds', {
+        method: 'POST',
+        headers: { 'Idempotency-Key': key },
+        body: JSON.stringify(payload),
+      });
+      if (res.success) {
+        fundIdempotencyRef.current = null;
+        setShowFundModal(false);
+        setFundForm({ type: 'ADVANCE', amount: '', method: 'Cash', fund_date: todayLocal(), note: '' });
+        setSuccessMessage(res.message || 'Client money recorded.');
+        fetchData();
+      } else {
+        setFundError(res.message || 'Could not record the client money. Please check the details and try again.');
+      }
+    } catch (err: any) {
+      setFundError(err?.message || 'Could not record the client money. Please try again.');
+    } finally {
+      setIsSavingFund(false);
+    }
+  };
+
+
+  const orderTotal = orderForm.receivers.reduce((sum, r) => sum + (Number(r.amount) || 0), 0);
+
+  const updateReceiverRow = (index: number, field: string, value: string) => {
+    setOrderForm((prev) => ({
+      ...prev,
+      receivers: prev.receivers.map((r, i) => (i === index ? { ...r, [field]: value } : r)),
+    }));
+    setOrderError(null);
+  };
+
+  const submitOrder = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setOrderError(null);
+    setSuccessMessage(null);
+
+    if (!orderForm.sender_name.trim()) {
+      setOrderError('Enter the sender name (the person who sent money from Saudi Arabia).');
+      focusField('hawala-order-sender');
+      return;
+    }
+    if (!orderForm.order_date) {
+      setOrderError('Select the order date.');
+      focusField('hawala-order-date');
+      return;
+    }
+    for (let i = 0; i < orderForm.receivers.length; i++) {
+      const r = orderForm.receivers[i];
+      if (!r.name.trim()) {
+        setOrderError(`Enter receiver ${i + 1} name.`);
+        focusField(`hawala-order-receiver-${i}-name`);
+        return;
+      }
+      if (r.mobile.replace(/\D/g, '').length < 10) {
+        setOrderError(`Enter a valid mobile number for receiver ${i + 1} (${r.name.trim()}), e.g. 03001234567.`);
+        focusField(`hawala-order-receiver-${i}-mobile`);
+        return;
+      }
+      if (r.cnic.trim() && !isValidCnic(r.cnic)) {
+        setOrderError(`Enter a valid 13-digit CNIC for receiver ${i + 1} (${r.name.trim()}), e.g. 35202-1234567-1, or leave it blank.`);
+        focusField(`hawala-order-receiver-${i}-cnic`);
+        return;
+      }
+      if (!Number(r.amount) || Number(r.amount) <= 0) {
+        setOrderError(`Enter the amount for receiver ${i + 1} (${r.name.trim()}).`);
+        focusField(`hawala-order-receiver-${i}-amount`);
+        return;
+      }
+    }
+
+    const payload = {
+      sender_name: orderForm.sender_name.trim(),
+      order_date: orderForm.order_date,
+      note: orderForm.note.trim() || undefined,
+      receivers: orderForm.receivers.map((r) => ({
+        name: r.name.trim(),
+        mobile: r.mobile.trim(),
+        cnic: r.cnic.trim() ? formatCnic(r.cnic) : undefined,
+        address: r.address.trim() || undefined,
+        amount: Number(r.amount),
+      })),
+    };
+
+    setIsSavingOrder(true);
+    try {
+      const key = idempotencyKeyFor(orderIdempotencyRef, payload, 'hawala-order');
+      const res = await apiRequest('/api/hawala/orders', {
+        method: 'POST',
+        headers: { 'Idempotency-Key': key },
+        body: JSON.stringify(payload),
+      });
+      if (res.success) {
+        orderIdempotencyRef.current = null;
+        setShowOrderModal(false);
+        setOrderForm({ sender_name: '', order_date: todayLocal(), note: '', receivers: [emptyReceiverRow()] });
+        setSuccessMessage(res.message || 'Hawala order recorded.');
+        fetchData();
+      } else {
+        setOrderError(res.message || 'Could not record the hawala order. Please check the details and try again.');
+      }
+    } catch (err: any) {
+      setOrderError(err?.message || 'Could not record the hawala order. Please try again.');
+    } finally {
+      setIsSavingOrder(false);
+    }
+  };
+
+  // Tick opens the CNIC confirm modal first (proof of who received
+  // the cash); confirming pays from the open shift. Untick (ADMIN)
+  // reverses directly. On failure the checkbox stays as it was
+  // (state comes from the server list).
+  const toggleReceiver = async (receiver: OrderReceiver) => {
+    if (togglingReceiverId !== null || isPayingReceiver) return;
+    if (receiver.status === 'PENDING') {
+      setOrdersError(null);
+      setSuccessMessage(null);
+      setPayError(null);
+      // Prefill a known full CNIC (ADMIN). A masked one (cashier)
+      // stays blank: leaving it blank uses the recorded CNIC.
+      setPayCnic(receiver.receiver_cnic && !receiver.receiver_cnic.includes('*')
+        ? receiver.receiver_cnic
+        : '');
+      setPayTarget(receiver);
+      return;
+    }
+    if (!isAdmin) return;
+    setOrdersError(null);
+    setSuccessMessage(null);
+    setTogglingReceiverId(receiver.id);
+    try {
+      const res = await apiRequest(
+        `/api/hawala/receivers/${receiver.id}/unpay`,
+        { method: 'POST', body: JSON.stringify({}) }
+      );
+      if (res.success) {
+        setSuccessMessage(res.message || 'Receiver is Pending again.');
+        await fetchData();
+      } else {
+        setOrdersError(res.message || 'Could not update this receiver. Please try again.');
+      }
+    } catch (err: any) {
+      setOrdersError(err?.message || 'Could not update this receiver. Please try again.');
+    } finally {
+      setTogglingReceiverId(null);
+    }
+  };
+
+  const submitPayReceiver = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!payTarget) return;
+    const recordedMasked = !!payTarget.receiver_cnic?.includes('*');
+    if (!payCnic.trim() && !recordedMasked) {
+      setPayError(`Enter the receiver CNIC for ${payTarget.receiver_name} before paying, e.g. 35202-1234567-1. The CNIC is the proof this person received the cash.`);
+      focusField('hawala-pay-cnic');
+      return;
+    }
+    if (payCnic.trim() && !isValidCnic(payCnic)) {
+      setPayError(`Enter a valid 13-digit CNIC for ${payTarget.receiver_name}, e.g. 35202-1234567-1. The receiver stays Pending until the CNIC is recorded.`);
+      focusField('hawala-pay-cnic');
+      return;
+    }
+    setPayError(null);
+    setIsPayingReceiver(true);
+    try {
+      const res = await apiRequest(`/api/hawala/receivers/${payTarget.id}/pay`, {
+        method: 'POST',
+        body: JSON.stringify(payCnic.trim() ? { cnic: formatCnic(payCnic) } : {}),
+      });
+      if (res.success) {
+        setPayTarget(null);
+        setPayCnic('');
+        setSuccessMessage(res.message || 'Receiver marked Paid.');
+        await fetchData();
+      } else {
+        setPayError(res.message || 'Could not mark this receiver Paid. Please try again.');
+      }
+    } catch (err: any) {
+      setPayError(err?.message || 'Could not mark this receiver Paid. Please try again.');
+    } finally {
+      setIsPayingReceiver(false);
+    }
+  };
+
+  const submitVoidOrder = async () => {
+    if (!voidOrderTarget) return;
+    setOrdersError(null);
+    setSuccessMessage(null);
+    setIsVoidingOrder(true);
+    try {
+      const res = await apiRequest(`/api/hawala/orders/${voidOrderTarget.id}/void`, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      if (res.success) {
+        setVoidOrderTarget(null);
+        setSuccessMessage(res.message || 'Hawala order voided.');
+        fetchData();
+      } else {
+        setVoidOrderTarget(null);
+        setOrdersError(res.message || 'Could not void this hawala order.');
+      }
+    } catch (err: any) {
+      setVoidOrderTarget(null);
+      setOrdersError(err?.message || 'Could not void this hawala order.');
+    } finally {
+      setIsVoidingOrder(false);
+    }
+  };
+
+  const submitVoid = async () => {
+    if (!voidTarget) return;
+    setVoidError(null);
+    setSuccessMessage(null);
+    setIsVoiding(true);
+    try {
+      const res = await apiRequest(`/api/hawala/payments/${voidTarget.id}/void`, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      if (res.success) {
+        setVoidTarget(null);
+        setSuccessMessage(res.message || 'Hawala payment voided.');
+        fetchData();
+      } else {
+        setVoidError(res.message || 'Could not void this hawala payment.');
+      }
+    } catch (err: any) {
+      setVoidError(err?.message || 'Could not void this hawala payment.');
+    } finally {
+      setIsVoiding(false);
+    }
+  };
+
+  const inputClass =
+    'w-full min-w-0 px-3 py-2.5 bg-white border border-stone-300 rounded-lg text-sm text-stone-900 placeholder-stone-400 focus:outline-none focus:border-amber-600 focus:ring-2 focus:ring-amber-600/20';
+  const labelClass = 'block text-xs font-bold text-stone-700 mb-1';
+  const receivable = summary.client_balance < 0;
+
+  return (
+    <div className="flex-1 p-3 sm:p-6 lg:p-8 bg-stone-50 overflow-y-auto space-y-4">
+      {/* Header */}
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0">
+          <h1 className="text-xl lg:text-2xl font-black text-stone-900 tracking-tight flex items-center gap-2">
+            <ArrowLeftRight className="w-6 h-6 text-amber-600 shrink-0" />
+            <span>Hawala Hundi</span>
+          </h1>
+          <p className="text-xs text-stone-600 mt-0.5">
+            Money sent from Saudi Arabia is paid to the receiver here from shop cash. The client settles later, or keeps advance money with the shop.
+          </p>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            onClick={() => { setOrderError(null); setShowOrderModal(true); }}
+            className="shrink-0 whitespace-nowrap inline-flex items-center gap-1.5 px-3.5 py-2 bg-emerald-700 hover:bg-emerald-800 text-white rounded-lg text-xs font-bold shadow-xs transition-colors"
+          >
+            <ClipboardList className="w-4 h-4" />
+            <span>New Order</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => { setPaymentError(null); setShowPaymentModal(true); }}
+            className="shrink-0 whitespace-nowrap inline-flex items-center gap-1.5 px-3.5 py-2 bg-amber-700 hover:bg-amber-800 text-white rounded-lg text-xs font-bold shadow-xs transition-colors"
+          >
+            <Plus className="w-4 h-4" />
+            <span>Pay Receiver</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => { setFundError(null); setShowFundModal(true); }}
+            className="shrink-0 whitespace-nowrap inline-flex items-center gap-1.5 px-3.5 py-2 bg-stone-900 hover:bg-stone-800 text-white rounded-lg text-xs font-bold shadow-xs transition-colors"
+          >
+            <HandCoins className="w-4 h-4" />
+            <span>Client Money</span>
+          </button>
+          <button
+            type="button"
+            onClick={fetchData}
+            title="Refresh"
+            aria-label="Refresh"
+            className="shrink-0 p-2 border border-stone-300 bg-white rounded-lg text-stone-600 hover:text-stone-900 hover:bg-stone-100 transition-colors"
+          >
+            <RefreshCw className={`w-4 h-4 ${isLoading ? 'animate-spin' : ''}`} />
+          </button>
+        </div>
+      </div>
+
+      {pageError && (
+        <div role="alert" className="p-3.5 rounded-lg bg-red-50 border border-red-200 text-red-800 text-xs font-semibold flex items-start gap-2">
+          <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+          <span>{pageError}</span>
+        </div>
+      )}
+      {successMessage && (
+        <div className="p-3.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-semibold">
+          {successMessage}
+        </div>
+      )}
+
+      {/* Summary */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-2 sm:gap-3">
+        <div className="bg-white border border-stone-200 rounded-xl p-3">
+          <span className="block text-[11px] uppercase font-bold text-stone-500">Total Paid Out ({summary.payments_count} payments)</span>
+          <span className="text-lg font-black text-stone-900">{rs(summary.total_paid_out)}</span>
+        </div>
+        <div className="bg-white border border-stone-200 rounded-xl p-3">
+          <span className="block text-[11px] uppercase font-bold text-stone-500">
+            {receivable ? 'Receivable from Client' : 'Advance Balance (Client Money with Shop)'}
+          </span>
+          <span className={`text-lg font-black ${receivable ? 'text-rose-700' : 'text-emerald-700'}`}>
+            {rs(Math.abs(summary.client_balance))}
+          </span>
+        </div>
+        <div className="bg-white border border-stone-200 rounded-xl p-3">
+          <span className="block text-[11px] uppercase font-bold text-stone-500">Total Received from Client</span>
+          <span className="text-lg font-black text-emerald-700">{rs(summary.total_received_from_client)}</span>
+          <span className="block text-[11px] text-stone-500">
+            Advance {rs(summary.total_advance)} · Settlement {rs(summary.total_settlement)}
+          </span>
+        </div>
+        <div className="bg-white border border-stone-200 rounded-xl p-3">
+          <span className="block text-[11px] uppercase font-bold text-stone-500">Paid Out (This Month)</span>
+          <span className="text-lg font-black text-stone-900">{rs(summary.month_paid_out)}</span>
+        </div>
+        <div className="bg-white border border-stone-200 rounded-xl p-3">
+          <span className="block text-[11px] uppercase font-bold text-stone-500">Total Orders</span>
+          <span className="text-lg font-black text-stone-900">{summary.total_orders_count}</span>
+        </div>
+        <div className="bg-white border border-stone-200 rounded-xl p-3">
+          <span className="block text-[11px] uppercase font-bold text-stone-500">Total Order Amount</span>
+          <span className="text-lg font-black text-stone-900">{rs(summary.total_orders_amount)}</span>
+        </div>
+        <div className="bg-white border border-stone-200 rounded-xl p-3">
+          <span className="block text-[11px] uppercase font-bold text-stone-500">Paid to Receivers ({summary.order_receivers_paid_count})</span>
+          <span className="text-lg font-black text-emerald-700">{rs(summary.order_paid_out)}</span>
+        </div>
+        <div className="bg-white border border-stone-200 rounded-xl p-3">
+          <span className="block text-[11px] uppercase font-bold text-stone-500">Pending Receivers ({summary.pending_receivers_count})</span>
+          <span className="text-lg font-black text-amber-700">{rs(summary.pending_receivers_amount)}</span>
+        </div>
+      </div>
+
+      {/* Filters */}
+      <div className="flex flex-wrap gap-2">
+        <select
+          aria-label="Filter by status"
+          value={filterStatus}
+          onChange={(e) => setFilterStatus(e.target.value)}
+          className="shrink-0 px-3 py-2 bg-white border border-stone-300 rounded-lg text-xs font-semibold focus:outline-none focus:ring-2 focus:ring-amber-600/30"
+        >
+          <option value="ACTIVE">Active</option>
+          <option value="VOID">Void</option>
+          <option value="ALL">All</option>
+        </select>
+        <input
+          type="month"
+          aria-label="Summary month"
+          value={filterMonth}
+          onChange={(e) => setFilterMonth(e.target.value || currentMonth())}
+          className="shrink-0 px-3 py-2 bg-white border border-stone-300 rounded-lg text-xs font-semibold focus:outline-none focus:ring-2 focus:ring-amber-600/30"
+        />
+      </div>
+
+
+      {/* Orders with receiver checklist */}
+      <div className="bg-white rounded-xl border border-stone-200 shadow-xs overflow-hidden">
+        <div className="p-4 bg-stone-900 text-white">
+          <h2 className="font-bold text-sm">Hawala Orders</h2>
+          <p className="text-[11px] text-stone-400">
+            One order, many receivers. Tick the checkbox when you hand a person the cash and enter their CNIC as proof — it goes out of your open drawer shift.
+          </p>
+        </div>
+        {ordersError && (
+          <div role="alert" className="m-3 p-3.5 rounded-lg bg-red-50 border border-red-200 text-red-800 text-xs font-semibold flex items-start gap-2">
+            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+            <span>{ordersError}</span>
+          </div>
+        )}
+        {orders.length === 0 ? (
+          <div className="py-10 text-center text-stone-400 text-xs px-4">
+            No hawala orders yet. Use the New Order button when one order has money for several people.
+          </div>
+        ) : (
+          <div className="divide-y divide-stone-200">
+            {orders.map((order) => (
+              <div key={order.id} className={`p-3 sm:p-4 space-y-2 ${order.status === 'VOID' ? 'opacity-50' : ''}`}>
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <p className="text-sm font-black text-stone-900">
+                      {order.sender_name}
+                      <span className="ml-2 text-xs font-bold text-stone-500">{order.order_date}</span>
+                      {order.status === 'VOID' && (
+                        <span className="ml-2 px-2 py-0.5 rounded text-[11px] font-bold bg-stone-200 text-stone-600">VOID</span>
+                      )}
+                    </p>
+                    <p className="text-[11px] text-stone-500">
+                      Order total {rs(order.total_amount)} · Paid {order.paid_count}/{order.receivers_count} ({rs(order.paid_amount)})
+                      {order.pending_count > 0 && <> · Pending {order.pending_count} ({rs(order.pending_amount)})</>}
+                      {order.note && <> · {order.note}</>}
+                    </p>
+                  </div>
+                  {isAdmin && order.status === 'ACTIVE' && order.paid_count === 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setVoidOrderTarget(order)}
+                      className="shrink-0 whitespace-nowrap inline-flex items-center gap-1 px-2.5 py-1.5 border border-rose-300 text-rose-700 hover:bg-rose-50 rounded-lg text-[11px] font-bold transition-colors"
+                    >
+                      <Ban className="w-3.5 h-3.5" />
+                      <span>Void Order</span>
+                    </button>
+                  )}
+                </div>
+                <ul className="space-y-1.5">
+                  {order.receivers.map((r) => {
+                    const paid = r.status === 'PAID';
+                    const disabled =
+                      togglingReceiverId !== null ||
+                      order.status === 'VOID' ||
+                      r.status === 'VOID' ||
+                      (paid && !isAdmin);
+                    return (
+                      <li
+                        key={r.id}
+                        className={`flex items-start gap-2.5 rounded-lg border px-3 py-2.5 ${
+                          paid ? 'bg-emerald-50 border-emerald-200' : 'bg-white border-stone-200'
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={paid}
+                          disabled={disabled}
+                          onChange={() => toggleReceiver(r)}
+                          aria-label={`Mark ${r.receiver_name} as paid`}
+                          className="mt-0.5 h-5 w-5 shrink-0 accent-emerald-700"
+                        />
+                        <div className="min-w-0 flex-1">
+                          <p className="text-xs font-bold text-stone-900">
+                            {r.receiver_name}
+                            <span className="ml-2 font-semibold text-stone-500">{r.receiver_mobile}</span>
+                          </p>
+                          {r.receiver_address && (
+                            <p className="text-[11px] text-stone-500">{r.receiver_address}</p>
+                          )}
+                          {r.receiver_cnic && (
+                            <p className="text-[11px] text-stone-500">CNIC {r.receiver_cnic}</p>
+                          )}
+                          {paid && (
+                            <p className="text-[11px] font-semibold text-emerald-700 inline-flex items-center gap-1">
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              Paid{r.paid_at ? ` · ${r.paid_at.slice(0, 10)}` : ''}
+                              {r.paid_by_name ? ` · by ${r.paid_by_name}` : ''}
+                            </p>
+                          )}
+                        </div>
+                        <span className="shrink-0 whitespace-nowrap text-xs font-black text-stone-900">{rs(r.amount)}</span>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Payments list */}
+      <div className="bg-white rounded-xl border border-stone-200 shadow-xs overflow-hidden">
+        <div className="p-4 bg-stone-900 text-white">
+          <h2 className="font-bold text-sm">Payments to Receivers</h2>
+          <p className="text-[11px] text-stone-400">Every hawala payout from shop cash, newest first.</p>
+        </div>
+        {isLoading && payments.length === 0 ? (
+          <div className="py-12 text-center text-stone-400 text-xs">
+            <RefreshCw className="w-6 h-6 animate-spin mx-auto mb-2 text-amber-600" />
+            Loading hawala hundi record...
+          </div>
+        ) : payments.length === 0 ? (
+          <div className="py-10 text-center text-stone-400 text-xs px-4">
+            No hawala payments yet. When money arrives from Saudi Arabia, record the payout with the Pay Receiver button.
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[820px] text-left border-collapse text-xs">
+              <thead>
+                <tr className="bg-stone-50 text-stone-600 font-bold uppercase border-b border-stone-200 text-[11px] tracking-wider">
+                  <th className="py-3 px-4">Date</th>
+                  <th className="py-3 px-4">Sender (Saudi Arabia)</th>
+                  <th className="py-3 px-4">Receiver</th>
+                  <th className="py-3 px-4">Note</th>
+                  <th className="py-3 px-4 text-right">Amount</th>
+                  <th className="py-3 px-4">Status</th>
+                  {isAdmin && <th className="py-3 px-4 text-right">Action</th>}
+                </tr>
+              </thead>
+              <tbody>
+                {payments.map((p) => (
+                  <tr key={p.id} className={`border-b border-stone-100 ${p.status === 'VOID' ? 'opacity-50' : ''}`}>
+                    <td className="py-3 px-4 whitespace-nowrap">{p.payment_date}</td>
+                    <td className="py-3 px-4 font-semibold text-stone-900">{p.sender_name}</td>
+                    <td className="py-3 px-4">
+                      <span className="font-semibold text-stone-900">{p.receiver_name}</span>
+                      <span className="block text-stone-500">{p.receiver_mobile}</span>
+                    </td>
+                    <td className="py-3 px-4 text-stone-500">{p.note || '—'}</td>
+                    <td className="py-3 px-4 text-right font-black text-stone-900">{rs(p.amount)}</td>
+                    <td className="py-3 px-4">
+                      <span className={`px-2 py-0.5 rounded text-[11px] font-bold ${p.status === 'VOID' ? 'bg-stone-200 text-stone-600' : 'bg-emerald-100 text-emerald-800'}`}>
+                        {p.status}
+                      </span>
+                    </td>
+                    {isAdmin && (
+                      <td className="py-3 px-4 text-right">
+                        {p.status === 'ACTIVE' && (
+                          <button
+                            type="button"
+                            onClick={() => { setVoidError(null); setVoidTarget(p); }}
+                            className="shrink-0 whitespace-nowrap inline-flex items-center gap-1 px-2.5 py-1.5 border border-rose-300 text-rose-700 hover:bg-rose-50 rounded-lg text-[11px] font-bold transition-colors"
+                          >
+                            <Ban className="w-3.5 h-3.5" />
+                            <span>Void</span>
+                          </button>
+                        )}
+                      </td>
+                    )}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      {/* Client funds */}
+      <div className="bg-white rounded-xl border border-stone-200 shadow-xs overflow-hidden">
+        <div className="p-4 bg-stone-900 text-white">
+          <h2 className="font-bold text-sm">Client Money Received</h2>
+          <p className="text-[11px] text-stone-400">Advance kept with the shop and settlements sent by the client, newest first.</p>
+        </div>
+        {funds.length === 0 ? (
+          <div className="py-10 text-center text-stone-400 text-xs px-4">No client money received yet.</div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[640px] text-left border-collapse text-xs">
+              <thead>
+                <tr className="bg-stone-50 text-stone-600 font-bold uppercase border-b border-stone-200 text-[11px] tracking-wider">
+                  <th className="py-3 px-4">Date</th>
+                  <th className="py-3 px-4">Type</th>
+                  <th className="py-3 px-4">Method</th>
+                  <th className="py-3 px-4">Note</th>
+                  <th className="py-3 px-4 text-right">Amount</th>
+                </tr>
+              </thead>
+              <tbody>
+                {funds.map((f) => (
+                  <tr key={f.id} className="border-b border-stone-100">
+                    <td className="py-3 px-4 whitespace-nowrap">{f.fund_date}</td>
+                    <td className="py-3 px-4">
+                      <span className={`px-2 py-0.5 rounded text-[11px] font-bold ${f.type === 'ADVANCE' ? 'bg-amber-100 text-amber-800' : 'bg-emerald-100 text-emerald-800'}`}>
+                        {f.type === 'ADVANCE' ? 'Advance' : 'Settlement'}
+                      </span>
+                    </td>
+                    <td className="py-3 px-4">{f.method}</td>
+                    <td className="py-3 px-4 text-stone-500">{f.note || '—'}</td>
+                    <td className="py-3 px-4 text-right font-black text-emerald-700">{rs(f.amount)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+
+      {/* ================= MODAL: NEW ORDER ================= */}
+      {showOrderModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/60 backdrop-blur-xs p-4">
+          <div className="bg-white rounded-xl shadow-2xl max-w-lg w-full max-h-[90dvh] overflow-y-auto p-5 space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-base font-bold text-stone-900">New Hawala Order</h3>
+                <p className="text-[11px] text-stone-500">
+                  Add every receiver with name, mobile, address and amount. CNIC is optional now but required when you pay them. No cash moves now — tick each receiver later when you pay them.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowOrderModal(false)}
+                className="shrink-0 text-stone-400 hover:text-stone-900"
+                aria-label="Close"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={submitOrder} className="space-y-3" noValidate>
+              <div>
+                <label htmlFor="hawala-order-sender" className={labelClass}>
+                  Sender Name (Saudi Arabia) <span className="text-rose-600 font-black">*</span>
+                </label>
+                <input
+                  id="hawala-order-sender"
+                  type="text"
+                  autoComplete="name"
+                  placeholder="e.g. Muhammad Ahmad"
+                  value={orderForm.sender_name}
+                  onChange={(e) => { setOrderForm({ ...orderForm, sender_name: e.target.value }); setOrderError(null); }}
+                  className={inputClass}
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="hawala-order-date" className={labelClass}>
+                    Order Date <span className="text-rose-600 font-black">*</span>
+                  </label>
+                  <input
+                    id="hawala-order-date"
+                    type="date"
+                    max={todayLocal()}
+                    value={orderForm.order_date}
+                    onChange={(e) => { setOrderForm({ ...orderForm, order_date: e.target.value }); setOrderError(null); }}
+                    className={inputClass}
+                  />
+                </div>
+                <div>
+                  <label htmlFor="hawala-order-note" className={labelClass}>Note (optional)</label>
+                  <input
+                    id="hawala-order-note"
+                    type="text"
+                    placeholder="e.g. Token / reference number"
+                    value={orderForm.note}
+                    onChange={(e) => { setOrderForm({ ...orderForm, note: e.target.value }); setOrderError(null); }}
+                    className={inputClass}
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-3">
+                <p className="text-xs font-bold text-stone-700">
+                  Receivers <span className="text-rose-600 font-black">*</span>
+                </p>
+                {orderForm.receivers.map((r, i) => (
+                  <div key={i} className="rounded-lg border border-stone-200 bg-stone-50 p-3 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-black uppercase text-stone-500">Receiver {i + 1}</span>
+                      {orderForm.receivers.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setOrderForm({ ...orderForm, receivers: orderForm.receivers.filter((_, j) => j !== i) });
+                            setOrderError(null);
+                          }}
+                          className="shrink-0 whitespace-nowrap inline-flex items-center gap-1 px-2 py-1 border border-rose-300 text-rose-700 hover:bg-rose-50 rounded-lg text-[11px] font-bold"
+                          aria-label={`Remove receiver ${i + 1}`}
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          <span>Remove</span>
+                        </button>
+                      )}
+                    </div>
+                    <div>
+                      <label htmlFor={`hawala-order-receiver-${i}-name`} className={labelClass}>
+                        Receiver Name <span className="text-rose-600 font-black">*</span>
+                      </label>
+                      <input
+                        id={`hawala-order-receiver-${i}-name`}
+                        type="text"
+                        autoComplete="name"
+                        placeholder="Person who will receive cash here"
+                        value={r.name}
+                        onChange={(e) => updateReceiverRow(i, 'name', e.target.value)}
+                        className={inputClass}
+                      />
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <div>
+                        <label htmlFor={`hawala-order-receiver-${i}-mobile`} className={labelClass}>
+                          Mobile Number <span className="text-rose-600 font-black">*</span>
+                        </label>
+                        <input
+                          id={`hawala-order-receiver-${i}-mobile`}
+                          type="tel"
+                          inputMode="tel"
+                          autoComplete="tel"
+                          placeholder="03001234567"
+                          value={r.mobile}
+                          onChange={(e) => updateReceiverRow(i, 'mobile', e.target.value)}
+                          className={inputClass}
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor={`hawala-order-receiver-${i}-amount`} className={labelClass}>
+                          Amount (Rs.) <span className="text-rose-600 font-black">*</span>
+                        </label>
+                        <input
+                          id={`hawala-order-receiver-${i}-amount`}
+                          type="number"
+                          min="1"
+                          step="any"
+                          inputMode="decimal"
+                          placeholder="e.g. 50000"
+                          value={r.amount}
+                          onChange={(e) => updateReceiverRow(i, 'amount', e.target.value)}
+                          className={inputClass}
+                        />
+                      </div>
+                    </div>
+                    <div>
+                      <label htmlFor={`hawala-order-receiver-${i}-cnic`} className={labelClass}>CNIC (optional, required at payment)</label>
+                      <input
+                        id={`hawala-order-receiver-${i}-cnic`}
+                        type="text"
+                        inputMode="numeric"
+                        autoComplete="off"
+                        placeholder="35202-1234567-1"
+                        value={r.cnic}
+                        onChange={(e) => updateReceiverRow(i, 'cnic', formatCnic(e.target.value))}
+                        className={inputClass}
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor={`hawala-order-receiver-${i}-address`} className={labelClass}>Address (optional)</label>
+                      <input
+                        id={`hawala-order-receiver-${i}-address`}
+                        type="text"
+                        autoComplete="street-address"
+                        placeholder="Village / area, city"
+                        value={r.address}
+                        onChange={(e) => updateReceiverRow(i, 'address', e.target.value)}
+                        className={inputClass}
+                      />
+                    </div>
+                  </div>
+                ))}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOrderForm({ ...orderForm, receivers: [...orderForm.receivers, emptyReceiverRow()] });
+                    setOrderError(null);
+                  }}
+                  className="shrink-0 whitespace-nowrap inline-flex items-center gap-1.5 px-3 py-2 border border-stone-300 bg-white text-stone-700 rounded-lg text-xs font-bold hover:bg-stone-50"
+                >
+                  <Plus className="w-4 h-4" />
+                  <span>Add Receiver</span>
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-stone-900 text-white px-3.5 py-2.5">
+                <span className="text-xs font-bold">Order Total ({orderForm.receivers.length} receiver{orderForm.receivers.length === 1 ? '' : 's'})</span>
+                <span className="text-base font-black">{rs(orderTotal)}</span>
+              </div>
+
+              {orderError && (
+                <div role="alert" className="p-3 bg-rose-50 border border-rose-200 rounded-lg text-rose-800 text-xs font-semibold flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{orderError}</span>
+                </div>
+              )}
+
+              <div className="flex flex-wrap justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowOrderModal(false)}
+                  className="shrink-0 whitespace-nowrap px-4 py-2 border border-stone-300 text-stone-700 rounded-lg text-xs font-semibold hover:bg-stone-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSavingOrder}
+                  className="shrink-0 whitespace-nowrap px-4 py-2 bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 text-white rounded-lg text-xs font-bold"
+                >
+                  {isSavingOrder ? 'Saving...' : 'Save Order'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ================= MODAL: PAY RECEIVER CNIC CONFIRM ================= */}
+      {payTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/60 backdrop-blur-xs p-4">
+          <div className="bg-white rounded-xl shadow-2xl max-w-md w-full max-h-[90dvh] overflow-y-auto p-5 space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-base font-bold text-stone-900">Pay {payTarget.receiver_name} — {rs(payTarget.amount)}</h3>
+                <p className="text-[11px] text-stone-500">
+                  Cash goes out of your open drawer shift. Enter the receiver CNIC as proof this person received the money.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => { setPayTarget(null); setPayError(null); }}
+                className="shrink-0 text-stone-400 hover:text-stone-900"
+                aria-label="Close"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <form onSubmit={submitPayReceiver} className="space-y-3" noValidate>
+              <div>
+                <label htmlFor="hawala-pay-cnic" className={labelClass}>
+                  Receiver CNIC <span className="text-rose-600 font-black">*</span>
+                </label>
+                <input
+                  id="hawala-pay-cnic"
+                  type="text"
+                  inputMode="numeric"
+                  autoComplete="off"
+                  autoFocus
+                  placeholder="35202-1234567-1"
+                  value={payCnic}
+                  onChange={(e) => { setPayCnic(formatCnic(e.target.value)); setPayError(null); }}
+                  className={inputClass}
+                />
+                {payTarget.receiver_cnic?.includes('*') && (
+                  <p className="mt-1 text-[11px] text-stone-500">
+                    CNIC already recorded ({payTarget.receiver_cnic}). Leave blank to use it, or enter the full CNIC to update it.
+                  </p>
+                )}
+              </div>
+              {payError && (
+                <div role="alert" className="p-3 bg-rose-50 border border-rose-200 rounded-lg text-rose-800 text-xs font-semibold flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{payError}</span>
+                </div>
+              )}
+              <div className="flex flex-wrap justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => { setPayTarget(null); setPayError(null); }}
+                  className="shrink-0 whitespace-nowrap px-4 py-2 border border-stone-300 text-stone-700 rounded-lg text-xs font-semibold hover:bg-stone-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isPayingReceiver}
+                  className="shrink-0 whitespace-nowrap px-4 py-2 bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 text-white rounded-lg text-xs font-bold"
+                >
+                  {isPayingReceiver ? 'Paying...' : 'Confirm Payment'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ================= MODAL: VOID ORDER CONFIRM ================= */}
+      {voidOrderTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/60 backdrop-blur-xs p-4">
+          <div className="bg-white rounded-xl shadow-2xl max-w-md w-full p-5 space-y-4">
+            <h3 className="text-base font-bold text-stone-900">Void this hawala order?</h3>
+            <p className="text-xs text-stone-600">
+              Order from {voidOrderTarget.sender_name}, {rs(voidOrderTarget.total_amount)} for {voidOrderTarget.receivers_count} receiver(s).
+              No receiver has been paid yet, so voiding only removes the checklist and its pending totals.
+            </p>
+            <div className="flex flex-wrap justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setVoidOrderTarget(null)}
+                className="shrink-0 whitespace-nowrap px-4 py-2 border border-stone-300 text-stone-700 rounded-lg text-xs font-semibold hover:bg-stone-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={submitVoidOrder}
+                disabled={isVoidingOrder}
+                className="shrink-0 whitespace-nowrap px-4 py-2 bg-rose-600 hover:bg-rose-700 disabled:opacity-60 text-white rounded-lg text-xs font-bold"
+              >
+                {isVoidingOrder ? 'Voiding...' : 'Void Order'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ================= MODAL: PAY RECEIVER ================= */}
+      {showPaymentModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/60 backdrop-blur-xs p-4">
+          <div className="bg-white rounded-xl shadow-2xl max-w-md w-full max-h-[90dvh] overflow-y-auto p-5 space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-base font-bold text-stone-900">Pay Receiver — Hawala Payment</h3>
+                <p className="text-[11px] text-stone-500">
+                  Cash is paid from your open drawer shift and becomes receivable from the client until settled.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowPaymentModal(false)}
+                className="shrink-0 text-stone-400 hover:text-stone-900"
+                aria-label="Close"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={submitPayment} className="space-y-3" noValidate>
+              <div>
+                <label htmlFor="hawala-payment-sender" className={labelClass}>
+                  Sender Name (Saudi Arabia) <span className="text-rose-600 font-black">*</span>
+                </label>
+                <input
+                  id="hawala-payment-sender"
+                  type="text"
+                  autoComplete="name"
+                  placeholder="e.g. Muhammad Ahmad"
+                  value={paymentForm.sender_name}
+                  onChange={(e) => { setPaymentForm({ ...paymentForm, sender_name: e.target.value }); setPaymentError(null); }}
+                  className={inputClass}
+                />
+              </div>
+
+              <div>
+                <label htmlFor="hawala-payment-receiver" className={labelClass}>
+                  Receiver Name <span className="text-rose-600 font-black">*</span>
+                </label>
+                <input
+                  id="hawala-payment-receiver"
+                  type="text"
+                  autoComplete="name"
+                  placeholder="Person being paid here"
+                  value={paymentForm.receiver_name}
+                  onChange={(e) => { setPaymentForm({ ...paymentForm, receiver_name: e.target.value }); setPaymentError(null); }}
+                  className={inputClass}
+                />
+              </div>
+
+              <div>
+                <label htmlFor="hawala-payment-mobile" className={labelClass}>
+                  Receiver Mobile Number <span className="text-rose-600 font-black">*</span>
+                </label>
+                <input
+                  id="hawala-payment-mobile"
+                  type="tel"
+                  inputMode="tel"
+                  autoComplete="tel"
+                  placeholder="03001234567"
+                  value={paymentForm.receiver_mobile}
+                  onChange={(e) => { setPaymentForm({ ...paymentForm, receiver_mobile: e.target.value }); setPaymentError(null); }}
+                  className={inputClass}
+                />
+              </div>
+
+              <div>
+                <label htmlFor="hawala-payment-amount" className={labelClass}>
+                  Amount Paid (Rs.) <span className="text-rose-600 font-black">*</span>
+                </label>
+                <input
+                  id="hawala-payment-amount"
+                  type="number"
+                  min="1"
+                  step="any"
+                  inputMode="decimal"
+                  placeholder="e.g. 50000"
+                  value={paymentForm.amount}
+                  onChange={(e) => { setPaymentForm({ ...paymentForm, amount: e.target.value }); setPaymentError(null); }}
+                  className={inputClass}
+                />
+              </div>
+
+              <div>
+                <label htmlFor="hawala-payment-note" className={labelClass}>Note (optional)</label>
+                <input
+                  id="hawala-payment-note"
+                  type="text"
+                  placeholder="e.g. Token / reference number"
+                  value={paymentForm.note}
+                  onChange={(e) => { setPaymentForm({ ...paymentForm, note: e.target.value }); setPaymentError(null); }}
+                  className={inputClass}
+                />
+              </div>
+
+              {paymentError && (
+                <div role="alert" className="p-3 bg-rose-50 border border-rose-200 rounded-lg text-rose-800 text-xs font-semibold flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{paymentError}</span>
+                </div>
+              )}
+
+              <div className="flex flex-wrap justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowPaymentModal(false)}
+                  className="shrink-0 whitespace-nowrap px-4 py-2 border border-stone-300 text-stone-700 rounded-lg text-xs font-semibold hover:bg-stone-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSavingPayment}
+                  className="shrink-0 whitespace-nowrap px-4 py-2 bg-amber-700 hover:bg-amber-800 disabled:opacity-60 text-white rounded-lg text-xs font-bold"
+                >
+                  {isSavingPayment ? 'Saving...' : 'Pay & Record'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ================= MODAL: CLIENT MONEY ================= */}
+      {showFundModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/60 backdrop-blur-xs p-4">
+          <div className="bg-white rounded-xl shadow-2xl max-w-md w-full max-h-[90dvh] overflow-y-auto p-5 space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-base font-bold text-stone-900">Client Money Received</h3>
+                <p className="text-[11px] text-stone-500">
+                  Advance is client money kept with the shop. Settlement is money sent after payments. Cash goes into your open drawer shift; Bank does not touch the drawer.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowFundModal(false)}
+                className="shrink-0 text-stone-400 hover:text-stone-900"
+                aria-label="Close"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={submitFund} className="space-y-3" noValidate>
+              <div>
+                <label htmlFor="hawala-fund-type" className={labelClass}>
+                  Type <span className="text-rose-600 font-black">*</span>
+                </label>
+                <select
+                  id="hawala-fund-type"
+                  value={fundForm.type}
+                  onChange={(e) => { setFundForm({ ...fundForm, type: e.target.value }); setFundError(null); }}
+                  className={inputClass}
+                >
+                  <option value="ADVANCE">Advance (kept with shop)</option>
+                  <option value="SETTLEMENT">Settlement (sent after payments)</option>
+                </select>
+              </div>
+
+              <div>
+                <label htmlFor="hawala-fund-amount" className={labelClass}>
+                  Amount Received (Rs.) <span className="text-rose-600 font-black">*</span>
+                </label>
+                <input
+                  id="hawala-fund-amount"
+                  type="number"
+                  min="1"
+                  step="any"
+                  inputMode="decimal"
+                  placeholder="e.g. 200000"
+                  value={fundForm.amount}
+                  onChange={(e) => { setFundForm({ ...fundForm, amount: e.target.value }); setFundError(null); }}
+                  className={inputClass}
+                />
+              </div>
+
+              <div>
+                <label htmlFor="hawala-fund-method" className={labelClass}>
+                  Received By <span className="text-rose-600 font-black">*</span>
+                </label>
+                <select
+                  id="hawala-fund-method"
+                  value={fundForm.method}
+                  onChange={(e) => { setFundForm({ ...fundForm, method: e.target.value }); setFundError(null); }}
+                  className={inputClass}
+                >
+                  <option value="Cash">Cash</option>
+                  <option value="Bank">Bank</option>
+                </select>
+              </div>
+
+              <div>
+                <label htmlFor="hawala-fund-date" className={labelClass}>
+                  Date Received <span className="text-rose-600 font-black">*</span>
+                </label>
+                <input
+                  id="hawala-fund-date"
+                  type="date"
+                  max={todayLocal()}
+                  value={fundForm.fund_date}
+                  onChange={(e) => { setFundForm({ ...fundForm, fund_date: e.target.value }); setFundError(null); }}
+                  className={inputClass}
+                />
+                {fundForm.method === 'Cash' && (
+                  <p className="text-[11px] text-stone-500 mt-1">Cash client money goes into today's drawer, so the date must be today.</p>
+                )}
+              </div>
+
+              <div>
+                <label htmlFor="hawala-fund-note" className={labelClass}>Note (optional)</label>
+                <input
+                  id="hawala-fund-note"
+                  type="text"
+                  placeholder="e.g. Advance for December payments"
+                  value={fundForm.note}
+                  onChange={(e) => { setFundForm({ ...fundForm, note: e.target.value }); setFundError(null); }}
+                  className={inputClass}
+                />
+              </div>
+
+              {fundError && (
+                <div role="alert" className="p-3 bg-rose-50 border border-rose-200 rounded-lg text-rose-800 text-xs font-semibold flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{fundError}</span>
+                </div>
+              )}
+
+              <div className="flex flex-wrap justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowFundModal(false)}
+                  className="shrink-0 whitespace-nowrap px-4 py-2 border border-stone-300 text-stone-700 rounded-lg text-xs font-semibold hover:bg-stone-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSavingFund}
+                  className="shrink-0 whitespace-nowrap px-4 py-2 bg-stone-900 hover:bg-stone-800 disabled:opacity-60 text-white rounded-lg text-xs font-bold"
+                >
+                  {isSavingFund ? 'Saving...' : 'Record Client Money'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ================= MODAL: VOID CONFIRM ================= */}
+      {voidTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/60 backdrop-blur-xs p-4">
+          <div className="bg-white rounded-xl shadow-2xl max-w-md w-full p-5 space-y-4">
+            <h3 className="text-base font-bold text-stone-900">Void this hawala payment?</h3>
+            <p className="text-xs text-stone-600">
+              {rs(voidTarget.amount)} paid to {voidTarget.receiver_name} (sent by {voidTarget.sender_name}) on {voidTarget.payment_date}.
+              Voiding puts the cash back into the drawer count and removes it from the client receivable.
+              This only works while that drawer shift is still open.
+            </p>
+            {voidError && (
+              <div role="alert" className="p-3 bg-rose-50 border border-rose-200 rounded-lg text-rose-800 text-xs font-semibold flex items-start gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>{voidError}</span>
+              </div>
+            )}
+            <div className="flex flex-wrap justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setVoidTarget(null)}
+                className="shrink-0 whitespace-nowrap px-4 py-2 border border-stone-300 text-stone-700 rounded-lg text-xs font-semibold hover:bg-stone-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={submitVoid}
+                disabled={isVoiding}
+                className="shrink-0 whitespace-nowrap px-4 py-2 bg-rose-600 hover:bg-rose-700 disabled:opacity-60 text-white rounded-lg text-xs font-bold"
+              >
+                {isVoiding ? 'Voiding...' : 'Void Payment'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

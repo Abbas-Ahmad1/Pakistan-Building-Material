@@ -214,7 +214,9 @@ class ProductsController
             FROM products p
             LEFT JOIN categories c ON p.category_id = c.id
         ";
-        $where = " WHERE p.status = 'active'";
+        // Storefront shows only products flagged for it. Items added for
+        // POS/admin/cashier use only must not appear publicly.
+        $where = " WHERE p.status = 'active' AND p.show_on_storefront = 1";
         $bindings = [];
 
         if ($search !== '') {

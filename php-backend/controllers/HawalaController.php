@@ -1,0 +1,1285 @@
+<?php
+declare(strict_types=1);
+
+namespace App\Controllers;
+
+use App\Core\Auth;
+use App\Core\Database;
+use App\Core\Idempotency;
+use App\Core\PhoneNumber;
+use App\Core\Request;
+use App\Core\Response;
+use PDO;
+
+/**
+ * Hawala Hundi (migration 027).
+ *
+ * A person in Saudi Arabia sends money through the hawala operator
+ * (the client); the shop pays that person's receiver/family here out
+ * of shop cash. The client later settles with the shop, or keeps
+ * advance money with the shop to pay people from. It is neither a
+ * sale nor an expense: payouts create a receivable from the client
+ * until advance/settlement money covers them.
+ *
+ * Client balance = advance + settlement - ACTIVE payments.
+ * Positive = client money still with the shop; negative = shop
+ * receivable from the client.
+ *
+ * Drawer rules mirror paint card claims: a cash payout or cash
+ * client-money receipt needs the signed-in user's own OPEN shift in
+ * the branch, and CashDrawerController::drawerCashMetrics counts
+ * these rows keyed to that shift. Voiding a payment is ADMIN-only
+ * and refused once the shift is closed.
+ *
+ * Orders (migration 028): an order lists several receivers (name,
+ * mobile, address, amount), each PENDING until ticked. Ticking pays
+ * that receiver from the open shift (PAID + paid_at/paid_by/shift);
+ * unticking is ADMIN-only while that shift is still OPEN. Summary
+ * total_paid_out includes PAID order receivers, so the client
+ * balance/receivable covers both direct payments and orders.
+ *
+ * Receiver CNIC proof (migration 029): a tick alone is no proof the
+ * receiver got the cash, so paying requires the receiver CNIC
+ * (13 digits, stored #####-#######-#). It may be recorded at order
+ * creation or entered at payment; unticking keeps it. ADMIN sees
+ * the full number, cashiers see it masked.
+ */
+class HawalaController
+{
+    /** Own OPEN shift in the branch, locked; null when none. */
+    private static function lockOpenShift(PDO $pdo, int $userId, int $branchId): ?int
+    {
+        $stmt = $pdo->prepare(
+            "SELECT id FROM cash_drawer_shifts
+             WHERE status = 'OPEN' AND cashier_id = ? AND branch_id = ?
+             ORDER BY id DESC LIMIT 1 FOR UPDATE"
+        );
+        $stmt->execute([$userId, $branchId]);
+        $id = $stmt->fetchColumn();
+        return $id ? (int)$id : null;
+    }
+
+    /** Strict Y-m-d date or null (no strtotime rollovers). */
+    private static function parseDate(mixed $raw): ?string
+    {
+        if (!is_scalar($raw)) {
+            return null;
+        }
+        $raw = trim((string)$raw);
+        $candidate = \DateTimeImmutable::createFromFormat('!Y-m-d', $raw);
+        if ($candidate === false || $candidate->format('Y-m-d') !== $raw) {
+            return null;
+        }
+        return $raw;
+    }
+
+    /** Branch for a write: session branch; ADMIN may pick another. */
+    private static function writeBranch(Request $request, array $session, bool $isAdmin): ?int
+    {
+        $branchId = (int)$session['branchId'];
+        $requested = $request->body('branch_id');
+        if ($requested !== null && $requested !== '' && (int)$requested !== $branchId) {
+            if (!$isAdmin) {
+                return null;
+            }
+            $branchId = (int)$requested;
+        }
+        return $branchId;
+    }
+
+    /**
+     * Normalize a CNIC to #####-#######-# or null when invalid.
+     * Empty input also returns null; callers that allow an optional
+     * CNIC check emptiness first.
+     */
+    private static function normalizeCnic(mixed $raw): ?string
+    {
+        if (!is_scalar($raw)) {
+            return null;
+        }
+        $digits = preg_replace('/[\s\-]+/', '', trim((string)$raw));
+        if ($digits === null || preg_match('/^\d{13}$/', $digits) !== 1) {
+            return null;
+        }
+        return substr($digits, 0, 5) . '-' . substr($digits, 5, 7) . '-' . substr($digits, 12, 1);
+    }
+
+    /** Full CNIC for ADMIN, masked (35202-*******-1) for cashiers. */
+    private static function cnicForRole(?string $cnic, bool $isAdmin): ?string
+    {
+        if ($cnic === null || $cnic === '') {
+            return null;
+        }
+        if ($isAdmin) {
+            return $cnic;
+        }
+        $digits = preg_replace('/\D+/', '', $cnic) ?? '';
+        if (strlen($digits) !== 13) {
+            return '*****-*******-*';
+        }
+        return substr($digits, 0, 5) . '-*******-' . substr($digits, 12, 1);
+    }
+
+    /** Whether migration 029 has run on this database. */
+    private static function cnicColumnExists(PDO $pdo): bool
+    {
+        static $exists = null;
+        if ($exists === null) {
+            try {
+                $exists = (bool)$pdo->query(
+                    "SHOW COLUMNS FROM hawala_order_receivers LIKE 'receiver_cnic'"
+                )->fetchColumn();
+            } catch (\Throwable $e) {
+                $exists = false;
+            }
+        }
+        return $exists;
+    }
+
+    /**
+     * GET /api/hawala
+     * Query: status (ACTIVE|VOID|ALL), month (YYYY-MM),
+     * branch_id (ADMIN only; cashier is pinned to their branch).
+     * Returns payments + recent client funds + summary calculations.
+     */
+    public function index(Request $request, array $params = []): void
+    {
+        $session = Auth::requireAuth($request);
+        $isAdmin = ($session['role'] ?? '') === 'ADMIN';
+        $pdo = Database::getConnection();
+
+        $branchScope = null;
+        if (!$isAdmin) {
+            $branchScope = (int)$session['branchId'];
+        } elseif ($request->query('branch_id') !== null && $request->query('branch_id') !== ''
+            && $request->query('branch_id') !== 'all') {
+            $branchScope = (int)$request->query('branch_id');
+        }
+
+        $status = strtoupper(trim((string)$request->query('status', 'ACTIVE')));
+        if (!in_array($status, ['ACTIVE', 'VOID', 'ALL'], true)) {
+            $status = 'ACTIVE';
+        }
+        $month = trim((string)$request->query('month', date('Y-m')));
+        if (preg_match('/^\d{4}-\d{2}$/', $month) !== 1) {
+            $month = date('Y-m');
+        }
+        $limit = max(1, min(500, (int)$request->query('limit', 200)));
+
+        $where = ' WHERE 1=1';
+        $bindings = [];
+        if ($branchScope !== null) {
+            $where .= ' AND p.branch_id = :branch_scope';
+            $bindings[':branch_scope'] = $branchScope;
+        }
+        if ($status !== 'ALL') {
+            $where .= ' AND p.status = :status COLLATE utf8mb4_unicode_ci';
+            $bindings[':status'] = $status;
+        }
+
+        $stmt = $pdo->prepare(
+            "SELECT p.*, b.name AS branch_name, u.name AS created_by_name
+             FROM hawala_payments p
+             LEFT JOIN branches b ON b.id = p.branch_id
+             LEFT JOIN users u ON u.id = p.created_by"
+            . $where .
+            " ORDER BY p.payment_date DESC, p.id DESC LIMIT :limit"
+        );
+        foreach ($bindings as $k => $v) {
+            $stmt->bindValue($k, $v);
+        }
+        $stmt->bindValue(':limit', $limit, PDO::PARAM_INT);
+        $stmt->execute();
+        $payments = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        foreach ($payments as &$p) {
+            $p['id'] = (int)$p['id'];
+            $p['branch_id'] = (int)$p['branch_id'];
+            $p['amount'] = (float)$p['amount'];
+        }
+        unset($p);
+
+        // Summary (all-time, same branch scope).
+        $scopeSql = $branchScope !== null ? ' AND branch_id = :branch_scope' : '';
+        $scopeBindings = $branchScope !== null ? [':branch_scope' => $branchScope] : [];
+
+        $paidStmt = $pdo->prepare(
+            "SELECT COUNT(*) AS payments_count, COALESCE(SUM(amount), 0) AS total_paid_out
+             FROM hawala_payments WHERE status = 'ACTIVE'" . $scopeSql
+        );
+        $paidStmt->execute($scopeBindings);
+        $paid = $paidStmt->fetch(PDO::FETCH_ASSOC);
+        $directPaidOut = (float)$paid['total_paid_out'];
+
+        // Order receivers (migration 028): PAID rows are cash already
+        // handed over, so they count in total_paid_out exactly like
+        // direct payments; PENDING rows are still to pay. Guarded so
+        // the page keeps working until migration 028 runs.
+        $ordersExist = self::ordersTablesExist($pdo);
+        $orderPaidOut = 0.0;
+        $orderPaidCount = 0;
+        $pendingReceiversAmount = 0.0;
+        $pendingReceiversCount = 0;
+        $totalOrdered = 0.0;
+        $totalOrdersCount = 0;
+        if ($ordersExist) {
+            $recvScopeSql = $branchScope !== null ? ' AND r.branch_id = :branch_scope' : '';
+            $recvStmt = $pdo->prepare(
+                "SELECT r.status, COUNT(*) AS cnt, COALESCE(SUM(r.amount), 0) AS total
+                 FROM hawala_order_receivers r
+                 INNER JOIN hawala_orders o ON o.id = r.order_id AND o.status = 'ACTIVE'
+                 WHERE r.status IN ('PAID', 'PENDING')" . $recvScopeSql . "
+                 GROUP BY r.status"
+            );
+            $recvStmt->execute($scopeBindings);
+            foreach ($recvStmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+                if ($row['status'] === 'PAID') {
+                    $orderPaidOut = (float)$row['total'];
+                    $orderPaidCount = (int)$row['cnt'];
+                } elseif ($row['status'] === 'PENDING') {
+                    $pendingReceiversAmount = (float)$row['total'];
+                    $pendingReceiversCount = (int)$row['cnt'];
+                }
+            }
+
+            $orderedStmt = $pdo->prepare(
+                "SELECT COUNT(*) AS orders_count, COALESCE(SUM(total_amount), 0) AS orders_amount
+                 FROM hawala_orders
+                 WHERE status = 'ACTIVE'" . $scopeSql
+            );
+            $orderedStmt->execute($scopeBindings);
+            $ordered = $orderedStmt->fetch(PDO::FETCH_ASSOC);
+            $totalOrdersCount = (int)$ordered['orders_count'];
+            $totalOrdered = (float)$ordered['orders_amount'];
+        }
+        $totalPaidOut = round($directPaidOut + $orderPaidOut, 2);
+
+        $fundStmt = $pdo->prepare(
+            "SELECT type, COALESCE(SUM(amount), 0) AS total
+             FROM hawala_client_funds WHERE 1=1" . $scopeSql . " GROUP BY type"
+        );
+        $fundStmt->execute($scopeBindings);
+        $totalAdvance = 0.0;
+        $totalSettlement = 0.0;
+        foreach ($fundStmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            if ($row['type'] === 'ADVANCE') {
+                $totalAdvance = (float)$row['total'];
+            } elseif ($row['type'] === 'SETTLEMENT') {
+                $totalSettlement = (float)$row['total'];
+            }
+        }
+
+        $monthBindings = array_merge([':month' => $month], $scopeBindings);
+        $monthStmt = $pdo->prepare(
+            "SELECT COALESCE(SUM(amount), 0) FROM hawala_payments
+             WHERE status = 'ACTIVE'
+               AND DATE_FORMAT(payment_date, '%Y-%m') COLLATE utf8mb4_unicode_ci = :month" . $scopeSql
+        );
+        $monthStmt->execute($monthBindings);
+        $monthPaid = (float)$monthStmt->fetchColumn();
+        if ($ordersExist) {
+            $recvMonthScopeSql = $branchScope !== null ? ' AND r.branch_id = :branch_scope' : '';
+            $recvMonthStmt = $pdo->prepare(
+                "SELECT COALESCE(SUM(r.amount), 0) FROM hawala_order_receivers r
+                 INNER JOIN hawala_orders o ON o.id = r.order_id AND o.status = 'ACTIVE'
+                 WHERE r.status = 'PAID'
+                   AND DATE_FORMAT(r.paid_at, '%Y-%m') COLLATE utf8mb4_unicode_ci = :month" . $recvMonthScopeSql
+            );
+            $recvMonthStmt->execute($monthBindings);
+            $monthPaid += (float)$recvMonthStmt->fetchColumn();
+        }
+
+        $clientBalance = round($totalAdvance + $totalSettlement - $totalPaidOut, 2);
+
+        // Recent client funds, same branch scope.
+        $fundWhere = ' WHERE 1=1';
+        $fundBindings = [];
+        if ($branchScope !== null) {
+            $fundWhere .= ' AND f.branch_id = :branch_scope';
+            $fundBindings[':branch_scope'] = $branchScope;
+        }
+        $fundsStmt = $pdo->prepare(
+            "SELECT f.*, b.name AS branch_name, u.name AS created_by_name
+             FROM hawala_client_funds f
+             LEFT JOIN branches b ON b.id = f.branch_id
+             LEFT JOIN users u ON u.id = f.created_by"
+            . $fundWhere .
+            " ORDER BY f.fund_date DESC, f.id DESC LIMIT 100"
+        );
+        $fundsStmt->execute($fundBindings);
+        $funds = $fundsStmt->fetchAll(PDO::FETCH_ASSOC);
+        foreach ($funds as &$f) {
+            $f['id'] = (int)$f['id'];
+            $f['branch_id'] = (int)$f['branch_id'];
+            $f['amount'] = (float)$f['amount'];
+        }
+        unset($f);
+
+        // Orders with their receiver checklist, newest first, same
+        // branch scope and status filter as payments.
+        $orders = [];
+        if ($ordersExist) {
+            $orderWhere = ' WHERE 1=1';
+            $orderBindings = [];
+            if ($branchScope !== null) {
+                $orderWhere .= ' AND o.branch_id = :branch_scope';
+                $orderBindings[':branch_scope'] = $branchScope;
+            }
+            if ($status !== 'ALL') {
+                $orderWhere .= ' AND o.status = :status COLLATE utf8mb4_unicode_ci';
+                $orderBindings[':status'] = $status;
+            }
+            $ordersStmt = $pdo->prepare(
+                "SELECT o.*, b.name AS branch_name, u.name AS created_by_name
+                 FROM hawala_orders o
+                 LEFT JOIN branches b ON b.id = o.branch_id
+                 LEFT JOIN users u ON u.id = o.created_by"
+                . $orderWhere .
+                " ORDER BY o.order_date DESC, o.id DESC LIMIT 100"
+            );
+            $ordersStmt->execute($orderBindings);
+            $orderRows = $ordersStmt->fetchAll(PDO::FETCH_ASSOC);
+
+            if ($orderRows) {
+                $orderIds = array_map(static fn($o) => (int)$o['id'], $orderRows);
+                $placeholders = implode(',', array_fill(0, count($orderIds), '?'));
+                $recvStmt = $pdo->prepare(
+                    "SELECT r.*, u.name AS paid_by_name
+                     FROM hawala_order_receivers r
+                     LEFT JOIN users u ON u.id = r.paid_by
+                     WHERE r.order_id IN ({$placeholders})
+                     ORDER BY r.order_id ASC, r.id ASC"
+                );
+                $recvStmt->execute($orderIds);
+                $receiversByOrder = [];
+                foreach ($recvStmt->fetchAll(PDO::FETCH_ASSOC) as $r) {
+                    $receiversByOrder[(int)$r['order_id']][] = self::receiverPayload($r, $isAdmin);
+                }
+                foreach ($orderRows as $o) {
+                    $orders[] = self::orderPayload($o, $receiversByOrder[(int)$o['id']] ?? []);
+                }
+            }
+        }
+
+        Response::success($payments, '', 200, [
+            'funds' => $funds,
+            'orders' => $orders,
+            'summary' => [
+                'month' => $month,
+                'total_paid_out' => round($totalPaidOut, 2),
+                'direct_paid_out' => round($directPaidOut, 2),
+                'order_paid_out' => round($orderPaidOut, 2),
+                'total_advance' => round($totalAdvance, 2),
+                'total_settlement' => round($totalSettlement, 2),
+                'total_received_from_client' => round($totalAdvance + $totalSettlement, 2),
+                'client_balance' => $clientBalance,
+                'pending_receivable' => round(max(0, $totalPaidOut - $totalAdvance - $totalSettlement), 2),
+                'payments_count' => (int)$paid['payments_count'],
+                'order_receivers_paid_count' => $orderPaidCount,
+                'total_orders_count' => $totalOrdersCount,
+                'total_orders_amount' => round($totalOrdered, 2),
+                'total_ordered' => round($totalOrdered, 2),
+                'pending_receivers_amount' => round($pendingReceiversAmount, 2),
+                'pending_receivers_count' => $pendingReceiversCount,
+                'month_paid_out' => round($monthPaid, 2),
+            ],
+        ]);
+    }
+
+    /**
+     * POST /api/hawala/payments — pay a receiver from shop cash.
+     * Cash always leaves the signed-in user's OPEN shift in the
+     * branch today, so payment_date must be today.
+     */
+    public function storePayment(Request $request, array $params = []): void
+    {
+        $session = Auth::requireAuth($request);
+        $isAdmin = ($session['role'] ?? '') === 'ADMIN';
+        $idempotencyKey = Idempotency::parseKey($request);
+        $idempotencyHash = $idempotencyKey !== null
+            ? Idempotency::requestHash(
+                ['scope' => 'hawala_payment', 'user_id' => (int)$session['userId']],
+                $request->body()
+            )
+            : null;
+        $pdo = Database::getConnection();
+
+        if ($idempotencyKey !== null) {
+            $existing = self::findByIdempotencyKey($pdo, 'hawala_payments', $idempotencyKey);
+            if ($existing) {
+                Idempotency::assertHashMatches($existing['idempotency_request_hash'] ?? null, $idempotencyHash);
+                Response::success(self::paymentPayload($existing, true), 'Hawala payment already recorded. Returning the original entry.', 200);
+                return;
+            }
+        }
+
+        $senderName = trim((string)$request->body('sender_name', ''));
+        $receiverName = trim((string)$request->body('receiver_name', ''));
+        $receiverMobile = PhoneNumber::normalizePkMobile((string)$request->body('receiver_mobile', ''));
+        $amount = round((float)$request->body('amount', 0), 2);
+        $note = trim((string)$request->body('note', '')) ?: null;
+        $today = date('Y-m-d');
+        $paymentDate = self::parseDate($request->body('payment_date', $today));
+        $branchId = self::writeBranch($request, $session, $isAdmin);
+
+        if ($branchId === null) {
+            Response::error('Hawala payment branch must be your session branch. Switch branch first.', 422);
+            return;
+        }
+        if ($senderName === '') {
+            Response::error('Enter the sender name (the person who sent money from Saudi Arabia).', 422);
+            return;
+        }
+        if ($receiverName === '') {
+            Response::error('Enter the receiver name (the person being paid here).', 422);
+            return;
+        }
+        if ($receiverMobile === null) {
+            Response::error('Enter a valid receiver mobile number, e.g. 03001234567.', 422);
+            return;
+        }
+        if ($amount <= 0) {
+            Response::error('Enter the amount paid to the receiver.', 422);
+            return;
+        }
+        if ($paymentDate === null || $paymentDate !== $today) {
+            Response::error('Hawala payout is cash from today\'s drawer, so the date must be today.', 422);
+            return;
+        }
+
+        Database::beginTransaction();
+        try {
+            $shiftId = self::lockOpenShift($pdo, (int)$session['userId'], $branchId);
+            if ($shiftId === null) {
+                Database::rollBack();
+                Response::error('No open cash drawer shift found for your branch. Please open a shift before paying hawala money.', 409);
+                return;
+            }
+
+            $stmt = $pdo->prepare(
+                "INSERT INTO hawala_payments
+                    (branch_id, shift_id, sender_name, receiver_name, receiver_mobile,
+                     amount, payment_date, note, created_by,
+                     idempotency_key, idempotency_request_hash)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            );
+            $stmt->execute([
+                $branchId, $shiftId, $senderName, $receiverName, $receiverMobile,
+                $amount, $paymentDate, $note, (int)$session['userId'],
+                $idempotencyKey, $idempotencyKey !== null ? $idempotencyHash : null,
+            ]);
+            $id = (int)$pdo->lastInsertId();
+
+            Auth::logAudit(
+                (int)$session['userId'],
+                'CREATE_HAWALA_PAYMENT',
+                'Hawala',
+                $id,
+                "Paid hawala Rs. " . number_format($amount, 2) . " to {$receiverName} ({$receiverMobile}), sent by {$senderName}, drawer shift #{$shiftId}",
+                $request->getClientIp()
+            );
+
+            Database::commit();
+        } catch (\PDOException $e) {
+            Database::rollBack();
+            if ($idempotencyKey !== null
+                && ((string)$e->getCode() === '23000' || str_contains($e->getMessage(), '1062'))) {
+                $existing = self::findByIdempotencyKey($pdo, 'hawala_payments', $idempotencyKey);
+                if ($existing) {
+                    Idempotency::assertHashMatches($existing['idempotency_request_hash'] ?? null, $idempotencyHash);
+                    Response::success(self::paymentPayload($existing, true), 'Hawala payment already recorded. Returning the original entry.', 200);
+                    return;
+                }
+            }
+            throw $e;
+        } catch (\Throwable $e) {
+            Database::rollBack();
+            throw $e;
+        }
+
+        Response::success([
+            'id' => $id,
+            'branch_id' => $branchId,
+            'shift_id' => $shiftId,
+            'sender_name' => $senderName,
+            'receiver_name' => $receiverName,
+            'receiver_mobile' => $receiverMobile,
+            'amount' => $amount,
+            'payment_date' => $paymentDate,
+            'status' => 'ACTIVE',
+        ], 'Hawala payment recorded. The amount is now receivable from the client until settled.', 201);
+    }
+
+    /**
+     * POST /api/hawala/funds — client money received.
+     * ADVANCE = kept with the shop in advance; SETTLEMENT = sent
+     * after payments. Cash goes into the signed-in user's OPEN
+     * shift today; Bank never touches the drawer (ADMIN may
+     * backdate Bank, cashier today only).
+     */
+    public function storeFund(Request $request, array $params = []): void
+    {
+        $session = Auth::requireAuth($request);
+        $isAdmin = ($session['role'] ?? '') === 'ADMIN';
+        $idempotencyKey = Idempotency::parseKey($request);
+        $idempotencyHash = $idempotencyKey !== null
+            ? Idempotency::requestHash(
+                ['scope' => 'hawala_fund', 'user_id' => (int)$session['userId']],
+                $request->body()
+            )
+            : null;
+        $pdo = Database::getConnection();
+
+        if ($idempotencyKey !== null) {
+            $existing = self::findByIdempotencyKey($pdo, 'hawala_client_funds', $idempotencyKey);
+            if ($existing) {
+                Idempotency::assertHashMatches($existing['idempotency_request_hash'] ?? null, $idempotencyHash);
+                Response::success(self::fundPayload($existing, true), 'Client money already recorded. Returning the original entry.', 200);
+                return;
+            }
+        }
+
+        $type = strtoupper(trim((string)$request->body('type', '')));
+        $amount = round((float)$request->body('amount', 0), 2);
+        $methodRaw = strtolower(trim((string)$request->body('method', 'Cash')));
+        $methods = [
+            'cash' => 'Cash',
+            'bank' => 'Bank',
+            'bank transfer' => 'Bank',
+        ];
+        $method = $methods[$methodRaw] ?? null;
+        $note = trim((string)$request->body('note', '')) ?: null;
+        $today = date('Y-m-d');
+        $fundDate = self::parseDate($request->body('fund_date', $today));
+        $branchId = self::writeBranch($request, $session, $isAdmin);
+
+        if ($branchId === null) {
+            Response::error('Client money branch must be your session branch. Switch branch first.', 422);
+            return;
+        }
+        if (!in_array($type, ['ADVANCE', 'SETTLEMENT'], true)) {
+            Response::error('Select whether this is Advance money or a Settlement from the client.', 422);
+            return;
+        }
+        if ($amount <= 0) {
+            Response::error('Enter the amount received from the client.', 422);
+            return;
+        }
+        if ($method === null) {
+            Response::error('Method must be Cash or Bank.', 422);
+            return;
+        }
+        if ($fundDate === null || $fundDate > $today) {
+            Response::error('Date must be a valid date and cannot be in the future.', 422);
+            return;
+        }
+        if ($method === 'Cash' && $fundDate !== $today) {
+            Response::error('Cash client money goes into today\'s drawer, so the date must be today.', 422);
+            return;
+        }
+        if (!$isAdmin && $fundDate !== $today) {
+            Response::error('Cashiers can only record client money dated today. Ask an ADMIN for a backdated entry.', 422);
+            return;
+        }
+
+        Database::beginTransaction();
+        try {
+            $shiftId = null;
+            if ($method === 'Cash') {
+                $shiftId = self::lockOpenShift($pdo, (int)$session['userId'], $branchId);
+                if ($shiftId === null) {
+                    Database::rollBack();
+                    Response::error('No open cash drawer shift found for your branch. Please open a shift before recording cash client money.', 409);
+                    return;
+                }
+            }
+
+            $stmt = $pdo->prepare(
+                "INSERT INTO hawala_client_funds
+                    (branch_id, shift_id, type, amount, method, fund_date, note,
+                     created_by, idempotency_key, idempotency_request_hash)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            );
+            $stmt->execute([
+                $branchId, $shiftId, $type, $amount, $method, $fundDate, $note,
+                (int)$session['userId'],
+                $idempotencyKey, $idempotencyKey !== null ? $idempotencyHash : null,
+            ]);
+            $id = (int)$pdo->lastInsertId();
+
+            Auth::logAudit(
+                (int)$session['userId'],
+                'CREATE_HAWALA_FUND',
+                'Hawala',
+                $id,
+                "Received hawala client {$type} Rs. " . number_format($amount, 2) . " via {$method}"
+                    . ($shiftId !== null ? ", drawer shift #{$shiftId}" : ''),
+                $request->getClientIp()
+            );
+
+            Database::commit();
+        } catch (\PDOException $e) {
+            Database::rollBack();
+            if ($idempotencyKey !== null
+                && ((string)$e->getCode() === '23000' || str_contains($e->getMessage(), '1062'))) {
+                $existing = self::findByIdempotencyKey($pdo, 'hawala_client_funds', $idempotencyKey);
+                if ($existing) {
+                    Idempotency::assertHashMatches($existing['idempotency_request_hash'] ?? null, $idempotencyHash);
+                    Response::success(self::fundPayload($existing, true), 'Client money already recorded. Returning the original entry.', 200);
+                    return;
+                }
+            }
+            throw $e;
+        } catch (\Throwable $e) {
+            Database::rollBack();
+            throw $e;
+        }
+
+        Response::success([
+            'id' => $id,
+            'branch_id' => $branchId,
+            'shift_id' => $shiftId,
+            'type' => $type,
+            'amount' => $amount,
+            'method' => $method,
+            'fund_date' => $fundDate,
+        ], $type === 'ADVANCE' ? 'Advance money recorded.' : 'Settlement recorded.', 201);
+    }
+
+    /**
+     * POST /api/hawala/payments/{id}/void (ADMIN only)
+     * Reverses the drawer payout by flipping status to VOID (the
+     * drawer metric counts ACTIVE rows only). Refused when the
+     * payout shift is already closed.
+     */
+    public function voidPayment(Request $request, array $params = []): void
+    {
+        $session = Auth::requireAuth($request);
+        Auth::requireAdmin($session);
+        $id = (int)($params['id'] ?? 0);
+        $reason = trim((string)$request->body('reason', '')) ?: null;
+        $pdo = Database::getConnection();
+
+        Database::beginTransaction();
+        try {
+            $stmt = $pdo->prepare("SELECT * FROM hawala_payments WHERE id = ? FOR UPDATE");
+            $stmt->execute([$id]);
+            $row = $stmt->fetch(PDO::FETCH_ASSOC);
+            if (!$row) {
+                Database::rollBack();
+                Response::error('Hawala payment entry not found.', 404);
+                return;
+            }
+            if ($row['status'] === 'VOID') {
+                Database::rollBack();
+                Response::error('This hawala payment is already void.', 409);
+                return;
+            }
+
+            if (!empty($row['shift_id'])) {
+                $shiftStmt = $pdo->prepare(
+                    "SELECT status FROM cash_drawer_shifts WHERE id = ? FOR UPDATE"
+                );
+                $shiftStmt->execute([(int)$row['shift_id']]);
+                if ($shiftStmt->fetchColumn() !== 'OPEN') {
+                    Database::rollBack();
+                    Response::error('This hawala payment was paid from a closed drawer shift; its Z-report cannot be rewritten. Record a correcting entry instead of voiding.', 409);
+                    return;
+                }
+            }
+
+            $pdo->prepare(
+                "UPDATE hawala_payments
+                 SET status = 'VOID', void_reason = ?, voided_by = ?, voided_at = NOW()
+                 WHERE id = ?"
+            )->execute([$reason, (int)$session['userId'], $id]);
+
+            Auth::logAudit(
+                (int)$session['userId'],
+                'VOID_HAWALA_PAYMENT',
+                'Hawala',
+                $id,
+                "Voided hawala payment #{$id} (Rs. " . number_format((float)$row['amount'], 2) . " to {$row['receiver_name']})"
+                    . ($reason !== null ? ": {$reason}" : ''),
+                $request->getClientIp()
+            );
+
+            Database::commit();
+        } catch (\Throwable $e) {
+            Database::rollBack();
+            throw $e;
+        }
+
+        Response::success(['id' => $id, 'status' => 'VOID'], 'Hawala payment voided. Drawer cash and client balance are reversed.');
+    }
+
+    /**
+     * POST /api/hawala/orders — new order with receiver checklist.
+     * Body: sender_name, order_date, note,
+     * receivers: [{name, mobile, address, amount, cnic?}, ...] (CNIC optional here, required at payment).
+     * total_amount is computed here as the sum of receiver amounts;
+     * every receiver starts PENDING (unchecked), no cash moves yet.
+     */
+    public function storeOrder(Request $request, array $params = []): void
+    {
+        $session = Auth::requireAuth($request);
+        $isAdmin = ($session['role'] ?? '') === 'ADMIN';
+        $idempotencyKey = Idempotency::parseKey($request);
+        $idempotencyHash = $idempotencyKey !== null
+            ? Idempotency::requestHash(
+                ['scope' => 'hawala_order', 'user_id' => (int)$session['userId']],
+                $request->body()
+            )
+            : null;
+        $pdo = Database::getConnection();
+
+        if (!self::ordersTablesExist($pdo)) {
+            Response::error('Hawala orders are not set up on this server yet. Please run migration 028 first.', 409);
+            return;
+        }
+        if ($idempotencyKey !== null) {
+            $existing = self::findByIdempotencyKey($pdo, 'hawala_orders', $idempotencyKey);
+            if ($existing) {
+                Idempotency::assertHashMatches($existing['idempotency_request_hash'] ?? null, $idempotencyHash);
+                Response::success(
+                    self::orderPayload($existing, self::receiversForOrder($pdo, (int)$existing['id'], $isAdmin)),
+                    'Hawala order already recorded. Returning the original entry.',
+                    200
+                );
+                return;
+            }
+        }
+
+        $senderName = trim((string)$request->body('sender_name', ''));
+        $note = trim((string)$request->body('note', '')) ?: null;
+        $today = date('Y-m-d');
+        $orderDate = self::parseDate($request->body('order_date', $today));
+        $branchId = self::writeBranch($request, $session, $isAdmin);
+        $rawReceivers = $request->body('receivers');
+
+        if ($branchId === null) {
+            Response::error('Hawala order branch must be your session branch. Switch branch first.', 422);
+            return;
+        }
+        if ($senderName === '') {
+            Response::error('Enter the sender name (the person who sent money from Saudi Arabia).', 422);
+            return;
+        }
+        if ($orderDate === null || $orderDate > $today) {
+            Response::error('Order date must be a valid date and cannot be in the future.', 422);
+            return;
+        }
+        if (!is_array($rawReceivers) || count($rawReceivers) === 0) {
+            Response::error('Add at least one receiver to the order.', 422);
+            return;
+        }
+        if (count($rawReceivers) > 100) {
+            Response::error('An order can have at most 100 receivers. Split it into two orders.', 422);
+            return;
+        }
+
+        $receivers = [];
+        $totalAmount = 0.0;
+        foreach (array_values($rawReceivers) as $i => $raw) {
+            $n = $i + 1;
+            if (!is_array($raw)) {
+                Response::error("Receiver {$n} details are missing. Check the receiver list and try again.", 422);
+                return;
+            }
+            $name = trim((string)($raw['receiver_name'] ?? $raw['name'] ?? ''));
+            $mobile = PhoneNumber::normalizePkMobile((string)($raw['receiver_mobile'] ?? $raw['mobile'] ?? ''));
+            $address = trim((string)($raw['receiver_address'] ?? $raw['address'] ?? '')) ?: null;
+            $rawCnic = $raw['receiver_cnic'] ?? $raw['cnic'] ?? null;
+            $cnic = null;
+            if ($rawCnic !== null && trim((string)$rawCnic) !== '') {
+                $cnic = self::normalizeCnic($rawCnic);
+                if ($cnic === null) {
+                    Response::error("Enter a valid 13-digit CNIC for receiver {$n} ({$name}), e.g. 35202-1234567-1, or leave it blank.", 422);
+                    return;
+                }
+            }
+            $amount = round((float)($raw['amount'] ?? 0), 2);
+            if ($name === '') {
+                Response::error("Enter receiver {$n} name.", 422);
+                return;
+            }
+            if ($mobile === null) {
+                Response::error("Enter a valid mobile number for receiver {$n} ({$name}), e.g. 03001234567.", 422);
+                return;
+            }
+            if ($amount <= 0) {
+                Response::error("Enter the amount for receiver {$n} ({$name}).", 422);
+                return;
+            }
+            $receivers[] = [
+                'receiver_name' => $name,
+                'receiver_mobile' => $mobile,
+                'receiver_address' => $address,
+                'receiver_cnic' => $cnic,
+                'amount' => $amount,
+            ];
+            $totalAmount += $amount;
+        }
+        $totalAmount = round($totalAmount, 2);
+
+        Database::beginTransaction();
+        try {
+            $stmt = $pdo->prepare(
+                "INSERT INTO hawala_orders
+                    (branch_id, sender_name, total_amount, order_date, note, created_by,
+                     idempotency_key, idempotency_request_hash)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+            );
+            $stmt->execute([
+                $branchId, $senderName, $totalAmount, $orderDate, $note,
+                (int)$session['userId'],
+                $idempotencyKey, $idempotencyKey !== null ? $idempotencyHash : null,
+            ]);
+            $orderId = (int)$pdo->lastInsertId();
+
+            $hasCnicColumn = self::cnicColumnExists($pdo);
+            if (!$hasCnicColumn && array_filter(array_column($receivers, 'receiver_cnic'))) {
+                Database::rollBack();
+                Response::error('Receiver CNIC is not set up on this server yet. Please run migration 029 first.', 409);
+                return;
+            }
+            $recvStmt = $pdo->prepare($hasCnicColumn
+                ? "INSERT INTO hawala_order_receivers
+                    (order_id, branch_id, receiver_name, receiver_mobile, receiver_cnic,
+                     receiver_address, amount, created_by)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+                : "INSERT INTO hawala_order_receivers
+                    (order_id, branch_id, receiver_name, receiver_mobile,
+                     receiver_address, amount, created_by)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)");
+            foreach ($receivers as $r) {
+                $values = [
+                    $orderId, $branchId, $r['receiver_name'], $r['receiver_mobile'],
+                ];
+                if ($hasCnicColumn) {
+                    $values[] = $r['receiver_cnic'];
+                }
+                $values[] = $r['receiver_address'];
+                $values[] = $r['amount'];
+                $values[] = (int)$session['userId'];
+                $recvStmt->execute($values);
+            }
+
+            Auth::logAudit(
+                (int)$session['userId'],
+                'CREATE_HAWALA_ORDER',
+                'Hawala',
+                $orderId,
+                "Created hawala order #{$orderId} Rs. " . number_format($totalAmount, 2)
+                    . " from {$senderName} for " . count($receivers) . ' receiver(s)',
+                $request->getClientIp()
+            );
+
+            Database::commit();
+        } catch (\PDOException $e) {
+            Database::rollBack();
+            if ($idempotencyKey !== null
+                && ((string)$e->getCode() === '23000' || str_contains($e->getMessage(), '1062'))) {
+                $existing = self::findByIdempotencyKey($pdo, 'hawala_orders', $idempotencyKey);
+                if ($existing) {
+                    Idempotency::assertHashMatches($existing['idempotency_request_hash'] ?? null, $idempotencyHash);
+                    Response::success(
+                        self::orderPayload($existing, self::receiversForOrder($pdo, (int)$existing['id'], $isAdmin)),
+                        'Hawala order already recorded. Returning the original entry.',
+                        200
+                    );
+                    return;
+                }
+            }
+            throw $e;
+        } catch (\Throwable $e) {
+            Database::rollBack();
+            throw $e;
+        }
+
+        $rowStmt = $pdo->prepare("SELECT * FROM hawala_orders WHERE id = ?");
+        $rowStmt->execute([$orderId]);
+        Response::success(
+            self::orderPayload($rowStmt->fetch(PDO::FETCH_ASSOC), self::receiversForOrder($pdo, $orderId, $isAdmin)),
+            'Hawala order recorded. Tick each receiver when you hand over the cash.',
+            201
+        );
+    }
+
+    /**
+     * POST /api/hawala/receivers/{id}/pay — tick the checkbox.
+     * Cash leaves the signed-in user's OPEN shift in the receiver's
+     * branch; receiver becomes PAID with paid_at/paid_by/shift_id.
+     */
+    public function payReceiver(Request $request, array $params = []): void
+    {
+        $session = Auth::requireAuth($request);
+        $isAdmin = ($session['role'] ?? '') === 'ADMIN';
+        $id = (int)($params['id'] ?? 0);
+        $pdo = Database::getConnection();
+
+        if (!self::ordersTablesExist($pdo)) {
+            Response::error('Hawala orders are not set up on this server yet. Please run migration 028 first.', 409);
+            return;
+        }
+
+        Database::beginTransaction();
+        try {
+            $stmt = $pdo->prepare(
+                "SELECT r.*, o.status AS order_status, o.sender_name
+                 FROM hawala_order_receivers r
+                 INNER JOIN hawala_orders o ON o.id = r.order_id
+                 WHERE r.id = ? FOR UPDATE"
+            );
+            $stmt->execute([$id]);
+            $row = $stmt->fetch(PDO::FETCH_ASSOC);
+            if (!$row) {
+                Database::rollBack();
+                Response::error('Hawala receiver not found.', 404);
+                return;
+            }
+            if (!$isAdmin && (int)$row['branch_id'] !== (int)$session['branchId']) {
+                Database::rollBack();
+                Response::error('Forbidden: cashiers can only pay receivers of their own branch.', 403);
+                return;
+            }
+            if ($row['order_status'] === 'VOID' || $row['status'] === 'VOID') {
+                Database::rollBack();
+                Response::error('This hawala order is void, so its receivers cannot be paid.', 409);
+                return;
+            }
+            if ($row['status'] === 'PAID') {
+                Database::rollBack();
+                Response::error("{$row['receiver_name']} is already marked Paid. Refresh the list to see the latest status.", 409);
+                return;
+            }
+
+            if (!self::cnicColumnExists($pdo)) {
+                Database::rollBack();
+                Response::error('Receiver CNIC proof is not set up on this server yet. Please run migration 029 first.', 409);
+                return;
+            }
+            $rawCnic = $request->body('receiver_cnic', $request->body('cnic'));
+            if ($rawCnic !== null && trim((string)$rawCnic) !== '') {
+                $cnic = self::normalizeCnic($rawCnic);
+                if ($cnic === null) {
+                    Database::rollBack();
+                    Response::error("Enter a valid 13-digit CNIC for {$row['receiver_name']}, e.g. 35202-1234567-1. The receiver stays Pending until the CNIC is recorded.", 422);
+                    return;
+                }
+            } else {
+                $cnic = self::normalizeCnic($row['receiver_cnic'] ?? null);
+                if ($cnic === null) {
+                    Database::rollBack();
+                    Response::error("Enter the receiver CNIC for {$row['receiver_name']} before paying, e.g. 35202-1234567-1. The CNIC is the proof this person received the cash.", 422);
+                    return;
+                }
+            }
+
+            $shiftId = self::lockOpenShift($pdo, (int)$session['userId'], (int)$row['branch_id']);
+            if ($shiftId === null) {
+                Database::rollBack();
+                Response::error('No open cash drawer shift found for your branch. Please open a shift before paying hawala money.', 409);
+                return;
+            }
+
+            $pdo->prepare(
+                "UPDATE hawala_order_receivers
+                 SET status = 'PAID', receiver_cnic = ?, shift_id = ?, paid_at = NOW(), paid_by = ?
+                 WHERE id = ? AND status = 'PENDING'"
+            )->execute([$cnic, $shiftId, (int)$session['userId'], $id]);
+
+            Auth::logAudit(
+                (int)$session['userId'],
+                'PAY_HAWALA_RECEIVER',
+                'Hawala',
+                $id,
+                "Paid hawala order receiver Rs. " . number_format((float)$row['amount'], 2)
+                    . " to {$row['receiver_name']} ({$row['receiver_mobile']}, CNIC " . self::cnicForRole($cnic, false) . "), sent by {$row['sender_name']}, drawer shift #{$shiftId}",
+                $request->getClientIp()
+            );
+
+            Database::commit();
+        } catch (\Throwable $e) {
+            Database::rollBack();
+            throw $e;
+        }
+
+        Response::success(
+            ['id' => $id, 'status' => 'PAID', 'shift_id' => $shiftId,
+             'receiver_cnic' => self::cnicForRole($cnic, $isAdmin)],
+            'Receiver marked Paid. The cash is out of your drawer and receivable from the client until settled.'
+        );
+    }
+
+    /**
+     * POST /api/hawala/receivers/{id}/unpay (ADMIN only) — untick.
+     * Reverses to PENDING (CNIC kept as known identity); refused
+     * once the payout shift is closed.
+     */
+    public function unpayReceiver(Request $request, array $params = []): void
+    {
+        $session = Auth::requireAuth($request);
+        Auth::requireAdmin($session);
+        $id = (int)($params['id'] ?? 0);
+        $pdo = Database::getConnection();
+
+        if (!self::ordersTablesExist($pdo)) {
+            Response::error('Hawala orders are not set up on this server yet. Please run migration 028 first.', 409);
+            return;
+        }
+
+        Database::beginTransaction();
+        try {
+            $stmt = $pdo->prepare("SELECT * FROM hawala_order_receivers WHERE id = ? FOR UPDATE");
+            $stmt->execute([$id]);
+            $row = $stmt->fetch(PDO::FETCH_ASSOC);
+            if (!$row) {
+                Database::rollBack();
+                Response::error('Hawala receiver not found.', 404);
+                return;
+            }
+            if ($row['status'] !== 'PAID') {
+                Database::rollBack();
+                Response::error('This receiver is not marked Paid, so there is nothing to untick.', 409);
+                return;
+            }
+            if (!empty($row['shift_id'])) {
+                $shiftStmt = $pdo->prepare(
+                    "SELECT status FROM cash_drawer_shifts WHERE id = ? FOR UPDATE"
+                );
+                $shiftStmt->execute([(int)$row['shift_id']]);
+                if ($shiftStmt->fetchColumn() !== 'OPEN') {
+                    Database::rollBack();
+                    Response::error('This receiver was paid from a closed drawer shift; its Z-report cannot be rewritten. Record a correcting entry instead of unticking.', 409);
+                    return;
+                }
+            }
+
+            $pdo->prepare(
+                "UPDATE hawala_order_receivers
+                 SET status = 'PENDING', shift_id = NULL, paid_at = NULL, paid_by = NULL
+                 WHERE id = ?"
+            )->execute([$id]);
+
+            Auth::logAudit(
+                (int)$session['userId'],
+                'UNPAY_HAWALA_RECEIVER',
+                'Hawala',
+                $id,
+                "Unticked hawala order receiver #{$id} (Rs. " . number_format((float)$row['amount'], 2)
+                    . " to {$row['receiver_name']}); back to Pending, drawer cash reversed",
+                $request->getClientIp()
+            );
+
+            Database::commit();
+        } catch (\Throwable $e) {
+            Database::rollBack();
+            throw $e;
+        }
+
+        Response::success(['id' => $id, 'status' => 'PENDING'], 'Receiver is Pending again. Drawer cash and client balance are reversed.');
+    }
+
+    /**
+     * POST /api/hawala/orders/{id}/void (ADMIN only)
+     * Only when no receiver has been paid yet; pending receivers
+     * become VOID with the order.
+     */
+    public function voidOrder(Request $request, array $params = []): void
+    {
+        $session = Auth::requireAuth($request);
+        Auth::requireAdmin($session);
+        $id = (int)($params['id'] ?? 0);
+        $reason = trim((string)$request->body('reason', '')) ?: null;
+        $pdo = Database::getConnection();
+
+        if (!self::ordersTablesExist($pdo)) {
+            Response::error('Hawala orders are not set up on this server yet. Please run migration 028 first.', 409);
+            return;
+        }
+
+        Database::beginTransaction();
+        try {
+            $stmt = $pdo->prepare("SELECT * FROM hawala_orders WHERE id = ? FOR UPDATE");
+            $stmt->execute([$id]);
+            $row = $stmt->fetch(PDO::FETCH_ASSOC);
+            if (!$row) {
+                Database::rollBack();
+                Response::error('Hawala order not found.', 404);
+                return;
+            }
+            if ($row['status'] === 'VOID') {
+                Database::rollBack();
+                Response::error('This hawala order is already void.', 409);
+                return;
+            }
+
+            $paidStmt = $pdo->prepare(
+                "SELECT status FROM hawala_order_receivers
+                 WHERE order_id = ? FOR UPDATE"
+            );
+            $paidStmt->execute([$id]);
+            $paidCount = 0;
+            foreach ($paidStmt->fetchAll(PDO::FETCH_COLUMN) as $recvStatus) {
+                if ($recvStatus === 'PAID') {
+                    $paidCount++;
+                }
+            }
+            if ($paidCount > 0) {
+                Database::rollBack();
+                Response::error('This order already has paid receivers, so it cannot be voided. Untick the paid receivers first (while their shift is open), then void.', 409);
+                return;
+            }
+
+            $pdo->prepare(
+                "UPDATE hawala_order_receivers SET status = 'VOID'
+                 WHERE order_id = ? AND status = 'PENDING'"
+            )->execute([$id]);
+            $pdo->prepare(
+                "UPDATE hawala_orders
+                 SET status = 'VOID', void_reason = ?, voided_by = ?, voided_at = NOW()
+                 WHERE id = ?"
+            )->execute([$reason, (int)$session['userId'], $id]);
+
+            Auth::logAudit(
+                (int)$session['userId'],
+                'VOID_HAWALA_ORDER',
+                'Hawala',
+                $id,
+                "Voided hawala order #{$id} (Rs. " . number_format((float)$row['total_amount'], 2)
+                    . " from {$row['sender_name']})"
+                    . ($reason !== null ? ": {$reason}" : ''),
+                $request->getClientIp()
+            );
+
+            Database::commit();
+        } catch (\Throwable $e) {
+            Database::rollBack();
+            throw $e;
+        }
+
+        Response::success(['id' => $id, 'status' => 'VOID'], 'Hawala order voided. Its pending receivers are removed from the checklist totals.');
+    }
+
+    private static function ordersTablesExist(PDO $pdo): bool
+    {
+        static $exists = null;
+        if ($exists === null) {
+            try {
+                $exists = (bool)$pdo->query(
+                    "SHOW TABLES LIKE 'hawala_order_receivers'"
+                )->fetchColumn();
+            } catch (\Throwable $e) {
+                $exists = false;
+            }
+        }
+        return $exists;
+    }
+
+    private static function receiversForOrder(PDO $pdo, int $orderId, bool $isAdmin): array
+    {
+        $stmt = $pdo->prepare(
+            "SELECT r.*, u.name AS paid_by_name
+             FROM hawala_order_receivers r
+             LEFT JOIN users u ON u.id = r.paid_by
+             WHERE r.order_id = ?
+             ORDER BY r.id ASC"
+        );
+        $stmt->execute([$orderId]);
+        return array_map(
+            static fn($r) => self::receiverPayload($r, $isAdmin),
+            $stmt->fetchAll(PDO::FETCH_ASSOC)
+        );
+    }
+
+    private static function receiverPayload(array $row, bool $isAdmin): array
+    {
+        return [
+            'id' => (int)$row['id'],
+            'order_id' => (int)$row['order_id'],
+            'branch_id' => (int)$row['branch_id'],
+            'shift_id' => $row['shift_id'] !== null ? (int)$row['shift_id'] : null,
+            'receiver_name' => $row['receiver_name'],
+            'receiver_mobile' => $row['receiver_mobile'],
+            'receiver_cnic' => self::cnicForRole($row['receiver_cnic'] ?? null, $isAdmin),
+            'receiver_address' => $row['receiver_address'] ?? null,
+            'amount' => (float)$row['amount'],
+            'status' => $row['status'],
+            'paid_at' => $row['paid_at'] ?? null,
+            'paid_by' => $row['paid_by'] !== null ? (int)$row['paid_by'] : null,
+            'paid_by_name' => $row['paid_by_name'] ?? null,
+        ];
+    }
+
+    private static function orderPayload(array $row, array $receivers): array
+    {
+        $paidCount = 0;
+        $paidAmount = 0.0;
+        $pendingCount = 0;
+        $pendingAmount = 0.0;
+        foreach ($receivers as $r) {
+            if ($r['status'] === 'PAID') {
+                $paidCount++;
+                $paidAmount += (float)$r['amount'];
+            } elseif ($r['status'] === 'PENDING') {
+                $pendingCount++;
+                $pendingAmount += (float)$r['amount'];
+            }
+        }
+        return [
+            'id' => (int)$row['id'],
+            'branch_id' => (int)$row['branch_id'],
+            'branch_name' => $row['branch_name'] ?? null,
+            'sender_name' => $row['sender_name'],
+            'total_amount' => (float)$row['total_amount'],
+            'order_date' => $row['order_date'],
+            'note' => $row['note'] ?? null,
+            'status' => $row['status'],
+            'created_by_name' => $row['created_by_name'] ?? null,
+            'receivers' => $receivers,
+            'receivers_count' => count($receivers),
+            'paid_count' => $paidCount,
+            'paid_amount' => round($paidAmount, 2),
+            'pending_count' => $pendingCount,
+            'pending_amount' => round($pendingAmount, 2),
+        ];
+    }
+
+    private static function findByIdempotencyKey(PDO $pdo, string $table, string $key): ?array
+    {
+        $stmt = $pdo->prepare("SELECT * FROM {$table} WHERE idempotency_key = ? COLLATE utf8mb4_unicode_ci LIMIT 1");
+        $stmt->execute([$key]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        return $row ?: null;
+    }
+
+    private static function paymentPayload(array $row, bool $replay): array
+    {
+        return [
+            'id' => (int)$row['id'],
+            'branch_id' => (int)$row['branch_id'],
+            'shift_id' => $row['shift_id'] !== null ? (int)$row['shift_id'] : null,
+            'sender_name' => $row['sender_name'],
+            'receiver_name' => $row['receiver_name'],
+            'receiver_mobile' => $row['receiver_mobile'],
+            'amount' => (float)$row['amount'],
+            'payment_date' => $row['payment_date'],
+            'status' => $row['status'],
+            'idempotent_replay' => $replay,
+        ];
+    }
+
+    private static function fundPayload(array $row, bool $replay): array
+    {
+        return [
+            'id' => (int)$row['id'],
+            'branch_id' => (int)$row['branch_id'],
+            'shift_id' => $row['shift_id'] !== null ? (int)$row['shift_id'] : null,
+            'type' => $row['type'],
+            'amount' => (float)$row['amount'],
+            'method' => $row['method'],
+            'fund_date' => $row['fund_date'],
+            'idempotent_replay' => $replay,
+        ];
+    }
+}

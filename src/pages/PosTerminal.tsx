@@ -149,6 +149,7 @@ export const PosTerminal: React.FC = () => {
   // khata due before anyone was selected.
   const [selectedCustomerId, setSelectedCustomerId] = useState<number | null>(null);
   const [showAddCustomerModal, setShowAddCustomerModal] = useState(false);
+  const [addCustomerError, setAddCustomerError] = useState<string | null>(null);
   const [isContractorDropdownOpen, setIsContractorDropdownOpen] = useState(false);
   const [contractorSearchQuery, setContractorSearchQuery] = useState('');
   const [isMobileCartOpen, setIsMobileCartOpen] = useState(false);
@@ -1002,12 +1003,18 @@ export const PosTerminal: React.FC = () => {
   // Quick New Customer Submit
   const handleCreateCustomer = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newCustomerForm.name.trim()) return;
-    const canonical = normalizePkMobile(newCustomerForm.phone);
-    if (!canonical) {
-      setErrorMsg('A valid customer mobile number is required, e.g. 03001234567.');
+    if (!newCustomerForm.name.trim()) {
+      setAddCustomerError('Customer / Contractor name is required.');
+      document.getElementById('new-customer-name')?.focus();
       return;
     }
+    const canonical = normalizePkMobile(newCustomerForm.phone);
+    if (!canonical) {
+      setAddCustomerError('A valid mobile number is required, e.g. 03001234567.');
+      document.getElementById('new-customer-phone')?.focus();
+      return;
+    }
+    setAddCustomerError(null);
 
     try {
       const res = await apiRequest<Customer>('/api/customers', {
@@ -1030,10 +1037,10 @@ export const PosTerminal: React.FC = () => {
         setShowAddCustomerModal(false);
         setNewCustomerForm({ name: '', phone: '', address: '', credit_limit: '' });
       } else {
-        setErrorMsg(res.message || 'Failed to create customer');
+        setAddCustomerError(res.message || 'Failed to create customer');
       }
     } catch (err: any) {
-      setErrorMsg(err.message || 'Failed to create customer');
+      setAddCustomerError(err.message || 'Failed to create customer');
     }
   };
 
@@ -3141,25 +3148,27 @@ export const PosTerminal: React.FC = () => {
 
             <form onSubmit={handleCreateCustomer} className="space-y-3">
               <div>
-                <label className="block text-xs font-semibold text-stone-700 mb-1">Customer / Contractor Name *</label>
+                <label className="block text-xs font-semibold text-stone-700 mb-1">Customer / Contractor Name <span className="text-rose-600 font-black">*</span></label>
                 <input
+                  id="new-customer-name"
                   type="text"
-                  required
                   placeholder="e.g. Haji Rashid (Contractor)"
                   value={newCustomerForm.name}
-                  onChange={(e) => setNewCustomerForm({ ...newCustomerForm, name: e.target.value })}
+                  onChange={(e) => { setNewCustomerForm({ ...newCustomerForm, name: e.target.value }); setAddCustomerError(null); }}
                   className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs"
                 />
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-stone-700 mb-1">Phone Number</label>
+                <label className="block text-xs font-semibold text-stone-700 mb-1">Phone Number <span className="text-rose-600 font-black">*</span></label>
                 <input
-                  type="text"
+                  id="new-customer-phone"
+                  type="tel"
+                  inputMode="tel"
                   placeholder="0300-1234567"
                   aria-label="0300-1234567"
                   value={newCustomerForm.phone}
-                  onChange={(e) => setNewCustomerForm({ ...newCustomerForm, phone: e.target.value })}
+                  onChange={(e) => { setNewCustomerForm({ ...newCustomerForm, phone: e.target.value }); setAddCustomerError(null); }}
                   className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs"
                 />
               </div>
@@ -3188,10 +3197,16 @@ export const PosTerminal: React.FC = () => {
                 </div>
               )}
 
+              {addCustomerError && (
+                <div role="alert" className="p-3 bg-rose-50 border border-rose-200 rounded-lg text-rose-800 text-xs font-semibold">
+                  {addCustomerError}
+                </div>
+              )}
+
               <div className="flex justify-end space-x-2 pt-3">
                 <button
                   type="button"
-                  onClick={() => setShowAddCustomerModal(false)}
+                  onClick={() => { setShowAddCustomerModal(false); setAddCustomerError(null); }}
                   className="px-4 py-2 border border-stone-300 text-stone-700 rounded-lg text-xs font-semibold hover:bg-stone-50"
                 >
                   Cancel

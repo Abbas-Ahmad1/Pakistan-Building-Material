@@ -144,6 +144,7 @@ CREATE TABLE `products` (
   `minimum_stock` DECIMAL(12,2) NOT NULL DEFAULT 5.00,
   `supplier_id` INT DEFAULT NULL,
   `image_url` TEXT DEFAULT NULL,
+  `show_on_storefront` TINYINT(1) NOT NULL DEFAULT 1,
   `status` ENUM('active', 'inactive', 'discontinued') NOT NULL DEFAULT 'active',
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
@@ -1126,8 +1127,183 @@ CREATE TABLE `sale_loading_fee_adjustments` (
   CONSTRAINT `chk_loading_adj_fees` CHECK (`old_fee` >= 0 AND `new_fee` >= 0)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+-- 32c. PAINT CARD CLAIMS (migration 025)
+DROP TABLE IF EXISTS `paint_card_returns`;
+CREATE TABLE `paint_card_returns` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `supplier_id` INT NOT NULL,
+  `branch_id` INT NOT NULL,
+  `shift_id` INT DEFAULT NULL,
+  `card_amount` DECIMAL(12,2) NOT NULL,
+  `card_number` VARCHAR(100) DEFAULT NULL,
+  `paid_to_name` VARCHAR(150) NOT NULL,
+  `paid_to_mobile` VARCHAR(20) NOT NULL,
+  `return_date` DATE NOT NULL,
+  `status` ENUM('ACTIVE', 'VOID') NOT NULL DEFAULT 'ACTIVE',
+  `active_card_number` VARCHAR(100) GENERATED ALWAYS AS (IF(`status` = 'ACTIVE', `card_number`, NULL)) STORED,
+  `void_reason` VARCHAR(255) DEFAULT NULL,
+  `voided_by` INT DEFAULT NULL,
+  `voided_at` DATETIME DEFAULT NULL,
+  `created_by` INT NOT NULL,
+  `idempotency_key` VARCHAR(128) DEFAULT NULL,
+  `idempotency_request_hash` CHAR(64) DEFAULT NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  INDEX `idx_paint_returns_supplier` (`supplier_id`, `status`),
+  INDEX `idx_paint_returns_branch_date` (`branch_id`, `return_date`),
+  INDEX `idx_paint_returns_shift` (`shift_id`),
+  UNIQUE INDEX `uq_paint_returns_supplier_card` (`supplier_id`, `active_card_number`),
+  UNIQUE INDEX `uq_paint_returns_idempotency` (`idempotency_key`),
+  CONSTRAINT `fk_paint_returns_supplier` FOREIGN KEY (`supplier_id`) REFERENCES `suppliers` (`id`),
+  CONSTRAINT `fk_paint_returns_branch` FOREIGN KEY (`branch_id`) REFERENCES `branches` (`id`),
+  CONSTRAINT `fk_paint_returns_shift` FOREIGN KEY (`shift_id`) REFERENCES `cash_drawer_shifts` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `fk_paint_returns_creator` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`),
+  CONSTRAINT `fk_paint_returns_voider` FOREIGN KEY (`voided_by`) REFERENCES `users` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `chk_paint_returns_amount` CHECK (`card_amount` > 0)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+DROP TABLE IF EXISTS `paint_card_claim_settlements`;
+CREATE TABLE `paint_card_claim_settlements` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `supplier_id` INT NOT NULL,
+  `branch_id` INT NOT NULL,
+  `shift_id` INT DEFAULT NULL,
+  `amount` DECIMAL(12,2) NOT NULL,
+  `method` ENUM('Cash', 'Bank', 'Adjusted in Purchase Bill') NOT NULL DEFAULT 'Cash',
+  `settlement_date` DATE NOT NULL,
+  `note` VARCHAR(255) DEFAULT NULL,
+  `created_by` INT NOT NULL,
+  `idempotency_key` VARCHAR(128) DEFAULT NULL,
+  `idempotency_request_hash` CHAR(64) DEFAULT NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  INDEX `idx_paint_settlements_supplier` (`supplier_id`, `settlement_date`),
+  INDEX `idx_paint_settlements_branch_date` (`branch_id`, `settlement_date`),
+  INDEX `idx_paint_settlements_shift` (`shift_id`),
+  UNIQUE INDEX `uq_paint_settlements_idempotency` (`idempotency_key`),
+  CONSTRAINT `fk_paint_settlements_supplier` FOREIGN KEY (`supplier_id`) REFERENCES `suppliers` (`id`),
+  CONSTRAINT `fk_paint_settlements_branch` FOREIGN KEY (`branch_id`) REFERENCES `branches` (`id`),
+  CONSTRAINT `fk_paint_settlements_shift` FOREIGN KEY (`shift_id`) REFERENCES `cash_drawer_shifts` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `fk_paint_settlements_creator` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`),
+  CONSTRAINT `chk_paint_settlements_amount` CHECK (`amount` > 0)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+
+-- 32d. HAWALA HUNDI (migration 027)
+DROP TABLE IF EXISTS `hawala_payments`;
+CREATE TABLE `hawala_payments` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `branch_id` INT NOT NULL,
+  `shift_id` INT DEFAULT NULL,
+  `sender_name` VARCHAR(150) NOT NULL,
+  `receiver_name` VARCHAR(150) NOT NULL,
+  `receiver_mobile` VARCHAR(20) NOT NULL,
+  `amount` DECIMAL(12,2) NOT NULL,
+  `payment_date` DATE NOT NULL,
+  `status` ENUM('ACTIVE', 'VOID') NOT NULL DEFAULT 'ACTIVE',
+  `void_reason` VARCHAR(255) DEFAULT NULL,
+  `voided_by` INT DEFAULT NULL,
+  `voided_at` DATETIME DEFAULT NULL,
+  `note` VARCHAR(255) DEFAULT NULL,
+  `created_by` INT NOT NULL,
+  `idempotency_key` VARCHAR(128) DEFAULT NULL,
+  `idempotency_request_hash` CHAR(64) DEFAULT NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  INDEX `idx_hawala_payments_branch_date` (`branch_id`, `payment_date`),
+  INDEX `idx_hawala_payments_status` (`status`),
+  INDEX `idx_hawala_payments_shift` (`shift_id`),
+  UNIQUE INDEX `uq_hawala_payments_idempotency` (`idempotency_key`),
+  CONSTRAINT `fk_hawala_payments_branch` FOREIGN KEY (`branch_id`) REFERENCES `branches` (`id`),
+  CONSTRAINT `fk_hawala_payments_shift` FOREIGN KEY (`shift_id`) REFERENCES `cash_drawer_shifts` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `fk_hawala_payments_creator` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`),
+  CONSTRAINT `fk_hawala_payments_voider` FOREIGN KEY (`voided_by`) REFERENCES `users` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `chk_hawala_payments_amount` CHECK (`amount` > 0)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+DROP TABLE IF EXISTS `hawala_client_funds`;
+CREATE TABLE `hawala_client_funds` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `branch_id` INT NOT NULL,
+  `shift_id` INT DEFAULT NULL,
+  `type` ENUM('ADVANCE', 'SETTLEMENT') NOT NULL,
+  `amount` DECIMAL(12,2) NOT NULL,
+  `method` ENUM('Cash', 'Bank') NOT NULL DEFAULT 'Cash',
+  `fund_date` DATE NOT NULL,
+  `note` VARCHAR(255) DEFAULT NULL,
+  `created_by` INT NOT NULL,
+  `idempotency_key` VARCHAR(128) DEFAULT NULL,
+  `idempotency_request_hash` CHAR(64) DEFAULT NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  INDEX `idx_hawala_funds_branch_date` (`branch_id`, `fund_date`),
+  INDEX `idx_hawala_funds_type` (`type`),
+  INDEX `idx_hawala_funds_shift` (`shift_id`),
+  UNIQUE INDEX `uq_hawala_funds_idempotency` (`idempotency_key`),
+  CONSTRAINT `fk_hawala_funds_branch` FOREIGN KEY (`branch_id`) REFERENCES `branches` (`id`),
+  CONSTRAINT `fk_hawala_funds_shift` FOREIGN KEY (`shift_id`) REFERENCES `cash_drawer_shifts` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `fk_hawala_funds_creator` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`),
+  CONSTRAINT `chk_hawala_funds_amount` CHECK (`amount` > 0)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+
+-- 32e. HAWALA ORDERS + RECEIVER CHECKLIST (migrations 028-029)
+DROP TABLE IF EXISTS `hawala_orders`;
+CREATE TABLE `hawala_orders` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `branch_id` INT NOT NULL,
+  `sender_name` VARCHAR(150) NOT NULL,
+  `total_amount` DECIMAL(12,2) NOT NULL,
+  `order_date` DATE NOT NULL,
+  `note` VARCHAR(255) DEFAULT NULL,
+  `status` ENUM('ACTIVE', 'VOID') NOT NULL DEFAULT 'ACTIVE',
+  `void_reason` VARCHAR(255) DEFAULT NULL,
+  `voided_by` INT DEFAULT NULL,
+  `voided_at` DATETIME DEFAULT NULL,
+  `created_by` INT NOT NULL,
+  `idempotency_key` VARCHAR(128) DEFAULT NULL,
+  `idempotency_request_hash` CHAR(64) DEFAULT NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  INDEX `idx_hawala_orders_branch_date` (`branch_id`, `order_date`),
+  INDEX `idx_hawala_orders_status` (`status`),
+  UNIQUE INDEX `uq_hawala_orders_idempotency` (`idempotency_key`),
+  CONSTRAINT `fk_hawala_orders_branch` FOREIGN KEY (`branch_id`) REFERENCES `branches` (`id`),
+  CONSTRAINT `fk_hawala_orders_creator` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`),
+  CONSTRAINT `fk_hawala_orders_voider` FOREIGN KEY (`voided_by`) REFERENCES `users` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `chk_hawala_orders_total` CHECK (`total_amount` > 0)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+DROP TABLE IF EXISTS `hawala_order_receivers`;
+CREATE TABLE `hawala_order_receivers` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `order_id` INT NOT NULL,
+  `branch_id` INT NOT NULL,
+  `shift_id` INT DEFAULT NULL,
+  `receiver_name` VARCHAR(150) NOT NULL,
+  `receiver_mobile` VARCHAR(20) NOT NULL,
+  `receiver_cnic` VARCHAR(15) DEFAULT NULL,
+  `receiver_address` VARCHAR(255) DEFAULT NULL,
+  `amount` DECIMAL(12,2) NOT NULL,
+  `status` ENUM('PENDING', 'PAID', 'VOID') NOT NULL DEFAULT 'PENDING',
+  `paid_at` DATETIME DEFAULT NULL,
+  `paid_by` INT DEFAULT NULL,
+  `created_by` INT NOT NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  INDEX `idx_hawala_receivers_order` (`order_id`),
+  INDEX `idx_hawala_receivers_branch_status` (`branch_id`, `status`),
+  INDEX `idx_hawala_receivers_shift` (`shift_id`),
+  INDEX `idx_hawala_receivers_cnic` (`receiver_cnic`),
+  CONSTRAINT `fk_hawala_receivers_order` FOREIGN KEY (`order_id`) REFERENCES `hawala_orders` (`id`),
+  CONSTRAINT `fk_hawala_receivers_branch` FOREIGN KEY (`branch_id`) REFERENCES `branches` (`id`),
+  CONSTRAINT `fk_hawala_receivers_shift` FOREIGN KEY (`shift_id`) REFERENCES `cash_drawer_shifts` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `fk_hawala_receivers_payer` FOREIGN KEY (`paid_by`) REFERENCES `users` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `fk_hawala_receivers_creator` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`),
+  CONSTRAINT `chk_hawala_receivers_amount` CHECK (`amount` > 0)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+
 -- 33. SCHEMA MIGRATIONS (Migration tracking)
--- NOTE: Migrations 001-024 are pre-applied in fresh installs: their schema changes
+-- NOTE: Migrations 001-029 are pre-applied in fresh installs: their schema changes
 -- are already reflected in the table definitions above and their data changes in
 -- seed.sql, so they are recorded here as applied to keep the migrator in sync.
 CREATE TABLE IF NOT EXISTS `schema_migrations` (
@@ -1169,7 +1345,12 @@ INSERT INTO `schema_migrations` (`migration`) VALUES
   ('021_sales_return_profit_reversal.sql'),
   ('022_effective_cogs_cost.sql'),
   ('023_medium_db_hardening.sql'),
-  ('024_loading_fee_adjustments_drawer_link.sql')
+  ('024_loading_fee_adjustments_drawer_link.sql'),
+  ('025_paint_card_claims.sql'),
+  ('026_product_storefront_visibility.sql'),
+  ('027_hawala_hundi.sql'),
+  ('028_hawala_orders.sql'),
+  ('029_hawala_receiver_cnic.sql')
 ON DUPLICATE KEY UPDATE `migration` = `migration`;
 
 SET FOREIGN_KEY_CHECKS = 1;

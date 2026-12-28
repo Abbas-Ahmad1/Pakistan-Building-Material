@@ -59,6 +59,10 @@ const PurchasesView = lazyWithRetry(() =>
   import('./pages/PurchasesView').then((m) => ({ default: m.PurchasesView })));
 const ExpensesView = lazyWithRetry(() =>
   import('./pages/ExpensesView').then((m) => ({ default: m.ExpensesView })));
+const PaintCardsView = lazyWithRetry(() =>
+  import('./pages/PaintCardsView').then((m) => ({ default: m.PaintCardsView })));
+const HawalaView = lazyWithRetry(() =>
+  import('./pages/HawalaView').then((m) => ({ default: m.HawalaView })));
 const ProfitLossView = lazyWithRetry(() =>
   import('./pages/ProfitLossView').then((m) => ({ default: m.ProfitLossView })));
 const BusinessReportsView = lazyWithRetry(() =>
@@ -88,10 +92,10 @@ import { RefreshCw } from 'lucide-react';
 const KNOWN_VIEWS = [
   'dashboard', 'pos', 'products', 'categories', 'inventory', 'branches',
   'barcodes', 'purchases', 'suppliers', 'customers', 'quotations', 'sales',
-  'expenses', 'profit-loss', 'reports', 'bestsellers', 'zakat',
+  'expenses', 'paint-cards', 'hawala-hundi', 'profit-loss', 'reports', 'bestsellers', 'zakat',
   'audit-logs', 'users', 'settings',
 ];
-const CASHIER_VIEWS = ['dashboard', 'pos', 'products', 'sales', 'customers', 'quotations', 'expenses'];
+const CASHIER_VIEWS = ['dashboard', 'pos', 'products', 'sales', 'customers', 'quotations', 'expenses', 'paint-cards', 'hawala-hundi'];
 
 // Returns a view id, 'login', 'store', or null (empty/unknown hash).
 const parseHash = (): string | null => {
@@ -345,6 +349,10 @@ const MainLayout: React.FC = () => {
         return <SalesRegister />;
       case 'expenses':
         return <ExpensesView />;
+      case 'paint-cards':
+        return <PaintCardsView />;
+      case 'hawala-hundi':
+        return <HawalaView />;
       case 'profit-loss':
         return <ProfitLossView />;
       case 'reports':
