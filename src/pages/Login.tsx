@@ -17,6 +17,11 @@ export const Login: React.FC<LoginProps> = ({ onBackToWebsite }) => {
   // says so (never the token itself) and the form asks for it.
   const [setupTokenRequired, setSetupTokenRequired] = useState(false);
   const [setupToken, setSetupToken] = useState('');
+  // SEC-01: production without a long enough SETUP_TOKEN fail-closes
+  // setup on the server; setup-status sends the exact operator-facing
+  // reason so the form can show it and stay disabled instead of
+  // accepting a submission that can never succeed.
+  const [setupBlockedReason, setSetupBlockedReason] = useState<string | null>(null);
   // Item 18: a failed setup-status check must not silently fall through
   // to the login form (on a fresh install that hides the one-time admin
   // setup; on a down server it looks like a wrong-password problem).
@@ -34,13 +39,24 @@ export const Login: React.FC<LoginProps> = ({ onBackToWebsite }) => {
   const checkSetupStatus = async () => {
     setIsCheckingSetup(true);
     setSetupStatusError(null);
-    const res = await apiRequest<{ setup_required: boolean; setup_token_required?: boolean }>('/api/auth/setup-status', {
+    const res = await apiRequest<{
+      setup_required: boolean;
+      setup_token_required?: boolean;
+      setup_blocked?: boolean;
+      setup_blocked_reason?: string | null;
+    }>('/api/auth/setup-status', {
       skipAuth: true,
     });
     setIsCheckingSetup(false);
     if (res.success && res.data && typeof res.data.setup_required === 'boolean') {
       setSetupRequired(res.data.setup_required);
       setSetupTokenRequired(res.data.setup_token_required === true);
+      setSetupBlockedReason(
+        res.data.setup_blocked === true
+          ? res.data.setup_blocked_reason ||
+              'Initial setup is disabled on this server. Set a random SETUP_TOKEN of at least 32 characters in php-backend/.env, then reload this page.'
+          : null
+      );
     } else {
       setSetupRequired(null);
       setSetupStatusError(
@@ -62,6 +78,10 @@ export const Login: React.FC<LoginProps> = ({ onBackToWebsite }) => {
     setFeedback(null);
 
     if (setupRequired) {
+      if (setupBlockedReason) {
+        setFeedback({ type: 'error', text: setupBlockedReason });
+        return;
+      }
       if (password.length < 8) {
         setFeedback({ type: 'error', text: 'Password must be at least 8 characters.' });
         return;
@@ -207,6 +227,14 @@ export const Login: React.FC<LoginProps> = ({ onBackToWebsite }) => {
                       afterwards. There is no default password.
                     </p>
                   </div>
+                  {setupBlockedReason && (
+                    <div role="alert" className="rounded-xl border-2 border-red-300 bg-red-50 p-3.5 flex items-start space-x-2.5">
+                      <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                      <p className="text-[11px] leading-relaxed text-red-900 font-medium">
+                        {setupBlockedReason}
+                      </p>
+                    </div>
+                  )}
                   <div>
                     <label className="block text-xs font-semibold text-stone-700 uppercase tracking-wider mb-1">
                       Full Name
@@ -313,7 +341,7 @@ export const Login: React.FC<LoginProps> = ({ onBackToWebsite }) => {
 
               <button
                 type="submit"
-                disabled={isSubmitting}
+                disabled={isSubmitting || (setupRequired === true && setupBlockedReason !== null)}
                 className="w-full mt-3 flex justify-center items-center py-2.5 px-4 border border-transparent rounded-lg shadow-xs text-sm font-semibold text-white bg-amber-800 hover:bg-amber-900 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-amber-700 disabled:opacity-50 transition-colors"
               >
                 {isSubmitting ? (

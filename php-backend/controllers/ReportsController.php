@@ -653,9 +653,28 @@ class ReportsController
      *   that date and their total refund value (cash + ledger +
      *   external); sales_return_cash_refund is the cash subset that
      *   enters net_cash_movement.
+     * - paint_card_cash_out: ACTIVE paint card payouts that date
+     *   (paint_card_returns.return_date, branch_id), cash out of the
+     *   drawer exactly as CashDrawerController counts them per shift;
+     *   a VOID payout drops out, like the drawer term.
+     * - paint_card_claim_cash_received / paint_card_claim_bank_received:
+     *   claim settlements that date (settlement_date, branch_id) split
+     *   by method. Cash enters net movement; Bank is shown separately
+     *   and never enters cash. 'Adjusted in Purchase Bill' is neither
+     *   cash nor bank and stays out of both columns.
+     * - hawala_cash_out: ACTIVE direct hawala payouts that date
+     *   (hawala_payments.payment_date) plus PAID order receivers paid
+     *   that date (hawala_order_receivers.paid_at), by branch_id —
+     *   the same cash-out terms the drawer counts per shift.
+     * - hawala_client_cash_received / hawala_client_bank_received:
+     *   client advance/settlement funds that date (fund_date,
+     *   branch_id) split by method; only Cash enters net movement,
+     *   Bank is a separate column.
      * - net_cash_movement = checkout_cash_received - void_cash_refund
      *   - sales_return_cash_refund + khata_cash_received
-     *   - supplier_cash_paid - cash_expenses.
+     *   - supplier_cash_paid - cash_expenses - paint_card_cash_out
+     *   + paint_card_claim_cash_received - hawala_cash_out
+     *   + hawala_client_cash_received.
      * - opening_cash / opening_bank: Stage F opening balances, shown only
      *   on their own balance_date as an informational opening figure;
      *   excluded from net movement.
@@ -694,6 +713,10 @@ class ReportsController
             'sales_return_cash_refund',
             'khata_received', 'khata_cash_received', 'supplier_payments_paid',
             'supplier_cash_paid', 'expenses_total', 'cash_expenses',
+            'paint_card_cash_out', 'paint_card_claim_cash_received',
+            'paint_card_claim_bank_received',
+            'hawala_cash_out', 'hawala_client_cash_received',
+            'hawala_client_bank_received',
             'opening_cash', 'opening_bank', 'net_cash_movement'];
         $rows = [];
         $ensure = function ($branchId) use (&$rows, $fields) {
@@ -826,6 +849,64 @@ class ReportsController
             $add($r['branch_id'], 'cash_expenses', $cents($r['cash_t']));
         }
 
+        // Paint card claims (migration 025, BIZ-04): dated, branch-
+        // scoped versions of the drawer terms — ACTIVE payouts are
+        // cash out on return_date; claim settlements are cash/bank in
+        // on settlement_date. Guarded like opening balances below so a
+        // pre-025 database still gets its daily report.
+        try {
+            foreach ($run("SELECT branch_id, COALESCE(SUM(card_amount),0) AS t
+                            FROM paint_card_returns
+                            WHERE status = 'ACTIVE' AND return_date = ?
+                            GROUP BY branch_id") as $r) {
+                $add($r['branch_id'], 'paint_card_cash_out', $cents($r['t']));
+            }
+            foreach ($run("SELECT branch_id,
+                                  COALESCE(SUM(CASE WHEN method = 'Cash' THEN amount ELSE 0 END),0) AS cash_t,
+                                  COALESCE(SUM(CASE WHEN method = 'Bank' THEN amount ELSE 0 END),0) AS bank_t
+                            FROM paint_card_claim_settlements
+                            WHERE settlement_date = ? GROUP BY branch_id") as $r) {
+                $add($r['branch_id'], 'paint_card_claim_cash_received', $cents($r['cash_t']));
+                $add($r['branch_id'], 'paint_card_claim_bank_received', $cents($r['bank_t']));
+            }
+        } catch (\Throwable $e) {
+            // Pre-025 database: paint terms simply absent.
+        }
+
+        // Hawala Hundi (migrations 027/028, BIZ-04): ACTIVE direct
+        // payouts + PAID order receivers are cash out on their paid
+        // date; client advance/settlement funds are cash/bank in on
+        // fund_date. Same drawer terms, dated and branch-scoped.
+        try {
+            foreach ($run("SELECT branch_id, COALESCE(SUM(amount),0) AS t
+                            FROM hawala_payments
+                            WHERE status = 'ACTIVE' AND payment_date = ?
+                            GROUP BY branch_id") as $r) {
+                $add($r['branch_id'], 'hawala_cash_out', $cents($r['t']));
+            }
+            foreach ($run("SELECT branch_id,
+                                  COALESCE(SUM(CASE WHEN method = 'Cash' THEN amount ELSE 0 END),0) AS cash_t,
+                                  COALESCE(SUM(CASE WHEN method = 'Bank' THEN amount ELSE 0 END),0) AS bank_t
+                            FROM hawala_client_funds
+                            WHERE fund_date = ? GROUP BY branch_id") as $r) {
+                $add($r['branch_id'], 'hawala_client_cash_received', $cents($r['cash_t']));
+                $add($r['branch_id'], 'hawala_client_bank_received', $cents($r['bank_t']));
+            }
+        } catch (\Throwable $e) {
+            // Pre-027 database: hawala terms simply absent.
+        }
+        try {
+            foreach ($run("SELECT branch_id, COALESCE(SUM(amount),0) AS t
+                            FROM hawala_order_receivers
+                            WHERE status = 'PAID' AND paid_at IS NOT NULL
+                              AND DATE(paid_at) = ?
+                            GROUP BY branch_id") as $r) {
+                $add($r['branch_id'], 'hawala_cash_out', $cents($r['t']));
+            }
+        } catch (\Throwable $e) {
+            // Pre-028 database: order-receiver term simply absent.
+        }
+
         // Opening cash/bank (Stage F): informational opening figure per
         // branch, shown only on its own balance_date; never part of net
         // movement and never repeated on later days.
@@ -851,7 +932,10 @@ class ReportsController
             $row['net_cash_movement'] = $row['checkout_cash_received']
                 - $row['void_cash_refund'] - $row['sales_return_cash_refund']
                 + $row['khata_cash_received'] - $row['supplier_cash_paid']
-                - $row['cash_expenses'];
+                - $row['cash_expenses'] - $row['paint_card_cash_out']
+                + $row['paint_card_claim_cash_received']
+                - $row['hawala_cash_out']
+                + $row['hawala_client_cash_received'];
             $isUnknown = $row['branch_id'] === null;
             $hasActivity = false;
             foreach ($fields as $f) {

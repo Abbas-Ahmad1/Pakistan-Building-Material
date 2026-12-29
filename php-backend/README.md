@@ -50,7 +50,7 @@ php-backend/
 │   ├── CustomerPaymentException.php
 │   ├── SupplierPaymentService.php   # Supplier payment allocation/reversal
 │   └── SupplierPaymentException.php
-├── migrations/             # Numbered schema migrations (001-024 pre-applied on fresh install)
+├── migrations/             # Numbered schema migrations (001-030 pre-applied on fresh install)
 ├── uploads/                # Product images; .htaccess serves jpg/png/webp/gif only, scripts denied
 ├── .htaccess               # Apache 2.4/LiteSpeed rewrite rules & security headers
 ├── .env.example            # Copy to .env (never commit .env); CORS_ORIGINS stays commented for single-domain
@@ -64,16 +64,23 @@ php-backend/
 ```
 
 ## Setup Instructions
-1. Import `database.sql` into a new, empty MySQL 8+ database. It drops
-   and recreates every table — never re-import it over a live database
-   (use migrations for updates, backups for restores).
+1. Back up first if there is any doubt, confirm the target database is
+   brand-new and empty (`SHOW TABLES;` returns nothing), then import
+   `database.sql` into it. Its fresh-install guard (DB-01) aborts the
+   import before any `DROP` if a table it would drop already contains
+   rows — if it aborts, stop: use migrations for updates and backups
+   for restores, never edit out the guard or import with `--force`.
 2. Import `seed.sql` (clean fresh-start seed). For disposable test databases only, additionally import `seed-demo.sql` for demo products/customers.
-3. Verify the fresh install: `cd php-backend && php migrate_schema.php --status` — migrations 001–024 are pre-applied by `database.sql` and should show as applied with 0 pending.
+3. Verify the fresh install: `cd php-backend && php migrate_schema.php --status` — migrations 001–030 are pre-applied by `database.sql` and should show as applied with 0 pending.
 4. Configure database credentials in `.env` (see `.env.example`); with
    `APP_ENV=production`, `DB_NAME`, `DB_USER` and `DB_PASS` are required.
-5. Open the app and create the first administrator via the one-time setup
-   form. There are no default credentials; setup disables itself once any
-   user exists. Create cashier accounts afterwards from Users Management.
+5. Set a random `SETUP_TOKEN` of at least 32 characters in `.env` first
+   (SEC-01 fail closed: outside `APP_ENV=local`, setup is disabled with
+   a clear error while the token is unset or too short). Then open the
+   app and create the first administrator via the one-time setup form,
+   entering the token. There are no default credentials; setup disables
+   itself once any user exists — remove/rotate `SETUP_TOKEN` afterwards.
+   Create cashier accounts from Users Management.
 6. If migrating from SQLite (CLI only; never expose migrate.php on the web), run `php migrate.php` via command line.
 7. Backups: `php scripts/backup.php` writes a timestamped dump plus a
    `.sql.sha256` checksum sidecar outside the web root (default

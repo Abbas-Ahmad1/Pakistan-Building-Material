@@ -3,7 +3,77 @@
 -- Engineered for High-Concurrency, Transactional Financial Integrity & UTF8MB4
 -- ============================================================================
 
+-- ============================================================================
+-- WARNING - FRESH INSTALL ONLY (DB-01): this file DROPS and recreates every
+-- business table below. It is NOT an update and NOT a restore. Import it
+-- exactly once, into a brand-new EMPTY database, then import seed.sql.
+-- To update a live database use the migrations (migrate_schema.php); to
+-- recover data restore a backup. Never import with mysql --force and never
+-- use phpMyAdmin options that skip/continue past errors: the guard below
+-- must be able to stop the import.
+--
+-- FRESH-INSTALL GUARD: before the first DROP, the statements below check
+-- whether any table this file would drop already contains rows. If data is
+-- found (or no database is selected) the import ABORTS with an error naming
+-- ABORT_existing_data_found... and nothing is dropped.
+-- A fresh empty database imports normally; so does a schema-only database
+-- whose tables are all still empty (e.g. retrying a failed first import
+-- before seed.sql ran). The schema_migrations bookkeeping tables are not
+-- checked and never dropped: this file records migrations 001-030 there.
+-- If the guard aborts on a database you truly mean to wipe: take a backup
+-- first, then drop and recreate the whole database yourself and re-import
+-- into the empty database. Do not edit out the guard to force it through.
+-- ============================================================================
+
 SET NAMES utf8mb4;
+
+-- Guard step 1: build one "SELECT 1 FROM <table> LIMIT 1" per guarded
+-- table that actually exists in the selected database.
+SET SESSION group_concat_max_len = 1048576;
+SET @pos_guard_tables_sql = NULL;
+SELECT GROUP_CONCAT(CONCAT('(SELECT 1 FROM `', TABLE_NAME, '` LIMIT 1)') SEPARATOR ' UNION ALL ')
+  INTO @pos_guard_tables_sql
+  FROM information_schema.TABLES
+ WHERE TABLE_SCHEMA = DATABASE()
+   AND TABLE_TYPE = 'BASE TABLE'
+   AND TABLE_NAME IN (
+     'roles', 'branches', 'users', 'user_sessions',
+     'categories', 'subcategories', 'suppliers', 'products',
+     'branch_stocks', 'stock_transfers', 'stock_transfer_items', 'cash_drawer_shifts',
+     'drawer_expenses', 'customers', 'customer_payments', 'purchases',
+     'purchase_items', 'supplier_payments', 'sales', 'sale_items',
+     'sale_delivery_logs', 'sales_returns', 'sales_return_items', 'inventory_transactions',
+     'inventory_batches', 'inventory_batch_transactions', 'product_price_history', 'expenses',
+     'quotations', 'quotation_items', 'zakat_records', 'settings',
+     'audit_logs', 'customer_opening_receivables', 'customer_payment_allocations', 'supplier_opening_payables',
+     'purchase_returns', 'purchase_return_items', 'supplier_payment_allocations', 'login_attempts',
+     'opening_balances', 'idempotency_records', 'sale_loading_fee_adjustments', 'paint_card_returns',
+     'paint_card_claim_settlements', 'hawala_payments', 'hawala_client_funds', 'hawala_orders',
+     'hawala_order_receivers'
+   );
+
+-- Guard step 2: count how many guarded tables hold at least one row.
+DROP TEMPORARY TABLE IF EXISTS `pos_fresh_install_guard`;
+CREATE TEMPORARY TABLE `pos_fresh_install_guard` (`existing_tables_with_rows` INT NOT NULL);
+SET @pos_guard_check_sql = IF(@pos_guard_tables_sql IS NULL,
+  'INSERT INTO `pos_fresh_install_guard` VALUES (0)',
+  CONCAT('INSERT INTO `pos_fresh_install_guard` SELECT COUNT(*) FROM (', @pos_guard_tables_sql, ') AS pos_guard_existing'));
+PREPARE pos_guard_check_stmt FROM @pos_guard_check_sql;
+EXECUTE pos_guard_check_stmt;
+DEALLOCATE PREPARE pos_guard_check_stmt;
+SELECT `existing_tables_with_rows` INTO @pos_guard_existing_tables FROM `pos_fresh_install_guard`;
+DROP TEMPORARY TABLE `pos_fresh_install_guard`;
+
+-- Guard step 3: abort before any DROP when existing data was found. The
+-- deliberately missing table name is the error message every importer
+-- (phpMyAdmin, mysql CLI, PDO) shows; on a fresh database this is a no-op.
+SET @pos_guard_abort_sql = IF(DATABASE() IS NULL OR @pos_guard_existing_tables > 0,
+  'SELECT * FROM `ABORT_existing_data_found_do_not_reimport_database_sql`',
+  'SELECT 1 AS pos_fresh_install_guard_ok');
+PREPARE pos_guard_abort_stmt FROM @pos_guard_abort_sql;
+EXECUTE pos_guard_abort_stmt;
+DEALLOCATE PREPARE pos_guard_abort_stmt;
+
 SET FOREIGN_KEY_CHECKS = 0;
 SET SQL_MODE = 'NO_AUTO_VALUE_ON_ZERO';
 

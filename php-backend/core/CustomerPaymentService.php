@@ -441,6 +441,9 @@ class CustomerPaymentService
      * invoice and is represented by the sale in the drawer); they cannot
      * be reversed here and need the sale return/correction process.
      *
+     * Store Credit payments are never reversible here (BIZ-02): they
+     * are return/loading-fee khata credit, not money received.
+     *
      * Cash: the ADMIN's own current OPEN shift in that branch is locked
      * and recorded as reversal_shift_id. CashDrawerController counts the
      * cash-out in that shift; the original receiving shift, open or
@@ -494,6 +497,21 @@ class CustomerPaymentService
             }
             if (($payment['status'] ?? '') !== 'COMPLETED') {
                 throw new CustomerPaymentException('Only a completed payment can be reversed.', 409);
+            }
+            // BIZ-02: Store Credit is khata credit created by a sales
+            // return or a loading-fee reduction, not new money received
+            // from the customer. Reversing it here would drop total_paid
+            // (and reopen targets) though no money is handed back, so it
+            // is rejected outright; a wrongly created credit needs a
+            // separate correction, never a payment reversal.
+            if (strcasecmp(trim((string)$payment['payment_method']), 'Store Credit') === 0) {
+                throw new CustomerPaymentException(
+                    'Store Credit cannot be reversed as a payment: it is khata credit from a sales return '
+                    . 'or loading-fee reduction, not money received from the customer, so reversing it would '
+                    . 'wrongly reduce the customer total paid. If this credit was created in error, it needs '
+                    . 'a separate correction instead.',
+                    422
+                );
             }
             if ($payment['branch_id'] === null) {
                 throw new CustomerPaymentException(

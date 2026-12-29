@@ -1511,6 +1511,57 @@ class SalesController
     }
 
     /**
+     * BIZ-01: how much of this sale was actually handed over.
+     *
+     * Voiding restores the FULL sold quantity to stock, so goods that
+     * left the shop must be confirmed back before voiding — otherwise
+     * the void invents phantom stock. Confirmation is therefore
+     * required when any delivered quantity is > 0 (a partial delivery
+     * confirms the delivered portion; the undelivered remainder never
+     * left), and not required for a purely pending sale.
+     *
+     * Per line: stored delivered_quantity wins; a legacy NULL derives
+     * from sold - returned - remaining, and when remaining is also
+     * NULL the line is assumed delivered (fail-safe: an extra
+     * confirmation, never phantom stock). A DELIVERED status also
+     * requires confirmation even if the recorded quantities say 0, so
+     * a stale quantity can never bypass the guard.
+     *
+     * @return array{delivered_quantity: float, total_quantity: float,
+     *               requires_goods_received: bool}
+     */
+    private static function saleVoidDelivery(PDO $pdo, array $sale, bool $lockRows): array
+    {
+        $stmt = $pdo->prepare(
+            'SELECT quantity, returned_quantity, remaining_quantity, delivered_quantity
+             FROM sale_items WHERE sale_id = ? ORDER BY id ASC'
+            . ($lockRows ? ' FOR UPDATE' : '')
+        );
+        $stmt->execute([(int)$sale['id']]);
+        $deliveredQty = 0.00;
+        $totalQty = 0.00;
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $item) {
+            $sold = max(0.00, (float)$item['quantity']);
+            $returned = max(0.00, (float)($item['returned_quantity'] ?? 0));
+            if ($item['delivered_quantity'] !== null) {
+                $delivered = (float)$item['delivered_quantity'];
+            } elseif ($item['remaining_quantity'] !== null) {
+                $delivered = $sold - $returned - (float)$item['remaining_quantity'];
+            } else {
+                $delivered = $sold - $returned;
+            }
+            $totalQty = round($totalQty + $sold, 2);
+            $deliveredQty = round($deliveredQty + max(0.00, min($sold, $delivered)), 2);
+        }
+        return [
+            'delivered_quantity' => $deliveredQty,
+            'total_quantity' => $totalQty,
+            'requires_goods_received' => $deliveredQty > 0.001
+                || strtoupper(trim((string)($sale['delivery_status'] ?? ''))) === 'DELIVERED',
+        ];
+    }
+
+    /**
      * Sale-void money breakdown (Stage 2). Identity, in cents:
      *   grand_total = C + A + D
      *   C = checkout money: customer_payments with branch_id NULL linked
@@ -1764,6 +1815,7 @@ class SalesController
             return;
         }
         $b = self::saleVoidBreakdown($pdo, $sale, false);
+        $delivery = self::saleVoidDelivery($pdo, $sale, false);
         $blockers = array_merge(
             $b['blockers'],
             self::saleVoidShiftBlockers($pdo, $session, $sale, $b['cash_cents'])
@@ -1781,7 +1833,11 @@ class SalesController
             'advance_restored' => $b['advance_cents'] / 100,
             'due_cancelled' => $b['due_cents'] / 100,
             'returns_count' => $b['returns_count'],
-            'requires_goods_received' => ($sale['delivery_status'] ?? '') !== 'DELIVERED',
+            // BIZ-01: confirmation is required when goods were handed
+            // over (delivered qty > 0), not when delivery is pending.
+            'delivered_quantity' => $delivery['delivered_quantity'],
+            'total_quantity' => $delivery['total_quantity'],
+            'requires_goods_received' => $delivery['requires_goods_received'],
             'requires_refund_reference' => $b['external_cents'] > 0,
             'requires_open_shift' => $b['cash_cents'] > 0,
             'session_branch_matches' => $sale['branch_id'] !== null
@@ -1795,8 +1851,10 @@ class SalesController
      * POST /api/sales/{id}/void (ADMIN only, single transaction)
      *
      * Body: reason (mandatory, <=500), goods_received (must be true when
-     * delivery_status is not DELIVERED), refund_reference (mandatory
-     * when part of the checkout refund is non-cash).
+     * any quantity was delivered — BIZ-01; a partial delivery confirms
+     * the delivered portion, a purely pending sale needs no
+     * confirmation), refund_reference (mandatory when part of the
+     * checkout refund is non-cash).
      *
      * Unwind: checkout money C refunded (cash part out of the ADMIN's
      * current OPEN shift in the sale branch — session branch must equal
@@ -1869,9 +1927,25 @@ class SalesController
                     409
                 );
             }
-            if (($sale['delivery_status'] ?? '') !== 'DELIVERED' && !$goodsReceived) {
+            // BIZ-01: the void restores the full sold quantity to
+            // stock, so any handed-over goods must be confirmed back
+            // first. Checked under the sale/item locks inside the
+            // transaction, so a delivery recorded concurrently cannot
+            // slip past the guard.
+            $delivery = self::saleVoidDelivery($pdo, $sale, true);
+            if ($delivery['requires_goods_received'] && !$goodsReceived) {
+                $partial = $delivery['delivered_quantity'] > 0.001
+                    && $delivery['delivered_quantity'] + 0.001 < $delivery['total_quantity'];
                 throw new CustomerPaymentException(
-                    'Confirm goods_received: this sale is not fully delivered, so the goods must be back in the shop before voiding.',
+                    $partial
+                        ? 'Confirm goods received: part of this sale was delivered ('
+                            . rtrim(rtrim(number_format($delivery['delivered_quantity'], 2, '.', ''), '0'), '.')
+                            . ' of '
+                            . rtrim(rtrim(number_format($delivery['total_quantity'], 2, '.', ''), '0'), '.')
+                            . '), so the delivered goods must be back in the shop before voiding. '
+                            . 'Tick "Goods received back" and try again.'
+                        : 'Confirm goods received: this sale was delivered, so the goods must be back in the shop before voiding. '
+                            . 'Tick "Goods received back" and try again.',
                     422
                 );
             }

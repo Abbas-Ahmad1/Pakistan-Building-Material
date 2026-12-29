@@ -33,6 +33,9 @@ class AuthController
     // Change-password: failed current-password guesses per user+IP.
     private const CHANGE_PASSWORD_MAX_FAILED = 5;
 
+    /** Minimum SETUP_TOKEN length outside local development (SEC-01). */
+    public const SETUP_TOKEN_MIN_LENGTH = 32;
+
     /** Configured one-time setup token, or null when unset/blank. */
     private static function setupToken(): ?string
     {
@@ -41,11 +44,65 @@ class AuthController
         return $token === '' ? null : $token;
     }
 
+    /** Raw APP_ENV value, or null when unset. */
+    private static function appEnv(): ?string
+    {
+        $env = getenv('APP_ENV');
+        return is_string($env) ? $env : null;
+    }
+
+    /**
+     * Same env convention as config/config.php and config/database.php:
+     * only an explicit local/development/dev APP_ENV is local; unset or
+     * anything else (production, staging, typos) is treated as
+     * production, so a forgotten APP_ENV can never open setup up.
+     */
+    public static function isLocalEnv(?string $appEnv): bool
+    {
+        return in_array(strtolower(trim((string)$appEnv)), ['local', 'development', 'dev'], true);
+    }
+
+    /**
+     * SEC-01 fail-closed setup configuration check (pure, unit-tested
+     * by tests/high9_checks.php). Returns a clear operator-facing
+     * error when first-ADMIN setup must be refused, or null when the
+     * configuration allows it:
+     *  - local/dev (explicit APP_ENV): allowed with or without a token;
+     *    a token that IS set must still match (enforced in setup()).
+     *  - everywhere else: SETUP_TOKEN must be set and at least
+     *    SETUP_TOKEN_MIN_LENGTH characters, otherwise setup is
+     *    disabled entirely instead of claimable by the first visitor.
+     */
+    public static function setupConfigurationError(?string $appEnv, ?string $configuredToken): ?string
+    {
+        if (self::isLocalEnv($appEnv)) {
+            return null;
+        }
+        $token = trim((string)$configuredToken);
+        if ($token === '') {
+            return 'Initial setup is disabled on this server: SETUP_TOKEN is not set. '
+                . 'Set a random SETUP_TOKEN of at least ' . self::SETUP_TOKEN_MIN_LENGTH
+                . ' characters in php-backend/.env, then reload this page. '
+                . '(Local development only: set APP_ENV=local to allow setup without a token.)';
+        }
+        if (strlen($token) < self::SETUP_TOKEN_MIN_LENGTH) {
+            return 'Initial setup is disabled on this server: SETUP_TOKEN is too short. '
+                . 'Set a random SETUP_TOKEN of at least ' . self::SETUP_TOKEN_MIN_LENGTH
+                . ' characters in php-backend/.env, then reload this page. '
+                . '(Local development only: set APP_ENV=local to allow setup without a token.)';
+        }
+        return null;
+    }
+
     /**
      * GET /api/auth/setup-status
      * Setup is available only while no user account exists at all.
      * setup_token_required only says whether the form must ask for
      * the deployment token; the token itself is never exposed.
+     * setup_blocked/setup_blocked_reason (SEC-01) tell the form that
+     * setup is fail-closed by server configuration (production
+     * without a long enough SETUP_TOKEN) so it can show the operator
+     * exactly what to fix instead of a form that can never succeed.
      */
     public function setupStatus(Request $request, array $params = []): void
     {
@@ -57,9 +114,15 @@ class AuthController
         }
         $pdo = Database::getConnection();
         $count = (int)$pdo->query("SELECT COUNT(*) FROM users")->fetchColumn();
+        $configuredToken = self::setupToken();
+        $configurationError = $count === 0
+            ? self::setupConfigurationError(self::appEnv(), $configuredToken)
+            : null;
         Response::success([
             'setup_required' => $count === 0,
-            'setup_token_required' => self::setupToken() !== null,
+            'setup_token_required' => !self::isLocalEnv(self::appEnv()) || $configuredToken !== null,
+            'setup_blocked' => $configurationError !== null,
+            'setup_blocked_reason' => $configurationError,
         ]);
     }
 
@@ -68,21 +131,39 @@ class AuthController
      * One-time creation of the first ADMIN account. Permanently disabled
      * (409) as soon as any user exists; there are no default credentials.
      *
-     * B2-01: when SETUP_TOKEN is set in php-backend/.env (the deployment
-     * guide requires setting a long random value BEFORE the site goes
-     * public and removing/rotating it after the first ADMIN exists),
-     * the request must carry the matching setup_token field. Without
-     * it, anyone who reaches a fresh deployment before the owner could
-     * claim the first ADMIN account. When SETUP_TOKEN is not set the
-     * old behaviour remains (setup open until the first user exists),
-     * so local/dev installs keep working — production must set it.
-     * Wrong-token guesses are throttled per IP like login failures.
+     * SEC-01 (fail closed): outside explicit local development
+     * (APP_ENV=local/development/dev; unset APP_ENV counts as
+     * production, same convention as config/), setup is refused with
+     * 503 unless SETUP_TOKEN is set in php-backend/.env and at least
+     * 32 characters long — a fresh deployment whose operator forgot
+     * the token must not be claimable by the first visitor. When a
+     * token is configured (any environment) the request must carry
+     * the matching setup_token field; wrong-token guesses are
+     * throttled per IP like login failures. Local/dev installs keep
+     * working without a token, explicitly via APP_ENV. Remove/rotate
+     * SETUP_TOKEN after the first ADMIN exists (setup then 409s).
      */
     public function setup(Request $request, array $params = []): void
     {
+        $pdo = Database::getConnection();
+        // Already-complete first: after the ADMIN exists the operator
+        // removes SETUP_TOKEN per the deployment guide, and a stray
+        // setup POST must say "already complete", not "set a token".
+        // The authoritative re-check under lock happens below.
+        $existingUsers = (int)$pdo->query("SELECT COUNT(*) FROM users")->fetchColumn();
+        if ($existingUsers > 0) {
+            Response::error('Setup is already complete. Please sign in.', 409);
+            return;
+        }
+
         $configuredToken = self::setupToken();
+        $configurationError = self::setupConfigurationError(self::appEnv(), $configuredToken);
+        if ($configurationError !== null) {
+            Response::error($configurationError, 503);
+            return;
+        }
+
         if ($configuredToken !== null) {
-            $pdo = Database::getConnection();
             $ip = $request->getClientIp();
             if ($this->isLockedOut($pdo, ['setup-token'], $ip)) {
                 Response::error('Too many failed setup attempts. Please try again later.', 429);

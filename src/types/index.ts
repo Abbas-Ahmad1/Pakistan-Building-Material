@@ -236,6 +236,14 @@ export interface DailyBranchReportRow {
   supplier_cash_paid: number;
   expenses_total: number;
   cash_expenses: number;
+  // Paint/hawala cash terms enter net_cash_movement; bank columns
+  // are separate and never do. Optional for older backends.
+  paint_card_cash_out?: number;
+  paint_card_claim_cash_received?: number;
+  paint_card_claim_bank_received?: number;
+  hawala_cash_out?: number;
+  hawala_client_cash_received?: number;
+  hawala_client_bank_received?: number;
   // Stage F opening balances: informational, excluded from net movement.
   opening_cash: number;
   opening_bank: number;
@@ -471,6 +479,8 @@ export interface SaleVoidPreview {
   can_void?: boolean;
   goods_received_required?: boolean;
   requires_goods_received?: boolean;
+  delivered_quantity?: number | string;
+  total_quantity?: number | string;
   requires_refund_reference?: boolean;
   requires_open_shift?: boolean;
   session_branch_matches?: boolean;

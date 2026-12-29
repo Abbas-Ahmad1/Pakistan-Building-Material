@@ -14,7 +14,7 @@ use PDO;
 /**
  * Paint Card Claims (migration 025).
  *
- * Paint companies hide prize cards (Rs. 100/150/200) in paint cans.
+ * Paint companies hide prize cards (Rs. 100/150/200/500) in paint cans.
  * The painter/customer returns the card, the shop pays cash from the
  * drawer, and the amount becomes a receivable (claim) against the
  * supplier/company until the company pays it back (cash / bank /
@@ -325,8 +325,15 @@ class PaintCardsController
             Response::error('Select the paint company / supplier for this card.', 422);
             return;
         }
-        if ($amount <= 0) {
-            Response::error('Enter the card amount (for example 100, 150 or 200).', 422);
+        // BIZ-05: company cards only come in Rs. 100/150/200/500, so the
+        // preset set is enforced server-side for every role — a
+        // cashier (or a tampered request) cannot pay an arbitrary
+        // amount out of the drawer. Card number stays optional per
+        // the agreed flow (the form collects it only when printed on
+        // the card); when given, the duplicate check below stops the
+        // same card being paid twice for one company.
+        if (!in_array((int)round($amount * 100), [10000, 15000, 20000, 50000], true)) {
+            Response::error('Card amount must be Rs. 100, Rs. 150, Rs. 200 or Rs. 500 — company cards only come in these amounts.', 422);
             return;
         }
         if ($paidToName === '') {

@@ -679,6 +679,12 @@ class CashDrawerController
      * excluded from the settlement term below: the void restores that
      * money as advance, and counting the reversal here would raise
      * this shift's expected cash by the allocated amount.
+     *
+     * Loading-fee Store Credit (BIZ-03): a later fee reduction drops
+     * a Cash sale's paid_amount by the credit parked on the khata
+     * while the cash stays in this drawer, so that credit is added
+     * back in the cash-sales term below (like return excess) and a
+     * closed shift's expected cash never moves. See the inline note.
      */
     private static function drawerCashMetrics(PDO $pdo, int $shiftId): array
     {
@@ -689,15 +695,51 @@ class CashDrawerController
         // drawer as cash; adding it back would invent drawer cash
         // (excess 400, external 300 -> add back 100, not 400). The cash
         // part leaves in the refund shift via cash_refunds_amount below.
+        //
+        // BIZ-03: a later loading-fee reduction on a fully/over-paid
+        // bill likewise drops paid_amount by the Store Credit excess
+        // it parks on the khata, but no cash leaves any drawer — the
+        // money is still physically in the original shift. Add that
+        // credit back here, exactly like the return excess, or the
+        // recomputed expected cash of a CLOSED shift falls by the
+        // credit amount. The full credit is added back (there is no
+        // external-refund part: nothing was refunded), and only for
+        // Cash-method sales, because only their paid_amount feeds this
+        // term — a Bank/Credit sale's paid_amount never entered
+        // expected cash, so adding its credit back would invent cash.
+        // Settlement allocations are untouched by a fee reduction, so
+        // cash_sales - settlements returns to the pre-reduction value
+        // whether the bill was paid at checkout, by later settlement,
+        // or a mix. When the credit is later spent, its allocation on
+        // the new sale nets against that sale's paid_amount growth in
+        // the settlement term, so it is never counted twice. The
+        // credit row is identified by the trace updateLoadingFee
+        // writes (Store Credit, sale_id NULL, reference = invoice
+        // number, same customer/branch, loading-fee notes), which
+        // also covers credits created before this fix; return Store
+        // Credit carries the return number and different notes, so it
+        // cannot match and double-count with the return add-back.
+        // Status is deliberately not filtered: the add-back mirrors
+        // the paid_amount drop, which stands whatever later happens
+        // to the credit itself.
         $cashSalesStmt = $pdo->prepare(
             "SELECT COALESCE(SUM(s.paid_amount), 0)
                   + COALESCE((SELECT SUM(sr.excess_amount - COALESCE(sr.external_refund_amount, 0)) FROM sales_returns sr
                               INNER JOIN sales s2 ON sr.sale_id = s2.id
                               WHERE s2.shift_id = ? AND s2.payment_method = 'Cash'), 0)
+                  + COALESCE((SELECT SUM(cp.amount) FROM customer_payments cp
+                              INNER JOIN sales s3
+                                ON cp.reference_no = s3.invoice_number
+                               AND cp.customer_id = s3.customer_id
+                               AND cp.branch_id <=> s3.branch_id
+                              WHERE s3.shift_id = ? AND s3.payment_method = 'Cash'
+                                AND cp.payment_method = 'Store Credit'
+                                AND cp.sale_id IS NULL
+                                AND cp.notes LIKE 'Khata credit from loading fee reduction on invoice #%'), 0)
              FROM sales s
              WHERE s.shift_id = ? AND s.payment_method = 'Cash'"
         );
-        $cashSalesStmt->execute([$shiftId, $shiftId]);
+        $cashSalesStmt->execute([$shiftId, $shiftId, $shiftId]);
 
         $otherSalesStmt = $pdo->prepare(
             "SELECT COALESCE(SUM(paid_amount), 0) FROM sales

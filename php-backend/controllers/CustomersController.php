@@ -967,7 +967,12 @@ class CustomersController
                 // Checkout/legacy payments (branch NULL) are not reversible
                 // through the khata reversal endpoint; the UI hides the
                 // Reverse button for them and the service rejects them.
-                'can_reverse' => !$isReversed && $row['branch_id'] !== null,
+                // BIZ-02: Store Credit (return / loading-fee khata credit)
+                // is not new money received, so it is never reversible as
+                // a payment either — reversing it would drop total_paid
+                // though no money was returned.
+                'can_reverse' => !$isReversed && $row['branch_id'] !== null
+                    && strcasecmp(trim((string)$row['payment_method']), 'Store Credit') !== 0,
                 'branch_id' => $row['branch_id'] !== null ? (int)$row['branch_id'] : null,
                 'branch_name' => $row['branch_name'],
                 'allocations' => $allocationsByPayment[(int)$row['id']] ?? [],

@@ -1,0 +1,91 @@
+# Tests
+
+Three layers, each covering what the others cannot. Nothing here runs
+against production data: the PHP checks touch no database at all, and
+both database suites require a disposable database.
+
+## 1. `tests/high9_checks.php` — in-repo, no packages, no database
+
+```powershell
+php tests\high9_checks.php   # Windows / laptop
+php tests/high9_checks.php   # Linux / macOS
+echo $LASTEXITCODE           # PowerShell: 0 = all passed, 1 = failure
+```
+
+Requires only PHP 8 CLI. It asserts, and exits non-zero on any failure:
+
+- **SEC-01 (unit):** `AuthController::setupConfigurationError()` over a
+  17-case matrix — production/unset/staging `APP_ENV` with a missing,
+  blank, or <32-character `SETUP_TOKEN` is refused; ≥32 characters is
+  allowed; explicit `APP_ENV=local/development/dev` without a token is
+  allowed; refusal messages name the fix.
+- **SEC-01 (wiring, static):** `setup()` returns 503 on misconfiguration,
+  the token is still `hash_equals`-compared, `setup-status` exposes
+  `setup_blocked`/`setup_blocked_reason`, setup still 409s once a user
+  exists, and `Login.tsx` renders the blocked reason and disables submit.
+- **DB-01 (static):** the `database.sql` fresh-install guard sits before
+  the first `DROP TABLE`, uses no `DELIMITER` (phpMyAdmin/mysql/PDO
+  importers all accept it), and its checked-table list is **exactly** the
+  49 tables the file drops (parsed from the file, so adding a table
+  without guarding it fails this script); the 2 migration-bookkeeping
+  tables are neither dropped nor checked; the 51 `CREATE TABLE`s and the
+  recorded migrations match `php-backend/migrations/` on disk (001–030).
+- **Docs:** deployment checklist, guard abort name, fail-closed setup,
+  and the 001–030 range are present and not stale.
+
+Not covered here: the live HTTP setup flow and actually executing the
+SQL guard. For the guard, run this against a **disposable** MariaDB/MySQL
+database (never a client database):
+
+```sql
+CREATE DATABASE pos_guard_test;
+```
+```bash
+mysql pos_guard_test < php-backend/database.sql   # fresh: succeeds, 51 tables
+mysql pos_guard_test < php-backend/database.sql   # schema-only retry: succeeds
+mysql pos_guard_test < php-backend/seed.sql       # seed roles/branch/settings
+mysql pos_guard_test < php-backend/database.sql   # MUST abort:
+#   ERROR 1146: Table 'pos_guard_test.ABORT_existing_data_found_do_not_reimport_database_sql' doesn't exist
+mysql -e "SELECT COUNT(*) FROM pos_guard_test.roles;"  # still 2: nothing dropped
+DROP DATABASE pos_guard_test;
+```
+
+## 2. Laptop PowerShell suite — Hawala / Paint / storefront-toggle / void
+
+The module-level behavioural coverage for **Hawala Hundi + orders + CNIC,
+Paint Card claims/settlements, the storefront-visibility toggle, sale
+void, and the other money flows** lives in the PowerShell test scripts on
+Abbas's laptop, run against a disposable Docker MySQL database. That
+suite is deliberately not committed to this repo (it is tied to the
+laptop's Docker setup and disposable credentials), so this README is the
+record of where that coverage lives:
+
+- Run it **before every push** that touches backend money/stock code,
+  after Abbas has checked the change on the demo (staged verification:
+  demo → his check → laptop tests → his explicit push approval).
+- Each stage's script imports `database.sql` + seed data into a fresh
+  disposable database — which the DB-01 guard allows, because the
+  database is empty — then exercises the module endpoints and asserts
+  balances/stock/status transitions (e.g. hawala receiver paid only with
+  a valid CNIC, paint payout from an open shift, POS-only products absent
+  from the storefront, void restoring stock exactly once).
+- Record the pass count (e.g. 23/23) in the stage report; a green
+  `high9_checks.php` run never substitutes for this suite, and vice versa.
+
+If a module gains a new money path, add its cases to that laptop suite
+in the same stage; if the suite is ever moved into the repo, update this
+section with the script names and remove this paragraph.
+
+## 3. `test_e2e.py` — HTTP end-to-end (repo root)
+
+Disposable database + `seed-demo.sql` only; credentials come from
+`TEST_ADMIN_USERNAME/PASSWORD` and `TEST_CASHIER_USERNAME/PASSWORD`
+environment variables (see the file header). It covers login, products,
+sales/checkout, khata, purchases, drawer, and reports over HTTP.
+
+Known gap (OPS-07): it has **no Hawala, Paint, storefront-toggle, or
+void sections yet** — those are covered by layer 2 above. To extend it,
+follow the existing pattern (`api_call` + `record_pass`/`record_fail`,
+one numbered section per module, `Idempotency-Key` is added
+automatically for POSTs) and keep every section runnable against a
+freshly seeded disposable database with an open cash drawer shift.

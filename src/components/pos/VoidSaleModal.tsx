@@ -134,30 +134,40 @@ export const VoidSaleModal: React.FC<VoidSaleModalProps> = ({ sale, onClose, onV
   const previewSaysCannotVoid = preview?.can_void === false || preview?.voidable === false;
   const isBlocked = blockers.length > 0 || previewSaysCannotVoid;
 
-  // The goods-received confirmation is shown when delivery is not
-  // completed: from the preview flag when present, else the sale's
-  // delivery status / remaining quantities. Unknown delivery state shows
-  // the checkbox rather than silently assuming the goods came back.
+  // BIZ-01: the goods-received confirmation is required when goods
+  // were handed over (delivered quantity > 0) — voiding restores the
+  // full sold quantity to stock, so delivered goods must be back
+  // first. A purely pending sale needs no confirmation. The preview
+  // flag/quantities win; the sale's status/items are the fallback,
+  // and an unknown delivery state shows the checkbox rather than
+  // silently assuming nothing was handed over.
   const previewDeliveryStatus =
     typeof preview?.delivery_status === 'string' ? preview.delivery_status.toUpperCase() : null;
   const saleDeliveryStatus =
     typeof sale.delivery_status === 'string' ? sale.delivery_status.toUpperCase() : null;
   const deliveryStatus = previewDeliveryStatus || saleDeliveryStatus;
-  const remainingDeliveryQty = (sale.items || []).reduce((sum, item) => {
-    const delivered =
-      item.delivered_quantity !== undefined ? Number(item.delivered_quantity) : Number(item.quantity || 0);
-    return sum + Math.max(0, Number(item.quantity || 0) - delivered);
-  }, 0);
-  const deliveryCompleted =
-    deliveryStatus === 'DELIVERED' ||
-    (deliveryStatus === null && (sale.items || []).length > 0 && remainingDeliveryQty === 0);
+  const itemDeliveredQty = (sale.items || []).reduce(
+    (sum, item) => sum + Math.max(0, Number(item.delivered_quantity || 0)),
+    0
+  );
+  const itemTotalQty = (sale.items || []).reduce(
+    (sum, item) => sum + Math.max(0, Number(item.quantity || 0)),
+    0
+  );
+  const deliveredQty = pickAmount(preview, ['delivered_quantity']) ?? itemDeliveredQty;
+  const totalQty = pickAmount(preview, ['total_quantity']) ?? itemTotalQty;
+  const isPartialDelivery = deliveredQty > 0 && totalQty > 0 && deliveredQty < totalQty;
   const showGoodsReceived =
     preview?.goods_received_required === true ||
     preview?.requires_goods_received === true ||
-    preview?.delivery_completed === false ||
-    !deliveryCompleted;
-  const goodsReceivedMandatory =
-    preview?.goods_received_required === true || preview?.requires_goods_received === true;
+    deliveredQty > 0 ||
+    deliveryStatus === 'DELIVERED' ||
+    deliveryStatus === 'PARTIAL_DELIVERY' ||
+    deliveryStatus === 'PARTIAL' ||
+    deliveryStatus === null;
+  // Whenever the checkbox is shown the backend requires it, so it
+  // gates the Confirm button instead of failing after submit.
+  const goodsReceivedMandatory = showGoodsReceived;
 
   // Refund reference is optional in general, but the backend requires it
   // when part of the checkout refund is non-cash (bank/card/wallet).
@@ -183,8 +193,8 @@ export const VoidSaleModal: React.FC<VoidSaleModalProps> = ({ sale, onClose, onV
       // POST /api/sales/{id}/void (ADMIN only)
       const voidPayload = {
         reason: reason.trim(),
-        // When delivery is already completed the checkbox is not shown
-        // and the confirmation is not required by the contract.
+        // When nothing was delivered the checkbox is not shown and
+        // the confirmation is not required by the contract.
         goods_received: showGoodsReceived ? goodsReceived : true,
         refund_reference: refundReference.trim() || null,
       };
@@ -362,7 +372,7 @@ export const VoidSaleModal: React.FC<VoidSaleModalProps> = ({ sale, onClose, onV
             )}
           </div>
 
-          {/* Goods received (delivery not completed) */}
+          {/* Goods received back (required when any quantity was delivered) */}
           {showGoodsReceived && (
             <label className="flex items-start space-x-2.5 p-3 bg-stone-50 border border-stone-200 rounded-lg cursor-pointer">
               <input
@@ -375,9 +385,15 @@ export const VoidSaleModal: React.FC<VoidSaleModalProps> = ({ sale, onClose, onV
                 <span className="font-bold">Goods received back</span>
                 {goodsReceivedMandatory && <span className="text-rose-700 font-bold"> *</span>}
                 <span className="block text-[11px] text-stone-500 mt-0.5">
-                  Delivery of this sale is not completed. Confirm the handed-over goods have been
-                  received back before voiding.
+                  {isPartialDelivery
+                    ? `Part of this sale was delivered (${deliveredQty} of ${totalQty}). Confirm the delivered goods have been received back before voiding — voiding restores the full quantity to stock.`
+                    : 'This sale was delivered. Confirm the goods have been received back before voiding — voiding restores the full quantity to stock.'}
                 </span>
+                {goodsReceivedMandatory && !goodsReceived && (
+                  <span className="block text-[11px] font-semibold text-rose-700 mt-0.5">
+                    Tick this confirmation to enable Confirm Void.
+                  </span>
+                )}
               </span>
             </label>
           )}

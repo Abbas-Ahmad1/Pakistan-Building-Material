@@ -5,6 +5,7 @@ namespace App\Controllers;
 
 use App\Core\Auth;
 use App\Core\Database;
+use App\Core\Idempotency;
 use App\Core\ImageUrl;
 use App\Core\Request;
 use App\Core\Response;
@@ -1058,6 +1059,28 @@ class ProductsController
         $session = Auth::requireAuth($request);
         Auth::requireAdmin($session);
 
+        // BE-01: honour the Idempotency-Key the modal already sends.
+        // A retried percentage/fixed adjustment must not compound
+        // prices catalog-wide: same key + same payload replays the
+        // stored result, same key + different payload is a 409
+        // (existing Idempotency convention). Checked before payload
+        // validation so a changed retry is a 409, not a 422.
+        $idempotencyKey = Idempotency::parseKey($request);
+        $idempotencyHash = $idempotencyKey !== null
+            ? Idempotency::requestHash(
+                ['scope' => 'bulk_price_update', 'user_id' => (int)$session['userId']],
+                $request->body()
+            )
+            : null;
+        if ($idempotencyKey !== null) {
+            $record = Idempotency::findRecord(
+                Database::getConnection(), 'bulk_price_update', $idempotencyKey, $idempotencyHash
+            );
+            if ($record !== null) {
+                Idempotency::replayRecord($record, 'Bulk price update already applied. Returning the original result.');
+            }
+        }
+
         $productIds = $request->body('product_ids', []);
         $categoryId = $request->body('category_id');
         $supplierId = $request->body('supplier_id');
@@ -1110,6 +1133,14 @@ class ProductsController
         Database::beginTransaction();
 
         try {
+            // Claim the key inside the price-update transaction: the
+            // record and the new prices commit or roll back together,
+            // and a concurrent duplicate blocks on the unique index,
+            // then replays via the catch below.
+            $idempotencyRecordId = $idempotencyKey !== null
+                ? Idempotency::claim($pdo, 'bulk_price_update', $idempotencyKey, $idempotencyHash, (int)$session['userId'])
+                : null;
+
             $query = "SELECT id, name, sku, purchase_price, selling_price, pricing_mode, markup_percentage, margin_percentage FROM products WHERE status = 'active'";
             $bindings = [];
 
@@ -1240,9 +1271,15 @@ class ProductsController
                 $request->getClientIp()
             );
 
+            $resultPayload = ['updated_count' => $updatedCount, 'batches_updated' => $batchesUpdated];
+            if ($idempotencyRecordId !== null) {
+                Idempotency::complete($pdo, $idempotencyRecordId, 'bulk_price_update', null, $resultPayload);
+            }
+
             Database::commit();
+            $resultPayload['idempotent_replay'] = false;
             Response::success(
-                ['updated_count' => $updatedCount, 'batches_updated' => $batchesUpdated],
+                $resultPayload,
                 "Successfully updated prices for {$updatedCount} products ({$batchesUpdated} stock batches repriced).",
                 200,
                 ['updated_count' => $updatedCount, 'batches_updated' => $batchesUpdated]
@@ -1252,6 +1289,12 @@ class ProductsController
             Response::error($e->getMessage(), 422);
         } catch (\Throwable $e) {
             Database::rollBack();
+            if ($idempotencyKey !== null && Idempotency::isUniqueViolation($e)) {
+                $record = Idempotency::findRecord($pdo, 'bulk_price_update', $idempotencyKey, $idempotencyHash);
+                if ($record !== null) {
+                    Idempotency::replayRecord($record, 'Bulk price update already applied. Returning the original result.');
+                }
+            }
             error_log("Failed bulk price update: " . $e->getMessage());
             Response::error('Failed to perform bulk price update.', 400);
         }

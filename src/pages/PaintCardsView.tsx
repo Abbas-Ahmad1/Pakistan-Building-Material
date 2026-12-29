@@ -164,8 +164,8 @@ export const PaintCardsView: React.FC = () => {
       return;
     }
     const amount = Number(returnForm.card_amount);
-    if (!amount || amount <= 0) {
-      setReturnError('Enter the card amount (for example 100, 150 or 200).');
+    if (![100, 150, 200, 500].includes(amount)) {
+      setReturnError('Card amount must be Rs. 100, Rs. 150, Rs. 200 or Rs. 500 — company cards only come in these amounts.');
       focusField('paint-return-amount');
       return;
     }
@@ -602,7 +602,7 @@ export const PaintCardsView: React.FC = () => {
                   Card Amount (Rs.) <span className="text-rose-600 font-black">*</span>
                 </label>
                 <div className="flex flex-wrap gap-2 mb-2">
-                  {[100, 150, 200].map((preset) => (
+                  {[100, 150, 200, 500].map((preset) => (
                     <button
                       key={preset}
                       type="button"

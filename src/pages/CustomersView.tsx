@@ -1972,9 +1972,13 @@ export const CustomersView: React.FC = () => {
                                 .join(', ')}
                             </span>
                           )}
+                          {/* BIZ-02: Store Credit is khata credit, not money
+                              received — never offer payment reversal for it,
+                              even if a stale payload says can_reverse. */}
                           {isAdmin &&
                             entry.type === 'PAYMENT' &&
                             entry.can_reverse &&
+                            (entry.payment_method || '').trim().toLowerCase() !== 'store credit' &&
                             entry.payment_id && (
                               <button
                                 type="button"
@@ -1984,6 +1988,14 @@ export const CustomersView: React.FC = () => {
                               >
                                 Reverse Payment
                               </button>
+                            )}
+                          {isAdmin &&
+                            entry.type === 'PAYMENT' &&
+                            (entry.payment_method || '').trim().toLowerCase() === 'store credit' &&
+                            entry.payment_status !== 'REVERSED' && (
+                              <span className="block mt-1 text-[11px] text-stone-400">
+                                Store Credit cannot be reversed as a payment.
+                              </span>
                             )}
                           {isAdmin &&
                             entry.type === 'OPENING_RECEIVABLE' &&

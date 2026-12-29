@@ -59,7 +59,10 @@ export const BusinessReportsView: React.FC = () => {
   // older backend omits them. Net Cash Movement reconciles as:
   // checkout_cash_received - void_cash_refund - sales_return_cash_refund
   // + khata_cash_received - supplier_cash_paid - cash_expenses
-  // (ReportsController::daily), so both refund columns must be shown.
+  // - paint_card_cash_out + paint_card_claim_cash_received
+  // - hawala_cash_out + hawala_client_cash_received
+  // (ReportsController::daily), so every cash term must be shown.
+  // Bank columns are separate and never enter Net Cash Movement.
   const dailyColumns: { label: string; key: string; money: boolean }[] = [
     { label: 'Sales (Count)', key: 'sales_count', money: false },
     { label: 'Sales Total', key: 'sales_total', money: true },
@@ -72,6 +75,12 @@ export const BusinessReportsView: React.FC = () => {
     { label: 'Supplier Cash Paid', key: 'supplier_cash_paid', money: true },
     { label: 'Expenses Total', key: 'expenses_total', money: true },
     { label: 'Cash Expenses', key: 'cash_expenses', money: true },
+    { label: 'Paint Card Cash Paid (−)', key: 'paint_card_cash_out', money: true },
+    { label: 'Paint Claim Cash Received', key: 'paint_card_claim_cash_received', money: true },
+    { label: 'Paint Claim Bank Received', key: 'paint_card_claim_bank_received', money: true },
+    { label: 'Hawala Cash Paid (−)', key: 'hawala_cash_out', money: true },
+    { label: 'Hawala Client Cash Received', key: 'hawala_client_cash_received', money: true },
+    { label: 'Hawala Client Bank Received', key: 'hawala_client_bank_received', money: true },
     { label: 'Opening Cash', key: 'opening_cash', money: true },
     { label: 'Opening Bank', key: 'opening_bank', money: true },
     { label: 'Net Cash Movement', key: 'net_cash_movement', money: true },

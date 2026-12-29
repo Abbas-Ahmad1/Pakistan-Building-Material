@@ -96,11 +96,27 @@ user, grant ALL PRIVILEGES, note the full prefixed names
 **cPanel:** *MySQL Database Wizard* → database, user, ALL PRIVILEGES.
 Names get the account prefix (e.g. `cpaneluser_pos`).
 
+**Before importing — empty-database checklist (DB-01):**
+
+- [ ] The database was **just created for this install** and is not the
+      live/client database under a similar name. Check the full
+      prefixed name character by character.
+- [ ] In phpMyAdmin the selected database shows **no tables** (run
+      `SHOW TABLES;` — expect an empty result). If any table exists,
+      stop: this is not a fresh empty database.
+- [ ] If there is *any* doubt that the database might hold data, take
+      a **backup first** (step 9 / phpMyAdmin *Export*) and only then
+      decide. A backup taken after a wrong import is worthless.
+- [ ] Import without error-skipping: never `mysql --force`, never
+      phpMyAdmin options that continue/skip past errors — the guard
+      below stops the import by raising an error, and it must be
+      allowed to stop it.
+
 Then open **phpMyAdmin**, select the new database, *Import* tab, and
 import from your computer, in this order:
 
 1. `php-backend/database.sql` — all tables. A fresh install already
-   includes and records **migrations 001-024** in `schema_migrations`;
+   includes and records **migrations 001-030** in `schema_migrations`;
    do **not** import the individual files in `php-backend/migrations/`
    on a fresh install.
 2. `php-backend/seed.sql` — clean fresh-start seed: roles, one main
@@ -111,14 +127,24 @@ Never import `php-backend/seed-demo.sql` into a client database — it is
 demo data for disposable test databases only.
 
 > **⚠️ `database.sql` is a fresh-install file, never an update.**
-> It starts with `DROP TABLE IF EXISTS` for every table. Re-importing
-> it into a database that already has data **deletes all users, sales,
-> khata balances, stock and settings** and recreates empty tables.
-> Import it exactly once, into a new empty database. To update a live
-> database use migrations (step 8); to restore data use a backup
-> (step 9). Re-running `seed.sql` is safe for settings (existing
-> values are kept, only missing keys are inserted), but it is still
-> a fresh-install file; there is no reason to re-run it on live.
+> After its guard it runs `DROP TABLE IF EXISTS` for every business
+> table. The **fresh-install guard (DB-01)** at the top of the file
+> checks, before the first `DROP`, whether any of those tables
+> already contains rows; if data is found the import **aborts** with
+> an error naming
+> `ABORT_existing_data_found_do_not_reimport_database_sql` and nothing
+> is dropped. A fresh empty database (or a schema-only retry whose
+> tables are all still empty, before `seed.sql` ran) imports
+> normally. If the guard aborts: **stop** — you selected a database
+> with data. Use migrations to update it (step 8) or a backup to
+> restore it (step 9). Only if you truly mean to wipe it: back it up
+> first, then drop and recreate the whole database yourself and
+> import into the empty database. Never edit out the guard, and
+> never re-import over live data hoping the guard saves you — it is
+> a safety net, not a workflow. Re-running `seed.sql` is safe for
+> settings (existing values are kept, only missing keys are
+> inserted), but it is still a fresh-install file; there is no
+> reason to re-run it on live.
 
 ## 4. Upload files (exact layout)
 
@@ -200,18 +226,24 @@ Notes:
   `DB_NAME`/`DB_USER`/`DB_PASS` are missing the API refuses to start.
 - `DB_HOST` on Hostinger/cPanel shared hosting is `127.0.0.1` or
   `localhost` (use the value shown on the MySQL Databases page).
-- **`SETUP_TOKEN` is required before the site goes public (B2-01).**
-  Generate a long random value (32+ characters, e.g. from a password
-  generator) and put it in `.env` *before* anyone else can reach the
-  site. While no user account exists, the one-time setup form then
-  requires this exact value in its **Setup Token** field — without
-  it, whoever opens a fresh deployment first could claim the first
-  ADMIN account. Wrong-token guesses are throttled per IP. After the
-  first ADMIN is created (step 10), remove the `SETUP_TOKEN` line
-  (or rotate the value): setup is permanently disabled once any user
-  exists, so the token must not stay in `.env` longer than needed.
-  Never commit the real value or share it in chat/screenshots. Only
-  local/dev installs may leave it unset.
+- **`SETUP_TOKEN` is required before the site goes public (SEC-01,
+  fail closed).** Generate a long random value (32+ characters, e.g.
+  from a password generator) and put it in `.env` *before* anyone
+  else can reach the site. While no user account exists, the
+  one-time setup form requires this exact value in its **Setup
+  Token** field. If `SETUP_TOKEN` is unset or shorter than 32
+  characters, setup is **disabled entirely** (the form shows
+  "Initial setup is disabled on this server…" and
+  `POST /api/auth/setup` returns 503) — a forgotten token can no
+  longer let the first visitor claim the first ADMIN account; it
+  only blocks setup until you set a proper token and reload.
+  Wrong-token guesses are throttled per IP. After the first ADMIN
+  is created (step 10), remove the `SETUP_TOKEN` line (or rotate
+  the value): setup is permanently disabled once any user exists,
+  so the token must not stay in `.env` longer than needed. Never
+  commit the real value or share it in chat/screenshots. Only an
+  explicit local/dev install (`APP_ENV=local`) may leave it unset;
+  unset `APP_ENV` counts as production.
 - Do not set `MIGRATION_KEY`. Direct web access to
   `migrate_schema.php` is blocked by `php-backend/.htaccess` anyway,
   and neither the CLI runner nor the ADMIN-only migration API route
@@ -235,10 +267,11 @@ credentials. Prove the database connection separately:
 
 ```
 https://your-domain.example/api/auth/setup-status
--> {"success":true,"data":{"setup_required":true,"setup_token_required":true}}   (fresh install)
-   setup_token_required must be true in production: it proves
-   SETUP_TOKEN is set (the token itself is never exposed). If it is
-   false, stop and set SETUP_TOKEN in .env before continuing.
+-> {"success":true,"data":{"setup_required":true,"setup_token_required":true,"setup_blocked":false,"setup_blocked_reason":null}}   (fresh install)
+   setup_blocked must be false in production: true means SETUP_TOKEN
+   is unset or shorter than 32 characters and setup is fail-closed
+   disabled (SEC-01) — stop, set a proper SETUP_TOKEN in .env, and
+   re-check before continuing. The token itself is never exposed.
 ```
 
 If health is fine but setup-status errors (500), the problem is the
@@ -303,7 +336,7 @@ if you see the POS login/storefront instead, the URL prefix or an
 ## 8. Migrations and updates (CLI preferred; ADMIN API route exists)
 
 - **Fresh install:** nothing to run; `database.sql` already records
-  migrations **001-024**. If you have shell access, confirm:
+  migrations **001-030**. If you have shell access, confirm:
   `cd ~/public_html/php-backend && php migrate_schema.php --status`
   → `Pending Migrations: 0`.
 - **Migration 023 pre-flight (existing databases):** it adds foreign
@@ -498,7 +531,7 @@ screen shows a one-time **Create Administrator Account** form.
       number (not a built-in fallback); test inquiry submitted
       successfully
 - [ ] Page refresh on an inner route (e.g. `/sales`) does not 404
-- [ ] `php migrate_schema.php --status` → 0 pending (001-024 applied)
+- [ ] `php migrate_schema.php --status` → 0 pending (001-030 applied)
 - [ ] Backup script run once by hand; dump (`.sql`, or `.sql.enc`
       when `BACKUP_ENCRYPTION_PASSPHRASE` is set) + `.sha256` sidecar
       exist outside `public_html` (default `~/backups`, permissions
