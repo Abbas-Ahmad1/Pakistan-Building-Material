@@ -855,6 +855,12 @@ class ProductsController
                 $id
             ]);
 
+            // List/detail read COALESCE(branch_stocks.minimum_stock,
+            // products.minimum_stock), so the branch rows must follow
+            // the catalog threshold or the edit appears to revert.
+            $pdo->prepare("UPDATE branch_stocks SET minimum_stock = ? WHERE product_id = ?")
+                ->execute([$minStock, $id]);
+
             $batchesRepriced = 0;
             if ($priceChanged || $wholesaleChanged) {
                 // Retail follows a selling-price change; wholesale

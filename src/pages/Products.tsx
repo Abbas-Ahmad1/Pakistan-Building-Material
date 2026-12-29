@@ -360,7 +360,7 @@ export const Products: React.FC = () => {
           </div>
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs border-collapse">
+            <table className="w-full min-w-[920px] text-left text-xs border-collapse">
               <thead>
                 <tr className="border-b border-stone-200 text-stone-500 uppercase tracking-wider text-[11px] bg-stone-50/50">
                   <th className="py-3 px-4 font-semibold">SKU & Product</th>
@@ -403,7 +403,7 @@ export const Products: React.FC = () => {
                               <Package className="w-4 h-4 text-stone-400" />
                             )}
                           </div>
-                          <div>
+                          <div className="min-w-[220px]">
                             <button
                               type="button"
                               onClick={() => {
@@ -414,7 +414,7 @@ export const Products: React.FC = () => {
                             >
                               {p.name}
                             </button>
-                            <div className="flex items-center space-x-2 text-[11px] text-stone-500 font-mono mt-0.5">
+                            <div className="flex items-center space-x-2 text-[11px] text-stone-500 font-mono mt-0.5 whitespace-nowrap">
                               <span className="font-bold text-stone-700">{p.sku}</span>
                               {p.barcode && <span>• {p.barcode}</span>}
                             </div>
