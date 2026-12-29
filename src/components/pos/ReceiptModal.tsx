@@ -391,10 +391,23 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
       <td>Loading / Unloading Fee:</td>
       <td style="text-align: right;">Rs. ${formatMoney(loadingFee)}</td>
     </tr>` : ''}
+    ${hasReturns ? `
+    <tr>
+      <td>Original Total:</td>
+      <td style="text-align: right;">Rs. ${formatMoney(originalGrandTotal + feeDelta)}</td>
+    </tr>
+    <tr style="color: #b91c1c; font-weight: bold;">
+      <td>Less Returns / Refunds:</td>
+      <td style="text-align: right;">- Rs. ${formatMoney(returnedAmount)}</td>
+    </tr>
+    <tr class="grand-row">
+      <td>FINAL NET TOTAL:</td>
+      <td style="text-align: right;">Rs. ${formatMoney(effectiveNetTotal)}</td>
+    </tr>` : `
     <tr class="grand-row">
       <td>GRAND TOTAL:</td>
       <td style="text-align: right;">Rs. ${formatMoney(effectiveGrandTotal)}</td>
-    </tr>
+    </tr>`}
     <tr>
       <td>Paid Amount:</td>
       <td style="text-align: right;">Rs. ${formatMoney(sale.paid_amount || 0)}</td>
@@ -568,7 +581,9 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
     ${sale.discount_amount > 0 ? `<tr><td>Discount:</td><td class="right">-Rs. ${formatMoney(sale.discount_amount)}</td></tr>` : ''}
     ${sale.tax_amount > 0 ? `<tr><td>Included Tax${Number(settings.tax_rate) > 0 ? ` (${Number(settings.tax_rate)}%)` : ''}:</td><td class="right">Rs. ${formatMoney(sale.tax_amount)}</td></tr>` : ''}
     ${loadingFee > 0 ? `<tr><td class="bold">Loading Fee:</td><td class="right bold">Rs. ${formatMoney(loadingFee)}</td></tr>` : ''}
-    <tr style="font-size: 12.5px; font-weight: 900;"><td>GRAND TOTAL:</td><td class="right">Rs. ${formatMoney(effectiveGrandTotal)}</td></tr>
+    ${hasReturns ? `<tr><td>Original Total:</td><td class="right">Rs. ${formatMoney(originalGrandTotal + feeDelta)}</td></tr>
+    <tr class="bold" style="color: #b91c1c;"><td>Less Returns / Refunds:</td><td class="right">- Rs. ${formatMoney(returnedAmount)}</td></tr>
+    <tr style="font-size: 12.5px; font-weight: 900;"><td>FINAL NET TOTAL:</td><td class="right">Rs. ${formatMoney(effectiveNetTotal)}</td></tr>` : `<tr style="font-size: 12.5px; font-weight: 900;"><td>GRAND TOTAL:</td><td class="right">Rs. ${formatMoney(effectiveGrandTotal)}</td></tr>`}
     <tr><td>Paid:</td><td class="right">Rs. ${formatMoney(sale.paid_amount || 0)}</td></tr>
     ${advanceApplied > 0 ? `<tr><td>Advance Applied:</td><td class="right">Rs. ${formatMoney(advanceApplied)}</td></tr>` : ''}
     ${tenderedAmount > 0 ? `<tr><td>Cash Tendered:</td><td class="right">Rs. ${formatMoney(tenderedAmount)}</td></tr>` : ''}
@@ -856,6 +871,9 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
     const taxLine = sale.tax_amount > 0
       ? `*Included Tax:* Rs. ${formatMoney(sale.tax_amount)}\n`
       : '';
+    const returnsLine = hasReturns
+      ? `*Original Total:* Rs. ${formatMoney(originalGrandTotal + feeDelta)}\n*Less Returns / Refunds:* - Rs. ${formatMoney(returnedAmount)}\n*FINAL NET TOTAL:* Rs. ${formatMoney(effectiveNetTotal)}\n`
+      : `*GRAND TOTAL:* Rs. ${formatMoney(effectiveGrandTotal)}\n`;
     const tenderedLine = tenderedAmount > 0
       ? `*Cash Tendered:* Rs. ${formatMoney(tenderedAmount)}${changeAmount > 0 ? ` | *Change Returned:* Rs. ${formatMoney(changeAmount)}` : ''}\n`
       : '';
@@ -896,7 +914,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
 ${itemsLines}
 ━━━━━━━━━━━━━━━━━━━━
 *Subtotal:* Rs. ${formatMoney(sale.subtotal)}
-${discountLine}${taxLine}${feeLine}*GRAND TOTAL:* Rs. ${formatMoney(effectiveGrandTotal)}
+${discountLine}${taxLine}${feeLine}${returnsLine.trimEnd()}
 *Paid:* Rs. ${formatMoney(sale.paid_amount)} (${sale.payment_method})
 ${advanceLine}${tenderedLine}${dueLine}━━━━━━━━━━━━━━━━━━━━${remainingStockSection}━━━━━━━━━━━━━━━━━━━━
 ${cleanInvoiceFooter(settings.invoice_footer) ? `_${cleanInvoiceFooter(settings.invoice_footer)}_` : ''}
@@ -970,7 +988,7 @@ _Store Contact: ${storePhone}_`;
     if (isSharingWhatsApp) return;
     setIsSharingWhatsApp(true);
     const message = generateWhatsAppMessage();
-    const caption = `${settings.store_name || 'Store'} — Invoice #${sale.invoice_number}\nGrand Total: Rs. ${formatMoney(effectiveGrandTotal)}${isVoidSale ? '\nStatus: VOID' : effectiveDueAmount > 0 ? `\nBalance Due: Rs. ${formatMoney(effectiveDueAmount)}` : '\nFULL PAID'}`;
+    const caption = `${settings.store_name || 'Store'} — Invoice #${sale.invoice_number}\n${hasReturns ? `Final Net Total (after returns of Rs. ${formatMoney(returnedAmount)})` : 'Grand Total'}: Rs. ${formatMoney(hasReturns ? effectiveNetTotal : effectiveGrandTotal)}${isVoidSale ? '\nStatus: VOID' : effectiveDueAmount > 0 ? `\nBalance Due: Rs. ${formatMoney(effectiveDueAmount)}` : '\nFULL PAID'}`;
 
     const customerPhone = normalizeWhatsAppNumber(sale.customer_phone);
     const whatsappUrl = customerPhone.length >= 10

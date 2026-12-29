@@ -188,9 +188,8 @@ class QuotationsController
 
 
     /**
-     * Replay response for an already-created quotation key. Staff
-     * only today (public inquiries never carry a key, see store());
-     * a null session is treated as public and gets the same
+     * Replay response for an already-created quotation key. A null
+     * session is a public inquiry and gets the same
      * money-free generic payload as a public inquiry, so this path
      * can never become a price oracle if that ever changes.
      */
@@ -419,11 +418,19 @@ class QuotationsController
                 'status' => 'DRAFT',
             ], 'Inquiry recorded successfully', 201);
         }
-        // Public inquiries never carry a key (nothing to replay safely).
-        $idempotencyKey = $isPublic ? null : Idempotency::parseKey($request);
+        // BE-02: the storefront inquiry already sends a stable key;
+        // honour it (replay is the same money-free generic payload,
+        // see replayQuotation) so a retry stores one inquiry, not
+        // two. Public keys stay OPTIONAL so a cached older storefront
+        // bundle without a key still works; staff creation requires
+        // one (BE-14, the POS/quotations screens already send it).
+        // The hash context separates public (user 0) from staff keys.
+        $idempotencyKey = $isPublic
+            ? Idempotency::parseKey($request)
+            : Idempotency::requireKey($request, 'create a quotation');
         $idempotencyHash = $idempotencyKey !== null
             ? Idempotency::requestHash(
-                ['scope' => 'quotation', 'user_id' => (int)$session['userId']],
+                ['scope' => 'quotation', 'user_id' => $isPublic ? 0 : (int)$session['userId']],
                 $request->body()
             )
             : null;
@@ -833,24 +840,47 @@ class QuotationsController
         }
 
         $pdo = Database::getConnection();
-        $stmt = $pdo->prepare('SELECT id, branch_id, status FROM quotations WHERE id = ?');
-        $stmt->execute([$id]);
-        $quote = $stmt->fetch(PDO::FETCH_ASSOC);
-        if (!$quote || self::hiddenFromCashier($session, $quote)) {
-            Response::error('Quotation not found.', 404);
-            return;
-        }
-        if ($quote['status'] === 'CONVERTED') {
-            Response::error('A converted quotation cannot change status.', 409);
-            return;
-        }
-        // Conditional update closes the race with a concurrent conversion.
-        $upd = $pdo->prepare(
-            "UPDATE quotations SET status = ? WHERE id = ? AND status <> 'CONVERTED'"
-        );
-        $upd->execute([$status, $id]);
-        if ($upd->rowCount() !== 1 && $quote['status'] !== $status) {
-            Response::error('A converted quotation cannot change status.', 409);
+        // BE-05: status change + audit in one transaction (row locked
+        // so the audited old status is the one actually replaced).
+        Database::beginTransaction();
+        try {
+            $stmt = $pdo->prepare(
+                'SELECT id, branch_id, status, quotation_number FROM quotations WHERE id = ? FOR UPDATE'
+            );
+            $stmt->execute([$id]);
+            $quote = $stmt->fetch(PDO::FETCH_ASSOC);
+            if (!$quote || self::hiddenFromCashier($session, $quote)) {
+                Database::rollBack();
+                Response::error('Quotation not found.', 404);
+                return;
+            }
+            if ($quote['status'] === 'CONVERTED') {
+                Database::rollBack();
+                Response::error('A converted quotation cannot change status.', 409);
+                return;
+            }
+            // Conditional update closes the race with a concurrent conversion.
+            $upd = $pdo->prepare(
+                "UPDATE quotations SET status = ? WHERE id = ? AND status <> 'CONVERTED'"
+            );
+            $upd->execute([$status, $id]);
+            if ($upd->rowCount() !== 1 && $quote['status'] !== $status) {
+                Database::rollBack();
+                Response::error('A converted quotation cannot change status.', 409);
+                return;
+            }
+            if ($quote['status'] !== $status) {
+                Auth::logAudit(
+                    $session['userId'], 'UPDATE_QUOTATION_STATUS', 'Quotations', $id,
+                    "Quotation {$quote['quotation_number']} status {$quote['status']} -> {$status}",
+                    $request->getClientIp()
+                );
+            }
+            Database::commit();
+        } catch (\Throwable $e) {
+            Database::rollBack();
+            error_log('Failed to update quotation status: ' . $e->getMessage());
+            Response::error('Unable to update quotation status. Please try again.', 500);
             return;
         }
 
@@ -949,25 +979,19 @@ class QuotationsController
 
         $pdo = Database::getConnection();
 
-        // FE-09 (backend part): an Idempotency-Key is supported and
-        // replayed (same key + same request returns the original
-        // conversion payload, incl. invoice number, instead of a
-        // bare 409), but not yet required: the current frontend
-        // convert call sends no key, and the CONVERTED status guard
-        // below already makes a duplicate conversion create no
-        // second sale. Require the key only once the frontend sends
-        // a stable one per convert attempt. The stored payload is
+        // BE-14: an Idempotency-Key is REQUIRED (the frontend sends a
+        // stable key per convert attempt) and replayed (same key +
+        // same request returns the original conversion payload, incl.
+        // invoice number, instead of a bare 409). The stored payload is
         // the exact response for this user (cashier payloads are
         // cost-masked before storage) and the hash binds user +
         // quotation, so a key cannot replay another user's result.
-        $idempotencyKey = Idempotency::parseKey($request);
-        $idempotencyHash = $idempotencyKey !== null
-            ? Idempotency::requestHash(
-                ['scope' => 'quotation_convert', 'user_id' => (int)$session['userId'],
-                 'quotation_id' => $id],
-                $request->body()
-            )
-            : null;
+        $idempotencyKey = Idempotency::requireKey($request, 'convert a quotation to a sale');
+        $idempotencyHash = Idempotency::requestHash(
+            ['scope' => 'quotation_convert', 'user_id' => (int)$session['userId'],
+             'quotation_id' => $id],
+            $request->body()
+        );
         if ($idempotencyKey !== null) {
             $record = Idempotency::findRecord($pdo, 'quotation_convert', $idempotencyKey, $idempotencyHash);
             if ($record !== null) {
@@ -1366,11 +1390,44 @@ class QuotationsController
             ]);
             $saleId = (int)$pdo->lastInsertId();
 
+            // BIZ-18: allocate the order discount to lines (exact
+            // cents, largest remainder) so line_profit is net of it;
+            // loading fee stays separate income in the header.
+            $allocByItemId = [];
+            {
+                $netCents = 0;
+                foreach ($items as $itAlloc) {
+                    $netCents += (int)round((float)$itAlloc['line_total'] * 100);
+                }
+                $discCents = (int)round($discountAmount * 100);
+                $doneCents = 0;
+                $remainders = [];
+                foreach ($items as $itAlloc) {
+                    $exact = $netCents > 0
+                        ? $discCents * (int)round((float)$itAlloc['line_total'] * 100) / $netCents
+                        : 0.0;
+                    $floor = (int)floor($exact);
+                    $allocByItemId[(int)$itAlloc['id']] = $floor;
+                    $remainders[(int)$itAlloc['id']] = $exact - $floor;
+                    $doneCents += $floor;
+                }
+                $order = array_keys($remainders);
+                usort($order, static fn($a, $b) => $remainders[$b] <=> $remainders[$a]);
+                for ($i = 0; $doneCents < $discCents && $order !== []; $i++) {
+                    $allocByItemId[$order[$i % count($order)]]++;
+                    $doneCents++;
+                }
+                foreach ($allocByItemId as $k => $cents) {
+                    $allocByItemId[$k] = $cents / 100;
+                }
+            }
+
             $insSaleItem = $pdo->prepare("
                 INSERT INTO sale_items (
-                    sale_id, product_id, quantity, unit_cost, unit_price, discount, line_total, line_profit,
+                    sale_id, product_id, quantity, unit_cost, unit_price, discount,
+                    order_discount_allocated, line_total, line_profit,
                     returned_quantity, remaining_quantity, delivered_quantity
-                ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, 0.00, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, 0.00, ?, ?)
             ");
 
             $updateGlobalStock = $pdo->prepare("
@@ -1402,7 +1459,8 @@ class QuotationsController
 
                 $deliveredQty = $deliveredByItemId[(int)$it['id']] ?? 0.00;
                 $remainingQty = round(max(0.00, $qty - $deliveredQty), 2);
-                $insSaleItem->execute([$saleId, $pId, $qty, (float)$it['purchase_price'], $price, $lineTotal, 0, $remainingQty, $deliveredQty]);
+                $insSaleItem->execute([$saleId, $pId, $qty, (float)$it['purchase_price'], $price,
+                    $allocByItemId[(int)$it['id']] ?? 0.00, $lineTotal, 0, $remainingQty, $deliveredQty]);
                 $saleItemId = (int)$pdo->lastInsertId();
                 if ($totalRemainingQty > 0.001 && $deliveredQty > 0.001) {
                     $pdo->prepare(
@@ -1421,7 +1479,8 @@ class QuotationsController
                 );
                 $cost = $consumption['effective_unit_cost'];
                 $lineCost = $consumption['cogs'];
-                $lineProfit = round($lineTotal - $lineCost, 2);
+                $lineProfit = round(
+                    $lineTotal - ($allocByItemId[(int)$it['id']] ?? 0.00) - $lineCost, 2);
                 $totalCogs += $lineCost;
                 $pdo->prepare(
                     "UPDATE sale_items SET unit_cost = ?, line_profit = ? WHERE id = ?"
@@ -1587,31 +1646,51 @@ class QuotationsController
                 }
             }
             $msg = $e->getMessage();
-            if (str_contains($msg, 'CASHIER_POLICY:')) {
+            if (str_starts_with($msg, 'CASHIER_POLICY:')) {
                 Response::error(trim(str_replace('CASHIER_POLICY:', '', $msg)), 403);
                 return;
             }
             foreach (['MOBILE_REQUIRED:', 'CREDIT_LIMIT_EXCEEDED:', 'CREDIT_PAID:'] as $prefix) {
-                if (str_contains($msg, $prefix)) {
+                if (str_starts_with($msg, $prefix)) {
                     Response::error(trim(str_replace($prefix, '', $msg)), 422);
                     return;
                 }
             }
-            if (str_contains($msg, 'CREDIT_OVERRIDE_FORBIDDEN:')) {
+            if (str_starts_with($msg, 'CREDIT_OVERRIDE_FORBIDDEN:')) {
                 Response::error(trim(str_replace('CREDIT_OVERRIDE_FORBIDDEN:', '', $msg)), 403);
                 return;
             }
-            if (str_contains($msg, 'DELIVERY_422:')) {
+            if (str_starts_with($msg, 'DELIVERY_422:')) {
                 Response::error(trim(str_replace('DELIVERY_422:', '', $msg)), 422);
                 return;
             }
-            if (str_contains($msg, 'Paid amount cannot exceed')) {
+            if (str_starts_with($msg, 'Paid amount cannot exceed')) {
+                Response::error('Paid amount cannot exceed the quotation total.', 422);
+                return;
+            }
+            // BE-03 allowlist: only known business messages reach the
+            // client. Raw exception/SQLSTATE text (table/column names,
+            // constraint detail) is logged, never leaked, like sales.
+            if (str_starts_with($msg, 'OPEN_SHIFT_REQUIRED:')) {
+                Response::error(trim(str_replace('OPEN_SHIFT_REQUIRED:', '', $msg)), 409);
+                return;
+            }
+            if (str_starts_with($msg, 'Insufficient stock')
+                || str_starts_with($msg, 'Insufficient branch stock')) {
+                Response::error($msg, 400);
+                return;
+            }
+            if (str_starts_with($msg, 'Quotation discount exceeds the goods total')) {
                 Response::error($msg, 422);
                 return;
             }
-            $statusCode = str_contains($msg, 'Insufficient stock') ? 400
-                : (str_starts_with($msg, 'OPEN_SHIFT_REQUIRED') ? 409 : 500);
-            Response::error(trim(str_replace('OPEN_SHIFT_REQUIRED:', '', $msg)), $statusCode);
+            if (preg_match("/^'.*' is (active|inactive|discontinued) and cannot be sold\./", $msg) === 1
+                || preg_match('/^Customer ID #\d+ not found\.$/', $msg) === 1) {
+                Response::error($msg, 422);
+                return;
+            }
+            error_log('Failed to convert quotation to sale: ' . $msg);
+            Response::error('Unable to convert this quotation. Please try again.', 500);
         }
     }
 

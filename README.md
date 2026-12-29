@@ -3,7 +3,8 @@
 React 19 + TypeScript + Vite + Tailwind CSS 4 single-page app: public
 storefront/catalog for customers, plus the staff POS and management
 screens (sales, khata/customers, purchases, inventory, branches,
-reports, profit & loss, zakat, settings). It talks to the PHP/MySQL
+paint card claims, hawala hundi, reports, profit & loss, zakat,
+settings). It talks to the PHP/MySQL
 backend in `php-backend/` over `/api/...` JSON endpoints.
 
 ## Run locally

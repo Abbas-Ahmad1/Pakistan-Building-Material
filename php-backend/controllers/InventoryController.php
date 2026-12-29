@@ -296,13 +296,11 @@ class InventoryController
         // Idempotency (major 12): a retried adjustment must not move
         // stock twice. Note new_stock retries are naturally harmless,
         // quantity retries are not.
-        $idempotencyKey = Idempotency::parseKey($request);
-        $idempotencyHash = $idempotencyKey !== null
-            ? Idempotency::requestHash(
-                ['scope' => 'inventory_adjust', 'user_id' => (int)$session['userId']],
-                $request->body()
-            )
-            : null;
+        $idempotencyKey = Idempotency::requireKey($request, 'adjust inventory');
+        $idempotencyHash = Idempotency::requestHash(
+            ['scope' => 'inventory_adjust', 'user_id' => (int)$session['userId']],
+            $request->body()
+        );
         if ($idempotencyKey !== null) {
             $record = Idempotency::findRecord($pdo, 'inventory_adjust', $idempotencyKey, $idempotencyHash);
             if ($record !== null) {

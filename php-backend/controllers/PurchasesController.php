@@ -7,6 +7,7 @@ use App\Core\Auth;
 use App\Core\Database;
 use App\Core\Idempotency;
 use App\Core\InvoiceHelper;
+use App\Core\Quantity;
 use App\Core\InventoryBatchHelper;
 use App\Core\Request;
 use App\Core\Response;
@@ -389,10 +390,11 @@ class PurchasesController
                 Response::error('Each purchase item must be an object.', 422);
                 return;
             }
-            $qty = (float)($item['quantity'] ?? 0);
+            // BIZ-11: shared 2dp quantity validator.
+            $qty = Quantity::positive($item['quantity'] ?? null);
             $cost = (float)($item['unit_cost'] ?? 0);
-            if ((int)($item['product_id'] ?? 0) <= 0 || $qty <= 0 || $cost < 0) {
-                Response::error('Each purchase item needs a product, quantity greater than zero and a valid unit cost.', 422);
+            if ((int)($item['product_id'] ?? 0) <= 0 || $qty === null || $cost < 0 || !is_finite($cost)) {
+                Response::error('Each purchase item needs a product, a quantity greater than zero with at most 2 decimal places and a valid unit cost.', 422);
                 return;
             }
             // Stage G optional per-batch selling prices for this purchase.
@@ -422,6 +424,45 @@ class PurchasesController
         $totalItemQty = 0.0;
         foreach ($items as $item) {
             $totalItemQty += (float)($item['quantity'] ?? 0);
+        }
+        // BIZ-07: allocate the landed total to lines in exact cents
+        // (largest remainder), so the sum of landed line values is
+        // the grand total to the paisa instead of each line's unit
+        // cost being rounded to 2dp first and drifting by qty.
+        // Weights are line values (quantity for a zero-value bill).
+        // The batch unit cost is then landed-line / qty at 4dp
+        // (migration 032), so batch value reconciles within a paisa
+        // for ordinary quantities.
+        $landedLineTotals = [];
+        {
+            $weights = [];
+            $weightSum = 0.0;
+            foreach (array_values($items) as $idx => $item) {
+                $w = $subtotal > 0
+                    ? round((float)$item['quantity'] * (float)$item['unit_cost'], 2)
+                    : (float)$item['quantity'];
+                $weights[$idx] = $w;
+                $weightSum += $w;
+            }
+            $grandCents = (int)round($grandTotal * 100);
+            $allocatedCents = 0;
+            $remainders = [];
+            foreach ($weights as $idx => $w) {
+                $exact = $weightSum > 0 ? $grandCents * $w / $weightSum : 0.0;
+                $floor = (int)floor($exact);
+                $landedLineTotals[$idx] = $floor;
+                $remainders[$idx] = $exact - $floor;
+                $allocatedCents += $floor;
+            }
+            $order = array_keys($remainders);
+            usort($order, static fn($a, $b) => $remainders[$b] <=> $remainders[$a]);
+            for ($i = 0; $allocatedCents < $grandCents && $order !== []; $i++) {
+                $landedLineTotals[$order[$i % count($order)]]++;
+                $allocatedCents++;
+            }
+            foreach ($landedLineTotals as $idx => $cents) {
+                $landedLineTotals[$idx] = $cents / 100;
+            }
         }
         if ($paidAmount > $grandTotal + 0.01) {
             Response::error('Paid amount cannot exceed the purchase total.', 422);
@@ -507,14 +548,16 @@ class PurchasesController
 
             $prodQuery = $pdo->prepare("SELECT id, name, purchase_price, current_stock FROM products WHERE id = ?");
 
-            foreach ($items as $it) {
+            foreach (array_values($items) as $itemIdx => $it) {
                 $pId = (int)$it['product_id'];
                 $qty = (float)$it['quantity'];
                 $unitCost = (float)$it['unit_cost'];
                 $lineTotal = round($qty * $unitCost, 2);
-                $landedUnitCost = $landedFactor !== null
-                    ? round($unitCost * $landedFactor, 2)
-                    : ($totalItemQty > 0 ? round($grandTotal / $totalItemQty, 2) : $unitCost);
+                // BIZ-07: 4dp unit cost from the exact landed line
+                // total allocated above (residual-safe).
+                $landedUnitCost = $qty > 0
+                    ? round(($landedLineTotals[$itemIdx] ?? $lineTotal) / $qty, 4)
+                    : round($unitCost, 4);
 
                 $prodQuery->execute([$pId]);
                 $prod = $prodQuery->fetch(PDO::FETCH_ASSOC);
@@ -671,20 +714,16 @@ class PurchasesController
             Response::error('Invalid purchase ID.', 422);
             return;
         }
-        $headerKey = $request->header('idempotency-key');
-        $bodyKey = $request->body('idempotency_key');
-        if ($headerKey !== null && $bodyKey !== null
-            && (!is_string($bodyKey) || trim($headerKey) !== trim($bodyKey))) {
-            Response::error('Idempotency-Key header and idempotency_key field do not match.', 422);
-            return;
-        }
+        // BE-14: required; the frontend sends a stable key and the
+        // payment service replays a retry instead of duplicating it.
+        $idempotencyKey = Idempotency::requireKey($request, 'record a purchase payment');
         try {
             $result = SupplierPaymentService::recordPurchasePayment($session, $id, [
                 'amount' => $request->body('amount'),
                 'payment_method' => $request->body('payment_method', 'Bank Transfer'),
                 'reference_no' => $request->body('reference_no'),
                 'notes' => $request->body('notes'),
-                'idempotency_key' => $headerKey ?? $bodyKey,
+                'idempotency_key' => $idempotencyKey,
             ], $request->getClientIp());
         } catch (SupplierPaymentException $e) {
             Response::error($e->getMessage(), $e->status());
@@ -928,10 +967,11 @@ class PurchasesController
                 $purchaseItemId = (int)($item['purchase_item_id'] ?? 0);
                 $batchIdRaw = $item['batch_id'] ?? null;
                 $batchId = ($batchIdRaw === null || $batchIdRaw === '') ? null : (int)$batchIdRaw;
-                $qtyRaw = $item['quantity'] ?? null;
-                if ($purchaseItemId <= 0 || !is_numeric($qtyRaw) || (float)$qtyRaw <= 0
+                // BIZ-11: shared 2dp quantity validator.
+                $qtyRaw = Quantity::positive($item['quantity'] ?? null);
+                if ($purchaseItemId <= 0 || $qtyRaw === null
                     || ($batchId !== null && $batchId <= 0)) {
-                    throw new SupplierPaymentException('Each return item needs a purchase item and quantity greater than zero.');
+                    throw new SupplierPaymentException('Each return item needs a purchase item and a quantity greater than zero with at most 2 decimal places.');
                 }
                 $key = $purchaseItemId . '|' . ($batchId ?? 0);
                 if (!isset($requestedLines[$key])) {
@@ -941,8 +981,8 @@ class PurchasesController
                         'quantity' => 0.0,
                     ];
                 }
-                $requestedLines[$key]['quantity'] += (float)$qtyRaw;
-                $requested[$purchaseItemId] = ($requested[$purchaseItemId] ?? 0.0) + (float)$qtyRaw;
+                $requestedLines[$key]['quantity'] = round($requestedLines[$key]['quantity'] + $qtyRaw, 2);
+                $requested[$purchaseItemId] = round(($requested[$purchaseItemId] ?? 0.0) + $qtyRaw, 2);
             }
             $itemIds = array_keys($requested);
             sort($itemIds);
@@ -1306,7 +1346,7 @@ class PurchasesController
                     ? max(0.0, round(($stockBefore * $wac - $depletedValue) / $stockAfter, 2))
                     : $wac;
                 $depletedUnitCost = $line['quantity'] > 0
-                    ? round($depletedValue / $line['quantity'], 2) : 0.0;
+                    ? round($depletedValue / $line['quantity'], 4) : 0.0;
                 $pdo->prepare(
                     'UPDATE products SET current_stock = ?, weighted_avg_cost = ?, updated_at = NOW() WHERE id = ?'
                 )->execute([$stockAfter, $newWac, $line['product_id']]);

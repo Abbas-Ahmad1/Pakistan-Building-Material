@@ -201,6 +201,11 @@ export const CustomersView: React.FC = () => {
   const handleCreateCustomer = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newCustomer.name.trim()) return;
+    // BIZ-12: mobile is the khata identity — required, canonical PK.
+    if (!/^(\+92|0)3\d{9}$/.test(newCustomer.phone.replace(/[\s-]/g, ''))) {
+      setCreateError('A valid mobile number is required (e.g. 03001234567). It is the customer khata identity.');
+      return;
+    }
 
     setCreateError('');
     try {
@@ -1108,9 +1113,10 @@ export const CustomersView: React.FC = () => {
 
               <div className="grid grid-cols-2 gap-2">
                 <div>
-                  <label className="block text-xs font-semibold text-stone-700 mb-1">Phone Number</label>
+                  <label className="block text-xs font-semibold text-stone-700 mb-1">Mobile Number <span className="text-rose-600 font-black">*</span></label>
                   <input
-                    type="text"
+                    type="tel"
+                    required
                     placeholder="0300-1234567"
                     aria-label="0300-1234567"
                     value={newCustomer.phone}

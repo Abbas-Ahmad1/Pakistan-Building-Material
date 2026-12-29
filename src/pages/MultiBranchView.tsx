@@ -618,6 +618,10 @@ export const MultiBranchView: React.FC = () => {
                 <h3 className="text-sm font-bold text-stone-900">Comparative Store Performance</h3>
                 <span className="text-xs text-stone-500">Month to date, per branch</span>
               </div>
+              {/* BIZ-14 basis label */}
+              <div className="p-3 mb-3 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-900">
+                <strong>Sale-date basis:</strong> branch figures use the sale date at current net values, so a later return or void restates the original period. Profit &amp; Loss uses event-period basis, so totals can differ for the same dates.
+              </div>
 
               {analyticsError ? (
                 <div className="p-4 bg-amber-50 border border-amber-200 rounded-xl text-xs font-semibold text-amber-900 flex items-center space-x-2">

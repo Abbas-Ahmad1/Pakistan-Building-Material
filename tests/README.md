@@ -29,9 +29,9 @@ Requires only PHP 8 CLI. It asserts, and exits non-zero on any failure:
   49 tables the file drops (parsed from the file, so adding a table
   without guarding it fails this script); the 2 migration-bookkeeping
   tables are neither dropped nor checked; the 51 `CREATE TABLE`s and the
-  recorded migrations match `php-backend/migrations/` on disk (001–030).
+  recorded migrations match `php-backend/migrations/` on disk (001–032).
 - **Docs:** deployment checklist, guard abort name, fail-closed setup,
-  and the 001–030 range are present and not stale.
+  and the 001–032 range are present and not stale.
 
 Not covered here: the live HTTP setup flow and actually executing the
 SQL guard. For the guard, run this against a **disposable** MariaDB/MySQL
@@ -49,6 +49,44 @@ mysql pos_guard_test < php-backend/database.sql   # MUST abort:
 mysql -e "SELECT COUNT(*) FROM pos_guard_test.roles;"  # still 2: nothing dropped
 DROP DATABASE pos_guard_test;
 ```
+
+## 1b. `tests/med_db_checks.php` — MEDIUM DB/CNIC checks, no database
+
+```powershell
+php tests\med_db_checks.php   # Windows / laptop
+php tests/med_db_checks.php   # Linux / macOS
+```
+
+Requires only PHP 8 CLI (with openssl). It asserts, and exits non-zero
+on any failure:
+
+- **SEC-03 (unit):** `CnicCrypto` with no key stores plaintext exactly
+  as before (demo behaviour) and warns in production; a base64 or hex
+  32-byte key encrypts (AES-256-GCM, fresh IV, `enc:v1:` prefix),
+  decrypts, and produces a stable keyed HMAC lookup hash; legacy
+  plaintext stays readable; wrong/invalid/missing key fails closed
+  instead of returning ciphertext or silently storing plaintext.
+- **DB-03 (static):** migration 003's opening-batch INSERT is
+  `NOT EXISTS`-guarded and `Migrator` carries the superseded
+  statement hash for databases that ran the unguarded text.
+- **DB-04 (static):** the database connection executes
+  `SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci`.
+- **DB-02 (static):** `Migrator::verifySchemaShape()` checks
+  `information_schema` and reports `schema_mismatches`/`schema_ok`
+  without any DROP/ALTER; CLI `--status` prints the result.
+- **Parity/docs (static):** migration 031 and `database.sql` agree
+  (widened CNIC columns, hash columns/indexes, 031 recorded),
+  `HawalaController` encrypts/decrypts/hashes, `Response` strips the
+  hash, and the deployment guide documents key backup/loss.
+
+Not covered here: running migration 031, the DB-02 verifier, or
+`scripts/encrypt-cnic.php` against MariaDB/MySQL, and the live Hawala
+HTTP flows with a key set — disposable database + laptop suite
+(layer 2), including: fresh import → `--status` shape OK; wrong-shape
+table (e.g. drop `hawala_payments.receiver_cnic_hash`) → `[SCHEMA]`
+mismatch named, nothing auto-fixed; CNIC write/read/masking with and
+without `CNIC_ENCRYPTION_KEY`; backfill dry-run then `--apply` twice
+(second run changes nothing).
 
 ## 2. Laptop PowerShell suite — Hawala / Paint / storefront-toggle / void
 
@@ -89,3 +127,13 @@ follow the existing pattern (`api_call` + `record_pass`/`record_fail`,
 one numbered section per module, `Idempotency-Key` is added
 automatically for POSTs) and keep every section runnable against a
 freshly seeded disposable database with an open cash drawer shift.
+
+## Unverifiable claim: PR2-A / B3 (OPS-08)
+
+Earlier work was at some point described as "PR2-A" / "B3" with a
+"141/141" test result. **None of that exists in this repo**: no files,
+commits, scripts, or results for PR2-A/B3 are present (checked
+2026-12-29 master audit), so the claim is **unverifiable and must not
+be cited as complete or passing**. If that work is ever recovered,
+land the code and its test script in the repo and replace this note
+with how to run it; until then, treat PR2-A/B3 as not done.

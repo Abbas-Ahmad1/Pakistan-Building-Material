@@ -55,6 +55,8 @@ interface Settlement {
   amount: number;
   method: string;
   settlement_date: string;
+  status?: 'ACTIVE' | 'REVERSED';
+  reversal_reason?: string | null;
   note: string | null;
   branch_name?: string;
   created_by_name?: string;
@@ -83,6 +85,18 @@ export const PaintCardsView: React.FC = () => {
   const [pageError, setPageError] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
 
+  // FE-01 pagination/search: server pages + totals, Load More appends.
+  const PAGE_SIZE = 50;
+  const [returnsTotal, setReturnsTotal] = useState<number | null>(null);
+  const [settlementsTotal, setSettlementsTotal] = useState<number | null>(null);
+  const [loadingMore, setLoadingMore] = useState<'returns' | 'settlements' | null>(null);
+  const [search, setSearch] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
+  useEffect(() => {
+    const t = setTimeout(() => setDebouncedSearch(search.trim()), 300);
+    return () => clearTimeout(t);
+  }, [search]);
+
   // Filters
   const [filterSupplier, setFilterSupplier] = useState('all');
   const [filterStatus, setFilterStatus] = useState('ACTIVE');
@@ -108,6 +122,7 @@ export const PaintCardsView: React.FC = () => {
     amount: '',
     method: 'Cash',
     settlement_date: todayLocal(),
+    bill_reference: '',
     note: '',
   });
   const [settleError, setSettleError] = useState<string | null>(null);
@@ -119,17 +134,38 @@ export const PaintCardsView: React.FC = () => {
   const [voidError, setVoidError] = useState<string | null>(null);
   const [isVoiding, setIsVoiding] = useState(false);
 
-  const fetchData = useCallback(async () => {
+  const buildParams = useCallback((returnsOffset: number, settlementsOffset: number) => {
+    const params = new URLSearchParams({
+      status: filterStatus,
+      month: filterMonth,
+      limit: String(PAGE_SIZE),
+      offset: String(returnsOffset),
+      settlements_limit: String(PAGE_SIZE),
+      settlements_offset: String(settlementsOffset),
+    });
+    if (filterSupplier !== 'all') params.set('supplier_id', filterSupplier);
+    if (debouncedSearch) params.set('search', debouncedSearch);
+    return params;
+  }, [filterSupplier, filterStatus, filterMonth, debouncedSearch]);
+
+  // Loaded-row counts, so a refresh after a mutation keeps every
+  // Load-More page on screen instead of snapping back to page 1.
+  const loadedCountsRef = useRef({ returns: 0, settlements: 0 });
+  loadedCountsRef.current = { returns: returns.length, settlements: settlements.length };
+
+  const fetchData = useCallback(async (keepLoaded = false) => {
     setIsLoading(true);
     try {
-      const params = new URLSearchParams({
-        status: filterStatus,
-        month: filterMonth,
-      });
-      if (filterSupplier !== 'all') params.set('supplier_id', filterSupplier);
+      const params = buildParams(0, 0);
+      if (keepLoaded) {
+        params.set('limit', String(Math.min(500, Math.max(PAGE_SIZE, loadedCountsRef.current.returns))));
+        params.set('settlements_limit', String(Math.min(500, Math.max(PAGE_SIZE, loadedCountsRef.current.settlements))));
+      }
       const res = await apiRequest<CardReturn[]>(`/api/paint-cards?${params.toString()}`);
       if (res.success) {
         setReturns(Array.isArray(res.data) ? res.data : []);
+        setReturnsTotal(res.total !== undefined && res.total !== null ? Number(res.total) : null);
+        setSettlementsTotal(res.settlements_total !== undefined && res.settlements_total !== null ? Number(res.settlements_total) : null);
         setClaims(res.claims_by_supplier || []);
         setSettlements(res.settlements || []);
         setSuppliers(res.suppliers || []);
@@ -143,7 +179,37 @@ export const PaintCardsView: React.FC = () => {
     } finally {
       setIsLoading(false);
     }
-  }, [filterSupplier, filterStatus, filterMonth]);
+  }, [buildParams]);
+
+  // Append the next page of one list; the other list stays as loaded.
+  const loadMore = async (kind: 'returns' | 'settlements') => {
+    if (loadingMore) return;
+    setLoadingMore(kind);
+    try {
+      const params = kind === 'returns'
+        ? buildParams(returns.length, 0)
+        : buildParams(0, settlements.length);
+      const res = await apiRequest<CardReturn[]>(`/api/paint-cards?${params.toString()}`);
+      if (res.success) {
+        if (kind === 'returns') {
+          const rows = Array.isArray(res.data) ? res.data : [];
+          setReturns((prev) => [...prev, ...rows.filter((r) => !prev.some((x) => x.id === r.id))]);
+          if (res.total !== undefined && res.total !== null) setReturnsTotal(Number(res.total));
+        } else {
+          const rows: Settlement[] = res.settlements || [];
+          setSettlements((prev) => [...prev, ...rows.filter((r) => !prev.some((x) => x.id === r.id))]);
+          if (res.settlements_total !== undefined && res.settlements_total !== null) setSettlementsTotal(Number(res.settlements_total));
+        }
+        setPageError(null);
+      } else {
+        setPageError(res.message || 'Could not load more rows. Loaded rows are unchanged.');
+      }
+    } catch (err: any) {
+      setPageError(err?.message || 'Could not load more rows. Loaded rows are unchanged.');
+    } finally {
+      setLoadingMore(null);
+    }
+  };
 
   useEffect(() => {
     fetchData();
@@ -203,7 +269,7 @@ export const PaintCardsView: React.FC = () => {
         setShowReturnModal(false);
         setReturnForm({ supplier_id: '', card_amount: '', card_number: '', paid_to_name: '', paid_to_mobile: '' });
         setSuccessMessage(res.message || 'Card return recorded.');
-        fetchData();
+        fetchData(true);
       } else {
         setReturnError(res.message || 'Could not record the card return. Please check the details and try again.');
       }
@@ -230,12 +296,13 @@ export const PaintCardsView: React.FC = () => {
       focusField('paint-settle-amount');
       return;
     }
-    const claim = claims.find((c) => c.supplier_id === Number(settleForm.supplier_id));
-    if (claim && amount > claim.claim_outstanding) {
-      setSettleError(
-        `Claim received (${rs(amount)}) is more than the outstanding claim from this company (${rs(claim.claim_outstanding)}). Check the amount.`
-      );
-      focusField('paint-settle-amount');
+    // BIZ-15: the claim cap is global (settlements are allocated
+    // to branches oldest-first for reporting), so a branch claim
+    // figure must not block a valid receipt here — the server
+    // enforces the global outstanding cap.
+    if (settleForm.method === 'Adjusted in Purchase Bill' && !settleForm.bill_reference.trim()) {
+      setSettleError('Adjusted in Purchase Bill needs the purchase bill number it was adjusted against.');
+      focusField('paint-settle-bill-ref');
       return;
     }
     if (!settleForm.settlement_date) {
@@ -249,6 +316,8 @@ export const PaintCardsView: React.FC = () => {
       amount,
       method: settleForm.method,
       settlement_date: settleForm.settlement_date,
+      bill_reference: settleForm.method === 'Adjusted in Purchase Bill'
+        ? settleForm.bill_reference.trim() : undefined,
       note: settleForm.note.trim() || undefined,
     };
 
@@ -263,9 +332,9 @@ export const PaintCardsView: React.FC = () => {
       if (res.success) {
         settleIdempotencyRef.current = null;
         setShowSettleModal(false);
-        setSettleForm({ supplier_id: '', amount: '', method: 'Cash', settlement_date: todayLocal(), note: '' });
+        setSettleForm({ supplier_id: '', amount: '', method: 'Cash', settlement_date: todayLocal(), bill_reference: '', note: '' });
         setSuccessMessage(res.message || 'Claim receipt recorded.');
-        fetchData();
+        fetchData(true);
       } else {
         setSettleError(res.message || 'Could not record the claim receipt. Please check the details and try again.');
       }
@@ -273,6 +342,30 @@ export const PaintCardsView: React.FC = () => {
       setSettleError(err?.message || 'Could not record the claim receipt. Please try again.');
     } finally {
       setIsSavingSettle(false);
+    }
+  };
+
+  // BIZ-16: ADMIN reversal of a wrong claim settlement.
+  const reverseSettlement = async (st: Settlement) => {
+    const reason = window.prompt(
+      `Reverse this claim receipt of ${rs(st.amount)} from ${st.supplier_company}? Enter the reason (required):`
+    );
+    if (!reason || !reason.trim()) return;
+    setPageError(null);
+    setSuccessMessage(null);
+    try {
+      const res = await apiRequest(`/api/paint-cards/settlements/${st.id}/reverse`, {
+        method: 'POST',
+        body: JSON.stringify({ reason: reason.trim() }),
+      });
+      if (res.success) {
+        setSuccessMessage(res.message || 'Claim settlement reversed.');
+        fetchData();
+      } else {
+        setPageError(res.message || 'Could not reverse this claim settlement.');
+      }
+    } catch (err: any) {
+      setPageError(err?.message || 'Could not reverse this claim settlement.');
     }
   };
 
@@ -289,7 +382,7 @@ export const PaintCardsView: React.FC = () => {
       if (res.success) {
         setVoidTarget(null);
         setSuccessMessage(res.message || 'Card return voided.');
-        fetchData();
+        fetchData(true);
       } else {
         setVoidError(res.message || 'Could not void this card return.');
       }
@@ -336,7 +429,7 @@ export const PaintCardsView: React.FC = () => {
           </button>
           <button
             type="button"
-            onClick={fetchData}
+            onClick={() => fetchData(true)}
             title="Refresh"
             aria-label="Refresh"
             className="shrink-0 p-2 border border-stone-300 bg-white rounded-lg text-stone-600 hover:text-stone-900 hover:bg-stone-100 transition-colors"
@@ -380,6 +473,14 @@ export const PaintCardsView: React.FC = () => {
 
       {/* Filters */}
       <div className="flex flex-wrap gap-2">
+        <input
+          type="search"
+          aria-label="Search card returns by name, mobile, card number or company"
+          placeholder="Search name, mobile, card no. or company..."
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+          className="flex-1 min-w-[200px] px-3 py-2 bg-white border border-stone-300 rounded-lg text-xs focus:outline-none focus:ring-2 focus:ring-amber-600/30"
+        />
         <select
           aria-label="Filter by paint company"
           value={filterSupplier}
@@ -462,7 +563,7 @@ export const PaintCardsView: React.FC = () => {
             Loading paint card claims...
           </div>
         ) : returns.length === 0 ? (
-          <div className="py-10 text-center text-stone-400 text-xs px-4">No card returns match this filter.</div>
+          <div className="py-10 text-center text-stone-400 text-xs px-4">No card returns match this filter{debouncedSearch ? ` or search "${debouncedSearch}"` : ''}.</div>
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full min-w-[760px] text-left border-collapse text-xs">
@@ -513,6 +614,15 @@ export const PaintCardsView: React.FC = () => {
             </table>
           </div>
         )}
+      {returnsTotal !== null && returns.length < returnsTotal && (
+        <div className="p-3 border-t border-stone-200 flex flex-wrap items-center justify-between gap-2">
+          <span className="text-[11px] text-stone-500">Showing {returns.length} of {returnsTotal}</span>
+          <button type="button" onClick={() => loadMore('returns')} disabled={loadingMore === 'returns'}
+            className="px-4 py-2 bg-amber-700 hover:bg-amber-800 disabled:opacity-50 text-white rounded-lg text-xs font-bold">
+            {loadingMore === 'returns' ? 'Loading...' : 'Load More'}
+          </button>
+        </div>
+      )}
       </div>
 
       {/* Claim receipts */}
@@ -533,6 +643,7 @@ export const PaintCardsView: React.FC = () => {
                   <th className="py-3 px-4">Method</th>
                   <th className="py-3 px-4">Note</th>
                   <th className="py-3 px-4 text-right">Amount</th>
+                  <th className="py-3 px-4 text-right">Action</th>
                 </tr>
               </thead>
               <tbody>
@@ -541,14 +652,39 @@ export const PaintCardsView: React.FC = () => {
                     <td className="py-3 px-4 whitespace-nowrap">{st.settlement_date}</td>
                     <td className="py-3 px-4 font-semibold text-stone-900">{st.supplier_company}</td>
                     <td className="py-3 px-4">{st.method}</td>
-                    <td className="py-3 px-4 text-stone-500">{st.note || '—'}</td>
-                    <td className="py-3 px-4 text-right font-black text-emerald-700">{rs(st.amount)}</td>
+                    <td className="py-3 px-4 text-stone-500">
+                      {st.status === 'REVERSED'
+                        ? `Reversed${st.reversal_reason ? `: ${st.reversal_reason}` : ''}`
+                        : (st.note || '—')}
+                    </td>
+                    <td className={`py-3 px-4 text-right font-black ${st.status === 'REVERSED' ? 'text-stone-400 line-through' : 'text-emerald-700'}`}>{rs(st.amount)}</td>
+                    <td className="py-3 px-4 text-right">
+                      {isAdmin && st.status !== 'REVERSED' && (
+                        <button
+                          type="button"
+                          onClick={() => reverseSettlement(st)}
+                          className="shrink-0 whitespace-nowrap inline-flex items-center gap-1 px-2.5 py-1.5 border border-rose-300 text-rose-700 hover:bg-rose-50 rounded-lg text-[11px] font-bold transition-colors"
+                        >
+                          <Ban className="w-3.5 h-3.5" />
+                          <span>Reverse</span>
+                        </button>
+                      )}
+                    </td>
                   </tr>
                 ))}
               </tbody>
             </table>
           </div>
         )}
+      {settlementsTotal !== null && settlements.length < settlementsTotal && (
+        <div className="p-3 border-t border-stone-200 flex flex-wrap items-center justify-between gap-2">
+          <span className="text-[11px] text-stone-500">Showing {settlements.length} of {settlementsTotal}</span>
+          <button type="button" onClick={() => loadMore('settlements')} disabled={loadingMore === 'settlements'}
+            className="px-4 py-2 bg-amber-700 hover:bg-amber-800 disabled:opacity-50 text-white rounded-lg text-xs font-bold">
+            {loadingMore === 'settlements' ? 'Loading...' : 'Load More'}
+          </button>
+        </div>
+      )}
       </div>
 
       {/* ================= MODAL: CARD RETURN ================= */}
@@ -779,6 +915,23 @@ export const PaintCardsView: React.FC = () => {
                   <option value="Adjusted in Purchase Bill">Adjusted in Purchase Bill</option>
                 </select>
               </div>
+
+              {settleForm.method === 'Adjusted in Purchase Bill' && (
+                <div>
+                  <label htmlFor="paint-settle-bill-ref" className={labelClass}>
+                    Purchase Bill Number <span className="text-rose-600 font-black">*</span>
+                  </label>
+                  <input
+                    id="paint-settle-bill-ref"
+                    type="text"
+                    placeholder="e.g. PO-20261229-0001"
+                    value={settleForm.bill_reference}
+                    onChange={(e) => { setSettleForm({ ...settleForm, bill_reference: e.target.value }); setSettleError(null); }}
+                    className={inputClass}
+                  />
+                  <p className="text-[11px] text-stone-500 mt-1">The bill this claim was adjusted against, so the claim and supplier payable can be reconciled.</p>
+                </div>
+              )}
 
               <div>
                 <label htmlFor="paint-settle-date" className={labelClass}>

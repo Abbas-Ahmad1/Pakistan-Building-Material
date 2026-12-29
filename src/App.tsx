@@ -1,11 +1,11 @@
 import React, { useState, useEffect, useRef, Suspense, lazy } from 'react';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { SettingsProvider, useSettings } from './context/SettingsContext';
-// Eager: public visitors and the cashier counter must open instantly,
-// so the storefront, login, dashboard and POS stay in the main bundle.
+// Eager: only the public storefront and staff login stay in the main
+// bundle, so a logged-out visitor does not download the POS/dashboard
+// (OPS-05: main chunk was ~985 kB). Dashboard and POS load on first
+// staff visit via lazyWithRetry below, like every other screen.
 import { Login } from './pages/Login';
-import { Dashboard } from './pages/Dashboard';
-import { PosTerminal } from './pages/PosTerminal';
 import { PublicStorefront } from './pages/PublicStorefront';
 
 // Task 5 (speed): every other screen loads on first visit only, so a
@@ -39,6 +39,10 @@ const lazyWithRetry = <T extends React.ComponentType<any>>(
     }
   });
 
+const Dashboard = lazyWithRetry(() =>
+  import('./pages/Dashboard').then((m) => ({ default: m.Dashboard })));
+const PosTerminal = lazyWithRetry(() =>
+  import('./pages/PosTerminal').then((m) => ({ default: m.PosTerminal })));
 const UsersManagement = lazyWithRetry(() =>
   import('./pages/UsersManagement').then((m) => ({ default: m.UsersManagement })));
 const SettingsView = lazyWithRetry(() =>

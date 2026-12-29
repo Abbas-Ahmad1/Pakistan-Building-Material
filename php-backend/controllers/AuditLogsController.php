@@ -24,9 +24,9 @@ class AuditLogsController
      */
     public const MODULES = [
         'Auth', 'Branches', 'CashDrawer', 'Categories', 'Customers',
-        'Expenses', 'Inventory', 'OpeningBalances', 'Products',
-        'Purchases', 'Quotations', 'Sales', 'Settings', 'Suppliers',
-        'System', 'Users', 'Zakat',
+        'Expenses', 'Hawala', 'Inventory', 'OpeningBalances',
+        'PaintCards', 'Products', 'Purchases', 'Quotations', 'Sales',
+        'Settings', 'Suppliers', 'System', 'Uploads', 'Users', 'Zakat',
     ];
 
     private const MODULE_ALIASES = [

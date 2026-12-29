@@ -175,10 +175,10 @@ sort($migrationFiles);
 check($recorded === $migrationFiles,
     'fresh install records exactly the migrations on disk, in order',
     'recorded=' . count($recorded) . ' on-disk=' . count($migrationFiles));
-check(count($recorded) === 30
+check(count($recorded) === 32
     && str_starts_with($recorded[0] ?? '', '001_')
-    && str_starts_with($recorded[29] ?? '', '030_'),
-    'recorded migrations run 001-030');
+    && str_starts_with($recorded[31] ?? '', '032_'),
+    'recorded migrations run 001-032');
 
 echo "\n== Docs describe the guards ==\n";
 
@@ -189,8 +189,8 @@ check(str_contains($deployment, 'ABORT_existing_data_found_do_not_reimport_datab
     'DEPLOYMENT_CPANEL.md names the guard abort error');
 check(str_contains($deployment, 'setup_blocked') && str_contains($deployment, 'fail closed'),
     'DEPLOYMENT_CPANEL.md documents SEC-01 fail-closed setup');
-check(str_contains($deployment, '001-030') && !str_contains($deployment, '001-024'),
-    'DEPLOYMENT_CPANEL.md migration range is 001-030, not stale 001-024');
+check(str_contains($deployment, '001-032') && !str_contains($deployment, '001-024'),
+    'DEPLOYMENT_CPANEL.md migration range is 001-032, not stale 001-024');
 
 $backendEnv = slurp($root . '/php-backend/.env.example');
 check(str_contains($backendEnv, 'SEC-01') && str_contains($backendEnv, '32 characters'),

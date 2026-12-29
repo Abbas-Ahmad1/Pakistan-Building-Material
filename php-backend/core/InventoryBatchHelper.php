@@ -30,6 +30,10 @@ class InventoryBatchHelper
         if ($quantity <= 0) {
             return ['status' => 'skipped', 'reason' => 'Zero quantity'];
         }
+        // BIZ-07: unit costs carry 4dp (migration 032) so a landed
+        // cost like Rs. 1.0050 is not rounded to the paisa before
+        // being multiplied by a large quantity.
+        $unitCost = round($unitCost, 4);
 
         // Fetch current product pricing and costing configurations
         $stmt = $pdo->prepare("
@@ -62,14 +66,31 @@ class InventoryBatchHelper
         // over the deficit becomes a batch and enters the WAC. E.g.
         // stock -5, inward 8 @ 120 -> stock 3, batch 3, WAC 120 (not a
         // phantom batch of 8 or a WAC of 960/3).
+        // BIZ-06: the deficit cover must look at THIS branch too.
+        // Global stock can be positive (another branch holds stock)
+        // while this branch is negative; creating a batch for the
+        // full inward then left branch batches > branch stock and
+        // FIFO/valuation desynced. Cover the larger of the global
+        // and branch deficits (capped at the inward quantity), so
+        // neither the branch nor the global batch total can exceed
+        // the stock it represents.
+        $branchStmt = $pdo->prepare(
+            "SELECT current_stock FROM branch_stocks
+             WHERE branch_id = ? AND product_id = ? FOR UPDATE"
+        );
+        $branchStmt->execute([$branchId, $productId]);
+        $branchStockRaw = $branchStmt->fetchColumn();
+        $branchStock = $branchStockRaw === false ? 0.0 : (float)$branchStockRaw;
         $totalStockAfter = round($currentStock + $quantity, 2);
-        $deficitCovered = $currentStock < 0
-            ? min($quantity, -$currentStock)
-            : 0.0;
+        $deficitCovered = min($quantity, max(
+            $currentStock < 0 ? -$currentStock : 0.0,
+            $branchStock < 0 ? -$branchStock : 0.0
+        ));
+        $deficitCovered = round($deficitCovered, 2);
         $surplusQty = round($quantity - $deficitCovered, 2);
         $existingTotalVal = max(0.0, $currentStock * ($product['weighted_avg_cost'] > 0 ? (float)$product['weighted_avg_cost'] : $oldCost));
         $newInwardVal = $surplusQty * $unitCost;
-        $newWeightedAvgCost = $totalStockAfter > 0 ? round(($existingTotalVal + $newInwardVal) / $totalStockAfter, 2) : $unitCost;
+        $newWeightedAvgCost = $totalStockAfter > 0 ? round(($existingTotalVal + $newInwardVal) / $totalStockAfter, 4) : $unitCost;
 
         // 2. Calculate Cost Change %
         $costChangePercent = 0.0;
@@ -224,6 +245,7 @@ class InventoryBatchHelper
             'price_changed'       => $priceChanged,
             'weighted_avg_cost'   => $newWeightedAvgCost,
             'deficit_covered'     => round($deficitCovered, 2),
+            'branch_stock_before' => $branchStock,
             'batch_quantity'      => $surplusQty,
             'retail_selling_price' => $batchRetailPrice,
             'wholesale_selling_price' => $batchWholesalePrice
@@ -347,7 +369,7 @@ class InventoryBatchHelper
             }
             $take = min($remaining, $avail);
             $price = self::batchTierPrice($b, $tier, $fallbackRetail, $fallbackWholesale);
-            $cost = round((float)$b['unit_cost'], 2);
+            $cost = round((float)$b['unit_cost'], 4);
             $revenue += round($take * $price, 2);
             $fifoCogs += round($take * $cost, 2);
             $remaining = round($remaining - $take, 2);
@@ -464,12 +486,12 @@ class InventoryBatchHelper
             }
             $bId = (int)$b['id'];
             $bRem = (float)$b['remaining_quantity'];
-            $bCost = round((float)$b['unit_cost'], 2);
+            $bCost = round((float)$b['unit_cost'], 4);
             $bPrice = self::batchTierPrice($b, $tier, $fallbackRetail, $fallbackWholesale);
 
             $takeQty = min($remainingToConsume, $bRem);
             $newRem = round($bRem - $takeQty, 2);
-            $effectiveCost = round($isAvco ? $avgCost : $bCost, 2);
+            $effectiveCost = round($isAvco ? $avgCost : $bCost, 4);
             $lineCogs = round($takeQty * $effectiveCost, 2);
             $lineRevenue = round($takeQty * $bPrice, 2);
 
@@ -506,7 +528,7 @@ class InventoryBatchHelper
                 'batch_number' => 'UNBATCHED_STOCK',
                 'cost' => $fallbackCost,
                 'batch_unit_cost' => $fallbackCost,
-                'cogs_unit_cost' => round($fallbackCost, 2),
+                'cogs_unit_cost' => round($fallbackCost, 4),
                 'unit_price' => $fallbackPrice,
                 'quantity' => $remainingToConsume,
                 'subtotal_cost' => $shortageCogs,
@@ -519,7 +541,7 @@ class InventoryBatchHelper
         return [
             'cogs' => $totalCogs,
             'revenue' => $totalRevenue,
-            'effective_unit_cost' => $quantity > 0 ? round($totalCogs / $quantity, 2) : 0.0,
+            'effective_unit_cost' => $quantity > 0 ? round($totalCogs / $quantity, 4) : 0.0,
             'weighted_unit_price' => $quantity > 0 ? round($totalRevenue / $quantity, 2) : 0.0,
             'costing_method' => $isAvco ? 'WEIGHTED_AVERAGE' : 'FIFO',
             'consumed_layers' => $consumedLayers,
@@ -581,8 +603,8 @@ class InventoryBatchHelper
                 if ($returnable > 0.0001) {
                     $allocations[] = [
                         'batch_id' => (int)$row['batch_id'],
-                        'unit_cost' => round((float)$row['unit_cost'], 2),
-                        'cogs_unit_cost' => round((float)$row['cogs_unit_cost'], 2),
+                        'unit_cost' => round((float)$row['unit_cost'], 4),
+                        'cogs_unit_cost' => round((float)$row['cogs_unit_cost'], 4),
                         'unit_price' => round((float)$row['unit_price'], 2),
                         'returnable' => $returnable,
                     ];

@@ -50,7 +50,7 @@ class DashboardController
                 COALESCE(SUM(gross_profit), 0) as todayProfit,
                 COUNT(*) as todayOrdersCount
             FROM sales
-            WHERE DATE(sale_date) = CURDATE() AND status = 'COMPLETED'
+            WHERE sale_date >= CURDATE() AND sale_date < CURDATE() + INTERVAL 1 DAY AND status = 'COMPLETED'
         ";
         $salesBindings = [];
         if ($scopeBranchId !== null) {
@@ -64,7 +64,7 @@ class DashboardController
         $todayExpQuery = "
             SELECT COALESCE(SUM(amount), 0) as todayExpenses
             FROM expenses
-            WHERE DATE(expense_date) = CURDATE()
+            WHERE expense_date >= CURDATE() AND expense_date < CURDATE() + INTERVAL 1 DAY
         ";
         $expBindings = [];
         if ($scopeBranchId !== null) {
@@ -330,13 +330,13 @@ class DashboardController
         $breakdownStmt = $pdo->prepare("
             SELECT b.id AS branch_id, b.name AS branch_name, b.code AS branch_code,
                 COALESCE((SELECT SUM(COALESCE(net_total, grand_total)) FROM sales
-                          WHERE branch_id = b.id AND DATE(sale_date) = CURDATE() AND status = 'COMPLETED'), 0) AS today_sales,
+                          WHERE branch_id = b.id AND sale_date >= CURDATE() AND sale_date < CURDATE() + INTERVAL 1 DAY AND status = 'COMPLETED'), 0) AS today_sales,
                 COALESCE((SELECT SUM(amount) FROM expenses
-                          WHERE branch_id = b.id AND DATE(expense_date) = CURDATE()), 0) AS today_expenses,
+                          WHERE branch_id = b.id AND expense_date >= CURDATE() AND expense_date < CURDATE() + INTERVAL 1 DAY), 0) AS today_expenses,
                 COALESCE((SELECT SUM(COALESCE(net_total, grand_total)) FROM sales
-                          WHERE branch_id = b.id AND DATE(sale_date) >= DATE_FORMAT(CURDATE(), '%Y-%m-01') AND status = 'COMPLETED'), 0) AS month_sales,
+                          WHERE branch_id = b.id AND sale_date >= DATE_FORMAT(CURDATE(), '%Y-%m-01') AND status = 'COMPLETED'), 0) AS month_sales,
                 COALESCE((SELECT SUM(amount) FROM expenses
-                          WHERE branch_id = b.id AND DATE(expense_date) >= DATE_FORMAT(CURDATE(), '%Y-%m-01')), 0) AS month_expenses
+                          WHERE branch_id = b.id AND expense_date >= DATE_FORMAT(CURDATE(), '%Y-%m-01')), 0) AS month_expenses
             FROM branches b
             " . ($isCashier ? "WHERE b.id = :own_branch" : "") . "
             ORDER BY b.id ASC
@@ -374,6 +374,13 @@ class DashboardController
             'lowStockProducts'           => $lowStockProducts,
             'branch_breakdown'           => $branchBreakdown,
             'scope_branch_id'            => $scopeBranchId,
+            // BIZ-14: dashboard sales/profit are SALE-DATE basis at
+            // current net values (later returns/voids restate the
+            // sale day). Profit & Loss is EVENT-PERIOD basis, so
+            // the same dates can legitimately differ. Labelled,
+            // not silently changed — aligning is an owner decision.
+            'basis'                      => 'SALE_DATE_CURRENT_NET',
+            'basis_note'                 => 'Dashboard uses sale-date basis at current net values: a later return or void restates the original sale day. Profit & Loss uses event-period basis (returns/voids in the period recorded), so totals can differ for the same dates.',
         ];
 
         Response::success($metrics);

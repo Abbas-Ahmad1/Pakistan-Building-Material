@@ -171,6 +171,12 @@ export const Dashboard: React.FC<DashboardProps> = ({ onNavigate }) => {
         </div>
       )}
 
+      {/* BIZ-14: basis label — dashboard is sale-date/current-net,
+          Profit & Loss is event-period; totals can differ. */}
+      <div className="p-3 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-900">
+        <strong>Sale-date basis:</strong> dashboard sales and profit use the sale date at current net values, so a later return or void restates the original day. Profit &amp; Loss uses event-period basis (returns/voids in the period recorded), so totals can differ for the same dates.
+      </div>
+
       {/* Row 1: Today's Primary Operational KPIs */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <StatCard

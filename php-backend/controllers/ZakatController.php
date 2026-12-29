@@ -5,6 +5,8 @@ namespace App\Controllers;
 
 use App\Core\Auth;
 use App\Core\Database;
+use App\Core\DrawerCashHelper;
+use App\Core\Idempotency;
 use App\Core\Request;
 use App\Core\Response;
 use PDO;
@@ -97,7 +99,17 @@ class ZakatController
             FROM customers WHERE outstanding_balance > 0
         ")->fetchColumn();
         $supplierAdvances = self::supplierAdvanceTotal($pdo);
-        $receivables = round($customerDue + $supplierAdvances, 2);
+        // BIZ-13: paint-card claim outstanding and a negative
+        // hawala client balance (shop paid receivers from its own
+        // cash) are receivables; a positive hawala balance is
+        // client money held = liability (below). Previously both
+        // modules were invisible to Zakat.
+        $paintClaim = self::paintClaimOutstanding($pdo);
+        $hawalaBalance = self::hawalaClientBalance($pdo);
+        $hawalaReceivable = round(max(0.0, -$hawalaBalance), 2);
+        $hawalaHeld = round(max(0.0, $hawalaBalance), 2);
+        $receivables = round(
+            $customerDue + $supplierAdvances + $paintClaim + $hawalaReceivable, 2);
 
         // 5. Liabilities: supplier payables + customer advances held.
         $supplierPayables = (float)$pdo->query("
@@ -107,7 +119,7 @@ class ZakatController
         $customerAdvances = self::advanceTotal(
             $pdo, 'customer_payments', 'customer_payment_allocations', 'customer_id'
         );
-        $liabilities = round($supplierPayables + $customerAdvances, 2);
+        $liabilities = round($supplierPayables + $customerAdvances + $hawalaHeld, 2);
 
         // 6. Nisab + rate from settings when configured.
         $settings = [];
@@ -146,6 +158,10 @@ class ZakatController
             'supplier_advances'    => round($supplierAdvances, 2),
             'supplier_payables'    => round($supplierPayables, 2),
             'customer_advances'    => round($customerAdvances, 2),
+            'paint_card_claim_receivable' => $paintClaim,
+            'hawala_receivable'    => $hawalaReceivable,
+            'hawala_client_money_held' => $hawalaHeld,
+            'hawala_client_balance' => $hawalaBalance,
             // Totals.
             'total_assets'         => $totalAssets,
             'net_zakatable_wealth' => $netZakatable,
@@ -191,31 +207,46 @@ class ZakatController
         $branches = $pdo->query("SELECT id FROM branches")
             ->fetchAll(PDO::FETCH_COLUMN);
 
-        // Latest shift per (branch, cashier) across ALL branches
-        // (major 15): every drawer/safe pile a cashier last held
-        // counts, not only the single most recent shift overall.
-        $latestShifts = $pdo->query(
-            "SELECT s.id, s.branch_id, s.status, s.opening_balance,
-                    s.expected_closing_cash, s.actual_closing_cash
+        // BIZ-13 canonical drawer metric: physical cash per branch
+        // is the sum of its OPEN drawers (live expected cash via
+        // DrawerCashHelper — the same formula as the Z-report,
+        // paint/hawala terms included). With no open drawer, only
+        // the LATEST closed shift of the branch counts: sequential
+        // shifts hand the same physical cash over (closing actual
+        // becomes the next opening), so counting every cashier's
+        // last closed shift double-counted the same drawer.
+        $openShifts = $pdo->query(
+            "SELECT id, branch_id, opening_balance
+             FROM cash_drawer_shifts WHERE status = 'OPEN'"
+        )->fetchAll(PDO::FETCH_ASSOC);
+        $latestClosed = $pdo->query(
+            "SELECT s.branch_id, s.expected_closing_cash, s.actual_closing_cash
              FROM cash_drawer_shifts s
-             WHERE s.id = (
+             WHERE s.status = 'CLOSED' AND s.id = (
                  SELECT MAX(s2.id) FROM cash_drawer_shifts s2
-                 WHERE s2.branch_id = s.branch_id
-                   AND s2.cashier_id = s.cashier_id
+                 WHERE s2.branch_id = s.branch_id AND s2.status = 'CLOSED'
              )"
         )->fetchAll(PDO::FETCH_ASSOC);
 
         $branchesWithShifts = [];
         $total = 0.00;
-        foreach ($latestShifts as $shift) {
+        $branchesWithOpen = [];
+        foreach ($openShifts as $shift) {
             $branchesWithShifts[(int)$shift['branch_id']] = true;
-            if ($shift['status'] === 'OPEN') {
-                $total += self::expectedDrawerCash($pdo, $shift);
-            } else {
-                $total += $shift['actual_closing_cash'] !== null
-                    ? (float)$shift['actual_closing_cash']
-                    : (float)$shift['expected_closing_cash'];
+            $branchesWithOpen[(int)$shift['branch_id']] = true;
+            $metrics = DrawerCashHelper::metrics($pdo, (int)$shift['id']);
+            $total += DrawerCashHelper::expectedCash(
+                (float)$shift['opening_balance'], $metrics);
+        }
+        foreach ($latestClosed as $shift) {
+            $branchId = (int)$shift['branch_id'];
+            $branchesWithShifts[$branchId] = true;
+            if (isset($branchesWithOpen[$branchId])) {
+                continue; // Its cash already sits in the open drawer.
             }
+            $total += $shift['actual_closing_cash'] !== null
+                ? (float)$shift['actual_closing_cash']
+                : (float)$shift['expected_closing_cash'];
         }
         foreach ($branches as $branchId) {
             if (!isset($branchesWithShifts[(int)$branchId])) {
@@ -223,93 +254,6 @@ class ZakatController
             }
         }
         return $total;
-    }
-
-    /**
-     * Live expected cash of one OPEN shift. This mirrors
-     * CashDrawerController::drawerCashMetrics + expectedCash exactly
-     * (that method is private to the drawer controller); keep the
-     * two in step if the drawer formula ever changes.
-     */
-    private static function expectedDrawerCash(PDO $pdo, array $shift): float
-    {
-        $shiftId = (int)$shift['id'];
-        $sum = static function (string $sql, array $params) use ($pdo): float {
-            $stmt = $pdo->prepare($sql);
-            $stmt->execute($params);
-            return (float)$stmt->fetchColumn();
-        };
-
-        // F04 (mirrors drawerCashMetrics): add back only the
-        // cash-retained part of a return excess (excess - external);
-        // the external part never sat in the drawer as cash.
-        $cashSales = $sum(
-            "SELECT COALESCE(SUM(s.paid_amount), 0)
-                  + COALESCE((SELECT SUM(sr.excess_amount - COALESCE(sr.external_refund_amount, 0)) FROM sales_returns sr
-                              INNER JOIN sales s2 ON sr.sale_id = s2.id
-                              WHERE s2.shift_id = ? AND s2.payment_method = 'Cash'), 0)
-             FROM sales s
-             WHERE s.shift_id = ? AND s.payment_method = 'Cash'",
-            [$shiftId, $shiftId]
-        );
-        $settlements = $sum(
-            "SELECT COALESCE(SUM(
-                        CASE WHEN a.entry_type = 'REVERSAL'
-                                  AND (a.reversal_reason LIKE 'SALE_VOID:%' OR a.reversal_reason LIKE 'SALES_RETURN:%') THEN 0
-                             WHEN a.entry_type = 'REVERSAL' THEN -a.amount
-                             ELSE a.amount END
-                    ), 0)
-             FROM customer_payment_allocations a
-             INNER JOIN sales s ON s.id = a.sale_id
-             WHERE s.shift_id = ? AND s.payment_method = 'Cash'",
-            [$shiftId]
-        );
-        $customerCash = $sum(
-            "SELECT COALESCE(SUM(amount), 0) FROM customer_payments
-             WHERE shift_id = ? AND payment_method = 'Cash'
-               AND (status = 'COMPLETED' OR reversal_shift_id IS NULL OR reversal_shift_id <> ?)",
-            [$shiftId, $shiftId]
-        );
-        $reversalOut = $sum(
-            "SELECT COALESCE(SUM(amount), 0) FROM customer_payments
-             WHERE reversal_shift_id = ? AND payment_method = 'Cash'
-               AND status = 'REVERSED'
-               AND (shift_id IS NULL OR shift_id <> ?)",
-            [$shiftId, $shiftId]
-        );
-        $supplierCash = $sum(
-            "SELECT COALESCE(SUM(amount), 0) FROM supplier_payments
-             WHERE shift_id = ? AND payment_method = 'Cash'
-               AND (status = 'COMPLETED' OR reversal_shift_id IS NULL OR reversal_shift_id <> ?)",
-            [$shiftId, $shiftId]
-        );
-        $supplierReversalIn = $sum(
-            "SELECT COALESCE(SUM(amount), 0) FROM supplier_payments
-             WHERE reversal_shift_id = ? AND payment_method = 'Cash'
-               AND status = 'REVERSED'
-               AND (shift_id IS NULL OR shift_id <> ?)",
-            [$shiftId, $shiftId]
-        );
-        $refunds = $sum(
-            "SELECT COALESCE((SELECT SUM(sr.cash_refund_amount)
-                              FROM sales_returns sr
-                              INNER JOIN sales s ON sr.sale_id = s.id
-                              WHERE COALESCE(sr.shift_id, s.shift_id) = ?), 0)
-                  + COALESCE((SELECT SUM(void_cash_refund) FROM sales
-                              WHERE void_shift_id = ? AND status = 'VOID'), 0)",
-            [$shiftId, $shiftId]
-        );
-        $drawerExpenses = $sum(
-            "SELECT COALESCE(SUM(amount), 0) FROM drawer_expenses WHERE shift_id = ?",
-            [$shiftId]
-        );
-
-        return round(
-            (float)$shift['opening_balance'] + $cashSales - $settlements
-            + $customerCash - $reversalOut - $supplierCash
-            + $supplierReversalIn - $refunds - $drawerExpenses,
-            2
-        );
     }
 
     /**
@@ -379,7 +323,93 @@ class ZakatController
         $voidStmt->execute($params);
         $moneyOut += (float)$voidStmt->fetchColumn();
 
+        // BIZ-13: bank-method paint claim settlements and hawala
+        // client funds are bank money in (cash ones already sit in
+        // drawer cash; adjusted-in-bill is neither). Same opening
+        // date exclusion as the other flows.
+        try {
+            $paintDateClause = $fromDate !== null ? " AND settlement_date >= ?" : "";
+            $paintStmt = $pdo->prepare(
+                "SELECT COALESCE(SUM(amount), 0) FROM paint_card_claim_settlements
+                 WHERE status = 'ACTIVE' AND method = 'Bank'{$paintDateClause}"
+            );
+            $paintStmt->execute($params);
+            $moneyIn += (float)$paintStmt->fetchColumn();
+        } catch (\Throwable $e) {
+            // Pre-025/032 database: no paint bank term.
+        }
+        try {
+            $hawalaDateClause = $fromDate !== null ? " AND fund_date >= ?" : "";
+            $hawalaStmt = $pdo->prepare(
+                "SELECT COALESCE(SUM(amount), 0) FROM hawala_client_funds
+                 WHERE status = 'ACTIVE' AND method = 'Bank'{$hawalaDateClause}"
+            );
+            $hawalaStmt->execute($params);
+            $moneyIn += (float)$hawalaStmt->fetchColumn();
+        } catch (\Throwable $e) {
+            // Pre-027/032 database: no hawala bank term.
+        }
+
         return $opening + $moneyIn - $moneyOut;
+    }
+
+    /** Paint-card claim still owed by companies (per supplier, floored). */
+    private static function paintClaimOutstanding(PDO $pdo): float
+    {
+        try {
+            $rows = $pdo->query(
+                "SELECT r.supplier_id,
+                        COALESCE(SUM(r.card_amount), 0) AS paid_out,
+                        COALESCE((SELECT SUM(st.amount)
+                                  FROM paint_card_claim_settlements st
+                                  WHERE st.supplier_id = r.supplier_id
+                                    AND st.status = 'ACTIVE'), 0) AS settled
+                 FROM paint_card_returns r
+                 WHERE r.status = 'ACTIVE'
+                 GROUP BY r.supplier_id"
+            )->fetchAll(PDO::FETCH_ASSOC);
+        } catch (\Throwable $e) {
+            return 0.0; // Pre-025/032 database.
+        }
+        $total = 0.0;
+        foreach ($rows as $row) {
+            $total += max(0.0, (float)$row['paid_out'] - (float)$row['settled']);
+        }
+        return round($total, 2);
+    }
+
+    /**
+     * Global single-client hawala balance (BIZ-17): active client
+     * funds minus active payouts (direct + PAID order receivers).
+     * Positive = client money held by the shop (liability);
+     * negative = receivable from the client.
+     */
+    private static function hawalaClientBalance(PDO $pdo): float
+    {
+        try {
+            $funds = (float)$pdo->query(
+                "SELECT COALESCE(SUM(amount), 0) FROM hawala_client_funds
+                 WHERE status = 'ACTIVE'"
+            )->fetchColumn();
+            $paid = (float)$pdo->query(
+                "SELECT COALESCE(SUM(amount), 0) FROM hawala_payments
+                 WHERE status = 'ACTIVE'"
+            )->fetchColumn();
+        } catch (\Throwable $e) {
+            return 0.0; // Pre-027/032 database.
+        }
+        try {
+            $paid += (float)$pdo->query(
+                "SELECT COALESCE(SUM(r.amount), 0)
+                 FROM hawala_order_receivers r
+                 INNER JOIN hawala_orders o
+                   ON o.id = r.order_id AND o.status = 'ACTIVE'
+                 WHERE r.status = 'PAID'"
+            )->fetchColumn();
+        } catch (\Throwable $e) {
+            // Pre-028 database: direct payments only.
+        }
+        return round($funds - $paid, 2);
     }
 
     /**
@@ -494,6 +524,21 @@ class ZakatController
         $session = Auth::requireAuth($request);
         Auth::requireAdmin($session);
 
+        // BE-02/BE-14: honour (and require) the Idempotency-Key the
+        // zakat screen already sends; a retry replays the saved
+        // assessment instead of storing a duplicate record.
+        $idempotencyKey = Idempotency::requireKey($request, 'save a zakat assessment');
+        $idempotencyHash = Idempotency::requestHash(
+            ['scope' => 'zakat_save', 'user_id' => (int)$session['userId']],
+            $request->body()
+        );
+        $record = Idempotency::findRecord(
+            Database::getConnection(), 'zakat_save', $idempotencyKey, $idempotencyHash
+        );
+        if ($record !== null) {
+            Idempotency::replayRecord($record, 'Zakat assessment already saved. Returning the original record.');
+        }
+
         $fiscalYear = substr(trim((string)($request->body('fiscal_year') ?: date('Y'))), 0, 50);
         $invVal = (float)($request->body('inventory_value') ?? 0);
         $cashVal = (float)($request->body('cash_balance') ?? $request->body('cash_value') ?? 0);
@@ -543,6 +588,11 @@ class ZakatController
         $nisabThreshold = round(612.36 * $silverRateGram, 2);
         $zakatAmount = $netWealth >= $nisabThreshold
             ? round($netWealth * ($zakatRate / 100.0), 2) : 0.00;
+        Database::beginTransaction();
+        try {
+            $idempotencyRecordId = Idempotency::claim(
+                $pdo, 'zakat_save', $idempotencyKey, $idempotencyHash, (int)$session['userId']
+            );
         $stmt = $pdo->prepare("
             INSERT INTO zakat_records (
                 fiscal_year, cash_balance, bank_balance, inventory_value,
@@ -559,12 +609,27 @@ class ZakatController
 
         Auth::logAudit($session['userId'], 'SAVE_ZAKAT_RECORD', 'Zakat', $id, "Saved zakat assessment: Rs. " . number_format($zakatAmount, 2), $request->getClientIp());
 
-        Response::success([
+        $resultPayload = [
             'id'                   => $id,
             'net_zakatable_amount' => $netWealth,
             'calculated_zakat'     => $zakatAmount,
             'zakat_amount'         => $zakatAmount,
-        ], 'Zakat assessment saved successfully', 201);
+        ];
+        Idempotency::complete($pdo, $idempotencyRecordId, 'zakat_record', $id, $resultPayload);
+        Database::commit();
+        $resultPayload['idempotent_replay'] = false;
+        Response::success($resultPayload, 'Zakat assessment saved successfully', 201);
+        } catch (\Throwable $e) {
+            Database::rollBack();
+            if (Idempotency::isUniqueViolation($e)) {
+                $record = Idempotency::findRecord($pdo, 'zakat_save', $idempotencyKey, $idempotencyHash);
+                if ($record !== null) {
+                    Idempotency::replayRecord($record, 'Zakat assessment already saved. Returning the original record.');
+                }
+            }
+            error_log('Failed to save zakat assessment: ' . $e->getMessage());
+            Response::error('Unable to save zakat assessment. Please try again.', 500);
+        }
     }
 
     /**

@@ -107,6 +107,14 @@ class ProductsController
             $bindings[':cat_id'] = (int)$categoryId;
         }
 
+        // FE-02: brand was filtered client-side over the first page
+        // only; filter on the server so paging/total stay truthful.
+        $brand = trim((string)$request->query('brand', ''));
+        if ($brand !== '' && $brand !== 'all') {
+            $where .= " AND p.brand = :brand COLLATE utf8mb4_unicode_ci";
+            $bindings[':brand'] = $brand;
+        }
+
         if ($status && $status !== 'all') {
             $where .= " AND p.status = :status";
             $bindings[':status'] = $status;
@@ -114,7 +122,10 @@ class ProductsController
             $where .= " AND p.status != 'discontinued'";
         }
 
-        if ($stockStatus === 'out_of_stock') {
+        if ($stockStatus === 'in_stock') {
+            // Matches the Products screen label "In Stock (> Min)".
+            $where .= " AND COALESCE(bs.current_stock, 0) > COALESCE(bs.minimum_stock, p.minimum_stock)";
+        } elseif ($stockStatus === 'out_of_stock') {
             $where .= " AND COALESCE(bs.current_stock, 0) <= 0";
         } elseif ($stockStatus === 'low_stock') {
             $where .= " AND COALESCE(bs.current_stock, 0) > 0 AND COALESCE(bs.current_stock, 0) <= COALESCE(bs.minimum_stock, p.minimum_stock)";
@@ -178,11 +189,26 @@ class ProductsController
             $prod['minimum_stock'] = (float)$prod['minimum_stock'];
         }
 
+        // Distinct brands for the filter dropdown, so the Products
+        // screen no longer downloads the whole catalog just to list
+        // brands (FE-02). Names only; no prices/stock leak.
+        $brandRows = $pdo->query(
+            "SELECT DISTINCT brand FROM products
+             WHERE brand IS NOT NULL AND TRIM(brand) <> ''
+               AND status != 'discontinued'
+             ORDER BY brand ASC"
+        )->fetchAll(PDO::FETCH_COLUMN);
+        $brands = array_values(array_unique(array_filter(
+            array_map(static fn($b) => trim((string)$b), $brandRows)
+        )));
+        sort($brands, SORT_STRING | SORT_FLAG_CASE);
+
         Response::success($products, '', 200, [
             'total' => $total,
             'total_products' => $total,
             'limit' => $limit,
             'offset' => $offset,
+            'brands' => $brands,
         ]);
     }
 
@@ -417,6 +443,23 @@ class ProductsController
         $session = Auth::requireAuth($request);
         Auth::requireAdmin($session);
 
+        // BE-02/BE-14: honour (and require) the Idempotency-Key the
+        // product form already sends. A retry must replay the
+        // original product instead of duplicating it with its
+        // opening stock/batches, or failing on the SKU check.
+        // Checked before validation/SKU uniqueness, like bulk price.
+        $idempotencyKey = Idempotency::requireKey($request, 'create a product');
+        $idempotencyHash = Idempotency::requestHash(
+            ['scope' => 'product_create', 'user_id' => (int)$session['userId']],
+            $request->body()
+        );
+        $record = Idempotency::findRecord(
+            Database::getConnection(), 'product_create', $idempotencyKey, $idempotencyHash
+        );
+        if ($record !== null) {
+            Idempotency::replayRecord($record, 'Product already created. Returning the original product.');
+        }
+
         $name = trim((string)$request->body('name', ''));
         $sku = trim((string)$request->body('sku', ''));
         $categoryId = (int)$request->body('category_id', 0);
@@ -594,6 +637,11 @@ class ProductsController
         Database::beginTransaction();
 
         try {
+            // Claim inside the create transaction: record, product,
+            // opening stock and batches commit or roll back together.
+            $idempotencyRecordId = Idempotency::claim(
+                $pdo, 'product_create', $idempotencyKey, $idempotencyHash, (int)$session['userId']
+            );
             $insert = $pdo->prepare("
                 INSERT INTO products (
                     sku, barcode, name, category_id, subcategory_id, brand, description, unit,
@@ -685,11 +733,19 @@ class ProductsController
 
             Auth::logAudit($session['userId'], 'CREATE_PRODUCT', 'Products', $productId, "Created product: {$name} ({$sku})", $request->getClientIp());
 
+            $resultPayload = ['id' => $productId, 'sku' => $sku, 'name' => $name];
+            Idempotency::complete($pdo, $idempotencyRecordId, 'product', $productId, $resultPayload);
             Database::commit();
-
-            Response::success(['id' => $productId, 'sku' => $sku, 'name' => $name], 'Product created successfully', 201);
+            $resultPayload['idempotent_replay'] = false;
+            Response::success($resultPayload, 'Product created successfully', 201);
         } catch (\Throwable $e) {
             Database::rollBack();
+            if (Idempotency::isUniqueViolation($e)) {
+                $record = Idempotency::findRecord($pdo, 'product_create', $idempotencyKey, $idempotencyHash);
+                if ($record !== null) {
+                    Idempotency::replayRecord($record, 'Product already created. Returning the original product.');
+                }
+            }
             error_log("Failed to create product: " . $e->getMessage());
             Response::error('Unable to create product. Please verify inputs and try again.', 400);
         }
@@ -830,12 +886,45 @@ class ProductsController
         // decision (flagged in the batch report).
         Database::beginTransaction();
         try {
-            $lockStmt = $pdo->prepare("SELECT id FROM products WHERE id = ? FOR UPDATE");
+            $lockStmt = $pdo->prepare("SELECT id, unit, current_stock FROM products WHERE id = ? FOR UPDATE");
             $lockStmt->execute([$id]);
-            if (!$lockStmt->fetchColumn()) {
+            $lockedProd = $lockStmt->fetch(PDO::FETCH_ASSOC);
+            if (!$lockedProd) {
                 Database::rollBack();
                 Response::error('Product not found.', 404);
                 return;
+            }
+            // BIZ-10: the unit is locked once stock or any history
+            // exists. There is no unit-conversion model (ton<->kg
+            // etc. is an owner decision, not built here), so
+            // relabelling would silently reinterpret every stored
+            // quantity, batch and bill line. A brand-new product
+            // with no stock/history may still fix a wrong unit.
+            $newUnit = trim((string)$unit);
+            $oldUnit = trim((string)$lockedProd['unit']);
+            if (strcasecmp($newUnit, $oldUnit) !== 0) {
+                $histStmt = $pdo->prepare(
+                    "SELECT
+                       (SELECT COUNT(*) FROM branch_stocks WHERE product_id = ? AND current_stock <> 0)
+                     + (SELECT COUNT(*) FROM inventory_batches WHERE product_id = ?)
+                     + (SELECT COUNT(*) FROM sale_items WHERE product_id = ?)
+                     + (SELECT COUNT(*) FROM purchase_items WHERE product_id = ?)
+                     + (SELECT COUNT(*) FROM inventory_transactions WHERE product_id = ?)"
+                );
+                $histStmt->execute([$id, $id, $id, $id, $id]);
+                if ((float)$lockedProd['current_stock'] != 0.0
+                    || (int)$histStmt->fetchColumn() > 0) {
+                    Database::rollBack();
+                    Response::error(
+                        "Unit cannot be changed from '{$oldUnit}' to '{$newUnit}' because this product already has stock or history in {$oldUnit}. "
+                        . 'Changing the label would reinterpret all existing quantities. Create a new product in the correct unit instead.',
+                        422
+                    );
+                    return;
+                }
+                $unit = $newUnit;
+            } else {
+                $unit = $oldUnit;
             }
             $update = $pdo->prepare("
                 UPDATE products SET
@@ -915,7 +1004,7 @@ class ProductsController
                         $legacyQty = max(0.0, $globalStock - $batchQty);
                         $pdo->prepare("UPDATE products SET weighted_avg_cost = ? WHERE id = ?")
                             ->execute([
-                                round(($batchValue + $legacyQty * $purchasePrice) / $globalStock, 2),
+                                round(($batchValue + $legacyQty * $purchasePrice) / $globalStock, 4),
                                 $id,
                             ]);
                     }
@@ -1065,13 +1154,11 @@ class ProductsController
         // stored result, same key + different payload is a 409
         // (existing Idempotency convention). Checked before payload
         // validation so a changed retry is a 409, not a 422.
-        $idempotencyKey = Idempotency::parseKey($request);
-        $idempotencyHash = $idempotencyKey !== null
-            ? Idempotency::requestHash(
-                ['scope' => 'bulk_price_update', 'user_id' => (int)$session['userId']],
-                $request->body()
-            )
-            : null;
+        $idempotencyKey = Idempotency::requireKey($request, 'update bulk prices');
+        $idempotencyHash = Idempotency::requestHash(
+            ['scope' => 'bulk_price_update', 'user_id' => (int)$session['userId']],
+            $request->body()
+        );
         if ($idempotencyKey !== null) {
             $record = Idempotency::findRecord(
                 Database::getConnection(), 'bulk_price_update', $idempotencyKey, $idempotencyHash

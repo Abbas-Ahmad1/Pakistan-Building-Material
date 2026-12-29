@@ -115,16 +115,46 @@ class UploadController
         $filename = 'prod_' . date('Ymd_His') . '_' . bin2hex(random_bytes(6)) . '.' . $ext;
         $destination = $uploadDir . $filename;
 
-        if (!move_uploaded_file($file['tmp_name'], $destination)) {
+        // SEC-05 fail-closed: re-encode to a TEMP file first (strips
+        // EXIF/GPS and any embedded metadata, applying EXIF
+        // orientation so the picture does not end up sideways).
+        // The original upload is never stored: if re-encoding fails
+        // for any reason (GD missing, decode/encode failure, output
+        // not a valid image of the same type) the upload is refused
+        // instead of keeping a file that may carry GPS coordinates.
+        $tmpDestination = $uploadDir . '.tmp_' . bin2hex(random_bytes(8)) . '.' . $ext;
+        if (!$this->stripMetadata($file['tmp_name'], $tmpDestination, $mime)) {
+            if (is_file($tmpDestination)) {
+                @unlink($tmpDestination);
+            }
+            Response::error('Image could not be processed safely on the server. Please try a different image.', 422);
+            return;
+        }
+        if (!rename($tmpDestination, $destination)) {
+            @unlink($tmpDestination);
             Response::error('Failed to move uploaded file to destination.', 500);
             return;
         }
         @chmod($destination, 0644);
 
-        // Strip EXIF/metadata (phone photos carry GPS coordinates)
-        // by re-encoding through GD, applying EXIF orientation
-        // first so the picture does not end up sideways.
-        $this->stripMetadata($destination, $mime);
+        // BE-05: audit the upload; if the audit row cannot be
+        // written the file is removed again, so no unaudited upload
+        // is left behind (logAudit rethrows inside a transaction).
+        Database::beginTransaction();
+        try {
+            Auth::logAudit(
+                $session['userId'], 'UPLOAD_IMAGE', 'Uploads', null,
+                "Uploaded product image {$filename} ({$mime}, {$width}x{$height})",
+                $request->getClientIp()
+            );
+            Database::commit();
+        } catch (\Throwable $e) {
+            Database::rollBack();
+            @unlink($destination);
+            error_log('Upload audit failed, file removed: ' . $e->getMessage());
+            Response::error('Image upload failed on the server. Please try again.', 500);
+            return;
+        }
 
         // Opportunistic orphan cleanup: uploads whose product was
         // never saved (or whose image was replaced) otherwise pile
@@ -140,51 +170,65 @@ class UploadController
         ], 'Image uploaded successfully');
     }
 
-    private function stripMetadata(string $path, string $mime): void
+    /**
+     * Re-encode $source to $destination through GD, dropping all
+     * metadata. Returns false on ANY failure (caller refuses the
+     * upload; the original is never kept). GIF is re-encoded too:
+     * GIF comment/application extensions can carry metadata, so the
+     * fail-closed price is that an animated GIF becomes a static
+     * first frame. WebP needs GD WebP support; without it the
+     * upload is refused rather than stored unstripped.
+     */
+    private function stripMetadata(string $source, string $destination, string $mime): bool
     {
-        if ($mime === 'image/gif') {
-            return; // GIF carries no EXIF; re-encoding would kill animation.
-        }
         if (!extension_loaded('gd')) {
-            error_log('Upload: GD extension unavailable; EXIF metadata not stripped from ' . basename($path));
-            return;
+            error_log('Upload refused: GD extension unavailable, metadata cannot be stripped.');
+            return false;
         }
+        $image = null;
         try {
             $image = match ($mime) {
-                'image/jpeg' => @imagecreatefromjpeg($path),
-                'image/png' => @imagecreatefrompng($path),
-                'image/webp' => function_exists('imagecreatefromwebp') ? @imagecreatefromwebp($path) : false,
+                'image/jpeg' => @imagecreatefromjpeg($source),
+                'image/png' => @imagecreatefrompng($source),
+                'image/webp' => function_exists('imagecreatefromwebp') ? @imagecreatefromwebp($source) : false,
+                'image/gif' => @imagecreatefromgif($source),
                 default => false,
             };
             if ($image === false) {
-                error_log('Upload: could not decode image for metadata strip: ' . basename($path));
-                return;
+                error_log('Upload refused: could not decode image for metadata strip.');
+                return false;
             }
             if ($mime === 'image/jpeg' && function_exists('exif_read_data')) {
-                $exif = @exif_read_data($path);
+                $exif = @exif_read_data($source);
                 $orientation = (int)($exif['Orientation'] ?? 1);
                 $image = $this->applyOrientation($image, $orientation);
             }
-            if ($mime === 'image/png' || $mime === 'image/webp') {
+            if ($mime === 'image/png' || $mime === 'image/webp' || $mime === 'image/gif') {
                 imagealphablending($image, false);
                 imagesavealpha($image, true);
             }
-            $tmp = $path . '.tmp' . bin2hex(random_bytes(4));
             $written = match ($mime) {
-                'image/jpeg' => imagejpeg($image, $tmp, 88),
-                'image/png' => imagepng($image, $tmp, 6),
-                'image/webp' => function_exists('imagewebp') ? imagewebp($image, $tmp, 88) : false,
+                'image/jpeg' => imagejpeg($image, $destination, 88),
+                'image/png' => imagepng($image, $destination, 6),
+                'image/webp' => function_exists('imagewebp') ? imagewebp($image, $destination, 88) : false,
+                'image/gif' => imagegif($image, $destination),
                 default => false,
             };
             imagedestroy($image);
-            if ($written && is_file($tmp) && filesize($tmp) > 0) {
-                rename($tmp, $path);
-                @chmod($path, 0644);
-            } elseif (is_file($tmp)) {
-                @unlink($tmp);
+            $image = null;
+            if (!$written || !is_file($destination) || filesize($destination) === 0) {
+                return false;
             }
+            // The re-encoded output must itself be a valid image of
+            // the same type before it may be stored.
+            $outInfo = @getimagesize($destination);
+            return $outInfo !== false && ($outInfo['mime'] ?? '') === $mime;
         } catch (\Throwable $e) {
-            error_log('Upload metadata strip failed (original kept): ' . $e->getMessage());
+            if ($image instanceof \GdImage) {
+                imagedestroy($image);
+            }
+            error_log('Upload refused: metadata strip failed: ' . $e->getMessage());
+            return false;
         }
     }
 

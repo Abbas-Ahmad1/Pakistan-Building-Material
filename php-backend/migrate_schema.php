@@ -32,6 +32,8 @@ if (file_exists($envFile) && is_readable($envFile)) {
 }
 
 require_once __DIR__ . '/config/config.php';
+require_once __DIR__ . '/core/Response.php';
+require_once __DIR__ . '/core/CnicCrypto.php';
 require_once __DIR__ . '/core/Database.php';
 require_once __DIR__ . '/core/Migrator.php';
 require_once __DIR__ . '/core/Auth.php';
@@ -101,6 +103,26 @@ try {
             } else {
                 echo "\nAll migrations are up to date.\n";
             }
+            // DB-02/SEC-03: shape mismatches, drift, missing files
+            // and key warnings must be visible where the operator
+            // actually looks, not only in the JSON status.
+            echo "Schema Shape Check:    "
+                . (($status['schema_ok'] ?? true)
+                    ? "OK ({$status['schema_tables_checked']} tables, "
+                        . "{$status['schema_columns_checked']} columns verified)\n"
+                    : count($status['schema_mismatches']) . " MISMATCH(ES)\n");
+            foreach ($status['schema_mismatches'] ?? [] as $mismatch) {
+                echo "  [SCHEMA] {$mismatch}\n";
+            }
+            foreach ($status['drifted'] ?? [] as $drifted) {
+                echo "  [DRIFTED] {$drifted} changed after it was applied\n";
+            }
+            foreach ($status['missing_files'] ?? [] as $missing) {
+                echo "  [MISSING FILE] {$missing} is recorded applied but not on disk\n";
+            }
+            foreach ($status['warnings'] ?? [] as $warning) {
+                echo "  [WARNING] {$warning}\n";
+            }
         } else {
             echo json_encode([
                 'success' => true,
@@ -123,12 +145,15 @@ try {
             foreach ($results['applied'] as $mig) {
                 echo "[SUCCESS] Applied: {$mig}\n";
             }
-            foreach ($results['warnings'] ?? [] as $warn) {
-                echo "[WARNING] " . $warn . "\n";
-            }
             foreach ($results['errors'] as $err) {
                 echo "[ERROR] Failed: " . json_encode($err) . "\n";
             }
+        }
+        foreach ($results['schema_mismatches'] ?? [] as $mismatch) {
+            echo "[SCHEMA] " . $mismatch . "\n";
+        }
+        foreach ($results['warnings'] ?? [] as $warn) {
+            echo "[WARNING] " . $warn . "\n";
         }
     } else {
         echo json_encode([

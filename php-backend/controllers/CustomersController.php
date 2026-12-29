@@ -7,6 +7,7 @@ use App\Core\Auth;
 use App\Core\CustomerPaymentException;
 use App\Core\CustomerPaymentService;
 use App\Core\Database;
+use App\Core\Idempotency;
 use App\Core\PhoneNumber;
 use App\Core\Request;
 use App\Core\Response;
@@ -299,7 +300,23 @@ class CustomersController
             $summary['balance_scope'] = 'ALL_BRANCHES';
         }
 
-        Response::success($customers, '', 200, ['summary' => $summary]);
+        // OPS-02: optional paging for POS (which used to download the
+        // whole directory). No limit sent = full list, as before;
+        // `total` always reports the full match count. Slicing happens
+        // after branch money/sort/filter above, so page order and
+        // balances are identical to the unpaged list.
+        $total = count($customers);
+        $rawLimit = $request->query('limit');
+        if ($rawLimit !== null && $rawLimit !== '') {
+            $limit = max(1, min(1000, (int)$rawLimit));
+            $offset = max(0, (int)$request->query('offset', 0));
+            $customers = array_slice($customers, $offset, $limit);
+        }
+
+        Response::success(array_values($customers), '', 200, [
+            'summary' => $summary,
+            'total' => $total,
+        ]);
     }
 
     /**
@@ -431,23 +448,20 @@ class CustomersController
 
         $pdo = Database::getConnection();
 
-        // Mobile is the customer's unique khata identity: store the
-        // canonical 03xxxxxxxxx form and reject duplicates in any
-        // format (+92..., spaces, dashes) of the same number.
+        // BIZ-12: mobile is the customer's unique khata identity, so
+        // a master (non-walk-in) customer must have a canonical PK
+        // mobile at creation — blank/invalid numbers used to be
+        // accepted here and then failed POS khata identity later.
+        // (The shared walk-in row is seeded, never created here.)
         $canonicalPhone = $phone ? PhoneNumber::normalizePkMobile($phone) : null;
-        if ($canonicalPhone !== null) {
-            $phone = $canonicalPhone;
-            if (PhoneNumber::findCustomerIdByMobile($pdo, $canonicalPhone) !== null) {
-                Response::error('A customer with this phone number already exists.', 400);
-                return;
-            }
-        } elseif ($phone) {
-            $exist = $pdo->prepare("SELECT id FROM customers WHERE phone = ?");
-            $exist->execute([$phone]);
-            if ($exist->fetch()) {
-                Response::error('A customer with this phone number already exists.', 400);
-                return;
-            }
+        if ($canonicalPhone === null) {
+            Response::error('A valid mobile number is required for a customer (e.g. 03001234567). It is the khata identity.', 422);
+            return;
+        }
+        $phone = $canonicalPhone;
+        if (PhoneNumber::findCustomerIdByMobile($pdo, $canonicalPhone) !== null) {
+            Response::error('A customer with this phone number already exists.', 400);
+            return;
         }
 
         $stmt = $pdo->prepare("
@@ -531,19 +545,26 @@ class CustomersController
             Response::error('Forbidden: Only an ADMIN can change a customer mobile number.', 403);
             return;
         }
+        // BIZ-12: a non-walk-in customer's mobile may not be cleared
+        // or set to a non-canonical number. A legacy blank/invalid
+        // number resubmitted unchanged by a cashier (who cannot
+        // change it anyway) does not block unrelated edits; an
+        // ADMIN edit must fix it to a canonical mobile.
+        $isWalkIn = (int)($cust['is_walk_in'] ?? 0) === 1;
+        if (!$isWalkIn && $canonicalPhone === null
+            && ($phoneChanged || self::isAdmin($session))) {
+            Response::error('A valid mobile number is required for a customer (e.g. 03001234567). It is the khata identity and cannot be cleared.', 422);
+            return;
+        }
         if ($canonicalPhone !== null) {
             $phone = $canonicalPhone;
             if (PhoneNumber::findCustomerIdByMobile($pdo, $canonicalPhone, $id) !== null) {
                 Response::error('Another customer with this phone number already exists.', 400);
                 return;
             }
-        } elseif ($phone) {
-            $check = $pdo->prepare("SELECT id FROM customers WHERE phone = ? AND id != ?");
-            $check->execute([$phone, $id]);
-            if ($check->fetch()) {
-                Response::error('Another customer with this phone number already exists.', 400);
-                return;
-            }
+        } elseif ($phone && !$phoneChanged) {
+            // Legacy non-canonical number kept as-is (see above).
+            $phone = $existingPhone;
         }
 
         $update = $pdo->prepare("
@@ -826,6 +847,37 @@ class CustomersController
             $returnSql .= ' AND COALESCE(sr.branch_id, s.branch_id) = ?';
             $returnBindings[] = $branchScope;
         }
+        // BIZ-08: the khata-credit excess of a return reaches the
+        // customer two ways — a Store Credit payment row (already a
+        // ledger credit below) or REVERSAL allocations that restore
+        // advance (no payment row; the original payment credit is
+        // already counted, so without a matching return credit the
+        // ledger net was higher than outstanding - advance by
+        // exactly the restored amount). Map each return number to
+        // its reversal allocations (branch + amount + sale branch)
+        // so the return entry can credit the restored part in the
+        // allocation's branch scope.
+        $reversalByReturn = [];
+        $revStmt = $pdo->prepare(
+            "SELECT a.branch_id, a.amount, a.reversal_reason, a.created_at, s.branch_id AS sale_branch_id
+             FROM customer_payment_allocations a
+             LEFT JOIN sales s ON s.id = a.sale_id
+             WHERE a.customer_id = ? AND a.entry_type = 'REVERSAL'
+               AND a.reversal_reason LIKE 'SALES_RETURN:%'"
+        );
+        $revStmt->execute([$id]);
+        foreach ($revStmt->fetchAll(PDO::FETCH_ASSOC) as $rev) {
+            if (preg_match('/^SALES_RETURN:\s*(\S+)/', (string)$rev['reversal_reason'], $m) !== 1) {
+                continue;
+            }
+            $reversalByReturn[$m[1]][] = [
+                'branch_id' => $rev['branch_id'] !== null ? (int)$rev['branch_id'] : null,
+                'sale_branch_id' => $rev['sale_branch_id'] !== null ? (int)$rev['sale_branch_id'] : null,
+                'cents' => self::decimalToCents((string)$rev['amount']),
+                'date' => substr((string)($rev['created_at'] ?? ''), 0, 10),
+            ];
+        }
+
         $returnStmt = $pdo->prepare($returnSql);
         $returnStmt->execute($returnBindings);
         foreach ($returnStmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
@@ -837,13 +889,29 @@ class CustomersController
             $dueOffsetCents = max(0, min($totalCents,
                 self::decimalToCents((string)$row['ledger_credit_amount'])
                 - $ledgerExcessCents));
+            // BIZ-08: advance restored by reversing allocations is a
+            // ledger credit on this return entry (the Store Credit
+            // payment part, if any, already credits separately).
+            // In a branch scope only reversals of that branch count
+            // here; cross-branch reversals get their own entry below.
+            $restoredCents = 0;
+            foreach ($reversalByReturn[(string)$row['return_number']] ?? [] as $rev) {
+                if ($branchScope === null || $rev['branch_id'] === $branchScope) {
+                    $restoredCents += $rev['cents'];
+                }
+            }
+            $restoredCents = max(0, min($ledgerExcessCents, $restoredCents));
+            $storeCreditCents = max(0, $ledgerExcessCents - $restoredCents);
             $noteParts = ['Return against invoice ' . (string)$row['invoice_number']
                 . ': total Rs. ' . number_format($totalCents / 100, 2)];
             if ($dueOffsetCents > 0) {
                 $noteParts[] = 'due cancelled Rs. ' . number_format($dueOffsetCents / 100, 2);
             }
-            if ($ledgerExcessCents > 0) {
-                $noteParts[] = 'khata credit Rs. ' . number_format($ledgerExcessCents / 100, 2)
+            if ($restoredCents > 0) {
+                $noteParts[] = 'advance restored Rs. ' . number_format($restoredCents / 100, 2);
+            }
+            if ($storeCreditCents > 0) {
+                $noteParts[] = 'khata credit Rs. ' . number_format($storeCreditCents / 100, 2)
                     . ' (separate payment entry)';
             }
             if ($cashCents > 0) {
@@ -858,7 +926,7 @@ class CustomersController
                 'date' => substr((string)$row['created_at'], 0, 10),
                 'original_date_unknown' => false,
                 'debit_cents' => 0,
-                'credit_cents' => $dueOffsetCents,
+                'credit_cents' => $dueOffsetCents + $restoredCents,
                 'due_amount' => null,
                 'payment_status' => 'COMPLETED',
                 'status' => 'COMPLETED',
@@ -870,6 +938,40 @@ class CustomersController
                 'allocations' => [],
                 'type_order' => 2,
             ];
+        }
+
+        // BIZ-08 branch scope: a reversal allocation in this branch
+        // whose sale (and return entry) belongs to another branch
+        // still restored advance here, so it needs its own credit
+        // entry in this scope or the branch ledger cannot reconcile.
+        if ($branchScope !== null) {
+            foreach ($reversalByReturn as $returnNumber => $reversals) {
+                foreach ($reversals as $rev) {
+                    if ($rev['branch_id'] !== $branchScope
+                        || $rev['sale_branch_id'] === $branchScope) {
+                        continue;
+                    }
+                    $entries[] = [
+                        'id' => 0,
+                        'reference' => $returnNumber,
+                        'date' => $rev['date'] !== '' ? $rev['date'] : date('Y-m-d'),
+                        'original_date_unknown' => false,
+                        'debit_cents' => 0,
+                        'credit_cents' => $rev['cents'],
+                        'due_amount' => null,
+                        'payment_status' => 'COMPLETED',
+                        'status' => 'COMPLETED',
+                        'payment_method' => null,
+                        'notes' => 'Advance restored by sales return ' . $returnNumber
+                            . ' (sale in another branch).',
+                        'type' => 'SALES_RETURN',
+                        'branch_id' => $branchScope,
+                        'branch_name' => null,
+                        'allocations' => [],
+                        'type_order' => 2,
+                    ];
+                }
+            }
         }
 
         // Allocations, nested under payments (detail only, no running effect).
@@ -1312,13 +1414,9 @@ class CustomersController
             return;
         }
 
-        $headerKey = $request->header('idempotency-key');
-        $bodyKey = $request->body('idempotency_key');
-        if ($headerKey !== null && $bodyKey !== null
-            && (!is_string($bodyKey) || trim($headerKey) !== trim($bodyKey))) {
-            Response::error('Idempotency-Key header and idempotency_key field do not match.', 422);
-            return;
-        }
+        // BE-14: required; the frontend sends a stable key and the
+        // payment service replays a retry instead of duplicating it.
+        $idempotencyKey = Idempotency::requireKey($request, 'record a customer payment');
 
         try {
             $result = CustomerPaymentService::recordGeneralPayment($session, $id, [
@@ -1326,7 +1424,7 @@ class CustomersController
                 'payment_method' => $request->body('payment_method', 'Cash'),
                 'reference_no' => $request->body('reference_no'),
                 'notes' => $request->body('notes'),
-                'idempotency_key' => $headerKey ?? $bodyKey,
+                'idempotency_key' => $idempotencyKey,
             ], $request->getClientIp());
         } catch (CustomerPaymentException $e) {
             Response::error($e->getMessage(), $e->status());

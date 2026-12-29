@@ -27,21 +27,28 @@ declare(strict_types=1);
  * database credentials. Verify before every restore, and test
  * restores monthly into a disposable/scratch database -- see
  * DEPLOYMENT_CPANEL.md step 9. A checksum proves the file is the one
- * that was written; it is NOT encryption. Dumps are plain SQL unless
- * BACKUP_ENCRYPTION_PASSPHRASE is set (see below): keep the
- * off-server copy in encrypted storage, never commit a dump (or
- * its sidecar) to git.
+ * that was written; it is NOT encryption. Never commit a dump (or
+ * its sidecars) to git, and keep the off-server copy encrypted.
  *
- * Optional encryption (MEDIUM batch): set BACKUP_ENCRYPTION_PASSPHRASE
- * in the environment/.env (long random value, stored separately from
- * the backups) and each dump is encrypted with OpenSSL AES-256-CBC +
- * PBKDF2 to <dump>.sql.enc; the plain dump is deleted. Restore with:
+ * Encryption (SEC-04): set BACKUP_ENCRYPTION_PASSPHRASE (alias
+ * BACKUP_PASSPHRASE) in the environment/.env -- a long random value
+ * stored SEPARATELY from the backups (password manager; see the
+ * runbook note in DEPLOYMENT_CPANEL.md) -- and each dump is
+ * encrypted with OpenSSL AES-256-CBC + PBKDF2 to <dump>.sql.enc,
+ * then authenticated encrypt-then-MAC: <dump>.sql.enc.hmac holds
+ * HMAC-SHA256 over the ciphertext with an HKDF-derived key, so a
+ * tampered .enc is detected BEFORE decryption (CBC alone has no
+ * integrity). The plain dump is deleted. Restore with:
+ *   BACKUP_ENCRYPTION_PASSPHRASE=... php backup.php --verify <dump>.sql.enc
  *   BACKUP_ENCRYPTION_PASSPHRASE=... openssl enc -d -aes-256-cbc \
  *     -pbkdf2 -iter 200000 -in <dump>.sql.enc -out <dump>.sql \
  *     -pass env:BACKUP_ENCRYPTION_PASSPHRASE
- * Verify the .sql.enc against its sidecar before decrypting.
- * Without the passphrase the dump is PLAIN SQL and the script says so
- * on every run; losing the passphrase loses the backups.
+ * In production (APP_ENV unset or not local/development/dev/test)
+ * the passphrase is REQUIRED: without it the script refuses to
+ * write a plain dump, unless BACKUP_ALLOW_PLAINTEXT=1 is set as an
+ * explicit, deliberate opt-out (it then warns loudly on every run).
+ * Outside production a plain dump is allowed with the same warning.
+ * Losing the passphrase loses the backups.
  */
 
 if (php_sapi_name() !== 'cli') {
@@ -86,6 +93,30 @@ if ($firstArg === '--verify') {
         fwrite(STDERR, "The dump is corrupted or was modified. Do NOT restore it; use another backup.\n");
         exit(1);
     }
+    // Encrypt-then-MAC (SEC-04): an encrypted dump carries a .hmac
+    // sidecar. Verify it before anyone decrypts; that needs the
+    // passphrase in the environment (either variable name). A
+    // missing/wrong passphrase or a tampered ciphertext fails here.
+    $hmacFile = $dumpFile . '.hmac';
+    if (is_file($hmacFile)) {
+        $verifyPassphrase = getenv('BACKUP_ENCRYPTION_PASSPHRASE') ?: getenv('BACKUP_PASSPHRASE');
+        if (!is_string($verifyPassphrase) || $verifyPassphrase === '') {
+            fwrite(STDERR, "Verify FAILED: {$dumpFile} is authenticated (has a .hmac sidecar) but no passphrase is set.\n");
+            fwrite(STDERR, "Re-run with BACKUP_ENCRYPTION_PASSPHRASE set in the environment.\n");
+            exit(1);
+        }
+        $expectedHmac = strtolower((string)(preg_split('/\s+/', trim((string)file_get_contents($hmacFile)))[0] ?? ''));
+        $macKey = hash_hkdf('sha256', $verifyPassphrase, 32, 'pos-backup-hmac-v1');
+        $actualHmac = $macKey === false ? false : hash_hmac_file('sha256', $dumpFile, $macKey);
+        if (!preg_match('/^[0-9a-f]{64}$/', $expectedHmac)
+            || $actualHmac === false
+            || !hash_equals($expectedHmac, strtolower($actualHmac))) {
+            fwrite(STDERR, "Verify FAILED: HMAC mismatch for {$dumpFile}.\n");
+            fwrite(STDERR, "The encrypted dump was tampered with, corrupted, or the passphrase is wrong. Do NOT decrypt/restore it.\n");
+            exit(1);
+        }
+        echo "Verify OK: {$dumpFile} HMAC matches (ciphertext untampered).\n";
+    }
     echo "Verify OK: {$dumpFile} matches its SHA-256 sidecar (" . filesize($dumpFile) . " bytes).\n";
     echo "Next: test-restore into a disposable/scratch database (never straight over live) -- DEPLOYMENT_CPANEL.md step 9.\n";
     exit(0);
@@ -124,6 +155,37 @@ $user = getenv('DB_USER') ?: '';
 $pass = getenv('DB_PASS');
 if ($name === '' || $user === '' || $pass === false) {
     fwrite(STDERR, "DB_NAME, DB_USER and DB_PASS must be set (environment or php-backend/.env).\n");
+    exit(1);
+}
+
+// SEC-04 passphrase resolution + production gate, BEFORE any dump is
+// written: production never silently produces a plain dump.
+$backupPassphrase = getenv('BACKUP_ENCRYPTION_PASSPHRASE');
+$backupPassphraseAlias = getenv('BACKUP_PASSPHRASE');
+if (is_string($backupPassphrase) && $backupPassphrase !== ''
+    && is_string($backupPassphraseAlias) && $backupPassphraseAlias !== ''
+    && !hash_equals($backupPassphrase, $backupPassphraseAlias)) {
+    fwrite(STDERR, "BACKUP_ENCRYPTION_PASSPHRASE and BACKUP_PASSPHRASE are both set but differ. Set only one.\n");
+    exit(1);
+}
+if (!is_string($backupPassphrase) || $backupPassphrase === '') {
+    $backupPassphrase = is_string($backupPassphraseAlias) ? $backupPassphraseAlias : '';
+}
+if ($backupPassphrase !== '') {
+    if (strlen($backupPassphrase) < 16) {
+        fwrite(STDERR, "Backup passphrase is too short (minimum 16 characters). Backup aborted; no dump written.\n");
+        exit(1);
+    }
+    // Canonical name for the openssl child process (-pass env:...).
+    putenv('BACKUP_ENCRYPTION_PASSPHRASE=' . $backupPassphrase);
+}
+$appEnv = strtolower(trim((string)(getenv('APP_ENV') ?: 'production')));
+$isProduction = !in_array($appEnv, ['local', 'development', 'dev', 'test'], true);
+$allowPlaintext = getenv('BACKUP_ALLOW_PLAINTEXT') === '1';
+if ($backupPassphrase === '' && $isProduction && !$allowPlaintext) {
+    fwrite(STDERR, "Backup REFUSED: no backup passphrase is set in production.\n");
+    fwrite(STDERR, "Set BACKUP_ENCRYPTION_PASSPHRASE (16+ chars, stored separately from the backups, e.g. in a password manager) so dumps are encrypted,\n");
+    fwrite(STDERR, "or set BACKUP_ALLOW_PLAINTEXT=1 only as a deliberate opt-out for plain-SQL dumps in encrypted storage.\n");
     exit(1);
 }
 
@@ -210,16 +272,11 @@ if ($exitCode !== 0 || !is_file($file) || filesize($file) === 0) {
 @chmod($file, 0600);
 echo "Backup written: {$file} (" . filesize($file) . " bytes)\n";
 
-// Optional encryption at rest. The passphrase travels via the
-// environment (openssl -pass env:...), never on the command line.
-$backupPassphrase = getenv('BACKUP_ENCRYPTION_PASSPHRASE');
+// Encryption at rest (required in production, see gate above). The
+// passphrase travels via the environment (openssl -pass env:...),
+// never on the command line.
 $encrypted = false;
-if (is_string($backupPassphrase) && $backupPassphrase !== '') {
-    if (strlen($backupPassphrase) < 16) {
-        fwrite(STDERR, "BACKUP_ENCRYPTION_PASSPHRASE is too short (minimum 16 characters). Backup aborted; plain dump removed.\n");
-        @unlink($file);
-        exit(1);
-    }
+if ($backupPassphrase !== '') {
     $encFile = $file . '.enc';
     $encCmd = sprintf(
         'openssl enc -aes-256-cbc -salt -pbkdf2 -iter 200000 -in %s -out %s -pass env:BACKUP_ENCRYPTION_PASSPHRASE',
@@ -238,11 +295,28 @@ if (is_string($backupPassphrase) && $backupPassphrase !== '') {
         exit(1);
     }
     @chmod($encFile, 0600);
+    // Encrypt-then-MAC: HMAC-SHA256 over the ciphertext with an
+    // HKDF-derived key (separate from the openssl PBKDF2 key), so
+    // tampering is detected before decryption. --verify checks it.
+    $macKey = hash_hkdf('sha256', $backupPassphrase, 32, 'pos-backup-hmac-v1');
+    $hmac = $macKey === false ? false : hash_hmac_file('sha256', $encFile, $macKey);
+    $hmacFile = $encFile . '.hmac';
+    if ($hmac === false
+        || file_put_contents($hmacFile, $hmac . '  ' . basename($encFile) . "\n", LOCK_EX) === false) {
+        @unlink($encFile);
+        if (is_file($hmacFile)) {
+            @unlink($hmacFile);
+        }
+        @unlink($file);
+        fwrite(STDERR, "Backup authentication FAILED (HMAC sidecar). No backup kept; check disk space/permissions and re-run.\n");
+        exit(1);
+    }
+    @chmod($hmacFile, 0600);
     @unlink($file);
     $file = $encFile;
     $encrypted = true;
-    echo "Backup encrypted: {$file} (" . filesize($file) . " bytes, AES-256-CBC/PBKDF2)\n";
-    echo "Keep BACKUP_ENCRYPTION_PASSPHRASE stored separately from the backups; without it this dump cannot be restored.\n";
+    echo "Backup encrypted: {$file} (" . filesize($file) . " bytes, AES-256-CBC/PBKDF2 + HMAC-SHA256)\n";
+    echo "Keep the backup passphrase stored separately from the backups; without it this dump cannot be restored.\n";
 }
 
 // SHA-256 sidecar in sha256sum format ("<hash>  <basename>"), so both
@@ -272,7 +346,8 @@ $pruned = 0;
 foreach (scandir($realOutDir) ?: [] as $entry) {
     if (!str_starts_with($entry, $name . '-')
         || !(str_ends_with($entry, '.sql') || str_ends_with($entry, '.sql.sha256')
-            || str_ends_with($entry, '.sql.enc') || str_ends_with($entry, '.sql.enc.sha256'))) {
+            || str_ends_with($entry, '.sql.enc') || str_ends_with($entry, '.sql.enc.sha256')
+            || str_ends_with($entry, '.sql.enc.hmac'))) {
         continue;
     }
     $oldFile = $realOutDir . '/' . $entry;
@@ -284,6 +359,7 @@ foreach (scandir($realOutDir) ?: [] as $entry) {
         if (str_ends_with($entry, '.sql') || str_ends_with($entry, '.sql.enc')) {
             $pruned++;
             @unlink($oldFile . '.sha256');
+            @unlink($oldFile . '.hmac');
         }
     }
 }
@@ -292,6 +368,6 @@ if ($pruned > 0) {
 }
 if (!$encrypted) {
     echo "WARNING: this backup is PLAIN SQL (not encrypted) and contains full business data.\n";
-    echo "Keep it only in access-controlled/encrypted storage, or set BACKUP_ENCRYPTION_PASSPHRASE (16+ chars) in .env for AES-256 encrypted dumps.\n";
+    echo "Keep it only in access-controlled/encrypted storage. In production this needs the explicit BACKUP_ALLOW_PLAINTEXT=1 opt-out; prefer BACKUP_ENCRYPTION_PASSPHRASE (16+ chars) for encrypted dumps.\n";
 }
 echo "Keep daily backups for at least 14 days, copy one off-server weekly, and test restore monthly into a disposable database.\n";

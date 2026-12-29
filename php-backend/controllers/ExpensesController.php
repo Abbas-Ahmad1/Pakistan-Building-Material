@@ -248,13 +248,11 @@ class ExpensesController
     {
         $session = Auth::requireAuth($request);
         $isAdmin = ($session['role'] ?? '') === 'ADMIN';
-        $idempotencyKey = Idempotency::parseKey($request);
-        $idempotencyHash = $idempotencyKey !== null
-            ? Idempotency::requestHash(
-                ['scope' => 'expense', 'user_id' => (int)$session['userId'], 'branch_id' => (int)$session['branchId']],
-                $request->body()
-            )
-            : null;
+        $idempotencyKey = Idempotency::requireKey($request, 'record an expense');
+        $idempotencyHash = Idempotency::requestHash(
+            ['scope' => 'expense', 'user_id' => (int)$session['userId'], 'branch_id' => (int)$session['branchId']],
+            $request->body()
+        );
         $pdo = Database::getConnection();
         if ($idempotencyKey !== null) {
             self::replayExpense($pdo, $idempotencyKey, $session, $idempotencyHash);

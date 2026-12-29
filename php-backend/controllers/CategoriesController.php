@@ -95,16 +95,23 @@ class CategoriesController
         }
 
         $pdo = Database::getConnection();
+        Database::beginTransaction();
         try {
             $stmt = $pdo->prepare("INSERT INTO categories (name, code, description) VALUES (?, ?, ?)");
             $stmt->execute([$name, $code, $description]);
+            $id = (int)$pdo->lastInsertId();
+            Auth::logAudit($session['userId'], 'CREATE_CATEGORY', 'Categories', $id, "Created category: {$name}", $request->getClientIp());
+            Database::commit();
         } catch (\PDOException $e) {
+            Database::rollBack();
             Response::error('Category name or code already exists.', 409);
             return;
+        } catch (\Throwable $e) {
+            Database::rollBack();
+            error_log('Failed to create category: ' . $e->getMessage());
+            Response::error('Unable to create category. Please try again.', 500);
+            return;
         }
-        $id = (int)$pdo->lastInsertId();
-
-        Auth::logAudit($session['userId'], 'CREATE_CATEGORY', 'Categories', $id, "Created category: {$name}", $request->getClientIp());
 
         Response::success(['id' => $id, 'name' => $name], 'Category created successfully', 201);
     }
@@ -128,6 +135,7 @@ class CategoriesController
         }
 
         $pdo = Database::getConnection();
+        Database::beginTransaction();
         try {
             if ($code !== '') {
                 $stmt = $pdo->prepare("UPDATE categories SET name = ?, code = ?, description = ? WHERE id = ?");
@@ -136,12 +144,18 @@ class CategoriesController
                 $stmt = $pdo->prepare("UPDATE categories SET name = ?, description = ? WHERE id = ?");
                 $stmt->execute([$name, $description, $id]);
             }
+            Auth::logAudit($session['userId'], 'UPDATE_CATEGORY', 'Categories', $id, "Updated category: {$name}", $request->getClientIp());
+            Database::commit();
         } catch (\PDOException $e) {
+            Database::rollBack();
             Response::error('Category name or code already exists.', 409);
             return;
+        } catch (\Throwable $e) {
+            Database::rollBack();
+            error_log('Failed to update category: ' . $e->getMessage());
+            Response::error('Unable to update category. Please try again.', 500);
+            return;
         }
-
-        Auth::logAudit($session['userId'], 'UPDATE_CATEGORY', 'Categories', $id, "Updated category: {$name}", $request->getClientIp());
 
         Response::success(null, 'Category updated successfully');
     }
@@ -215,15 +229,31 @@ class CategoriesController
         // migration 001-016 (only id, category_id, name, created_at);
         // inserting one made every subcategory add fail with a 500.
         // A description sent by the client is accepted and ignored.
-        $categoryCheck = $pdo->prepare("SELECT id FROM categories WHERE id = ?");
-        $categoryCheck->execute([$categoryId]);
-        if (!$categoryCheck->fetch(PDO::FETCH_ASSOC)) {
-            Response::error('Category not found.', 404);
+        // BE-05: subcategory + audit in one transaction.
+        Database::beginTransaction();
+        try {
+            $categoryCheck = $pdo->prepare("SELECT id FROM categories WHERE id = ? FOR UPDATE");
+            $categoryCheck->execute([$categoryId]);
+            if (!$categoryCheck->fetch(PDO::FETCH_ASSOC)) {
+                Database::rollBack();
+                Response::error('Category not found.', 404);
+                return;
+            }
+            $stmt = $pdo->prepare("INSERT INTO subcategories (category_id, name) VALUES (?, ?)");
+            $stmt->execute([$categoryId, $name]);
+            $id = (int)$pdo->lastInsertId();
+            Auth::logAudit(
+                $session['userId'], 'CREATE_SUBCATEGORY', 'Categories', $id,
+                "Created subcategory: {$name} (category {$categoryId})",
+                $request->getClientIp()
+            );
+            Database::commit();
+        } catch (\Throwable $e) {
+            Database::rollBack();
+            error_log('Failed to create subcategory: ' . $e->getMessage());
+            Response::error('Unable to create subcategory. Please try again.', 500);
             return;
         }
-        $stmt = $pdo->prepare("INSERT INTO subcategories (category_id, name) VALUES (?, ?)");
-        $stmt->execute([$categoryId, $name]);
-        $id = (int)$pdo->lastInsertId();
 
         Response::success(['id' => $id, 'name' => $name], 'Subcategory added successfully', 201);
     }

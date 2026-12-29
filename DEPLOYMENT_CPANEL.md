@@ -26,12 +26,42 @@ Production architecture:
 ## 1. Server requirements
 
 - PHP **8.2 or newer** (8.1 minimum; use the newest 8.x the host offers)
-  with extensions: `pdo_mysql`, `mbstring`, `json`, `openssl`, `fileinfo`.
+  with extensions: `pdo_mysql`, `mbstring`, `json`, `openssl`,
+  `fileinfo`, **`gd`** and **`exif`**. `gd` re-encodes uploaded product
+  images (which strips EXIF/GPS metadata) and `exif` reads the photo
+  orientation first; without them uploads lose that protection, so
+  treat both as required, not optional.
+- PHP `exec()` must **not** be in `disable_functions`, and the
+  **`mysqldump`** command-line tool must be installed and callable by
+  the PHP/cron user — `scripts/backup.php` shells out to it (step 9).
+  If backup encryption is enabled (`BACKUP_ENCRYPTION_PASSPHRASE`),
+  the **`openssl`** command-line tool is also required. Note these are
+  separate from the PHP `openssl` extension above: a host can have the
+  extension and still lack the CLI binary, and then encrypted backups
+  fail while the site itself looks fine.
 - MySQL 8+ or MariaDB 10.5+, one database + one user with ALL PRIVILEGES
   on that database only.
 - Apache/LiteSpeed with `mod_rewrite` and `.htaccess` enabled
   (Hostinger and cPanel shared hosting both qualify).
 - An SSL certificate for the domain (free Let's Encrypt / AutoSSL).
+
+**Pre-flight check (do this before uploading anything).** In hPanel /
+cPanel PHP settings confirm the version and every extension above is
+enabled. With shell access (Hostinger *Advanced → SSH Access*, cPanel
+*Terminal*), also run:
+
+```bash
+php -v
+php -m | grep -iE 'pdo_mysql|mbstring|openssl|fileinfo|gd|exif'
+php -r "echo function_exists('exec') ? 'exec OK' : 'exec DISABLED', PHP_EOL;"
+command -v mysqldump openssl
+```
+
+All six extensions must print, `exec OK` must print, and both binary
+paths must print. No shell access: ask the host's support to confirm
+`gd`, `exif`, `exec()` and `mysqldump` in writing before buying — a
+plan without them cannot run image uploads safely or the backup
+script at all, and that only surfaces later if nobody checks now.
 
 **Hostinger (hPanel):** Websites → Dashboard for the domain →
 *Advanced → PHP Configuration* to pick the PHP version and enable
@@ -116,7 +146,7 @@ Then open **phpMyAdmin**, select the new database, *Import* tab, and
 import from your computer, in this order:
 
 1. `php-backend/database.sql` — all tables. A fresh install already
-   includes and records **migrations 001-030** in `schema_migrations`;
+   includes and records **migrations 001-032** in `schema_migrations`;
    do **not** import the individual files in `php-backend/migrations/`
    on a fresh install.
 2. `php-backend/seed.sql` — clean fresh-start seed: roles, one main
@@ -244,6 +274,41 @@ Notes:
   commit the real value or share it in chat/screenshots. Only an
   explicit local/dev install (`APP_ENV=local`) may leave it unset;
   unset `APP_ENV` counts as production.
+- **`CNIC_ENCRYPTION_KEY` — hawala CNIC encryption at rest
+  (SEC-03, migration 031).** Receiver CNICs are identity documents;
+  with this key set they are stored as AES-256-GCM ciphertext
+  (plus a keyed lookup hash), so database backups no longer
+  contain readable CNICs. Generate a 32-byte key once:
+  `php -r "echo base64_encode(random_bytes(32)), PHP_EOL;"` or
+  `openssl rand -base64 32` (64 hex characters also work), and put
+  it in `.env` as `CNIC_ENCRYPTION_KEY=<value>`. **Key management
+  is the operator's decision and responsibility:**
+  - **Back the key up separately from the database backups**
+    (password manager), before recording any CNIC. **Losing the
+    key makes every encrypted CNIC permanently unrecoverable** —
+    there is no reset, and support cannot decrypt them.
+  - Never commit the key to git or share it in chat/screenshots.
+    Anyone with the key **and** a database backup can read the
+    CNICs, so the two must never travel together.
+  - Do not change/rotate the key once CNICs are encrypted: rows
+    encrypted under the old key become unreadable (shown masked).
+    There is no rotation tool yet.
+  - Order matters on an existing database: set the key, run
+    migration 031 (step 8), then encrypt existing plaintext rows
+    with `php php-backend/scripts/encrypt-cnic.php` (dry run
+    first; `--apply` after a backup). New writes encrypt
+    automatically; old plaintext rows stay readable until then.
+  - **If the key is left unset, nothing breaks** — CNICs are
+    stored in plaintext exactly as before (the demo runs this
+    way), and migration status (`php migrate_schema.php --status`,
+    ADMIN-only API) warns about it in production. Whether
+    production may run without the key is **Abbas's/client's
+    decision to confirm before go-live**; the recommended default
+    is key set from day one on the client server.
+  - A key that is set but invalid (not 32 bytes) refuses CNIC
+    writes with a clear error instead of silently storing
+    plaintext. Fix the value; do not work around it by unsetting
+    the key on a server that already has encrypted CNICs.
 - Do not set `MIGRATION_KEY`. Direct web access to
   `migrate_schema.php` is blocked by `php-backend/.htaccess` anyway,
   and neither the CLI runner nor the ADMIN-only migration API route
@@ -336,7 +401,7 @@ if you see the POS login/storefront instead, the URL prefix or an
 ## 8. Migrations and updates (CLI preferred; ADMIN API route exists)
 
 - **Fresh install:** nothing to run; `database.sql` already records
-  migrations **001-030**. If you have shell access, confirm:
+  migrations **001-032**. If you have shell access, confirm:
   `cd ~/public_html/php-backend && php migrate_schema.php --status`
   → `Pending Migrations: 0`.
 - **Migration 023 pre-flight (existing databases):** it adds foreign
@@ -348,6 +413,22 @@ if you see the POS login/storefront instead, the URL prefix or an
   `SELECT COUNT(*) FROM branches WHERE is_main = 1;` (must be 1),
   duplicate OPEN shifts per cashier, duplicate subcategory names per
   category (queries are in the migration file header).
+- **Schema shape verification (DB-02):** `--status` (and every
+  migration run) also verifies the actual tables/columns/types
+  against `information_schema` for the applied migration set and
+  prints `Schema Shape Check: OK (...)` or `[SCHEMA]` lines naming
+  each missing/wrong-shape table or column. "Applied" alone is not
+  proof: a pre-existing wrong-shape table is skipped by
+  `CREATE TABLE IF NOT EXISTS`, not fixed. Verification never
+  drops or alters anything — if it reports mismatches, stop, back
+  up, and fix the named table/column manually before going live.
+- **Migration 031 (CNIC encryption, SEC-03):** widens the hawala
+  CNIC columns and adds lookup-hash columns; it rewrites no data.
+  Set `CNIC_ENCRYPTION_KEY` first (step 5), run migrations, then
+  `php scripts/encrypt-cnic.php` (dry run) and
+  `php scripts/encrypt-cnic.php --apply` to encrypt CNICs recorded
+  before the key existed. Without a key, 031 is harmless and CNICs
+  stay plaintext (status warns in production).
 - **Updating an existing live database:** back up first (step 9), upload
   the new `php-backend/` (preserving `.env` and `uploads/`), then run
   pending migrations from the command line only:
@@ -404,24 +485,33 @@ php ~/public_html/php-backend/scripts/backup.php
 - Every dump gets a **SHA-256 checksum sidecar** next to it
   (`<dump>.sql.sha256`, also 600, pruned together with its dump).
   The sidecar proves the dump file is intact and unmodified; it is
-  **not encryption**. By default dumps are **plain SQL** containing
-  full business data (the script prints a WARNING on every run),
-  protected only by the 700/600 permissions and being outside the
-  web root; keep any off-server copy in encrypted storage.
-- **Optional backup encryption:** set `BACKUP_ENCRYPTION_PASSPHRASE`
-  (16+ characters, long random value) in `php-backend/.env` and each
+  **not encryption**.
+- **Backup encryption is required in production (SEC-04):** set
+  `BACKUP_ENCRYPTION_PASSPHRASE` (16+ characters, long random value;
+  `BACKUP_PASSPHRASE` alias accepted) in `php-backend/.env` and each
   dump is encrypted to `<dump>.sql.enc` (AES-256-CBC/PBKDF2 via
-  openssl) with the plain dump deleted; the sidecar then covers the
-  `.enc` file. Store the passphrase in a password manager,
-  **separately from the backups**; without it the backups cannot be
-  restored. Decrypt before a restore (after `--verify` on the
-  `.sql.enc` file), with the passphrase exported in the environment:
+  openssl) with the plain dump deleted, plus a
+  `<dump>.sql.enc.hmac` sidecar (HMAC-SHA256 over the ciphertext,
+  encrypt-then-MAC) and the `.sha256` sidecar covering the `.enc`
+  file. Without a passphrase the script **refuses to run** in
+  production; `BACKUP_ALLOW_PLAINTEXT=1` is the explicit opt-out
+  for plain-SQL dumps (loud WARNING every run, keep only in
+  access-controlled/encrypted storage). **Separated key:** keep a
+  copy of the passphrase in a password manager, **separately from
+  the backups and from this server** — a passphrase that only
+  lives in this `.env` does not protect dumps if the server is
+  compromised, and without the passphrase the backups cannot be
+  restored. Copy `.enc` + `.sha256` + `.hmac` off-server together.
+  Before a restore, verify (checksum + HMAC) and then decrypt,
+  with the passphrase exported in the environment:
+  `BACKUP_ENCRYPTION_PASSPHRASE=... php backup.php --verify <dump>.sql.enc`
+  then
   `openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -in <dump>.sql.enc -out <dump>.sql -pass env:BACKUP_ENCRYPTION_PASSPHRASE`
   Test one decrypt + restore before relying on it.
 - Schedule it: hPanel *Advanced → Cron Jobs* / cPanel *Cron Jobs*,
   daily (e.g. 02:30), command as above (use the full PHP path the panel
   shows, e.g. `/usr/bin/php`, if plain `php` is not found).
-- Copy one dump **and its `.sha256` sidecar** off-server weekly (the
+- Copy one dump **and its `.sha256` (and `.hmac`) sidecars** off-server weekly (the
   14-day prune is local rotation, not an archive), and also copy
   `php-backend/uploads/` (images are not in the dump).
 - Manual equivalent if needed (note: a hand-made dump has no sidecar
@@ -523,7 +613,16 @@ screen shows a one-time **Create Administrator Account** form.
       appears and the `SETUP_TOKEN` line is removed/rotated in `.env`
 - [ ] Cashier created, branch-assigned, can log in and open a shift
 - [ ] One cash sale with change, one khata payment, one bill print
-- [ ] Daily branch report figures look right
+- [ ] Paint Card Claims (migration 025): with a shift open, record one
+      test card return (Rs. 100/150/200/500 only) and confirm the
+      drawer expected cash drops by that amount and the company claim
+      shows as outstanding; void the test return as ADMIN
+- [ ] Hawala Hundi (migrations 027–030): create one test order with a
+      receiver, tick the receiver Paid with a CNIC, confirm the drawer
+      expected cash drops and the receipt prints; a cashier must see
+      the CNIC masked. Void/untick the test entries as ADMIN
+- [ ] Daily branch report figures look right (including paint/hawala
+      cash for the day)
 - [ ] Product image upload works (`uploads/` writable) and the image
       opens at `/php-backend/uploads/<file>`
 - [ ] Public storefront logged-out: items show, no prices/stock
@@ -531,9 +630,21 @@ screen shows a one-time **Create Administrator Account** form.
       number (not a built-in fallback); test inquiry submitted
       successfully
 - [ ] Page refresh on an inner route (e.g. `/sales`) does not 404
-- [ ] `php migrate_schema.php --status` → 0 pending (001-030 applied)
-- [ ] Backup script run once by hand; dump (`.sql`, or `.sql.enc`
-      when `BACKUP_ENCRYPTION_PASSPHRASE` is set) + `.sha256` sidecar
+- [ ] `php migrate_schema.php --status` → 0 pending (001-032 applied)
+      and `Schema Shape Check: OK` (DB-02; any `[SCHEMA]` line means
+      stop and fix the named table/column manually, backup first)
+- [ ] CNIC encryption decision made (SEC-03): `CNIC_ENCRYPTION_KEY`
+      set in `.env` **and backed up separately from database
+      backups** (losing it makes encrypted CNICs unrecoverable), or
+      plaintext CNIC storage explicitly accepted knowing status
+      will warn; if a key was set on an existing database,
+      `scripts/encrypt-cnic.php --apply` has been run after a backup
+- [ ] Pre-flight (step 1) re-checked on the live account: `gd`/`exif`
+      extensions enabled, `exec()` allowed, `mysqldump` and `openssl`
+      CLI callable
+- [ ] Backup script run once by hand; encrypted dump (`.sql.enc`,
+      passphrase set and copied to a password manager) + `.sha256`
+      and `.hmac` sidecars
       exist outside `public_html` (default `~/backups`, permissions
       700/600, 14-day prune active); `backup.php --verify <dump>`
       passes; cron scheduled; one restore tested into a disposable
@@ -543,9 +654,16 @@ screen shows a one-time **Create Administrator Account** form.
 ## 13. Troubleshooting
 
 - **"Unauthorized" right after login:** the `Authorization` header is
-  being stripped. Confirm `php-backend/.htaccess` exists with
-  `CGIPassAuth On` and the `SetEnvIf Authorization` line (zip extraction
-  can overwrite it — see step 4).
+  being stripped. Confirm `php-backend/.htaccess` (and the root
+  `public_html/.htaccess` from `dist/`) exists with the
+  `SetEnvIf Authorization "(.*)" HTTP_AUTHORIZATION=$1` line — that
+  line is what forwards the header. **`CGIPassAuth On` must stay
+  commented out / disabled as shipped**: on LiteSpeed (Hostinger) that
+  directive returns **403 for the whole site**, which is why the
+  shipped `.htaccess` files disable it. Do not "fix" a login problem by
+  enabling it; only enable it if the host is plain Apache CGI *and*
+  the host's own documentation says to. Zip extraction can overwrite
+  `.htaccess` — see step 4.
 - **404 on `/api/...` or on page refresh:** root `.htaccess` missing or
   `mod_rewrite` off. Confirm `public_html/.htaccess` came from `dist/`.
 - **Storefront shows 0 items logged out, POS works logged in:** the

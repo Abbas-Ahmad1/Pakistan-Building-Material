@@ -18,6 +18,9 @@ class Response
         'idempotency_request_hash' => true,
         'source_ip' => true,
         'password_hash' => true,
+        // SEC-03: keyed CNIC lookup hash (migration 031) is a
+        // server-side index value, never an API field.
+        'receiver_cnic_hash' => true,
         // Generated uniqueness markers (migration 023), not API fields.
         'main_marker' => true,
         'open_cashier_id' => true,

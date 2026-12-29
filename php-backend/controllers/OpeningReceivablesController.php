@@ -87,13 +87,11 @@ class OpeningReceivablesController
         // same contract as branch transfers) replays the original
         // result; without a key, a repeated non-empty source_reference
         // for the same customer+branch is refused 409 below.
-        $idempotencyKey = Idempotency::parseKey($request);
-        $idempotencyHash = $idempotencyKey !== null
-            ? Idempotency::requestHash(
-                ['scope' => 'opening_receivable', 'user_id' => (int)$session['userId'], 'customer_id' => $customerId],
-                $request->body()
-            )
-            : null;
+        $idempotencyKey = Idempotency::requireKey($request, 'record an opening receivable');
+        $idempotencyHash = Idempotency::requestHash(
+            ['scope' => 'opening_receivable', 'user_id' => (int)$session['userId'], 'customer_id' => $customerId],
+            $request->body()
+        );
         $pdo = Database::getConnection();
         if ($idempotencyKey !== null) {
             $record = Idempotency::findRecord($pdo, 'opening_receivable', $idempotencyKey, $idempotencyHash);

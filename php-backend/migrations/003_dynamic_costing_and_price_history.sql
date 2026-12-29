@@ -81,6 +81,18 @@ VALUES ('inventory_costing_method', 'FIFO')
 ON DUPLICATE KEY UPDATE `value` = `value`;
 
 -- 6. Initial Seed: Create legacy opening batches for existing stock so existing inventory works seamlessly with FIFO
+-- DB-03: the NOT EXISTS guard makes this statement replay-safe. The
+-- migrator records each statement only after it commits, so a crash
+-- between this INSERT committing and its tracking row being written
+-- replays it on rerun; unguarded, that doubled every opening stock
+-- layer (phantom FIFO quantity at the same cost). The deterministic
+-- BATCH-INIT-<branch>-<product> number is the identity of the
+-- opening layer, exactly as seed-demo.sql already guards it.
+-- NOTE: editing this already-applied migration is the one audited
+-- exception to "never edit applied migrations": Migrator carries
+-- the superseded statement hash so databases that recorded the old
+-- text are not reported as drifted, and the guard only ever skips
+-- rows the old text would have duplicated.
 INSERT INTO `inventory_batches` (
   `product_id`, `branch_id`, `supplier_id`, `purchase_id`, `batch_number`,
   `unit_cost`, `initial_quantity`, `remaining_quantity`, `received_date`, `notes`
@@ -98,4 +110,10 @@ SELECT
   'Initial opening stock layer from system migration'
 FROM `branch_stocks` bs
 INNER JOIN `products` p ON bs.`product_id` = p.`id`
-WHERE bs.`current_stock` > 0;
+WHERE bs.`current_stock` > 0
+  AND NOT EXISTS (
+    SELECT 1 FROM `inventory_batches` x
+    WHERE x.`batch_number` = CONCAT('BATCH-INIT-', bs.`branch_id`, '-', bs.`product_id`)
+      AND x.`product_id` = bs.`product_id`
+      AND x.`branch_id` = bs.`branch_id`
+  );

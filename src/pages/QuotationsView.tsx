@@ -16,6 +16,7 @@ import { useSettings } from '../context/SettingsContext';
 import { useAuth } from '../context/AuthContext';
 import { Product, Customer } from '../types';
 import { idempotencyKeyFor, IdempotencyRef } from '../utils/idempotency';
+import { formatMoney } from '../utils/format';
 
 // Print HTML is built as a string and written into an iframe document,
 // so every interpolated field must be escaped (React does not help here).
@@ -27,6 +28,20 @@ const escapeHtml = (value: unknown): string =>
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
 
+// Same footer rule as the invoice bill (Abbas, 2026-12-20): no
+// "Thank you for your business!" on printed documents, even if an old
+// settings value still contains it; the rest of the footer stays.
+const cleanInvoiceFooter = (value?: string | null): string =>
+  (value || '')
+    .replace(/thank you for your business!?/gi, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+
+// Legacy quotations stored the loading fee as a "[loading_fee:123]"
+// marker at the end of notes; never print/show that marker.
+const cleanQuotationNotes = (value?: string | null): string =>
+  (value || '').replace(/\s*\[loading_fee:[0-9]+(?:\.[0-9]{1,2})?\]\s*$/, '').trim();
+
 export const QuotationsView: React.FC = () => {
   const { settings } = useSettings();
   const { user } = useAuth();
@@ -35,7 +50,12 @@ export const QuotationsView: React.FC = () => {
   const convertIdempotencyRef = useRef<IdempotencyRef>(null);
 
   const [quotations, setQuotations] = useState<any[]>([]);
-  const [products, setProducts] = useState<Product[]>([]);
+  // FE-03: product picker is a server typeahead (search + total), not
+  // the first 300 catalog rows filtered in the browser.
+  const [pickerProducts, setPickerProducts] = useState<Product[]>([]);
+  const [pickerTotal, setPickerTotal] = useState<number | null>(null);
+  const [pickerLoading, setPickerLoading] = useState(false);
+  const [pickerError, setPickerError] = useState<string | null>(null);
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   // Item 16 pagination (tolerant): backend may send `total`; until then
@@ -144,23 +164,48 @@ export const QuotationsView: React.FC = () => {
 
   const fetchCatalog = async () => {
     try {
-      const [prodRes, custRes] = await Promise.all([
-        apiRequest<Product[]>('/api/products?limit=300'),
-        apiRequest<Customer[]>('/api/customers'),
-      ]);
+      const custRes = await apiRequest<Customer[]>('/api/customers');
       // Item 22: catalog failures must not look like an empty catalog
       // inside the create-quotation form.
-      const failures: string[] = [];
-      if (prodRes.success && prodRes.data) setProducts(prodRes.data);
-      else failures.push(prodRes.message || 'Products could not be loaded for the quotation form.');
       if (custRes.success && custRes.data) setCustomers(custRes.data);
-      else failures.push(custRes.message || 'Customers could not be loaded for the quotation form.');
-      if (failures.length) setPageError(failures.join(' '));
+      else setPageError(custRes.message || 'Customers could not be loaded for the quotation form.');
     } catch (err) {
       console.error('Error loading catalog:', err);
-      setPageError('Products/customers could not be loaded for the quotation form. Please refresh.');
+      setPageError('Customers could not be loaded for the quotation form. Please refresh.');
     }
   };
+
+  // Server typeahead for the create-quotation product picker.
+  const pickerSeqRef = useRef(0);
+  useEffect(() => {
+    const term = productSearch.trim();
+    if (!term) {
+      setPickerProducts([]);
+      setPickerTotal(null);
+      setPickerError(null);
+      setPickerLoading(false);
+      return;
+    }
+    const seq = ++pickerSeqRef.current;
+    setPickerLoading(true);
+    const timer = setTimeout(async () => {
+      const res = await apiRequest<Product[]>(
+        `/api/products?limit=20&search=${encodeURIComponent(term)}`
+      );
+      if (seq !== pickerSeqRef.current) return;
+      setPickerLoading(false);
+      if (res.success && res.data) {
+        setPickerProducts(res.data);
+        setPickerTotal(res.total !== undefined && res.total !== null ? Number(res.total) : res.data.length);
+        setPickerError(null);
+      } else {
+        setPickerProducts([]);
+        setPickerTotal(null);
+        setPickerError(res.message || 'Product search failed. Please try again.');
+      }
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [productSearch]);
 
   useEffect(() => {
     fetchQuotations();
@@ -363,20 +408,27 @@ export const QuotationsView: React.FC = () => {
       minute: '2-digit',
       hour12: true,
     });
-    const fullDateTime = `${escapeHtml(formattedQuoteDate)} • ${escapeHtml(formattedQuoteTime)}`;
     const validUntilDate = new Date(q.valid_until).toLocaleDateString('en-PK', {
       year: 'numeric',
       month: 'short',
       day: 'numeric',
     });
+    // Printed-on is when this copy is printed, not the quotation date.
+    const printedOn = new Date().toLocaleString('en-PK', {
+      year: 'numeric', month: 'short', day: 'numeric',
+      hour: '2-digit', minute: '2-digit', hour12: true,
+    });
+    const loadingFee = Number(q.loading_fee || 0);
+    const printNotes = cleanQuotationNotes(q.notes);
+    const printFooter = cleanInvoiceFooter(settings.invoice_footer) || 'Rates are subject to market fluctuations.';
 
     const itemsHtml = (q.items || []).map((it: any, idx: number) => `
       <tr>
         <td style="border: 1px solid #9ca3af; padding: 6px 8px; text-align: center;">${idx + 1}</td>
         <td style="border: 1px solid #9ca3af; padding: 6px 8px;"><strong>${escapeHtml(it.product_name)}</strong> ${it.sku ? `<br><span style="font-size: 10px; color: #6b7280;">SKU: ${escapeHtml(it.sku)}</span>` : ''}</td>
         <td style="border: 1px solid #9ca3af; padding: 6px 8px; text-align: center;">${Number(it.quantity) || 0} ${escapeHtml(it.unit || 'pcs')}</td>
-        <td style="border: 1px solid #9ca3af; padding: 6px 8px; text-align: right;">Rs. ${Number(it.unit_price || 0).toLocaleString()}</td>
-        <td style="border: 1px solid #9ca3af; padding: 6px 8px; text-align: right; font-weight: bold;">Rs. ${Number(it.line_total || 0).toLocaleString()}</td>
+        <td style="border: 1px solid #9ca3af; padding: 6px 8px; text-align: right;">Rs. ${formatMoney(it.unit_price || 0)}</td>
+        <td style="border: 1px solid #9ca3af; padding: 6px 8px; text-align: right; font-weight: bold;">Rs. ${formatMoney(it.line_total || 0)}</td>
       </tr>
     `).join('');
 
@@ -395,7 +447,7 @@ export const QuotationsView: React.FC = () => {
         color: #4b5563;
       }
       @bottom-left {
-        content: "Printed: ${escapeHtml(fullDateTime)}";
+        content: "Printed: ${escapeHtml(printedOn)}";
         font-size: 9px;
         color: #6b7280;
       }
@@ -482,6 +534,7 @@ export const QuotationsView: React.FC = () => {
         <div style="color: #4b5563; font-size: 11px;">Date: <strong>${escapeHtml(formattedQuoteDate)}</strong></div>
         <div style="color: #4b5563; font-size: 11px;">Time: <strong>${escapeHtml(formattedQuoteTime)}</strong></div>
         <div style="color: #b45309; font-size: 11px; font-weight: bold;">Valid Until: ${escapeHtml(validUntilDate)}</div>
+        ${q.status ? `<div style="color: #4b5563; font-size: 11px;">Status: <strong>${escapeHtml(q.status)}</strong></div>` : ''}
       </td>
     </tr>
   </table>
@@ -515,14 +568,15 @@ export const QuotationsView: React.FC = () => {
   </table>
 
   <table class="totals-tbl">
-    <tr><td>Subtotal:</td><td style="text-align: right;">Rs. ${Number(q.subtotal || 0).toLocaleString()}</td></tr>
-    ${q.discount_amount > 0 ? `<tr><td style="color: #b91c1c;">Discount:</td><td style="text-align: right; color: #b91c1c;">-Rs. ${Number(q.discount_amount).toLocaleString()}</td></tr>` : ''}
-    <tr class="grand-row"><td>ESTIMATED TOTAL:</td><td style="text-align: right;">Rs. ${Number(q.grand_total || 0).toLocaleString()}</td></tr>
+    <tr><td>Subtotal:</td><td style="text-align: right;">Rs. ${formatMoney(q.subtotal || 0)}</td></tr>
+    ${loadingFee > 0 ? `<tr><td>Loading / Unloading Fee:</td><td style="text-align: right;">Rs. ${formatMoney(loadingFee)}</td></tr>` : ''}
+    ${q.discount_amount > 0 ? `<tr><td style="color: #b91c1c;">Discount:</td><td style="text-align: right; color: #b91c1c;">-Rs. ${formatMoney(q.discount_amount)}</td></tr>` : ''}
+    <tr class="grand-row"><td>ESTIMATED TOTAL:</td><td style="text-align: right;">Rs. ${formatMoney(q.grand_total || 0)}</td></tr>
   </table>
 
-  ${q.notes ? `
+  ${printNotes ? `
     <div style="margin-top: 15px; padding: 8px 12px; background: #fffbeb; border: 1px solid #fde68a; border-radius: 4px; font-size: 11px;">
-      <strong>Terms & Conditions:</strong> ${escapeHtml(q.notes)}
+      <strong>Terms & Conditions:</strong> ${escapeHtml(printNotes)}
     </div>
   ` : ''}
 
@@ -534,9 +588,9 @@ export const QuotationsView: React.FC = () => {
   </table>
 
   <div class="footer">
-    ${escapeHtml(settings.invoice_footer || 'Rates are subject to market fluctuations.')}<br>
-    Store Helpline: ${escapeHtml(settings.phone)} • Printed on: ${escapeHtml(fullDateTime)}
-    <div style="font-size: 9.5px; color: #6b7280; margin-top: 4px;">Page 1 of 1 • Official Quotation Estimate</div>
+    ${escapeHtml(printFooter)}<br>
+    Store Helpline: ${escapeHtml(settings.phone)} • Printed on: ${escapeHtml(printedOn)}
+    <div style="font-size: 9.5px; color: #6b7280; margin-top: 4px;">Official Quotation Estimate</div>
   </div>
 </body>
 </html>`;
@@ -741,16 +795,7 @@ export const QuotationsView: React.FC = () => {
     }
   };
 
-  const filteredProducts = productSearch.trim()
-    ? products
-        .filter(
-          (p) =>
-            p.name.toLowerCase().includes(productSearch.toLowerCase()) ||
-            p.sku.toLowerCase().includes(productSearch.toLowerCase()) ||
-            (p.brand && p.brand.toLowerCase().includes(productSearch.toLowerCase()))
-        )
-        .slice(0, 6)
-    : [];
+  const filteredProducts = productSearch.trim() ? pickerProducts : [];
 
   return (
     <div className="flex-1 p-3 sm:p-6 lg:p-8 bg-stone-50 overflow-y-auto space-y-6">
@@ -1117,10 +1162,18 @@ export const QuotationsView: React.FC = () => {
                   </h4>
                 </div>
 
-                {products.length >= 300 && (
-                  <p className="text-[11px] font-semibold text-amber-800">
-                    Only the first 300 products are loaded for this picker — if an item is missing, check the Products screen.
+                {pickerError && (
+                  <p role="alert" className="text-[11px] font-semibold text-red-700">{pickerError}</p>
+                )}
+                {productSearch.trim() && !pickerLoading && !pickerError && pickerTotal !== null && (
+                  <p className="text-[11px] text-stone-500">
+                    {pickerTotal === 0
+                      ? `No products match "${productSearch.trim()}".`
+                      : `Showing ${pickerProducts.length} of ${pickerTotal} matching products${pickerTotal > pickerProducts.length ? ' — type more to narrow the list' : ''}.`}
                   </p>
+                )}
+                {pickerLoading && (
+                  <p className="text-[11px] text-stone-500">Searching products...</p>
                 )}
                 <div className="relative">
                   <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-stone-400" />
@@ -1397,6 +1450,11 @@ export const QuotationsView: React.FC = () => {
                   <div className="text-stone-500">
                     Valid Until: {new Date(viewingQuotation.valid_until).toLocaleDateString('en-PK')}
                   </div>
+                  {viewingQuotation.status && (
+                    <div className="text-stone-500">
+                      Status: <span className="font-bold text-stone-800">{viewingQuotation.status}</span>
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -1437,10 +1495,16 @@ export const QuotationsView: React.FC = () => {
                   <span className="text-stone-500">Subtotal:</span>
                   <span>Rs. {Number(viewingQuotation.subtotal).toLocaleString()}</span>
                 </div>
+                {Number(viewingQuotation.loading_fee || 0) > 0 && (
+                  <div className="flex justify-between">
+                    <span className="text-stone-500">Loading / Unloading Fee:</span>
+                    <span>Rs. {formatMoney(viewingQuotation.loading_fee)}</span>
+                  </div>
+                )}
                 {viewingQuotation.discount_amount > 0 && (
                   <div className="flex justify-between text-rose-700">
                     <span>Discount:</span>
-                    <span>- Rs. {Number(viewingQuotation.discount_amount).toLocaleString()}</span>
+                    <span>- Rs. {formatMoney(viewingQuotation.discount_amount)}</span>
                   </div>
                 )}
                 <div className="flex justify-between font-black text-sm text-stone-900 pt-1 border-t">
@@ -1452,9 +1516,9 @@ export const QuotationsView: React.FC = () => {
               </div>
 
               {/* Terms */}
-              {viewingQuotation.notes && (
+              {cleanQuotationNotes(viewingQuotation.notes) && (
                 <div className="p-3 bg-stone-50 rounded border border-stone-200 text-[11px] text-stone-600">
-                  <strong>Terms & Conditions:</strong> {viewingQuotation.notes}
+                  <strong>Terms & Conditions:</strong> {cleanQuotationNotes(viewingQuotation.notes)}
                 </div>
               )}
 

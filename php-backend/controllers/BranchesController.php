@@ -6,6 +6,7 @@ namespace App\Controllers;
 use App\Core\Auth;
 use App\Core\Database;
 use App\Core\Idempotency;
+use App\Core\Quantity;
 use App\Core\Request;
 use App\Core\Response;
 use PDO;
@@ -573,7 +574,20 @@ class BranchesController
             $row['total_invoices'] = (int)$row['total_invoices'];
         }
 
-        Response::success($data);
+        // BIZ-14: label the basis prominently instead of silently
+        // differing from P&L. These figures are SALE-DATE basis at
+        // current net values (a later return/void restates the sale
+        // period); Profit & Loss is EVENT-PERIOD basis (returns and
+        // voids count in the period they were recorded). Aligning
+        // the two is an owner decision — not changed here.
+        foreach ($data as &$row) {
+            $row['basis'] = 'SALE_DATE_CURRENT_NET';
+        }
+        unset($row);
+        Response::success($data, '', 200, [
+            'basis' => 'SALE_DATE_CURRENT_NET',
+            'basis_note' => 'Branch analytics use sale-date basis at current net values: a later return or void restates the original sale period. Profit & Loss uses event-period basis (returns/voids in the period recorded), so totals can differ for the same dates.',
+        ]);
     }
 
     /**
@@ -617,16 +631,15 @@ class BranchesController
             }
             $pRaw = $it['product_id'] ?? 0;
             $pId = is_int($pRaw) || (is_string($pRaw) && preg_match('/^\d+$/', trim($pRaw))) ? (int)$pRaw : 0;
-            $qRaw = $it['quantity'] ?? 0;
-            // Reject non-numeric, boolean, INF/NAN (JSON 1e999) and
-            // absurd quantities instead of casting them into stock.
-            $qty = (is_int($qRaw) || is_float($qRaw) || (is_string($qRaw) && is_numeric(trim($qRaw))))
-                ? (float)$qRaw : NAN;
-            if ($pId <= 0 || !is_finite($qty) || $qty <= 0 || $qty > 1000000000) {
-                Response::error('Each transfer item needs a product and quantity greater than zero.', 422);
+            // BIZ-11: shared 2dp quantity validator (also rejects
+            // boolean/INF/NAN/absurd values instead of casting
+            // them into stock).
+            $qty = Quantity::positive($it['quantity'] ?? null);
+            if ($pId <= 0 || $qty === null) {
+                Response::error('Each transfer item needs a product and a quantity greater than zero with at most 2 decimal places.', 422);
                 return;
             }
-            $qtyByProduct[$pId] = ($qtyByProduct[$pId] ?? 0) + $qty;
+            $qtyByProduct[$pId] = round(($qtyByProduct[$pId] ?? 0) + $qty, 2);
         }
         // Deterministic product order: every transfer locks stock
         // and batches in the same sequence, whatever order the
@@ -636,13 +649,11 @@ class BranchesController
         $pdo = Database::getConnection();
         // Idempotency (major 12): a retried transfer must not move
         // the same stock twice.
-        $idempotencyKey = Idempotency::parseKey($request);
-        $idempotencyHash = $idempotencyKey !== null
-            ? Idempotency::requestHash(
-                ['scope' => 'branch_transfer', 'user_id' => (int)$session['userId']],
-                $request->body()
-            )
-            : null;
+        $idempotencyKey = Idempotency::requireKey($request, 'transfer stock between branches');
+        $idempotencyHash = Idempotency::requestHash(
+            ['scope' => 'branch_transfer', 'user_id' => (int)$session['userId']],
+            $request->body()
+        );
         if ($idempotencyKey !== null) {
             $record = Idempotency::findRecord($pdo, 'branch_transfer', $idempotencyKey, $idempotencyHash);
             if ($record !== null) {

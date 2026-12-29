@@ -9,6 +9,7 @@ use App\Core\Idempotency;
 use App\Core\PhoneNumber;
 use App\Core\Request;
 use App\Core\Response;
+use App\Core\SearchHelper;
 use PDO;
 
 /**
@@ -71,9 +72,10 @@ class PaintCardsController
         $paidStmt->execute($bindings);
         $paidOut = (float)$paidStmt->fetchColumn();
 
+        // BIZ-16: reversed settlements no longer settle the claim.
         $settledStmt = $pdo->prepare(
             "SELECT COALESCE(SUM(amount), 0) FROM paint_card_claim_settlements
-             WHERE supplier_id = ?" . $branchSql
+             WHERE supplier_id = ? AND status = 'ACTIVE'" . $branchSql
         );
         $settledStmt->execute($bindings);
         $settled = (float)$settledStmt->fetchColumn();
@@ -113,7 +115,17 @@ class PaintCardsController
         if (preg_match('/^\d{4}-\d{2}$/', $month) !== 1) {
             $month = date('Y-m');
         }
+        // FE-01 pagination: limit/offset page the card returns and
+        // settlements_limit/settlements_offset page the claim receipts.
+        // Defaults (200 / 100, offset 0) preserve the old behaviour for
+        // callers that send nothing; `total` / `settlements_total` in
+        // the response say how many rows match in all, so the UI can
+        // offer Load More instead of silently truncating.
         $limit = max(1, min(500, (int)$request->query('limit', 200)));
+        $offset = max(0, (int)$request->query('offset', 0));
+        $settlementsLimit = max(1, min(500, (int)$request->query('settlements_limit', 100)));
+        $settlementsOffset = max(0, (int)$request->query('settlements_offset', 0));
+        $search = trim((string)$request->query('search', ''));
 
         $where = ' WHERE 1=1';
         $bindings = [];
@@ -129,6 +141,23 @@ class PaintCardsController
             $where .= ' AND r.status = :status COLLATE utf8mb4_unicode_ci';
             $bindings[':status'] = $status;
         }
+        if ($search !== '') {
+            $where .= ' AND (' . SearchHelper::clause('r.paid_to_name', ':search_1')
+                . ' OR ' . SearchHelper::clause('r.paid_to_mobile', ':search_2')
+                . ' OR ' . SearchHelper::clause('r.card_number', ':search_3')
+                . ' OR ' . SearchHelper::clause('s.company', ':search_4')
+                . ' OR ' . SearchHelper::clause('s.name', ':search_5') . ')';
+            foreach ([':search_1', ':search_2', ':search_3', ':search_4', ':search_5'] as $k) {
+                $bindings[$k] = SearchHelper::contains($search);
+            }
+        }
+
+        $countStmt = $pdo->prepare(
+            "SELECT COUNT(*) FROM paint_card_returns r
+             JOIN suppliers s ON s.id = r.supplier_id" . $where
+        );
+        $countStmt->execute($bindings);
+        $total = (int)$countStmt->fetchColumn();
 
         $stmt = $pdo->prepare(
             "SELECT r.*, s.company AS supplier_company, s.name AS supplier_name,
@@ -138,12 +167,13 @@ class PaintCardsController
              LEFT JOIN branches b ON b.id = r.branch_id
              LEFT JOIN users u ON u.id = r.created_by"
             . $where .
-            " ORDER BY r.return_date DESC, r.id DESC LIMIT :limit"
+            " ORDER BY r.return_date DESC, r.id DESC LIMIT :limit OFFSET :offset"
         );
         foreach ($bindings as $k => $v) {
             $stmt->bindValue($k, $v);
         }
         $stmt->bindValue(':limit', $limit, PDO::PARAM_INT);
+        $stmt->bindValue(':offset', $offset, PDO::PARAM_INT);
         $stmt->execute();
         $returns = $stmt->fetchAll(PDO::FETCH_ASSOC);
         foreach ($returns as &$r) {
@@ -154,42 +184,81 @@ class PaintCardsController
         }
         unset($r);
 
-        // Per-supplier claim position in scope (all-time).
-        $claimWhere = $branchScope !== null ? ' WHERE r.branch_id = :branch_scope' : '';
-        $claimBindings = $branchScope !== null ? [':branch_scope' => $branchScope] : [];
-        $claimStmt = $pdo->prepare(
-            "SELECT s.id AS supplier_id, s.company, s.name,
+        // Per-supplier claim position (all-time). BIZ-15: a
+        // settlement is capped against the GLOBAL claim, so booking
+        // it in a branch that paid out less used to drive that
+        // branch's claim negative. Settlements are therefore
+        // ALLOCATED to branches FIFO (oldest payout branch first)
+        // for reporting: every branch claim stays >= 0 and the
+        // branch claims sum to the global claim. The settlement row
+        // itself keeps the branch/shift where cash was received.
+        $payoutStmt = $pdo->query(
+            "SELECT r.supplier_id, r.branch_id, s.company, s.name,
                     COUNT(r.id) AS cards_count,
                     COALESCE(SUM(r.card_amount), 0) AS total_paid_out,
-                    COALESCE((SELECT SUM(st.amount) FROM paint_card_claim_settlements st
-                              WHERE st.supplier_id = s.id"
-                    . ($branchScope !== null ? ' AND st.branch_id = :branch_scope2' : '') .
-                    "), 0) AS claim_received
+                    MIN(r.return_date) AS first_payout_date
              FROM paint_card_returns r
-             JOIN suppliers s ON s.id = r.supplier_id"
-            . $claimWhere .
-            ($claimWhere === '' ? ' WHERE' : ' AND') . " r.status = 'ACTIVE'
-             GROUP BY s.id, s.company, s.name
-             ORDER BY s.company ASC"
+             JOIN suppliers s ON s.id = r.supplier_id
+             WHERE r.status = 'ACTIVE'
+             GROUP BY r.supplier_id, r.branch_id, s.company, s.name"
         );
-        foreach ($claimBindings as $k => $v) {
-            $claimStmt->bindValue($k, $v);
+        $settledBySupplier = [];
+        foreach ($pdo->query(
+            "SELECT supplier_id, COALESCE(SUM(amount), 0) AS settled
+             FROM paint_card_claim_settlements
+             WHERE status = 'ACTIVE' GROUP BY supplier_id"
+        )->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $settledBySupplier[(int)$row['supplier_id']] = (float)$row['settled'];
         }
-        if ($branchScope !== null) {
-            $claimStmt->bindValue(':branch_scope2', $branchScope);
+        $payoutsBySupplier = [];
+        foreach ($payoutStmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $payoutsBySupplier[(int)$row['supplier_id']][] = $row;
         }
-        $claimStmt->execute();
-        $claims = $claimStmt->fetchAll(PDO::FETCH_ASSOC);
-        foreach ($claims as &$c) {
-            $c['supplier_id'] = (int)$c['supplier_id'];
-            $c['cards_count'] = (int)$c['cards_count'];
-            $c['total_paid_out'] = (float)$c['total_paid_out'];
-            $c['claim_received'] = (float)$c['claim_received'];
-            $c['claim_outstanding'] = round($c['total_paid_out'] - $c['claim_received'], 2);
+        $claims = [];
+        foreach ($payoutsBySupplier as $supplierId => $branchRows) {
+            usort($branchRows, static fn($a, $b) =>
+                [$a['first_payout_date'], (int)$a['branch_id']]
+                <=> [$b['first_payout_date'], (int)$b['branch_id']]);
+            $settledLeft = $settledBySupplier[$supplierId] ?? 0.0;
+            foreach ($branchRows as $row) {
+                $paidOut = round((float)$row['total_paid_out'], 2);
+                $allocated = round(min($paidOut, max(0.0, $settledLeft)), 2);
+                $settledLeft = round($settledLeft - $allocated, 2);
+                if ($branchScope !== null && (int)$row['branch_id'] !== $branchScope) {
+                    continue;
+                }
+                $claims[] = [
+                    'supplier_id' => $supplierId,
+                    'branch_id' => (int)$row['branch_id'],
+                    'company' => $row['company'],
+                    'name' => $row['name'],
+                    'cards_count' => (int)$row['cards_count'],
+                    'total_paid_out' => $paidOut,
+                    'claim_received' => $allocated,
+                    'claim_outstanding' => round($paidOut - $allocated, 2),
+                ];
+            }
         }
-        unset($c);
         // MariaDB cannot ORDER BY an expression over aggregate aliases,
-        // so sort by outstanding claim here instead.
+        // so sort by outstanding claim here instead. When no branch
+        // scope is selected the per-branch rows are merged back to
+        // one row per supplier for the existing UI.
+        if ($branchScope === null) {
+            $merged = [];
+            foreach ($claims as $c) {
+                $sid = $c['supplier_id'];
+                if (!isset($merged[$sid])) {
+                    $merged[$sid] = $c;
+                    $merged[$sid]['branch_id'] = null;
+                } else {
+                    $merged[$sid]['cards_count'] += $c['cards_count'];
+                    $merged[$sid]['total_paid_out'] = round($merged[$sid]['total_paid_out'] + $c['total_paid_out'], 2);
+                    $merged[$sid]['claim_received'] = round($merged[$sid]['claim_received'] + $c['claim_received'], 2);
+                    $merged[$sid]['claim_outstanding'] = round($merged[$sid]['claim_outstanding'] + $c['claim_outstanding'], 2);
+                }
+            }
+            $claims = array_values($merged);
+        }
         usort($claims, static fn($a, $b) => $b['claim_outstanding'] <=> $a['claim_outstanding']);
 
         // Monthly summary for the requested month, same branch scope.
@@ -210,7 +279,8 @@ class PaintCardsController
         $monthSettledStmt = $pdo->prepare(
             "SELECT COALESCE(SUM(amount), 0) AS received
              FROM paint_card_claim_settlements
-             WHERE DATE_FORMAT(settlement_date, '%Y-%m') COLLATE utf8mb4_unicode_ci = :month" . $monthBranch
+             WHERE status = 'ACTIVE'
+               AND DATE_FORMAT(settlement_date, '%Y-%m') COLLATE utf8mb4_unicode_ci = :month" . $monthBranch
         );
         $monthSettledStmt->execute($monthBindings);
         $monthReceived = (float)$monthSettledStmt->fetchColumn();
@@ -239,9 +309,20 @@ class PaintCardsController
              LEFT JOIN branches b ON b.id = st.branch_id
              LEFT JOIN users u ON u.id = st.created_by"
             . $settleWhere .
-            " ORDER BY st.settlement_date DESC, st.id DESC LIMIT 100"
+            " ORDER BY st.settlement_date DESC, st.id DESC LIMIT :settle_limit OFFSET :settle_offset"
         );
-        $settleStmt->execute($settleBindings);
+        foreach ($settleBindings as $k => $v) {
+            $settleStmt->bindValue($k, $v);
+        }
+        $settleStmt->bindValue(':settle_limit', $settlementsLimit, PDO::PARAM_INT);
+        $settleStmt->bindValue(':settle_offset', $settlementsOffset, PDO::PARAM_INT);
+        $settleStmt->execute();
+
+        $settleCountStmt = $pdo->prepare(
+            "SELECT COUNT(*) FROM paint_card_claim_settlements st" . $settleWhere
+        );
+        $settleCountStmt->execute($settleBindings);
+        $settlementsTotal = (int)$settleCountStmt->fetchColumn();
         $settlements = $settleStmt->fetchAll(PDO::FETCH_ASSOC);
         foreach ($settlements as &$st) {
             $st['id'] = (int)$st['id'];
@@ -261,6 +342,10 @@ class PaintCardsController
         unset($s);
 
         Response::success($returns, '', 200, [
+            'total' => $total,
+            'limit' => $limit,
+            'offset' => $offset,
+            'settlements_total' => $settlementsTotal,
             'claims_by_supplier' => $claims,
             'settlements' => $settlements,
             'suppliers' => $suppliers,
@@ -270,6 +355,7 @@ class PaintCardsController
                 'paid_out' => (float)$monthReturns['paid_out'],
                 'claim_received' => $monthReceived,
                 'claim_outstanding' => round($totalOutstanding, 2),
+                'claim_basis' => 'Settlements are allocated to branches oldest-payout-first, so a branch claim never goes negative; the global claim is payouts minus active settlements.',
             ],
         ]);
     }
@@ -285,13 +371,11 @@ class PaintCardsController
     {
         $session = Auth::requireAuth($request);
         $isAdmin = ($session['role'] ?? '') === 'ADMIN';
-        $idempotencyKey = Idempotency::parseKey($request);
-        $idempotencyHash = $idempotencyKey !== null
-            ? Idempotency::requestHash(
-                ['scope' => 'paint_card_return', 'user_id' => (int)$session['userId']],
-                $request->body()
-            )
-            : null;
+        $idempotencyKey = Idempotency::requireKey($request, 'record a paint card return');
+        $idempotencyHash = Idempotency::requestHash(
+            ['scope' => 'paint_card_return', 'user_id' => (int)$session['userId']],
+            $request->body()
+        );
         $pdo = Database::getConnection();
 
         if ($idempotencyKey !== null) {
@@ -535,13 +619,11 @@ class PaintCardsController
     {
         $session = Auth::requireAuth($request);
         $isAdmin = ($session['role'] ?? '') === 'ADMIN';
-        $idempotencyKey = Idempotency::parseKey($request);
-        $idempotencyHash = $idempotencyKey !== null
-            ? Idempotency::requestHash(
-                ['scope' => 'paint_card_settlement', 'user_id' => (int)$session['userId']],
-                $request->body()
-            )
-            : null;
+        $idempotencyKey = Idempotency::requireKey($request, 'record a paint card settlement');
+        $idempotencyHash = Idempotency::requestHash(
+            ['scope' => 'paint_card_settlement', 'user_id' => (int)$session['userId']],
+            $request->body()
+        );
         $pdo = Database::getConnection();
 
         if ($idempotencyKey !== null) {
@@ -566,6 +648,13 @@ class PaintCardsController
         ];
         $method = $methods[$methodRaw] ?? null;
         $note = trim((string)$request->body('note', '')) ?: null;
+        // BIZ-15: an 'Adjusted in Purchase Bill' settlement must
+        // name the bill it was adjusted against, or the claim and
+        // the supplier payable can never be reconciled. Accept a
+        // purchase_id (validated against this supplier below) or a
+        // free-text bill_reference; stored in the note.
+        $billReference = trim((string)$request->body('bill_reference', ''));
+        $billPurchaseId = (int)$request->body('purchase_id', 0);
         $today = date('Y-m-d');
         $settlementDate = self::parseDate($request->body('settlement_date', $today));
 
@@ -589,6 +678,11 @@ class PaintCardsController
         }
         if ($method === null) {
             Response::error('Method must be Cash, Bank, or Adjusted in Purchase Bill.', 422);
+            return;
+        }
+        if ($method === 'Adjusted in Purchase Bill'
+            && $billReference === '' && $billPurchaseId <= 0) {
+            Response::error('Adjusted in Purchase Bill settlement needs the bill reference (purchase bill number) it was adjusted against.', 422);
             return;
         }
         if ($settlementDate === null || $settlementDate > $today) {
@@ -617,6 +711,26 @@ class PaintCardsController
                 Database::rollBack();
                 Response::error('Selected paint company / supplier was not found.', 422);
                 return;
+            }
+
+            if ($method === 'Adjusted in Purchase Bill' && $billPurchaseId > 0) {
+                $billStmt = $pdo->prepare(
+                    "SELECT purchase_number FROM purchases
+                     WHERE id = ? AND supplier_id = ? LOCK IN SHARE MODE"
+                );
+                $billStmt->execute([$billPurchaseId, $supplierId]);
+                $billNumber = $billStmt->fetchColumn();
+                if ($billNumber === false) {
+                    Database::rollBack();
+                    Response::error('The referenced purchase bill does not belong to this supplier.', 422);
+                    return;
+                }
+                $billReference = (string)$billNumber;
+            }
+            if ($method === 'Adjusted in Purchase Bill' && $billReference !== '') {
+                $note = trim('Bill ref: ' . $billReference
+                    . ($note !== null ? ' — ' . $note : ''));
+                $note = substr($note, 0, 255);
             }
 
             $outstanding = self::outstandingClaim($pdo, $supplierId, null);
@@ -694,6 +808,93 @@ class PaintCardsController
         ], 'Claim receipt recorded.', 201);
     }
 
+    /**
+     * POST /api/paint-cards/settlements/{id}/reverse (ADMIN only,
+     * BIZ-16). A wrong claim receipt used to be permanent. The row
+     * flips to REVERSED with reason/audit and stops settling the
+     * claim. Cash: if the receiving shift is still OPEN the drawer
+     * term drops out there; if it is closed, the cash is handed
+     * back from the ADMIN's current OPEN shift in the branch
+     * (reversal_shift_id) so the closed Z-report never changes.
+     * Bank / Adjusted settlements never touched the drawer.
+     */
+    public function reverseSettlement(Request $request, array $params = []): void
+    {
+        $session = Auth::requireAuth($request);
+        Auth::requireAdmin($session);
+        $id = (int)($params['id'] ?? 0);
+        $reason = trim((string)$request->body('reason', ''));
+        if ($reason === '') {
+            Response::error('A reason is required to reverse a claim settlement.', 422);
+            return;
+        }
+        $pdo = Database::getConnection();
+        Database::beginTransaction();
+        try {
+            $stmt = $pdo->prepare(
+                "SELECT * FROM paint_card_claim_settlements WHERE id = ? FOR UPDATE"
+            );
+            $stmt->execute([$id]);
+            $row = $stmt->fetch(PDO::FETCH_ASSOC);
+            if (!$row) {
+                Database::rollBack();
+                Response::error('Claim settlement entry not found.', 404);
+                return;
+            }
+            if (($row['status'] ?? 'ACTIVE') === 'REVERSED') {
+                Database::rollBack();
+                Response::error('This claim settlement is already reversed.', 409);
+                return;
+            }
+            $reversalShiftId = null;
+            if ($row['method'] === 'Cash' && !empty($row['shift_id'])) {
+                $shiftStmt = $pdo->prepare(
+                    "SELECT status FROM cash_drawer_shifts WHERE id = ? FOR UPDATE"
+                );
+                $shiftStmt->execute([(int)$row['shift_id']]);
+                if ($shiftStmt->fetchColumn() !== 'OPEN') {
+                    $reversalShiftId = self::lockOpenShift(
+                        $pdo, (int)$session['userId'], (int)$row['branch_id']);
+                    if ($reversalShiftId === null) {
+                        Database::rollBack();
+                        Response::error('This cash was received in a closed shift. Open your drawer shift in that branch first so the reversal cash-out is recorded there.', 409);
+                        return;
+                    }
+                }
+            }
+            $pdo->prepare(
+                "UPDATE paint_card_claim_settlements
+                 SET status = 'REVERSED', reversal_reason = ?,
+                     reversed_by = ?, reversed_at = NOW(),
+                     reversal_shift_id = ?
+                 WHERE id = ?"
+            )->execute([
+                substr($reason, 0, 255), (int)$session['userId'],
+                $reversalShiftId, $id,
+            ]);
+            Auth::logAudit(
+                (int)$session['userId'],
+                'REVERSE_PAINT_CARD_SETTLEMENT',
+                'PaintCards',
+                $id,
+                "Reversed paint card claim settlement #{$id} (Rs. "
+                    . number_format((float)$row['amount'], 2)
+                    . " via {$row['method']}): {$reason}"
+                    . ($reversalShiftId !== null
+                        ? ", cash out of drawer shift #{$reversalShiftId}" : ''),
+                $request->getClientIp()
+            );
+            Database::commit();
+        } catch (\Throwable $e) {
+            Database::rollBack();
+            throw $e;
+        }
+        Response::success(
+            ['id' => $id, 'status' => 'REVERSED'],
+            'Claim settlement reversed. The amount is claimable from the company again.'
+        );
+    }
+
     private static function findByIdempotencyKey(PDO $pdo, string $table, string $key): ?array
     {
         $stmt = $pdo->prepare("SELECT * FROM {$table} WHERE idempotency_key = ? COLLATE utf8mb4_unicode_ci LIMIT 1");
@@ -729,6 +930,9 @@ class PaintCardsController
             'amount' => (float)$row['amount'],
             'method' => $row['method'],
             'settlement_date' => $row['settlement_date'],
+            'status' => $row['status'] ?? 'ACTIVE',
+            'reversal_reason' => $row['reversal_reason'] ?? null,
+            'reversed_at' => $row['reversed_at'] ?? null,
             'idempotent_replay' => $replay,
         ];
     }

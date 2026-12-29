@@ -273,12 +273,14 @@ $router->get('/api/paint-cards', [PaintCardsController::class, 'index']);
 $router->post('/api/paint-cards', [PaintCardsController::class, 'store']);
 $router->post('/api/paint-cards/settlements', [PaintCardsController::class, 'storeSettlement']);
 $router->post('/api/paint-cards/{id}/void', [PaintCardsController::class, 'voidReturn']);
+$router->post('/api/paint-cards/settlements/{id}/reverse', [PaintCardsController::class, 'reverseSettlement']);
 
 // Hawala Hundi Routes (receiver payout = client receivable, not expense)
 $router->get('/api/hawala', [HawalaController::class, 'index']);
 $router->post('/api/hawala/payments', [HawalaController::class, 'storePayment']);
 $router->post('/api/hawala/funds', [HawalaController::class, 'storeFund']);
 $router->post('/api/hawala/payments/{id}/void', [HawalaController::class, 'voidPayment']);
+$router->post('/api/hawala/funds/{id}/reverse', [HawalaController::class, 'reverseFund']);
 $router->post('/api/hawala/orders', [HawalaController::class, 'storeOrder']);
 $router->post('/api/hawala/orders/{id}/void', [HawalaController::class, 'voidOrder']);
 $router->post('/api/hawala/receivers/{id}/pay', [HawalaController::class, 'payReceiver']);

@@ -30,6 +30,8 @@ php-backend/
 │   ├── OpeningReceivablesController.php # Customer opening udhaar
 │   ├── SettingsController.php       # Store settings & receipt preferences
 │   ├── UploadController.php         # Product image upload handler
+│   ├── PaintCardsController.php     # Paint card claims (migration 025)
+│   ├── HawalaController.php         # Hawala hundi + orders + CNIC (027-030)
 │   └── UsersController.php          # User accounts management
 ├── core/
 │   ├── Policy.php          # Cashier caps (5% discount, wholesale/custom ADMIN-only, Rs. 5,000 cash expense)
@@ -50,7 +52,7 @@ php-backend/
 │   ├── CustomerPaymentException.php
 │   ├── SupplierPaymentService.php   # Supplier payment allocation/reversal
 │   └── SupplierPaymentException.php
-├── migrations/             # Numbered schema migrations (001-030 pre-applied on fresh install)
+├── migrations/             # Numbered schema migrations (001-032 pre-applied on fresh install)
 ├── uploads/                # Product images; .htaccess serves jpg/png/webp/gif only, scripts denied
 ├── .htaccess               # Apache 2.4/LiteSpeed rewrite rules & security headers
 ├── .env.example            # Copy to .env (never commit .env); CORS_ORIGINS stays commented for single-domain
@@ -71,7 +73,7 @@ php-backend/
    rows — if it aborts, stop: use migrations for updates and backups
    for restores, never edit out the guard or import with `--force`.
 2. Import `seed.sql` (clean fresh-start seed). For disposable test databases only, additionally import `seed-demo.sql` for demo products/customers.
-3. Verify the fresh install: `cd php-backend && php migrate_schema.php --status` — migrations 001–030 are pre-applied by `database.sql` and should show as applied with 0 pending.
+3. Verify the fresh install: `cd php-backend && php migrate_schema.php --status` — migrations 001–032 are pre-applied by `database.sql` and should show as applied with 0 pending.
 4. Configure database credentials in `.env` (see `.env.example`); with
    `APP_ENV=production`, `DB_NAME`, `DB_USER` and `DB_PASS` are required.
 5. Set a random `SETUP_TOKEN` of at least 32 characters in `.env` first
@@ -85,9 +87,21 @@ php-backend/
 7. Backups: `php scripts/backup.php` writes a timestamped dump plus a
    `.sql.sha256` checksum sidecar outside the web root (default
    `~/backups`, 14-day prune). Check a dump before restoring with
-   `php scripts/backup.php --verify <dump>.sql`. Dumps are plain SQL by default;
-   set BACKUP_ENCRYPTION_PASSPHRASE for optional AES encryption, and
-   keep off-server copies in encrypted storage.
+   `php scripts/backup.php --verify <dump>.sql.enc` (passphrase in the
+   environment; checks checksum + HMAC). In production a backup
+   passphrase (BACKUP_ENCRYPTION_PASSPHRASE, 16+ chars, copy kept in
+   a password manager separately from the backups/server) is
+   REQUIRED and dumps are AES-256 encrypted + HMAC-authenticated;
+   BACKUP_ALLOW_PLAINTEXT=1 is the explicit plain-SQL opt-out.
 8. See `DEPLOYMENT_CPANEL.md` in the project root for full deployment
    details (frontend build there is Bun: `bun install
    --frozen-lockfile && bun run build`, which type-checks first).
+9. Runtime requirements beyond PHP 8.2+/MySQL: extensions
+   `pdo_mysql`, `mbstring`, `json`, `openssl`, `fileinfo`, `gd`
+   (image re-encode / EXIF stripping on upload) and `exif` (photo
+   orientation); PHP `exec()` not disabled plus the `mysqldump` CLI
+   for `scripts/backup.php`, and the `openssl` CLI if backup
+   encryption is enabled. Pre-flight commands are in
+   `DEPLOYMENT_CPANEL.md` step 1 — check them before deploying, since
+   missing pieces fail silently (uploads without EXIF stripping,
+   backups that never run).

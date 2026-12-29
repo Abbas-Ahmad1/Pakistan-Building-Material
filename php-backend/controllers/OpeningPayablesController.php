@@ -87,13 +87,11 @@ class OpeningPayablesController
         // same contract as branch transfers) replays the original
         // result; without a key, a repeated non-empty source_reference
         // for the same supplier+branch is refused 409 below.
-        $idempotencyKey = Idempotency::parseKey($request);
-        $idempotencyHash = $idempotencyKey !== null
-            ? Idempotency::requestHash(
-                ['scope' => 'opening_payable', 'user_id' => (int)$session['userId'], 'supplier_id' => $supplierId],
-                $request->body()
-            )
-            : null;
+        $idempotencyKey = Idempotency::requireKey($request, 'record an opening payable');
+        $idempotencyHash = Idempotency::requestHash(
+            ['scope' => 'opening_payable', 'user_id' => (int)$session['userId'], 'supplier_id' => $supplierId],
+            $request->body()
+        );
         $pdo = Database::getConnection();
         if ($idempotencyKey !== null) {
             $record = Idempotency::findRecord($pdo, 'opening_payable', $idempotencyKey, $idempotencyHash);

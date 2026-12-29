@@ -9,6 +9,27 @@ use RuntimeException;
 
 class Migrator
 {
+    /**
+     * Audited one-time edits to already-applied migrations, as
+     * migration file => [recorded statement hash => current
+     * statement hash]. A database that recorded the old text is
+     * treated as up to date for that statement (not drifted, not
+     * replayed); any other change still fails the drift check.
+     *
+     * DB-03: migration 003's opening-batch INSERT gained a
+     * NOT EXISTS guard so a crash-replay cannot double opening
+     * stock layers. Databases that already ran the unguarded text
+     * keep their (single, unless the crash actually happened)
+     * opening batches; the guard only skips rows the old text
+     * would have duplicated.
+     */
+    private const SUPERSEDED_STATEMENT_HASHES = [
+        '003_dynamic_costing_and_price_history.sql' => [
+            '186492ddf05dd7bc8c8e747988539bdb3e81da1cad9f7d2b371d7ffc0ecdff08'
+                => '2a2348a97803fcd8ee6b479b8b4f8ebba739ee8e87c931ecaa9d8bd2da54a6b3',
+        ],
+    ];
+
     private PDO $pdo;
     private string $migrationsDir;
 
@@ -111,6 +132,7 @@ class Migrator
             'applied' => [],
             'errors' => [],
             'warnings' => [],
+            'schema_mismatches' => [],
         ];
 
         // Serialize migrator runs: two concurrent runners must never
@@ -166,6 +188,27 @@ class Migrator
             }
         }
 
+        // DB-02: a clean run is not proof of shape either (a
+        // wrong-shape pre-existing table is skipped, not fixed).
+        // Verify after applying and surface mismatches in the run
+        // output itself, not only in a later status call.
+        if ($results['errors'] === []) {
+            try {
+                $verification = $this->verifySchemaShape($this->getAppliedMigrationNames());
+                $results['schema_mismatches'] = $verification['mismatches'];
+                if ($verification['mismatches'] !== []) {
+                    $results['warnings'][] = 'Schema shape verification (DB-02) found '
+                        . count($verification['mismatches']) . ' mismatch(es) after '
+                        . 'migrating (see schema_mismatches). Nothing was changed '
+                        . 'automatically; back up first, then fix the named '
+                        . 'table/column manually.';
+                }
+            } catch (\Throwable $e) {
+                $results['warnings'][] = 'Schema shape verification (DB-02) could '
+                    . 'not run: ' . $e->getMessage();
+            }
+        }
+
         return $results;
     }
 
@@ -195,7 +238,8 @@ class Migrator
         foreach ($statements as $index => $statement) {
             $hash = hash('sha256', $statement);
             if (isset($tracked[$index])) {
-                if (!hash_equals($tracked[$index], $hash)) {
+                if (!hash_equals($tracked[$index], $hash)
+                    && !self::isSupersededStatement($migrationFile, $tracked[$index], $hash)) {
                     throw new RuntimeException(
                         "Migration {$migrationFile} statement " . ($index + 1)
                         . " changed after it was already applied. "
@@ -206,6 +250,7 @@ class Migrator
             }
             if (preg_match('/^\s*INSERT\s+INTO/i', $statement)
                 && !preg_match('/\bON\s+DUPLICATE\s+KEY\b/i', $statement)
+                && !preg_match('/\bNOT\s+EXISTS\s*\(/i', $statement)
                 && !preg_match('/^\s*INSERT\s+IGNORE\b/i', $statement)) {
                 // A crash between this INSERT committing and its
                 // tracking row being written replays it on rerun and
@@ -283,6 +328,9 @@ class Migrator
      */
     public static function splitStatements(string $sql): array
     {
+        // Normalize line endings so statement hashes are identical on
+        // Windows (CRLF checkout) and Linux (LF) copies of the repo.
+        $sql = str_replace(["\r\n", "\r"], "\n", $sql);
         $statements = [];
         $buffer = '';
         $delimiter = ';';
@@ -433,6 +481,427 @@ class Migrator
         );
     }
 
+    /** Whether a recorded statement hash is an audited superseded edit. */
+    private static function isSupersededStatement(
+        string $migrationFile,
+        string $recordedHash,
+        string $currentHash
+    ): bool {
+        $map = self::SUPERSEDED_STATEMENT_HASHES[$migrationFile] ?? [];
+        return isset($map[$recordedHash])
+            && hash_equals($map[$recordedHash], $currentHash);
+    }
+
+    /**
+     * DB-02: verify the actual schema shape against what the
+     * applied migrations (plus the fresh-install schema) say it
+     * must be, using information_schema.
+     *
+     * Why: CREATE TABLE IF NOT EXISTS and already-applied DDL
+     * skipping mean a pre-existing WRONG-SHAPE table (the demo
+     * hawala/paint iteration hit exactly this) is silently accepted
+     * and the migration recorded as applied; the failure then
+     * surfaces later as missing-column errors in unrelated screens.
+     * "Applied" must not be the only evidence. This pass reports
+     * every missing table/column and every column whose type is
+     * narrower/different than expected, naming the migration that
+     * introduced it. It NEVER changes anything: no auto-drop, no
+     * auto-alter -- fixing a wrong-shape table is a manual,
+     * backup-first decision for the operator.
+     *
+     * Expectations are derived, not hand-listed, so they cannot go
+     * stale: baseline tables/columns come from database.sql, and
+     * each applied migration's CREATE TABLE / ADD COLUMN / MODIFY
+     * COLUMN effects are replayed over them in file order. A column
+     * introduced by a still-pending migration is not expected yet,
+     * and a baseline column whose type a pending migration would
+     * change is checked for existence only (its pre-migration type
+     * is not recorded anywhere to compare against).
+     *
+     * @param string[] $appliedNames
+     * @return array{ok: bool, mismatches: string[], tables_checked: int, columns_checked: int}
+     */
+    public function verifySchemaShape(array $appliedNames): array
+    {
+        $expected = $this->expectedSchema($appliedNames);
+
+        $actual = [];
+        $stmt = $this->pdo->query(
+            "SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE, COLUMN_TYPE,
+                    CHARACTER_MAXIMUM_LENGTH, NUMERIC_PRECISION, NUMERIC_SCALE
+             FROM information_schema.COLUMNS
+             WHERE TABLE_SCHEMA = DATABASE()"
+        );
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $actual[(string)$row['TABLE_NAME']][(string)$row['COLUMN_NAME']] = $row;
+        }
+
+        $mismatches = [];
+        $tablesChecked = 0;
+        $columnsChecked = 0;
+        foreach ($expected as $table => $columns) {
+            if ($columns === []) {
+                continue;
+            }
+            $tablesChecked++;
+            if (!isset($actual[$table])) {
+                $first = reset($columns);
+                $mismatches[] = "table `{$table}` is missing (expected from {$first['source']})";
+                continue;
+            }
+            foreach ($columns as $column => $expectation) {
+                $columnsChecked++;
+                if (!isset($actual[$table][$column])) {
+                    $type = $expectation['type'] ?? 'column';
+                    $mismatches[] = "`{$table}`.`{$column}` is missing "
+                        . "(expected {$type} from {$expectation['source']})";
+                } elseif ($expectation['type'] !== null
+                    && !self::columnTypeMatches($expectation['type'], $actual[$table][$column])) {
+                    $mismatches[] = "`{$table}`.`{$column}` is "
+                        . strtolower((string)$actual[$table][$column]['COLUMN_TYPE'])
+                        . ", expected {$expectation['type']} (from {$expectation['source']})";
+                }
+            }
+        }
+
+        if (count($mismatches) > 100) {
+            $extra = count($mismatches) - 100;
+            $mismatches = array_slice($mismatches, 0, 100);
+            $mismatches[] = "... and {$extra} more schema mismatch(es) not listed";
+        }
+
+        return [
+            'ok' => $mismatches === [],
+            'mismatches' => $mismatches,
+            'tables_checked' => $tablesChecked,
+            'columns_checked' => $columnsChecked,
+        ];
+    }
+
+    /**
+     * Expected table => column => {type, source} for the applied
+     * migration set. Type is null for existence-only checks.
+     *
+     * @param string[] $appliedNames
+     */
+    private function expectedSchema(array $appliedNames): array
+    {
+        $appliedSet = array_fill_keys($appliedNames, true);
+        $allFiles = $this->getAllMigrationFiles();
+
+        $effectsByFile = [];
+        $introducedBy = [];
+        $touchedByMigration = [];
+        foreach ($allFiles as $file) {
+            $sql = file_get_contents($this->migrationsDir . '/' . $file);
+            $effects = $sql === false ? [] : self::migrationColumnEffects($sql);
+            $effectsByFile[$file] = $effects;
+            foreach ($effects as [$table, $column, $type]) {
+                $key = $table . "\0" . $column;
+                if (!isset($introducedBy[$key])) {
+                    $introducedBy[$key] = $file;
+                }
+                $touchedByMigration[$key] = true;
+            }
+        }
+
+        $expected = [];
+        $freshSchema = dirname($this->migrationsDir) . '/database.sql';
+        if (is_file($freshSchema)) {
+            $sql = file_get_contents($freshSchema);
+            if ($sql !== false) {
+                foreach (self::splitStatements($sql) as $statement) {
+                    $created = self::parseCreateTable($statement);
+                    if ($created === null) {
+                        continue;
+                    }
+                    [$table, $columns] = $created;
+                    foreach ($columns as $column => $type) {
+                        $key = $table . "\0" . $column;
+                        // Introduced by a pending migration: not
+                        // expected on this database yet.
+                        if (isset($introducedBy[$key])
+                            && !isset($appliedSet[$introducedBy[$key]])) {
+                            continue;
+                        }
+                        $expected[$table][$column] = [
+                            // A migration changes this column's type;
+                            // the applied-migration replay below sets
+                            // the expectation for the applied set, and
+                            // until one applies only existence is known.
+                            'type' => isset($touchedByMigration[$key]) ? null : $type,
+                            'source' => 'database.sql (fresh-install schema)',
+                        ];
+                    }
+                }
+            }
+        }
+
+        foreach ($allFiles as $file) {
+            if (!isset($appliedSet[$file])) {
+                continue;
+            }
+            foreach ($effectsByFile[$file] as [$table, $column, $type]) {
+                if ($type === null) {
+                    unset($expected[$table][$column]);
+                } else {
+                    $expected[$table][$column] = ['type' => $type, 'source' => $file];
+                }
+            }
+        }
+
+        return $expected;
+    }
+
+    /**
+     * Column effects of one migration file, in statement order:
+     * list of [table, column, normalized type|null-for-drop] from
+     * CREATE TABLE column lists and ALTER ADD/MODIFY/CHANGE/DROP
+     * COLUMN actions. Index/constraint/foreign-key actions are not
+     * column shape and are ignored here (migration 017's skipped
+     * index has its own status warning).
+     *
+     * @return array<int, array{0: string, 1: string, 2: ?string}>
+     */
+    private static function migrationColumnEffects(string $sql): array
+    {
+        $effects = [];
+        foreach (self::splitStatements($sql) as $statement) {
+            $created = self::parseCreateTable($statement);
+            if ($created !== null) {
+                [$table, $columns] = $created;
+                foreach ($columns as $column => $type) {
+                    $effects[] = [$table, $column, $type];
+                }
+                continue;
+            }
+            if (!preg_match('/^\s*ALTER\s+TABLE\s+`([^`]+)`/i', $statement, $m)) {
+                continue;
+            }
+            $table = $m[1];
+            foreach (self::splitAlterActions($statement) as $actionSql) {
+                $action = trim((string)preg_replace(
+                    '/^\s*ALTER\s+TABLE\s+`[^`]+`\s+/i',
+                    '',
+                    $actionSql
+                ));
+                if (preg_match('/^(?:ADD|MODIFY)(?:\s+COLUMN)?\s+(?:IF\s+NOT\s+EXISTS\s+)?`([^`]+)`\s+(.+)$/is', $action, $am)) {
+                    $type = self::parseColumnType($am[2]);
+                    if ($type !== null) {
+                        $effects[] = [$table, $am[1], $type];
+                    }
+                } elseif (preg_match('/^CHANGE(?:\s+COLUMN)?\s+`([^`]+)`\s+`([^`]+)`\s+(.+)$/is', $action, $am)) {
+                    $effects[] = [$table, $am[1], null];
+                    $type = self::parseColumnType($am[3]);
+                    if ($type !== null) {
+                        $effects[] = [$table, $am[2], $type];
+                    }
+                } elseif (preg_match('/^DROP(?:\s+COLUMN)?\s+(?:IF\s+EXISTS\s+)?`([^`]+)`/i', $action, $am)) {
+                    $effects[] = [$table, $am[1], null];
+                }
+            }
+        }
+        return $effects;
+    }
+
+    /**
+     * Parse a CREATE TABLE statement into [table, column => type],
+     * or null when the statement is not one. Only backticked
+     * column definitions count; INDEX/CONSTRAINT/CHECK lines are
+     * skipped. The column list is split on top-level commas only,
+     * so ENUM values, DECIMAL(12,2) and generated-column
+     * expressions containing commas stay in one definition.
+     *
+     * @return ?array{0: string, 1: array<string, string>}
+     */
+    private static function parseCreateTable(string $statement): ?array
+    {
+        if (!preg_match('/^\s*CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?`([^`]+)`\s*\(/i', $statement, $m, PREG_OFFSET_CAPTURE)) {
+            return null;
+        }
+        $table = $m[1][0];
+        $start = $m[0][1] + strlen($m[0][0]) - 1; // offset of '('
+        $depth = 0;
+        $length = strlen($statement);
+        $end = null;
+        for ($i = $start; $i < $length; $i++) {
+            $ch = $statement[$i];
+            if ($ch === "'" || $ch === '"' || $ch === '`') {
+                $quote = $ch;
+                $i++;
+                while ($i < $length) {
+                    $c = $statement[$i];
+                    $i++;
+                    if ($c === '\\' && $quote !== '`' && $i < $length) {
+                        $i++;
+                        continue;
+                    }
+                    if ($c === $quote) {
+                        if ($i < $length && $statement[$i] === $quote) {
+                            $i++;
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                $i--; // outer loop advances past the closing quote
+                continue;
+            }
+            if ($ch === '(') {
+                $depth++;
+            } elseif ($ch === ')') {
+                $depth--;
+                if ($depth === 0) {
+                    $end = $i;
+                    break;
+                }
+            }
+        }
+        if ($end === null) {
+            return null;
+        }
+        $body = substr($statement, $start + 1, $end - $start - 1);
+        $columns = [];
+        foreach (self::splitTopLevel($body) as $definition) {
+            if (preg_match('/^\s*`([^`]+)`\s+(.+)$/s', $definition, $dm)) {
+                $type = self::parseColumnType($dm[2]);
+                if ($type !== null) {
+                    $columns[$dm[1]] = $type;
+                }
+            }
+        }
+        return [$table, $columns];
+    }
+
+    /** Split on top-level commas (quotes and parentheses honoured). */
+    private static function splitTopLevel(string $text): array
+    {
+        $parts = [];
+        $buffer = '';
+        $depth = 0;
+        $length = strlen($text);
+        for ($i = 0; $i < $length; $i++) {
+            $ch = $text[$i];
+            if ($ch === "'" || $ch === '"' || $ch === '`') {
+                $quote = $ch;
+                $buffer .= $ch;
+                $i++;
+                while ($i < $length) {
+                    $c = $text[$i];
+                    $buffer .= $c;
+                    $i++;
+                    if ($c === '\\' && $quote !== '`' && $i < $length) {
+                        $buffer .= $text[$i];
+                        $i++;
+                        continue;
+                    }
+                    if ($c === $quote) {
+                        if ($i < $length && $text[$i] === $quote) {
+                            $buffer .= $text[$i];
+                            $i++;
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                $i--; // outer loop advances past the closing quote
+                continue;
+            }
+            if ($ch === '(') {
+                $depth++;
+            } elseif ($ch === ')') {
+                $depth = max(0, $depth - 1);
+            } elseif ($ch === ',' && $depth === 0) {
+                $parts[] = $buffer;
+                $buffer = '';
+                continue;
+            }
+            $buffer .= $ch;
+        }
+        if (trim($buffer) !== '') {
+            $parts[] = $buffer;
+        }
+        return $parts;
+    }
+
+    /**
+     * Normalized column type from the text after a column name,
+     * e.g. "VARCHAR(255) DEFAULT NULL" => "varchar(255)",
+     * "ENUM('A', 'B') NOT NULL" => "enum('a','b')",
+     * "INT AUTO_INCREMENT" => "int". Null when no type is present.
+     */
+    private static function parseColumnType(string $rest): ?string
+    {
+        if (!preg_match('/^\s*([A-Za-z]+(?:\s+[A-Za-z]+)?)\s*(\((?:[^()]|\([^()]*\))*\))?/', $rest, $m)) {
+            return null;
+        }
+        $base = strtolower((string)preg_replace('/\s+/', ' ', trim($m[1])));
+        if (!in_array($base, ['double precision', 'character varying'], true)) {
+            $base = explode(' ', $base)[0];
+        }
+        $params = isset($m[2]) ? strtolower(trim($m[2])) : '';
+        if ($params !== '') {
+            $params = (string)preg_replace('/\s*,\s*/', ',', $params);
+            $params = (string)preg_replace('/\(\s+/', '(', $params);
+            $params = (string)preg_replace('/\s+\)/', ')', $params);
+        }
+        return $base . $params;
+    }
+
+    /**
+     * Whether an information_schema.COLUMNS row satisfies an
+     * expected normalized type. Wider-than-expected string/decimal
+     * columns pass (they hold everything the code writes);
+     * narrower, different-family, and different ENUM/SET value
+     * lists fail. Integer display widths (int(11) vs int,
+     * tinyint(1) vs tinyint) are ignored: MySQL and MariaDB report
+     * them differently for the same storage.
+     */
+    private static function columnTypeMatches(string $expected, array $actualRow): bool
+    {
+        if (!preg_match('/^([a-z ]+?)(?:\((.*)\))?$/', $expected, $m)) {
+            return true;
+        }
+        $aliases = [
+            'integer' => 'int',
+            'numeric' => 'decimal',
+            'bool' => 'tinyint',
+            'boolean' => 'tinyint',
+            'double precision' => 'double',
+            'character varying' => 'varchar',
+        ];
+        $expectedBase = $aliases[$m[1]] ?? $m[1];
+        $actualBase = strtolower((string)($actualRow['DATA_TYPE'] ?? ''));
+        $actualBase = $aliases[$actualBase] ?? $actualBase;
+        if ($expectedBase !== $actualBase) {
+            return false;
+        }
+        $params = $m[2] ?? '';
+        if (in_array($expectedBase, ['varchar', 'char', 'binary', 'varbinary'], true)
+            && $params !== '') {
+            $actualLength = $actualRow['CHARACTER_MAXIMUM_LENGTH'] ?? null;
+            return $actualLength === null || (int)$actualLength >= (int)$params;
+        }
+        if ($expectedBase === 'decimal' && $params !== '') {
+            $parts = array_map('intval', explode(',', $params));
+            $precision = $actualRow['NUMERIC_PRECISION'] ?? null;
+            $scale = $actualRow['NUMERIC_SCALE'] ?? null;
+            if ($precision !== null && (int)$precision < ($parts[0] ?? 0)) {
+                return false;
+            }
+            return $scale === null || (int)$scale === ($parts[1] ?? 0);
+        }
+        if (in_array($expectedBase, ['enum', 'set'], true)) {
+            $actualType = strtolower((string)preg_replace(
+                '/\s*,\s*/',
+                ',',
+                trim((string)($actualRow['COLUMN_TYPE'] ?? ''))
+            ));
+            return $actualType === $expected;
+        }
+        return true;
+    }
+
     /**
      * Get system migration status report
      */
@@ -470,8 +939,13 @@ class Migrator
             $statements = self::splitStatements($sql);
             foreach ($tracked as $row) {
                 $index = (int)$row['statement_index'];
-                if (!isset($statements[$index])
-                    || !hash_equals((string)$row['statement_hash'], hash('sha256', $statements[$index]))) {
+                if (!isset($statements[$index])) {
+                    $drifted[] = $name;
+                    break;
+                }
+                $currentHash = hash('sha256', $statements[$index]);
+                if (!hash_equals((string)$row['statement_hash'], $currentHash)
+                    && !self::isSupersededStatement($name, (string)$row['statement_hash'], $currentHash)) {
                     $drifted[] = $name;
                     break;
                 }
@@ -504,6 +978,39 @@ class Migrator
             // Status must still answer if information_schema is odd.
         }
 
+        // DB-02: "applied" is not proof of shape (IF NOT EXISTS +
+        // already-applied skipping accept a wrong-shape table).
+        // Verify tables/columns/types against information_schema
+        // and report mismatches by name; never auto-drop or
+        // auto-alter anything here.
+        $schemaMismatches = [];
+        $schemaTablesChecked = 0;
+        $schemaColumnsChecked = 0;
+        try {
+            $verification = $this->verifySchemaShape($appliedNames);
+            $schemaMismatches = $verification['mismatches'];
+            $schemaTablesChecked = $verification['tables_checked'];
+            $schemaColumnsChecked = $verification['columns_checked'];
+            if ($schemaMismatches !== []) {
+                $warnings[] = 'Schema shape verification (DB-02) found '
+                    . count($schemaMismatches) . ' mismatch(es): applied migrations '
+                    . 'do not match the actual tables/columns (see schema_mismatches). '
+                    . 'Nothing was changed automatically; back up first, then fix the '
+                    . 'named table/column manually.';
+            }
+        } catch (\Throwable $e) {
+            $warnings[] = 'Schema shape verification (DB-02) could not run: '
+                . $e->getMessage();
+        }
+
+        // SEC-03: production without a CNIC encryption key stores
+        // hawala CNICs in plaintext. Warn here (ADMIN-only status /
+        // CLI), never on the public setup-status/health endpoints.
+        $cnicWarning = CnicCrypto::configurationWarning();
+        if ($cnicWarning !== null) {
+            $warnings[] = $cnicWarning;
+        }
+
         return [
             'warnings' => $warnings,
             'total_files' => count($all),
@@ -513,6 +1020,10 @@ class Migrator
             'pending' => $pending,
             'missing_files' => $missingFiles,
             'drifted' => $drifted,
+            'schema_ok' => $schemaMismatches === [],
+            'schema_mismatches' => $schemaMismatches,
+            'schema_tables_checked' => $schemaTablesChecked,
+            'schema_columns_checked' => $schemaColumnsChecked,
         ];
     }
 }

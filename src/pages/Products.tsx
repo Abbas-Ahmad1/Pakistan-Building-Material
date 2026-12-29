@@ -59,19 +59,21 @@ export const Products: React.FC = () => {
 
   const [alertMessage, setAlertMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [totalCount, setTotalCount] = useState<number | null>(null);
-  const [visibleCount, setVisibleCount] = useState(100);
+  const [isLoadingMore, setIsLoadingMore] = useState(false);
+  // FE-02: server-paged list (search/category/brand/stock/status all
+  // filter on the server); Load More appends the next page.
+  const PAGE_SIZE = 100;
 
-  // Load auxiliary meta. There is no products brands-meta route, so the
-  // brand list is derived from the product catalog itself.
+  // Load auxiliary meta. The brand list now comes with the products
+  // response (`brands`), so no full-catalog download is needed here.
   const fetchMetadata = async () => {
     // Suppliers are ADMIN-only on the backend (403 for cashiers) and only
     // feed the admin product/bulk-price modals, so cashiers never call it.
-    const [catRes, supRes, prodRes] = await Promise.all([
+    const [catRes, supRes] = await Promise.all([
       apiRequest<Category[]>('/api/categories'),
       isAdmin
         ? apiRequest<Supplier[]>('/api/suppliers')
         : Promise.resolve({ success: false, data: undefined }),
-      apiRequest<Product[]>('/api/products'),
     ]);
 
     if (catRes.success && catRes.data) setCategories(catRes.data);
@@ -80,59 +82,46 @@ export const Products: React.FC = () => {
       if (supRes.success && supRes.data) setSuppliers(supRes.data);
       else setAlertMessage({ type: 'error', text: (supRes as any).message || 'Suppliers could not be loaded.' });
     }
-    if (prodRes.success && prodRes.data) {
-      const derived = Array.from(
-        new Set(prodRes.data.map((p) => (p.brand || '').trim()).filter(Boolean))
-      ).sort((a, b) => a.localeCompare(b));
-      setBrands(derived);
-    }
   };
 
   // Load products list with current filters
   const productsSeqRef = useRef(0);
-  const fetchProducts = async () => {
+  const fetchProducts = async (append = false) => {
     const seq = ++productsSeqRef.current;
-    setIsLoading(true);
-    let url = `/api/products?limit=250`;
-    if (search.trim()) url += `&search=${encodeURIComponent(search.trim())}`;
-    if (selectedCategory !== 'all') url += `&category_id=${selectedCategory}`;
-    // Brand is filtered client-side below: ProductsController::index has no
-    // brand query parameter.
-    // Backend stock_status values are low_stock / out_of_stock only.
-    // 'in_stock' has no backend filter, so it is applied client-side
-    // below instead of sending a value the backend would ignore.
-    if (stockFilter === 'low_stock' || stockFilter === 'out_of_stock') {
-      url += `&stock_status=${stockFilter}`;
-    }
-    if (statusFilter !== 'all') url += `&status=${statusFilter}`;
+    if (append) setIsLoadingMore(true); else setIsLoading(true);
+    const params = new URLSearchParams({
+      limit: String(PAGE_SIZE),
+      offset: String(append ? products.length : 0),
+    });
+    if (search.trim()) params.set('search', search.trim());
+    if (selectedCategory !== 'all') params.set('category_id', selectedCategory);
+    if (selectedBrand !== 'all') params.set('brand', selectedBrand);
+    if (stockFilter !== 'all') params.set('stock_status', stockFilter);
+    if (statusFilter !== 'all') params.set('status', statusFilter);
 
-    const res = await apiRequest<Product[]>(url);
+    const res = await apiRequest<Product[]>(`/api/products?${params.toString()}`);
     if (seq !== productsSeqRef.current) return;
     if (res.success && res.data) {
       setTotalCount(res.total !== undefined && res.total !== null ? Number(res.total) : null);
-      setVisibleCount(100);
-      // Keep the brand dropdown complete as new brands appear in results.
-      setBrands((prev) =>
-        Array.from(
-          new Set([...prev, ...res.data!.map((p) => (p.brand || '').trim()).filter(Boolean)])
-        ).sort((a, b) => a.localeCompare(b))
-      );
-      let rows = res.data;
-      if (stockFilter === 'in_stock') {
-        rows = rows.filter((p) => Number(p.current_stock) > Number(p.minimum_stock));
-      }
-      setProducts(
-        selectedBrand === 'all'
-          ? rows
-          : rows.filter(
-              (p) => (p.brand || '').trim().toLowerCase() === selectedBrand.trim().toLowerCase()
-            )
+      if (Array.isArray(res.brands)) setBrands(res.brands);
+      setProducts((prev) =>
+        append
+          ? [...prev, ...res.data!.filter((r) => !prev.some((x) => x.id === r.id))]
+          : res.data!
       );
     } else {
       // e.g. a 403: show the reason instead of a misleading empty catalog.
-      setAlertMessage({ type: 'error', text: res.message || 'Failed to load products.' });
+      setAlertMessage({
+        type: 'error',
+        text: append
+          ? res.message || 'Could not load more products. Loaded rows are unchanged.'
+          : res.message || 'Failed to load products.',
+      });
     }
-    if (seq === productsSeqRef.current) setIsLoading(false);
+    if (seq === productsSeqRef.current) {
+      setIsLoading(false);
+      setIsLoadingMore(false);
+    }
   };
 
   useEffect(() => {
@@ -190,7 +179,7 @@ export const Products: React.FC = () => {
         <div className="flex items-center space-x-2.5">
           <button
             type="button"
-            onClick={fetchProducts}
+            onClick={() => fetchProducts()}
             title="Refresh list"
             className="p-2 bg-white border border-stone-200 text-stone-600 hover:text-stone-900 rounded-lg hover:bg-stone-100 transition-colors shadow-xs"
            aria-label="Refresh list">
@@ -325,12 +314,14 @@ export const Products: React.FC = () => {
         {/* Quick summary strip */}
         <div className="flex items-center justify-between text-[11px] text-stone-500 pt-2 border-t border-stone-100">
           <span>
-            Showing <strong className="text-stone-800">{Math.min(visibleCount, products.length)}</strong> of{' '}
-            <strong className="text-stone-800">{products.length}</strong> loaded products
+            Showing <strong className="text-stone-800">{products.length}</strong>
+            {totalCount !== null ? (
+              <> of <strong className="text-stone-800">{totalCount}</strong> matching products</>
+            ) : (
+              <> loaded products</>
+            )}
             {totalCount !== null && totalCount > products.length
-              ? ` — ${totalCount} match in total; only the first 250 are loaded, refine search/filter to see the rest`
-              : products.length >= 250
-              ? ' — list may be truncated at 250, refine search/filter'
+              ? ' — use Load More below, or refine search/filter'
               : ''}
           </span>
           <div className="flex items-center space-x-3">
@@ -375,7 +366,7 @@ export const Products: React.FC = () => {
                 </tr>
               </thead>
               <tbody className="divide-y divide-stone-100">
-                {products.slice(0, visibleCount).map((p) => {
+                {products.map((p) => {
                   const isOutOfStock = p.current_stock <= 0;
                   const isLowStock = p.current_stock > 0 && p.current_stock <= p.minimum_stock;
                   const margin =
@@ -613,13 +604,16 @@ export const Products: React.FC = () => {
         )}
       </div>
 
-      {products.length > visibleCount && (
+      {totalCount !== null && products.length < totalCount && (
         <button
           type="button"
-          onClick={() => setVisibleCount((v) => v + 100)}
-          className="w-full py-2.5 bg-white border border-stone-200 rounded-lg text-xs font-bold text-amber-800 hover:bg-amber-50"
+          onClick={() => fetchProducts(true)}
+          disabled={isLoadingMore}
+          className="w-full py-2.5 bg-white border border-stone-200 rounded-lg text-xs font-bold text-amber-800 hover:bg-amber-50 disabled:opacity-50"
         >
-          Show more products ({products.length - visibleCount} more loaded)
+          {isLoadingMore
+            ? 'Loading...'
+            : `Load More Products (showing ${products.length} of ${totalCount})`}
         </button>
       )}
 

@@ -19,13 +19,13 @@
 -- A fresh empty database imports normally; so does a schema-only database
 -- whose tables are all still empty (e.g. retrying a failed first import
 -- before seed.sql ran). The schema_migrations bookkeeping tables are not
--- checked and never dropped: this file records migrations 001-030 there.
+-- checked and never dropped: this file records migrations 001-032 there.
 -- If the guard aborts on a database you truly mean to wipe: take a backup
 -- first, then drop and recreate the whole database yourself and re-import
 -- into the empty database. Do not edit out the guard to force it through.
 -- ============================================================================
 
-SET NAMES utf8mb4;
+SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci;
 
 -- Guard step 1: build one "SELECT 1 FROM <table> LIMIT 1" per guarded
 -- table that actually exists in the selected database.
@@ -199,8 +199,8 @@ CREATE TABLE `products` (
   `brand` VARCHAR(100) DEFAULT NULL,
   `description` TEXT DEFAULT NULL,
   `unit` VARCHAR(30) NOT NULL DEFAULT 'Piece',
-  `purchase_price` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
-  `previous_cost` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  `purchase_price` DECIMAL(14,4) NOT NULL DEFAULT 0.0000,
+  `previous_cost` DECIMAL(14,4) NOT NULL DEFAULT 0.00,
   `cost_change_percent` DECIMAL(8,2) NOT NULL DEFAULT 0.00,
   `selling_price` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
   `wholesale_price` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
@@ -209,7 +209,7 @@ CREATE TABLE `products` (
   `margin_percentage` DECIMAL(8,2) NOT NULL DEFAULT 0.00,
   `auto_price_update` TINYINT(1) NOT NULL DEFAULT 0,
   `last_cost_update` DATETIME DEFAULT NULL,
-  `weighted_avg_cost` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  `weighted_avg_cost` DECIMAL(14,4) NOT NULL DEFAULT 0.0000,
   `current_stock` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
   `minimum_stock` DECIMAL(12,2) NOT NULL DEFAULT 5.00,
   `supplier_id` INT DEFAULT NULL,
@@ -592,9 +592,10 @@ CREATE TABLE `sale_items` (
   `sale_id` INT NOT NULL,
   `product_id` INT NOT NULL,
   `quantity` DECIMAL(12,2) NOT NULL,
-  `unit_cost` DECIMAL(12,2) NOT NULL,
+  `unit_cost` DECIMAL(14,4) NOT NULL,
   `unit_price` DECIMAL(12,2) NOT NULL,
   `discount` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  `order_discount_allocated` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
   `line_total` DECIMAL(14,2) NOT NULL,
   `line_profit` DECIMAL(14,2) NOT NULL,
   `returned_quantity` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
@@ -690,7 +691,7 @@ CREATE TABLE `inventory_transactions` (
   `reference_type` VARCHAR(50) NOT NULL,
   `reference_id` INT DEFAULT NULL,
   `quantity` DECIMAL(12,2) NOT NULL,
-  `unit_cost` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  `unit_cost` DECIMAL(14,4) NOT NULL DEFAULT 0.0000,
   `stock_before` DECIMAL(12,2) NOT NULL,
   `stock_after` DECIMAL(12,2) NOT NULL,
   `notes` TEXT DEFAULT NULL,
@@ -716,7 +717,7 @@ CREATE TABLE `inventory_batches` (
   `purchase_id` INT DEFAULT NULL,
   `purchase_item_id` INT DEFAULT NULL,
   `batch_number` VARCHAR(100) NOT NULL,
-  `unit_cost` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  `unit_cost` DECIMAL(14,4) NOT NULL DEFAULT 0.0000,
   `retail_selling_price` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
   `wholesale_selling_price` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
   `initial_quantity` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
@@ -746,8 +747,8 @@ CREATE TABLE `inventory_batch_transactions` (
   `reference_id` INT DEFAULT NULL,
   `sale_item_id` INT DEFAULT NULL,
   `quantity` DECIMAL(12,2) NOT NULL,
-  `unit_cost` DECIMAL(12,2) NOT NULL,
-  `cogs_unit_cost` DECIMAL(12,2) DEFAULT NULL,
+  `unit_cost` DECIMAL(14,4) NOT NULL,
+  `cogs_unit_cost` DECIMAL(14,4) DEFAULT NULL,
   `unit_price` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
   `remaining_quantity_after` DECIMAL(12,2) NOT NULL,
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -764,8 +765,8 @@ CREATE TABLE `product_price_history` (
   `id` INT AUTO_INCREMENT PRIMARY KEY,
   `product_id` INT NOT NULL,
   `branch_id` INT DEFAULT NULL,
-  `old_cost` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
-  `new_cost` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  `old_cost` DECIMAL(14,4) NOT NULL DEFAULT 0.0000,
+  `new_cost` DECIMAL(14,4) NOT NULL DEFAULT 0.00,
   `cost_change_percent` DECIMAL(8,2) NOT NULL DEFAULT 0.00,
   `old_selling_price` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
   `new_selling_price` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
@@ -1240,25 +1241,36 @@ CREATE TABLE `paint_card_claim_settlements` (
   `shift_id` INT DEFAULT NULL,
   `amount` DECIMAL(12,2) NOT NULL,
   `method` ENUM('Cash', 'Bank', 'Adjusted in Purchase Bill') NOT NULL DEFAULT 'Cash',
+  `status` ENUM('ACTIVE', 'REVERSED') NOT NULL DEFAULT 'ACTIVE',
   `settlement_date` DATE NOT NULL,
   `note` VARCHAR(255) DEFAULT NULL,
   `created_by` INT NOT NULL,
   `idempotency_key` VARCHAR(128) DEFAULT NULL,
   `idempotency_request_hash` CHAR(64) DEFAULT NULL,
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `reversal_reason` VARCHAR(255) DEFAULT NULL,
+  `reversed_by` INT DEFAULT NULL,
+  `reversed_at` DATETIME DEFAULT NULL,
+  `reversal_shift_id` INT DEFAULT NULL,
   INDEX `idx_paint_settlements_supplier` (`supplier_id`, `settlement_date`),
   INDEX `idx_paint_settlements_branch_date` (`branch_id`, `settlement_date`),
   INDEX `idx_paint_settlements_shift` (`shift_id`),
+  INDEX `idx_paint_settlements_status` (`status`),
   UNIQUE INDEX `uq_paint_settlements_idempotency` (`idempotency_key`),
   CONSTRAINT `fk_paint_settlements_supplier` FOREIGN KEY (`supplier_id`) REFERENCES `suppliers` (`id`),
   CONSTRAINT `fk_paint_settlements_branch` FOREIGN KEY (`branch_id`) REFERENCES `branches` (`id`),
   CONSTRAINT `fk_paint_settlements_shift` FOREIGN KEY (`shift_id`) REFERENCES `cash_drawer_shifts` (`id`) ON DELETE SET NULL,
   CONSTRAINT `fk_paint_settlements_creator` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`),
+  CONSTRAINT `fk_paint_settlements_reverser` FOREIGN KEY (`reversed_by`) REFERENCES `users` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `fk_paint_settlements_reversal_shift` FOREIGN KEY (`reversal_shift_id`) REFERENCES `cash_drawer_shifts` (`id`) ON DELETE SET NULL,
   CONSTRAINT `chk_paint_settlements_amount` CHECK (`amount` > 0)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 
--- 32d. HAWALA HUNDI (migrations 027, 030)
+-- 32d. HAWALA HUNDI (migrations 027, 030, 031)
+-- receiver_cnic holds AES-256-GCM ciphertext when CNIC_ENCRYPTION_KEY
+-- is set (SEC-03, migration 031), hence VARCHAR(255); receiver_cnic_hash
+-- is the keyed HMAC lookup value. Plaintext rows remain readable.
 DROP TABLE IF EXISTS `hawala_payments`;
 CREATE TABLE `hawala_payments` (
   `id` INT AUTO_INCREMENT PRIMARY KEY,
@@ -1267,7 +1279,8 @@ CREATE TABLE `hawala_payments` (
   `sender_name` VARCHAR(150) NOT NULL,
   `receiver_name` VARCHAR(150) NOT NULL,
   `receiver_mobile` VARCHAR(20) NOT NULL,
-  `receiver_cnic` VARCHAR(15) DEFAULT NULL,
+  `receiver_cnic` VARCHAR(255) DEFAULT NULL,
+  `receiver_cnic_hash` CHAR(64) DEFAULT NULL,
   `amount` DECIMAL(12,2) NOT NULL,
   `payment_date` DATE NOT NULL,
   `status` ENUM('ACTIVE', 'VOID') NOT NULL DEFAULT 'ACTIVE',
@@ -1283,7 +1296,7 @@ CREATE TABLE `hawala_payments` (
   INDEX `idx_hawala_payments_branch_date` (`branch_id`, `payment_date`),
   INDEX `idx_hawala_payments_status` (`status`),
   INDEX `idx_hawala_payments_shift` (`shift_id`),
-  INDEX `idx_hawala_payments_cnic` (`receiver_cnic`),
+  INDEX `idx_hawala_payments_cnic_hash` (`receiver_cnic_hash`),
   UNIQUE INDEX `uq_hawala_payments_idempotency` (`idempotency_key`),
   CONSTRAINT `fk_hawala_payments_branch` FOREIGN KEY (`branch_id`) REFERENCES `branches` (`id`),
   CONSTRAINT `fk_hawala_payments_shift` FOREIGN KEY (`shift_id`) REFERENCES `cash_drawer_shifts` (`id`) ON DELETE SET NULL,
@@ -1300,24 +1313,32 @@ CREATE TABLE `hawala_client_funds` (
   `type` ENUM('ADVANCE', 'SETTLEMENT') NOT NULL,
   `amount` DECIMAL(12,2) NOT NULL,
   `method` ENUM('Cash', 'Bank') NOT NULL DEFAULT 'Cash',
+  `status` ENUM('ACTIVE', 'REVERSED') NOT NULL DEFAULT 'ACTIVE',
   `fund_date` DATE NOT NULL,
   `note` VARCHAR(255) DEFAULT NULL,
   `created_by` INT NOT NULL,
   `idempotency_key` VARCHAR(128) DEFAULT NULL,
   `idempotency_request_hash` CHAR(64) DEFAULT NULL,
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `reversal_reason` VARCHAR(255) DEFAULT NULL,
+  `reversed_by` INT DEFAULT NULL,
+  `reversed_at` DATETIME DEFAULT NULL,
+  `reversal_shift_id` INT DEFAULT NULL,
   INDEX `idx_hawala_funds_branch_date` (`branch_id`, `fund_date`),
   INDEX `idx_hawala_funds_type` (`type`),
   INDEX `idx_hawala_funds_shift` (`shift_id`),
+  INDEX `idx_hawala_funds_status` (`status`),
   UNIQUE INDEX `uq_hawala_funds_idempotency` (`idempotency_key`),
   CONSTRAINT `fk_hawala_funds_branch` FOREIGN KEY (`branch_id`) REFERENCES `branches` (`id`),
   CONSTRAINT `fk_hawala_funds_shift` FOREIGN KEY (`shift_id`) REFERENCES `cash_drawer_shifts` (`id`) ON DELETE SET NULL,
   CONSTRAINT `fk_hawala_funds_creator` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`),
+  CONSTRAINT `fk_hawala_funds_reverser` FOREIGN KEY (`reversed_by`) REFERENCES `users` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `fk_hawala_funds_reversal_shift` FOREIGN KEY (`reversal_shift_id`) REFERENCES `cash_drawer_shifts` (`id`) ON DELETE SET NULL,
   CONSTRAINT `chk_hawala_funds_amount` CHECK (`amount` > 0)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 
--- 32e. HAWALA ORDERS + RECEIVER CHECKLIST (migrations 028-029)
+-- 32e. HAWALA ORDERS + RECEIVER CHECKLIST (migrations 028-029, 031)
 DROP TABLE IF EXISTS `hawala_orders`;
 CREATE TABLE `hawala_orders` (
   `id` INT AUTO_INCREMENT PRIMARY KEY,
@@ -1352,7 +1373,8 @@ CREATE TABLE `hawala_order_receivers` (
   `shift_id` INT DEFAULT NULL,
   `receiver_name` VARCHAR(150) NOT NULL,
   `receiver_mobile` VARCHAR(20) NOT NULL,
-  `receiver_cnic` VARCHAR(15) DEFAULT NULL,
+  `receiver_cnic` VARCHAR(255) DEFAULT NULL,
+  `receiver_cnic_hash` CHAR(64) DEFAULT NULL,
   `receiver_address` VARCHAR(255) DEFAULT NULL,
   `amount` DECIMAL(12,2) NOT NULL,
   `status` ENUM('PENDING', 'PAID', 'VOID') NOT NULL DEFAULT 'PENDING',
@@ -1364,7 +1386,7 @@ CREATE TABLE `hawala_order_receivers` (
   INDEX `idx_hawala_receivers_order` (`order_id`),
   INDEX `idx_hawala_receivers_branch_status` (`branch_id`, `status`),
   INDEX `idx_hawala_receivers_shift` (`shift_id`),
-  INDEX `idx_hawala_receivers_cnic` (`receiver_cnic`),
+  INDEX `idx_hawala_receivers_cnic_hash` (`receiver_cnic_hash`),
   CONSTRAINT `fk_hawala_receivers_order` FOREIGN KEY (`order_id`) REFERENCES `hawala_orders` (`id`),
   CONSTRAINT `fk_hawala_receivers_branch` FOREIGN KEY (`branch_id`) REFERENCES `branches` (`id`),
   CONSTRAINT `fk_hawala_receivers_shift` FOREIGN KEY (`shift_id`) REFERENCES `cash_drawer_shifts` (`id`) ON DELETE SET NULL,
@@ -1375,9 +1397,14 @@ CREATE TABLE `hawala_order_receivers` (
 
 
 -- 33. SCHEMA MIGRATIONS (Migration tracking)
--- NOTE: Migrations 001-030 are pre-applied in fresh installs: their schema changes
+-- NOTE: Migrations 001-032 are pre-applied in fresh installs: their schema changes
 -- are already reflected in the table definitions above and their data changes in
 -- seed.sql, so they are recorded here as applied to keep the migrator in sync.
+-- DB-03 parity: migration 003's opening-batch INSERT only converts stock that
+-- already existed before batch costing (incremental upgrades); a fresh install
+-- has no branch_stocks rows at import time, so there is nothing to convert here
+-- and no BATCH-INIT rows are created by this file. On incremental databases the
+-- INSERT is NOT EXISTS-guarded, so a crash-replay cannot double opening layers.
 CREATE TABLE IF NOT EXISTS `schema_migrations` (
   `id` INT AUTO_INCREMENT PRIMARY KEY,
   `migration` VARCHAR(255) NOT NULL UNIQUE,
@@ -1423,7 +1450,9 @@ INSERT INTO `schema_migrations` (`migration`) VALUES
   ('027_hawala_hundi.sql'),
   ('028_hawala_orders.sql'),
   ('029_hawala_receiver_cnic.sql'),
-  ('030_hawala_payment_cnic.sql')
+  ('030_hawala_payment_cnic.sql'),
+  ('031_cnic_encryption.sql'),
+  ('032_medium_business_money_fixes.sql')
 ON DUPLICATE KEY UPDATE `migration` = `migration`;
 
 SET FOREIGN_KEY_CHECKS = 1;

@@ -12,6 +12,22 @@ use PDO;
 class ReportsController
 {
     /**
+     * OPS-03: exclusive upper bound (date_to + 1 day) for half-open
+     * ranges on raw datetime columns, replacing index-defeating
+     * DATE(col) predicates with identical semantics. Invalid dates
+     * fall back to the raw value (empty result, as before).
+     */
+    private static function dayAfter(mixed $date): string
+    {
+        $raw = is_scalar($date) ? trim((string)$date) : '';
+        $parsed = \DateTimeImmutable::createFromFormat('!Y-m-d', $raw);
+        if ($parsed === false || $parsed->format('Y-m-d') !== $raw) {
+            return $raw;
+        }
+        return $parsed->modify('+1 day')->format('Y-m-d');
+    }
+
+    /**
      * GET /api/reports/profit-loss (P&L Financial Analysis)
      */
     public function profitLoss(Request $request, array $params = []): void
@@ -66,12 +82,12 @@ class ReportsController
                 FROM sale_items
                 GROUP BY sale_id
             ) ld ON ld.sale_id = s.id
-            WHERE DATE(s.sale_date) >= :d_from AND DATE(s.sale_date) <= :d_to
+            WHERE s.sale_date >= :d_from AND s.sale_date < :d_to
               AND (s.status = 'COMPLETED'
                    OR (s.status = 'VOID' AND s.voided_at IS NOT NULL))
         ";
 
-        $bindings = [':d_from' => $dateFrom, ':d_to' => $dateTo];
+        $bindings = [':d_from' => $dateFrom, ':d_to' => self::dayAfter($dateTo)];
         if ($branchId && $branchId !== 'all') {
             $salesQuery .= " AND s.branch_id = :b_id";
             $bindings[':b_id'] = (int)$branchId;
@@ -90,9 +106,9 @@ class ReportsController
                 COALESCE(SUM(sr.profit_reversed_amount), 0) as profit_reversed
             FROM sales_returns sr
             INNER JOIN sales s ON s.id = sr.sale_id AND s.status = 'COMPLETED'
-            WHERE DATE(sr.created_at) >= :d_from AND DATE(sr.created_at) <= :d_to
+            WHERE sr.created_at >= :d_from AND sr.created_at < :d_to
         ";
-        $returnsBindings = [':d_from' => $dateFrom, ':d_to' => $dateTo];
+        $returnsBindings = [':d_from' => $dateFrom, ':d_to' => self::dayAfter($dateTo)];
         if ($branchId && $branchId !== 'all') {
             $returnsQuery .= " AND COALESCE(sr.branch_id, s.branch_id) = :b_id";
             $returnsBindings[':b_id'] = (int)$branchId;
@@ -119,9 +135,9 @@ class ReportsController
                 COALESCE(SUM(gross_profit), 0) as void_profit
             FROM sales s
             WHERE s.status = 'VOID' AND s.voided_at IS NOT NULL
-              AND DATE(s.voided_at) >= :d_from AND DATE(s.voided_at) <= :d_to
+              AND s.voided_at >= :d_from AND s.voided_at < :d_to
         ";
-        $voidBindings = [':d_from' => $dateFrom, ':d_to' => $dateTo];
+        $voidBindings = [':d_from' => $dateFrom, ':d_to' => self::dayAfter($dateTo)];
         if ($branchId && $branchId !== 'all') {
             $voidQuery .= " AND s.branch_id = :b_id";
             $voidBindings[':b_id'] = (int)$branchId;
@@ -149,19 +165,21 @@ class ReportsController
         try {
             $adjQuery = "
                 SELECT COALESCE(SUM(CASE
-                    WHEN DATE(s.sale_date) >= :d_from1 AND DATE(s.sale_date) <= :d_to1
-                         AND DATE(a.created_at) > :d_to2 THEN -a.amount_diff
-                    WHEN DATE(s.sale_date) < :d_from2
-                         AND DATE(a.created_at) >= :d_from3
-                         AND DATE(a.created_at) <= :d_to3 THEN a.amount_diff
+                    WHEN s.sale_date >= :d_from1 AND s.sale_date < :d_to1
+                         AND a.created_at >= :d_to2 THEN -a.amount_diff
+                    WHEN s.sale_date < :d_from2
+                         AND a.created_at >= :d_from3
+                         AND a.created_at < :d_to3 THEN a.amount_diff
                     ELSE 0 END), 0)
                 FROM sale_loading_fee_adjustments a
                 INNER JOIN sales s ON s.id = a.sale_id
                 WHERE 1=1
             ";
             $adjBindings = [
-                ':d_from1' => $dateFrom, ':d_to1' => $dateTo, ':d_to2' => $dateTo,
-                ':d_from2' => $dateFrom, ':d_from3' => $dateFrom, ':d_to3' => $dateTo,
+                ':d_from1' => $dateFrom, ':d_to1' => self::dayAfter($dateTo),
+                ':d_to2' => self::dayAfter($dateTo),
+                ':d_from2' => $dateFrom, ':d_from3' => $dateFrom,
+                ':d_to3' => self::dayAfter($dateTo),
             ];
             if ($branchId && $branchId !== 'all') {
                 $adjQuery .= " AND s.branch_id = :b_id";
@@ -188,9 +206,9 @@ class ReportsController
             FROM inventory_transactions
             WHERE reference_type = 'STOCK_ADJUSTMENT'
               AND transaction_type IN ('ADJUSTMENT_IN', 'ADJUSTMENT_OUT')
-              AND DATE(created_at) >= :d_from AND DATE(created_at) <= :d_to
+              AND created_at >= :d_from AND created_at < :d_to
         ";
-        $invAdjBindings = [':d_from' => $dateFrom, ':d_to' => $dateTo];
+        $invAdjBindings = [':d_from' => $dateFrom, ':d_to' => self::dayAfter($dateTo)];
         if ($branchId && $branchId !== 'all') {
             $invAdjQuery .= " AND branch_id = :b_id";
             $invAdjBindings[':b_id'] = (int)$branchId;
@@ -206,9 +224,9 @@ class ReportsController
                 category,
                 COALESCE(SUM(amount), 0) as category_total
             FROM expenses
-            WHERE DATE(expense_date) >= :d_from AND DATE(expense_date) <= :d_to
+            WHERE expense_date >= :d_from AND expense_date < :d_to
         ";
-        $expBindings = [':d_from' => $dateFrom, ':d_to' => $dateTo];
+        $expBindings = [':d_from' => $dateFrom, ':d_to' => self::dayAfter($dateTo)];
         if ($branchId && $branchId !== 'all') {
             $expQuery .= " AND branch_id = :b_id";
             $expBindings[':b_id'] = (int)$branchId;
@@ -232,6 +250,13 @@ class ReportsController
         Response::success([
             'date_from'           => $dateFrom,
             'date_to'             => $dateTo,
+            // BIZ-14: P&L is EVENT-PERIOD basis (returns/voids in
+            // the period recorded); dashboard/branch analytics are
+            // sale-date basis at current net values. Labelled so
+            // the legitimate difference is never mistaken for an
+            // error; aligning them is an owner decision.
+            'basis'               => 'EVENT_PERIOD',
+            'basis_note'          => 'Profit & Loss uses event-period basis: sales in their sale period at original values, returns and voids in the period they were recorded. Dashboard and branch analytics use sale-date basis at current net values, so totals can differ for the same dates.',
             'total_sales_count'   => (int)$salesData['total_sales_count'],
             'total_revenue'       => (float)$salesData['total_revenue'],
             'gross_sales'         => (float)$salesData['gross_sales'],
@@ -306,10 +331,14 @@ class ReportsController
                 ), 0) as total_revenue,
                 COALESCE(SUM(
                     si.line_profit
-                    - CASE WHEN bill.line_total_sum > 0.005
+                    -- BIZ-18: new lines already carry their allocated
+                    -- order discount in line_profit; only the
+                    -- un-allocated remainder (legacy rows) comes off.
+                    - GREATEST(CASE WHEN bill.line_total_sum > 0.005
                            THEN LEAST(s.discount_amount, bill.line_total_sum)
                                 * si.line_total / bill.line_total_sum
                            ELSE 0 END
+                           - COALESCE(si.order_discount_allocated, 0), 0)
                 ), 0) as total_profit
             FROM sale_items si
             INNER JOIN sales s ON si.sale_id = s.id
@@ -325,7 +354,7 @@ class ReportsController
                 FROM sales_return_items
                 GROUP BY sale_item_id
             ) ret ON ret.sale_item_id = si.id
-            WHERE DATE(s.sale_date) >= :d_from AND DATE(s.sale_date) <= :d_to AND s.status = 'COMPLETED'
+            WHERE s.sale_date >= :s_from AND s.sale_date < :s_to AND s.status = 'COMPLETED'
             " . (($branchId && $branchId !== 'all') ? " AND s.branch_id = :b_id" : "") . "
             GROUP BY p.id, p.name, p.sku, p.unit, c.name
             HAVING units_sold > 0
@@ -333,8 +362,8 @@ class ReportsController
             LIMIT :limit
         ");
 
-        $stmt->bindValue(':d_from', $dateFrom);
-        $stmt->bindValue(':d_to', $dateTo);
+        $stmt->bindValue(':s_from', $dateFrom);
+        $stmt->bindValue(':s_to', self::dayAfter($dateTo));
         if ($branchId && $branchId !== 'all') {
             $stmt->bindValue(':b_id', (int)$branchId, PDO::PARAM_INT);
         }
@@ -399,11 +428,11 @@ class ReportsController
                     SELECT sale_id, SUM(profit_reversed_amount) AS profit_reversed
                     FROM sales_returns GROUP BY sale_id
                 ) ret ON ret.sale_id = s.id
-                WHERE DATE(s.sale_date) >= ? AND DATE(s.sale_date) <= ?
+                WHERE s.sale_date >= ? AND s.sale_date < ?
                   AND (s.status = 'COMPLETED'
                        OR (s.status = 'VOID' AND s.voided_at IS NOT NULL)){$branchSales}
             ");
-            $stmt->execute(array_merge([$from, $to], $bp));
+            $stmt->execute(array_merge([$from, self::dayAfter($to)], $bp));
             $data = $stmt->fetch(PDO::FETCH_ASSOC);
 
             $retStmt = $pdo->prepare("
@@ -411,9 +440,9 @@ class ReportsController
                        COALESCE(SUM(sr.profit_reversed_amount), 0) as profit_reversed
                 FROM sales_returns sr
                 INNER JOIN sales s ON s.id = sr.sale_id AND s.status = 'COMPLETED'
-                WHERE DATE(sr.created_at) >= ? AND DATE(sr.created_at) <= ?{$branchRet}
+                WHERE sr.created_at >= ? AND sr.created_at < ?{$branchRet}
             ");
-            $retStmt->execute(array_merge([$from, $to], $bp));
+            $retStmt->execute(array_merge([$from, self::dayAfter($to)], $bp));
             $ret = $retStmt->fetch(PDO::FETCH_ASSOC);
 
             $voidStmt = $pdo->prepare("
@@ -421,9 +450,9 @@ class ReportsController
                        COALESCE(SUM(gross_profit), 0) as void_profit
                 FROM sales
                 WHERE status = 'VOID' AND voided_at IS NOT NULL
-                  AND DATE(voided_at) >= ? AND DATE(voided_at) <= ?{$branchVoid}
+                  AND voided_at >= ? AND voided_at < ?{$branchVoid}
             ");
-            $voidStmt->execute(array_merge([$from, $to], $bp));
+            $voidStmt->execute(array_merge([$from, self::dayAfter($to)], $bp));
             $void = $voidStmt->fetch(PDO::FETCH_ASSOC);
 
             $data['revenue'] = round((float)$data['revenue']
@@ -536,7 +565,7 @@ class ReportsController
             LEFT JOIN sales s ON si.sale_id = s.id AND s.status = 'COMPLETED'
             WHERE p.status = 'active' AND p.current_stock > 0
             GROUP BY p.id, p.sku, p.name, p.unit, p.purchase_price, p.selling_price, p.current_stock, c.name
-            HAVING last_sold_date IS NULL OR DATE(last_sold_date) < :cutoff
+            HAVING last_sold_date IS NULL OR last_sold_date < :cutoff
             ORDER BY tied_capital DESC
             LIMIT 100
         ");
@@ -746,14 +775,16 @@ class ReportsController
             }
         }
 
-        $run = function (string $sql) use ($pdo, $date) {
+        // OPS-03: half-open [date, date+1) on raw datetime columns.
+        $dateNext = self::dayAfter($date);
+        $run = function (string $sql, ?array $params = null) use ($pdo, $date, $dateNext) {
             $stmt = $pdo->prepare($sql);
-            $stmt->execute([$date]);
+            $stmt->execute($params ?? [$date, $dateNext]);
             return $stmt->fetchAll(PDO::FETCH_ASSOC);
         };
 
         foreach ($run("SELECT branch_id, COUNT(*) AS c, COALESCE(SUM(COALESCE(original_grand_total, grand_total)),0) AS t
-                        FROM sales WHERE DATE(sale_date) = ?
+                        FROM sales WHERE sale_date >= ? AND sale_date < ?
                           AND (status = 'COMPLETED'
                                OR (status = 'VOID' AND voided_at IS NOT NULL))
                         GROUP BY branch_id") as $r) {
@@ -772,7 +803,7 @@ class ReportsController
         foreach ($run("SELECT s.branch_id AS branch_id, COALESCE(SUM(cp.amount),0) AS t
                         FROM customer_payments cp JOIN sales s ON cp.sale_id = s.id
                         WHERE cp.branch_id IS NULL AND cp.payment_method = 'Cash'
-                          AND DATE(cp.payment_date) = ?
+                          AND cp.payment_date >= ? AND cp.payment_date < ?
                         GROUP BY s.branch_id") as $r) {
             $add($r['branch_id'], 'checkout_cash_received', $cents($r['t']));
         }
@@ -780,7 +811,7 @@ class ReportsController
                         FROM customer_payments cp JOIN sales s ON cp.sale_id = s.id
                         WHERE cp.branch_id IS NULL AND cp.payment_method = 'Cash'
                           AND cp.status = 'REVERSED' AND cp.reversed_at IS NOT NULL
-                          AND DATE(cp.reversed_at) = ?
+                          AND cp.reversed_at >= ? AND cp.reversed_at < ?
                         GROUP BY s.branch_id") as $r) {
             $add($r['branch_id'], 'checkout_cash_received', -$cents($r['t']));
         }
@@ -793,7 +824,7 @@ class ReportsController
                               COALESCE(SUM(sr.total_refund_amount),0) AS amt,
                               COALESCE(SUM(sr.cash_refund_amount),0) AS t
                         FROM sales_returns sr JOIN sales s ON sr.sale_id = s.id
-                        WHERE DATE(sr.created_at) = ?
+                        WHERE sr.created_at >= ? AND sr.created_at < ?
                         GROUP BY COALESCE(sr.branch_id, s.branch_id)") as $r) {
             $add($r['branch_id'], 'sales_return_count', (int)$r['c']);
             $add($r['branch_id'], 'sales_return_amount', $cents($r['amt']));
@@ -804,7 +835,7 @@ class ReportsController
                               COALESCE(SUM(void_cash_refund),0) AS t
                         FROM sales
                         WHERE status = 'VOID' AND voided_at IS NOT NULL
-                          AND DATE(voided_at) = ? GROUP BY branch_id") as $r) {
+                          AND voided_at >= ? AND voided_at < ? GROUP BY branch_id") as $r) {
             $add($r['branch_id'], 'void_count', (int)$r['c']);
             $add($r['branch_id'], 'void_amount', $cents($r['amt']));
             $add($r['branch_id'], 'void_cash_refund', $cents($r['t']));
@@ -813,7 +844,7 @@ class ReportsController
                               COALESCE(SUM(CASE WHEN payment_method = 'Cash' THEN amount ELSE 0 END),0) AS cash_t
                         FROM customer_payments
                         WHERE branch_id IS NOT NULL AND payment_method <> 'Store Credit'
-                          AND DATE(payment_date) = ? GROUP BY branch_id") as $r) {
+                          AND payment_date >= ? AND payment_date < ? GROUP BY branch_id") as $r) {
             $add($r['branch_id'], 'khata_received', $cents($r['t']));
             $add($r['branch_id'], 'khata_cash_received', $cents($r['cash_t']));
         }
@@ -821,7 +852,7 @@ class ReportsController
                               COALESCE(SUM(CASE WHEN payment_method = 'Cash' THEN amount ELSE 0 END),0) AS cash_t
                         FROM customer_payments
                         WHERE branch_id IS NOT NULL AND payment_method <> 'Store Credit' AND status = 'REVERSED'
-                          AND reversed_at IS NOT NULL AND DATE(reversed_at) = ?
+                          AND reversed_at IS NOT NULL AND reversed_at >= ? AND reversed_at < ?
                         GROUP BY branch_id") as $r) {
             $add($r['branch_id'], 'khata_received', -$cents($r['t']));
             $add($r['branch_id'], 'khata_cash_received', -$cents($r['cash_t']));
@@ -829,7 +860,7 @@ class ReportsController
         foreach ($run("SELECT branch_id, COALESCE(SUM(amount),0) AS t,
                               COALESCE(SUM(CASE WHEN payment_method = 'Cash' THEN amount ELSE 0 END),0) AS cash_t
                         FROM supplier_payments
-                        WHERE DATE(payment_date) = ?
+                        WHERE payment_date >= ? AND payment_date < ?
                         GROUP BY branch_id") as $r) {
             $add($r['branch_id'], 'supplier_payments_paid', $cents($r['t']));
             $add($r['branch_id'], 'supplier_cash_paid', $cents($r['cash_t']));
@@ -838,13 +869,13 @@ class ReportsController
                               COALESCE(SUM(CASE WHEN payment_method = 'Cash' THEN amount ELSE 0 END),0) AS cash_t
                         FROM supplier_payments
                         WHERE status = 'REVERSED' AND reversed_at IS NOT NULL
-                          AND DATE(reversed_at) = ? GROUP BY branch_id") as $r) {
+                          AND reversed_at >= ? AND reversed_at < ? GROUP BY branch_id") as $r) {
             $add($r['branch_id'], 'supplier_payments_paid', -$cents($r['t']));
             $add($r['branch_id'], 'supplier_cash_paid', -$cents($r['cash_t']));
         }
         foreach ($run("SELECT branch_id, COALESCE(SUM(amount),0) AS t,
                               COALESCE(SUM(CASE WHEN payment_method = 'Cash' THEN amount ELSE 0 END),0) AS cash_t
-                        FROM expenses WHERE DATE(expense_date) = ? GROUP BY branch_id") as $r) {
+                        FROM expenses WHERE expense_date >= ? AND expense_date < ? GROUP BY branch_id") as $r) {
             $add($r['branch_id'], 'expenses_total', $cents($r['t']));
             $add($r['branch_id'], 'cash_expenses', $cents($r['cash_t']));
         }
@@ -858,16 +889,29 @@ class ReportsController
             foreach ($run("SELECT branch_id, COALESCE(SUM(card_amount),0) AS t
                             FROM paint_card_returns
                             WHERE status = 'ACTIVE' AND return_date = ?
-                            GROUP BY branch_id") as $r) {
+                            GROUP BY branch_id", [$date]) as $r) {
                 $add($r['branch_id'], 'paint_card_cash_out', $cents($r['t']));
+            }
+            // Receipts count on settlement_date whatever their
+            // current status; BIZ-16 reversals subtract on
+            // reversed_at (same-day receipt + reversal nets zero).
+            foreach ($run("SELECT branch_id,
+                                  COALESCE(SUM(CASE WHEN method = 'Cash' THEN amount ELSE 0 END),0) AS cash_t,
+                                  COALESCE(SUM(CASE WHEN method = 'Bank' THEN amount ELSE 0 END),0) AS bank_t
+                            FROM paint_card_claim_settlements
+                            WHERE settlement_date = ? GROUP BY branch_id", [$date]) as $r) {
+                $add($r['branch_id'], 'paint_card_claim_cash_received', $cents($r['cash_t']));
+                $add($r['branch_id'], 'paint_card_claim_bank_received', $cents($r['bank_t']));
             }
             foreach ($run("SELECT branch_id,
                                   COALESCE(SUM(CASE WHEN method = 'Cash' THEN amount ELSE 0 END),0) AS cash_t,
                                   COALESCE(SUM(CASE WHEN method = 'Bank' THEN amount ELSE 0 END),0) AS bank_t
                             FROM paint_card_claim_settlements
-                            WHERE settlement_date = ? GROUP BY branch_id") as $r) {
-                $add($r['branch_id'], 'paint_card_claim_cash_received', $cents($r['cash_t']));
-                $add($r['branch_id'], 'paint_card_claim_bank_received', $cents($r['bank_t']));
+                            WHERE status = 'REVERSED' AND reversed_at IS NOT NULL
+                              AND reversed_at >= ? AND reversed_at < ?
+                            GROUP BY branch_id") as $r) {
+                $add($r['branch_id'], 'paint_card_claim_cash_received', -$cents($r['cash_t']));
+                $add($r['branch_id'], 'paint_card_claim_bank_received', -$cents($r['bank_t']));
             }
         } catch (\Throwable $e) {
             // Pre-025 database: paint terms simply absent.
@@ -881,16 +925,27 @@ class ReportsController
             foreach ($run("SELECT branch_id, COALESCE(SUM(amount),0) AS t
                             FROM hawala_payments
                             WHERE status = 'ACTIVE' AND payment_date = ?
-                            GROUP BY branch_id") as $r) {
+                            GROUP BY branch_id", [$date]) as $r) {
                 $add($r['branch_id'], 'hawala_cash_out', $cents($r['t']));
             }
             foreach ($run("SELECT branch_id,
                                   COALESCE(SUM(CASE WHEN method = 'Cash' THEN amount ELSE 0 END),0) AS cash_t,
                                   COALESCE(SUM(CASE WHEN method = 'Bank' THEN amount ELSE 0 END),0) AS bank_t
                             FROM hawala_client_funds
-                            WHERE fund_date = ? GROUP BY branch_id") as $r) {
+                            WHERE fund_date = ? GROUP BY branch_id", [$date]) as $r) {
                 $add($r['branch_id'], 'hawala_client_cash_received', $cents($r['cash_t']));
                 $add($r['branch_id'], 'hawala_client_bank_received', $cents($r['bank_t']));
+            }
+            // BIZ-16 reversals subtract on reversed_at.
+            foreach ($run("SELECT branch_id,
+                                  COALESCE(SUM(CASE WHEN method = 'Cash' THEN amount ELSE 0 END),0) AS cash_t,
+                                  COALESCE(SUM(CASE WHEN method = 'Bank' THEN amount ELSE 0 END),0) AS bank_t
+                            FROM hawala_client_funds
+                            WHERE status = 'REVERSED' AND reversed_at IS NOT NULL
+                              AND reversed_at >= ? AND reversed_at < ?
+                            GROUP BY branch_id") as $r) {
+                $add($r['branch_id'], 'hawala_client_cash_received', -$cents($r['cash_t']));
+                $add($r['branch_id'], 'hawala_client_bank_received', -$cents($r['bank_t']));
             }
         } catch (\Throwable $e) {
             // Pre-027 database: hawala terms simply absent.
@@ -899,7 +954,7 @@ class ReportsController
             foreach ($run("SELECT branch_id, COALESCE(SUM(amount),0) AS t
                             FROM hawala_order_receivers
                             WHERE status = 'PAID' AND paid_at IS NOT NULL
-                              AND DATE(paid_at) = ?
+                              AND paid_at >= ? AND paid_at < ?
                             GROUP BY branch_id") as $r) {
                 $add($r['branch_id'], 'hawala_cash_out', $cents($r['t']));
             }
@@ -913,7 +968,8 @@ class ReportsController
         try {
             foreach ($run(
                 "SELECT branch_id, account_type, amount FROM opening_balances
-                 WHERE balance_date = ?"
+                 WHERE balance_date = ?",
+                [$date]
             ) as $r) {
                 $add($r['branch_id'],
                     $r['account_type'] === 'BANK' ? 'opening_bank' : 'opening_cash',

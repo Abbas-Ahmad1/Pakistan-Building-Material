@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Barcode,
   Printer,
@@ -53,6 +53,11 @@ export const BarcodeGeneratorView: React.FC = () => {
   const [categories, setCategories] = useState<Category[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
+  // FE-03/OPS-01: server search/category + paging with total, instead
+  // of the first 500 catalog rows filtered in the browser.
+  const PAGE_SIZE = 50;
+  const [totalCount, setTotalCount] = useState<number | null>(null);
+  const [isLoadingMore, setIsLoadingMore] = useState(false);
 
   // Filters
   const [search, setSearch] = useState('');
@@ -67,39 +72,72 @@ export const BarcodeGeneratorView: React.FC = () => {
   const [showBrand, setShowBrand] = useState(true);
   const [showSku, setShowSku] = useState(true);
 
-  const fetchCatalog = async () => {
-    setIsLoading(true);
+  const catalogSeqRef = useRef(0);
+  const fetchProducts = async (append = false) => {
+    const seq = ++catalogSeqRef.current;
+    if (append) setIsLoadingMore(true); else setIsLoading(true);
     try {
-      const [prodRes, catRes] = await Promise.all([
-        apiRequest<Product[]>('/api/products?limit=500'),
-        apiRequest<Category[]>('/api/categories'),
-      ]);
-      const errors: string[] = [];
+      const params = new URLSearchParams({
+        limit: String(PAGE_SIZE),
+        offset: String(append ? products.length : 0),
+      });
+      if (search.trim()) params.set('search', search.trim());
+      if (selectedCategory !== 'all') params.set('category_id', selectedCategory);
+      const prodRes = await apiRequest<Product[]>(`/api/products?${params.toString()}`);
+      if (seq !== catalogSeqRef.current) return;
       if (prodRes.success && prodRes.data) {
-        setProducts(prodRes.data);
-        // Print queue starts EMPTY: never prefill with the first
-        // products — staff add exactly the labels they want to print,
-        // so nothing is printed by accident.
+        // Print queue starts EMPTY and is never touched here: staff
+        // add exactly the labels they want to print.
+        setProducts((prev) =>
+          append
+            ? [...prev, ...prodRes.data!.filter((r) => !prev.some((x) => x.id === r.id))]
+            : prodRes.data!
+        );
+        setTotalCount(prodRes.total !== undefined && prodRes.total !== null ? Number(prodRes.total) : null);
+        setLoadError(null);
       } else {
-        errors.push(prodRes.message || 'Failed to load products.');
+        setLoadError(
+          append
+            ? prodRes.message || 'Could not load more products. Loaded rows are unchanged.'
+            : prodRes.message || 'Failed to load products.'
+        );
       }
-      if (catRes.success && catRes.data) {
-        setCategories(catRes.data);
-      } else {
-        errors.push(catRes.message || 'Failed to load categories.');
-      }
-      setLoadError(errors.length > 0 ? errors.join(' ') : null);
     } catch (err) {
       console.error('Error fetching catalog:', err);
-      setLoadError('Failed to load the product catalog. Please try again.');
+      if (seq === catalogSeqRef.current) {
+        setLoadError('Failed to load the product catalog. Please try again.');
+      }
     } finally {
-      setIsLoading(false);
+      if (seq === catalogSeqRef.current) {
+        setIsLoading(false);
+        setIsLoadingMore(false);
+      }
     }
+  };
+
+  const fetchCatalog = async () => {
+    const catRes = await apiRequest<Category[]>('/api/categories');
+    if (catRes.success && catRes.data) setCategories(catRes.data);
+    else setLoadError(catRes.message || 'Failed to load categories.');
+    fetchProducts();
   };
 
   useEffect(() => {
     fetchCatalog();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Server search/category: refetch page 1 (debounced for typing).
+  const firstFilterRunRef = useRef(true);
+  useEffect(() => {
+    if (firstFilterRunRef.current) {
+      firstFilterRunRef.current = false;
+      return;
+    }
+    const timer = setTimeout(() => fetchProducts(), 250);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [search, selectedCategory]);
 
   const handleAddToQueue = (prod: Product) => {
     const existingIndex = printQueue.findIndex((item) => item.product.id === prod.id);
@@ -143,15 +181,8 @@ export const BarcodeGeneratorView: React.FC = () => {
     setPrintQueue([]);
   };
 
-  const filteredProducts = products.filter((p) => {
-    const matchesSearch =
-      p.name.toLowerCase().includes(search.toLowerCase()) ||
-      p.sku.toLowerCase().includes(search.toLowerCase()) ||
-      p.barcode?.toLowerCase().includes(search.toLowerCase());
-    const matchesCategory =
-      selectedCategory === 'all' || String(p.category_id) === selectedCategory;
-    return matchesSearch && matchesCategory;
-  });
+  // Already filtered on the server (search + category).
+  const filteredProducts = products;
 
   // Expand queue by count for print layout
   const expandedPrintList: Product[] = [];
@@ -305,7 +336,7 @@ export const BarcodeGeneratorView: React.FC = () => {
                 onClick={handleAddAllFiltered}
                 className="text-[11px] font-bold text-amber-700 hover:underline"
               >
-                + Add Filtered
+                + Add Loaded ({products.length})
               </button>
             </div>
 
@@ -334,14 +365,12 @@ export const BarcodeGeneratorView: React.FC = () => {
               </select>
             </div>
 
-            {products.length >= 500 && (
-              <p className="text-[11px] font-semibold text-amber-800">
-                Only the first 500 products are loaded — search by name/SKU if an item is missing.
-              </p>
-            )}
-            {filteredProducts.length > 30 && (
+            {totalCount !== null && (
               <p className="text-[11px] text-stone-500">
-                Showing first 30 of {filteredProducts.length} matches — refine the search to narrow the list.
+                Showing {products.length} of {totalCount} matching products
+                {totalCount > products.length
+                  ? ' — Load More below, or search by name/SKU/barcode. "+ Add Loaded" queues only the loaded rows.'
+                  : '.'}
               </p>
             )}
             {/* Product list */}
@@ -357,7 +386,7 @@ export const BarcodeGeneratorView: React.FC = () => {
                     : 'No products match your search/filter.'}
                 </div>
               ) : null}
-              {filteredProducts.slice(0, 30).map((prod) => (
+              {filteredProducts.map((prod) => (
                 <div
                   key={prod.id}
                   className="p-2 hover:bg-stone-50 flex justify-between items-center text-xs"
@@ -380,6 +409,16 @@ export const BarcodeGeneratorView: React.FC = () => {
                 </div>
               ))}
             </div>
+            {totalCount !== null && products.length < totalCount && (
+              <button
+                type="button"
+                onClick={() => fetchProducts(true)}
+                disabled={isLoadingMore}
+                className="w-full py-2 bg-white border border-stone-200 rounded-lg text-xs font-bold text-amber-800 hover:bg-amber-50 disabled:opacity-50"
+              >
+                {isLoadingMore ? 'Loading...' : `Load More Products (showing ${products.length} of ${totalCount})`}
+              </button>
+            )}
           </div>
 
           {/* Queue List */}
@@ -405,7 +444,7 @@ export const BarcodeGeneratorView: React.FC = () => {
                   <p className="font-bold text-stone-700">Print queue is empty</p>
                   <p>
                     Search the catalog above and tap + on each product you want a label
-                    for, or use "+ Add Filtered" to queue the whole filtered list. Then
+                    for, or use "+ Add Loaded" to queue the loaded list. Then
                     set how many copies of each label to print.
                   </p>
                 </div>

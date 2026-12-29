@@ -136,6 +136,13 @@ export const PosTerminal: React.FC = () => {
   const [selectedCategory, setSelectedCategory] = useState<number | 'ALL'>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
   const [isLoadingProducts, setIsLoadingProducts] = useState(true);
+  // OPS-02: paged catalog + server search. The cart holds its own
+  // product copies and prices are re-quoted by product id, so paging
+  // or searching never disturbs a bill in progress.
+  const POS_PAGE_SIZE = 60;
+  const [productsTotal, setProductsTotal] = useState<number | null>(null);
+  const [allItemsTotal, setAllItemsTotal] = useState<number | null>(null);
+  const [isLoadingMoreProducts, setIsLoadingMoreProducts] = useState(false);
 
   // Cart State
   const [cart, setCart] = useState<CartItem[]>([]);
@@ -144,6 +151,12 @@ export const PosTerminal: React.FC = () => {
 
   // Customers & Contractor Khata State
   const [customers, setCustomers] = useState<Customer[]>([]);
+  // OPS-02: first page of the directory only; a khata mobile or
+  // contractor search that misses locally is looked up on the server
+  // and merged in, so no customer becomes unreachable.
+  const [customersTotal, setCustomersTotal] = useState<number | null>(null);
+  const [customerLookupPending, setCustomerLookupPending] = useState(false);
+  const [customerSearchError, setCustomerSearchError] = useState<string | null>(null);
   // No customer selected until a mobile matches / one is picked:
   // defaulting to id 1 (or customers[0]) showed a real customer's
   // khata due before anyone was selected.
@@ -272,25 +285,90 @@ export const PosTerminal: React.FC = () => {
     }
   };
 
+  // One page of the catalog for the current search/category.
+  // append = Load More; keepLoaded = refresh (after a sale / branch
+  // switch / refresh button) without snapping back to page 1.
+  const productsSeqRef = useRef(0);
+  const fetchProductsPage = async (append = false, keepLoaded = false) => {
+    const seq = ++productsSeqRef.current;
+    if (append) setIsLoadingMoreProducts(true); else setIsLoadingProducts(true);
+    const params = new URLSearchParams({
+      status: 'active',
+      limit: String(keepLoaded ? Math.min(1000, Math.max(POS_PAGE_SIZE, products.length)) : POS_PAGE_SIZE),
+      offset: String(append ? products.length : 0),
+    });
+    if (searchQuery.trim()) params.set('search', searchQuery.trim());
+    if (selectedCategory !== 'ALL') params.set('category_id', String(selectedCategory));
+    try {
+      const res = await apiRequest<Product[]>(`/api/products?${params.toString()}`);
+      if (seq !== productsSeqRef.current) return;
+      if (res.success && res.data) {
+        setProducts((prev) =>
+          append
+            ? [...prev, ...res.data!.filter((r) => !prev.some((x) => x.id === r.id))]
+            : res.data!
+        );
+        const total = res.total !== undefined && res.total !== null ? Number(res.total) : null;
+        setProductsTotal(total);
+        if (!searchQuery.trim() && selectedCategory === 'ALL') setAllItemsTotal(total);
+      } else {
+        setErrorMsg(
+          append
+            ? res.message || 'Could not load more products. Loaded products and the cart are unchanged.'
+            : res.message || 'Products could not be loaded.'
+        );
+      }
+    } catch (_) {
+      if (seq === productsSeqRef.current) {
+        setErrorMsg('Products could not be loaded. Please check the connection and refresh.');
+      }
+    } finally {
+      if (seq === productsSeqRef.current) {
+        setIsLoadingProducts(false);
+        setIsLoadingMoreProducts(false);
+      }
+    }
+  };
+
+  // Server search/category: refetch page 1 (debounced for typing).
+  // The first run is skipped: the mount fetchData below loads page 1.
+  const firstProductFilterRunRef = useRef(true);
+  useEffect(() => {
+    if (firstProductFilterRunRef.current) {
+      firstProductFilterRunRef.current = false;
+      return;
+    }
+    const timer = setTimeout(() => fetchProductsPage(), 250);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchQuery, selectedCategory]);
+
+  const mergeCustomers = (rows: Customer[]) => {
+    if (!rows.length) return;
+    setCustomers((prev) => {
+      const byId = new Map(prev.map((c) => [c.id, c]));
+      rows.forEach((c) => byId.set(c.id, c));
+      return Array.from(byId.values());
+    });
+  };
+
   // Fetch initial products, categories, customers
   const fetchData = async () => {
-    setIsLoadingProducts(true);
+    fetchProductsPage(false, true);
     try {
-      const [prodRes, catRes, custRes] = await Promise.all([
-        apiRequest<Product[]>('/api/products?status=active'),
+      const [catRes, custRes] = await Promise.all([
         apiRequest<Category[]>('/api/categories'),
-        apiRequest<Customer[]>('/api/customers'),
+        apiRequest<Customer[]>('/api/customers?limit=200'),
       ]);
 
       const failures: string[] = [];
-      if (prodRes.success && prodRes.data) setProducts(prodRes.data);
-      else failures.push(prodRes.message || 'Products could not be loaded.');
       if (catRes.success && catRes.data) setCategories(catRes.data);
       else failures.push(catRes.message || 'Categories could not be loaded.');
       if (!custRes.success) failures.push(custRes.message || 'Customers could not be loaded; khata lookup may be incomplete.');
       if (failures.length) setErrorMsg(failures.join(' '));
       if (custRes.success && custRes.data) {
         setCustomers(custRes.data);
+        setCustomersTotal(custRes.total !== undefined && custRes.total !== null ? Number(custRes.total) : null);
         // No walk-in default: every bill needs a customer mobile.
         // Keep an existing selection only if it is a real customer.
       }
@@ -310,8 +388,6 @@ export const PosTerminal: React.FC = () => {
       } catch (_) {}
     } catch (err: any) {
       console.error('Error loading POS data:', err);
-    } finally {
-      setIsLoadingProducts(false);
     }
   };
 
@@ -460,17 +536,24 @@ export const PosTerminal: React.FC = () => {
       return true; // recognised product; do not fall through to invoice
     };
 
-    const local = products.find(
-      (p) => (p.barcode && p.barcode === code) || p.sku === code
-    );
-    if (local) {
-      addScannedProduct(local);
+    const exact = await findExactProductByCode(code);
+    if (exact) {
+      addScannedProduct(exact);
       return;
     }
 
-    // Not in the loaded catalog (e.g. added after POS opened): ask the
-    // server, exact barcode/SKU match only — a partial name match must
-    // never add the wrong item to a bill.
+    await handleScanInvoiceBarcode(code);
+  };
+
+  // Exact barcode/SKU lookup: loaded page first, then the server (the
+  // product may be on a later catalog page or added after POS opened).
+  // Exact match only — a partial name match must never add the wrong
+  // item to a bill.
+  const findExactProductByCode = async (code: string): Promise<Product | null> => {
+    const local = products.find(
+      (p) => (p.barcode && p.barcode === code) || p.sku === code
+    );
+    if (local) return local;
     try {
       const res = await apiRequest<Product[]>(
         `/api/products/search?q=${encodeURIComponent(code)}`
@@ -479,20 +562,39 @@ export const PosTerminal: React.FC = () => {
         (p: any) => (p.barcode && p.barcode === code) || p.sku === code
       );
       if (exact) {
-        addScannedProduct({
+        return {
           ...exact,
           selling_price: Number(exact.selling_price || 0),
           wholesale_price: Number(exact.wholesale_price || 0),
           current_stock: Number(exact.current_stock || 0),
           minimum_stock: Number(exact.minimum_stock || 0),
-        } as Product);
-        return;
+        } as Product;
       }
     } catch (_) {
-      // fall through to invoice lookup
+      // caller decides the fallback (invoice lookup / keep filtering)
     }
+    return null;
+  };
 
-    await handleScanInvoiceBarcode(code);
+  // Enter in the product search box: an exact barcode/SKU adds to the
+  // cart (even from a later catalog page); a plain name search just
+  // keeps filtering and never opens the invoice lookup.
+  const handleSearchEnter = async (code: string) => {
+    if (!code) return;
+    if (isInvoiceCode(code)) {
+      setSearchQuery('');
+      handleScannedCode(code);
+      return;
+    }
+    const exact = await findExactProductByCode(code);
+    if (!exact) return;
+    setSearchQuery('');
+    if (addToCart(exact)) {
+      setScanNotice(`Added to cart: ${exact.name}`);
+      setErrorMsg(null);
+    } else {
+      setErrorMsg(`'${exact.name}' is out of stock and was not added to the cart.`);
+    }
   };
 
   // Keyboard-wedge scanner: a gun "types" the code in a burst ending
@@ -552,19 +654,8 @@ export const PosTerminal: React.FC = () => {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, []);
 
-  // Filtered Products
-  const filteredProducts = useMemo(() => {
-    return products.filter((p) => {
-      const matchesCat = selectedCategory === 'ALL' || p.category_id === selectedCategory;
-      const matchesSearch =
-        !searchQuery ||
-        p.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        p.sku.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        (p.barcode && p.barcode.includes(searchQuery)) ||
-        (p.brand && p.brand.toLowerCase().includes(searchQuery.toLowerCase()));
-      return matchesCat && matchesSearch;
-    });
-  }, [products, selectedCategory, searchQuery]);
+  // Products arrive already filtered by the server (search/category).
+  const filteredProducts = products;
 
   // Mobile identity: typed number normalized, matched against the
   // directory in any stored format (last-10-digit comparison).
@@ -578,7 +669,62 @@ export const PosTerminal: React.FC = () => {
       ) || null
     );
   }, [customers, canonicalMobile]);
-  const isNewMobileCustomer = !!canonicalMobile && !matchedCustomer;
+  const isNewMobileCustomer = !!canonicalMobile && !matchedCustomer && !customerLookupPending;
+
+  // Khata lookup beyond the first directory page: a complete mobile
+  // with no local match is checked on the server before it is treated
+  // as a new number, so an existing khata is never duplicated.
+  const lookedUpMobileRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!canonicalMobile) {
+      lookedUpMobileRef.current = null;
+      setCustomerLookupPending(false);
+      return;
+    }
+    if (matchedCustomer || lookedUpMobileRef.current === canonicalMobile) return;
+    lookedUpMobileRef.current = canonicalMobile;
+    setCustomerLookupPending(true);
+    const mobile = canonicalMobile;
+    const timer = setTimeout(async () => {
+      const res = await apiRequest<Customer[]>(
+        `/api/customers?search=${encodeURIComponent(mobile)}&limit=20`
+      );
+      if (lookedUpMobileRef.current !== mobile) return;
+      setCustomerLookupPending(false);
+      if (res.success && res.data) {
+        mergeCustomers(res.data);
+      } else {
+        setErrorMsg(
+          res.message ||
+            'Customer lookup by mobile failed. Check the connection before creating a new khata for this number.'
+        );
+      }
+    }, 300);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [canonicalMobile, matchedCustomer?.id]);
+
+  // Contractor dropdown search beyond the first directory page.
+  useEffect(() => {
+    const term = contractorSearchQuery.trim();
+    if (term.length < 2) {
+      setCustomerSearchError(null);
+      return;
+    }
+    const timer = setTimeout(async () => {
+      const res = await apiRequest<Customer[]>(
+        `/api/customers?search=${encodeURIComponent(term)}&limit=50`
+      );
+      if (res.success && res.data) {
+        mergeCustomers(res.data);
+        setCustomerSearchError(null);
+      } else {
+        setCustomerSearchError(res.message || 'Customer search failed. Showing loaded customers only.');
+      }
+    }, 300);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [contractorSearchQuery]);
 
   useEffect(() => {
     if (customerNameForMobile && canonicalMobile !== customerNameForMobile) {
@@ -996,6 +1142,7 @@ export const PosTerminal: React.FC = () => {
       (c) =>
         c.name.toLowerCase().includes(q) ||
         (c.phone && c.phone.toLowerCase().includes(q)) ||
+        (c.email && c.email.toLowerCase().includes(q)) ||
         (c.address && c.address.toLowerCase().includes(q))
     );
   }, [customers, contractorSearchQuery]);
@@ -1502,6 +1649,9 @@ export const PosTerminal: React.FC = () => {
           </div>
         </div>
       )}
+      {canonicalMobile && !matchedCustomer && customerLookupPending && (
+        <p className="text-[11px] font-semibold text-stone-600">Checking this number in the customer record...</p>
+      )}
       {isNewMobileCustomer && (
         <div className="space-y-1.5">
           <p className="text-[11px] font-semibold text-amber-900">
@@ -1724,16 +1874,9 @@ export const PosTerminal: React.FC = () => {
               onKeyDown={(e) => {
                 if (e.key === 'Enter') {
                   e.preventDefault();
-                  const code = searchQuery.trim();
                   // Exact barcode/SKU (or invoice code) scans add/verify;
                   // a plain name search just keeps filtering.
-                  const exact = products.some(
-                    (p) => (p.barcode && p.barcode === code) || p.sku === code
-                  );
-                  if (exact || isInvoiceCode(code)) {
-                    setSearchQuery('');
-                    handleScannedCode(code);
-                  }
+                  handleSearchEnter(searchQuery.trim());
                 }
               }}
               className="w-full pl-9 pr-4 py-2 bg-white border border-stone-300 rounded-lg text-xs md:text-sm focus:outline-none focus:ring-2 focus:ring-amber-500/20 focus:border-amber-600 transition-all shadow-xs"
@@ -1760,7 +1903,7 @@ export const PosTerminal: React.FC = () => {
                 : 'bg-white border border-stone-200 text-stone-700 hover:bg-stone-100'
             }`}
           >
-            All Items ({products.length})
+            All Items ({allItemsTotal ?? products.length})
           </button>
           {categories.map((cat) => (
             <button
@@ -1780,7 +1923,7 @@ export const PosTerminal: React.FC = () => {
 
         {/* Products Grid */}
         <div className="p-3 md:p-4 md:flex-1 md:overflow-y-auto overflow-visible pb-28 md:pb-4 touch-scroll">
-          {isLoadingProducts ? (
+          {isLoadingProducts && filteredProducts.length === 0 ? (
             <div className="flex flex-col items-center justify-center h-64 text-stone-400 space-y-2">
               <RefreshCw className="w-6 h-6 animate-spin text-amber-600" />
               <p className="text-xs">Loading store catalog...</p>
@@ -1789,7 +1932,11 @@ export const PosTerminal: React.FC = () => {
             <div className="flex flex-col items-center justify-center h-64 text-stone-400 space-y-2">
               <Package className="w-10 h-10 text-stone-300" />
               <p className="text-sm font-medium text-stone-600">No matching products found</p>
-              <p className="text-xs text-stone-400">Try changing the category or search keywords</p>
+              <p className="text-xs text-stone-400">
+                {searchQuery.trim()
+                  ? `Nothing matches "${searchQuery.trim()}" in the whole catalog. Try another name, SKU or barcode.`
+                  : 'Try changing the category or search keywords'}
+              </p>
             </div>
           ) : (
             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3">
@@ -1867,6 +2014,22 @@ export const PosTerminal: React.FC = () => {
                   </button>
                 );
               })}
+            </div>
+          )}
+          {productsTotal !== null && products.length < productsTotal && (
+            <div className="pt-3 flex flex-wrap items-center justify-between gap-2">
+              <span className="text-[11px] text-stone-500">
+                Showing {products.length} of {productsTotal} products
+                {searchQuery.trim() || selectedCategory !== 'ALL' ? ' matching this search/category' : ''}
+              </span>
+              <button
+                type="button"
+                onClick={() => fetchProductsPage(true)}
+                disabled={isLoadingMoreProducts}
+                className="px-4 py-2 bg-amber-700 hover:bg-amber-800 disabled:opacity-50 text-white rounded-lg text-xs font-bold"
+              >
+                {isLoadingMoreProducts ? 'Loading...' : 'Load More Products'}
+              </button>
             </div>
           )}
         </div>
@@ -2051,6 +2214,15 @@ export const PosTerminal: React.FC = () => {
                       </button>
                     )}
                   </div>
+
+                  {customerSearchError && (
+                    <p role="alert" className="text-[11px] font-semibold text-red-700">{customerSearchError}</p>
+                  )}
+                  {!contractorSearchQuery.trim() && customersTotal !== null && customersTotal > customers.length && (
+                    <p className="text-[11px] text-stone-500">
+                      Showing {customers.length} of {customersTotal} customers — search by name or mobile to find the rest.
+                    </p>
+                  )}
 
                   {/* Scrollable Contractor List with INCREASED MAX-HEIGHT (max-h-72) */}
                   <div className="max-h-72 overflow-y-auto space-y-1.5 pr-1">

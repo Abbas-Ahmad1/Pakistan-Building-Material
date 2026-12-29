@@ -56,6 +56,21 @@ class Idempotency
     }
 
     /**
+     * BE-14: parseKey + mandatory. Money-moving POSTs whose frontend
+     * already sends a stable key require it, so a keyless retry can
+     * never duplicate the movement. $what names the operation in the
+     * (English) error, e.g. 'record an expense'.
+     */
+    public static function requireKey(Request $request, string $what): string
+    {
+        $key = self::parseKey($request);
+        if ($key === null) {
+            Response::error("Idempotency-Key header is required to {$what}.", 422);
+        }
+        return $key;
+    }
+
+    /**
      * Canonical request hash. $context carries the scope and the
      * identity the request acts as (user/branch/resource id); $body is
      * the request body with idempotency_key removed by the caller or

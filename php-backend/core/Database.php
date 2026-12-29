@@ -32,6 +32,20 @@ class Database
                     $config['password'],
                     $config['options']
                 );
+                // DB-04: pin the connection collation to the schema's
+                // utf8mb4_unicode_ci. config/database.php always
+                // declared it, but nothing applied it: the DSN charset
+                // alone leaves MariaDB connections on the server
+                // default (utf8mb4_general_ci), so string literals and
+                // parameters compared against unicode_ci columns hit
+                // "Illegal mix of collations" -- previously spot-patched
+                // with per-query COLLATE clauses. SET NAMES with an
+                // explicit COLLATE makes connection, client and
+                // results collations all match the columns. The pair
+                // is hardcoded (config/database.php declares the same
+                // values) so nothing from config/env is interpolated
+                // into this statement.
+                self::$instance->exec('SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci');
                 // Batch 2 (item 40): pin the MySQL session timezone so
                 // NOW()/CURRENT_TIMESTAMP match PHP dates (expense
                 // "today", quotation valid_until/expiry, report days).

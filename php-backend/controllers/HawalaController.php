@@ -4,11 +4,13 @@ declare(strict_types=1);
 namespace App\Controllers;
 
 use App\Core\Auth;
+use App\Core\CnicCrypto;
 use App\Core\Database;
 use App\Core\Idempotency;
 use App\Core\PhoneNumber;
 use App\Core\Request;
 use App\Core\Response;
+use App\Core\SearchHelper;
 use PDO;
 
 /**
@@ -40,9 +42,17 @@ use PDO;
  *
  * Receiver CNIC proof (migration 029): a tick alone is no proof the
  * receiver got the cash, so paying requires the receiver CNIC
- * (13 digits, stored #####-#######-#). It may be recorded at order
+ * (13 digits, #####-#######-#). It may be recorded at order
  * creation or entered at payment; unticking keeps it. ADMIN sees
  * the full number, cashiers see it masked.
+ *
+ * CNIC encryption at rest (SEC-03, migration 031): when
+ * CNIC_ENCRYPTION_KEY is set, new CNIC writes are stored as
+ * AES-256-GCM ciphertext (App\Core\CnicCrypto) with a keyed HMAC
+ * in receiver_cnic_hash for exact lookup; legacy plaintext rows
+ * stay readable and masking is unchanged. With no key set,
+ * behaviour is exactly as before (plaintext), and migration status
+ * warns about it in production -- the demo must not break.
  */
 class HawalaController
 {
@@ -104,9 +114,23 @@ class HawalaController
         return substr($digits, 0, 5) . '-' . substr($digits, 5, 7) . '-' . substr($digits, 12, 1);
     }
 
-    /** Full CNIC for ADMIN, masked (35202-*******-1) for cashiers. */
-    private static function cnicForRole(?string $cnic, bool $isAdmin): ?string
+    /**
+     * Full CNIC for ADMIN, masked (35202-*******-1) for cashiers.
+     * Takes the STORED value: encrypted rows (SEC-03) are decrypted
+     * first, legacy plaintext passes through. An encrypted row that
+     * cannot be read (key missing/wrong) shows the masked
+     * placeholder to everyone -- never the ciphertext.
+     */
+    private static function cnicForRole(?string $storedCnic, bool $isAdmin): ?string
     {
+        if ($storedCnic === null || $storedCnic === '') {
+            return null;
+        }
+        try {
+            $cnic = CnicCrypto::decryptFromStorage($storedCnic);
+        } catch (\RuntimeException $e) {
+            return '*****-*******-*';
+        }
         if ($cnic === null || $cnic === '') {
             return null;
         }
@@ -120,36 +144,87 @@ class HawalaController
         return substr($digits, 0, 5) . '-*******-' . substr($digits, 12, 1);
     }
 
+    /** Whether a hawala table has a column (migration probe, cached). */
+    private static function hawalaColumnExists(PDO $pdo, string $table, string $column): bool
+    {
+        static $cache = [];
+        $key = $table . '.' . $column;
+        if (!isset($cache[$key])) {
+            // Internal literals only; never request input.
+            if (preg_match('/^[a-z_]+$/', $table) !== 1
+                || preg_match('/^[a-z_]+$/', $column) !== 1) {
+                $cache[$key] = false;
+            } else {
+                try {
+                    $cache[$key] = (bool)$pdo->query(
+                        "SHOW COLUMNS FROM {$table} LIKE '{$column}'"
+                    )->fetchColumn();
+                } catch (\Throwable $e) {
+                    $cache[$key] = false;
+                }
+            }
+        }
+        return $cache[$key];
+    }
+
     /** Whether migration 029 has run on this database. */
     private static function cnicColumnExists(PDO $pdo): bool
     {
-        static $exists = null;
-        if ($exists === null) {
-            try {
-                $exists = (bool)$pdo->query(
-                    "SHOW COLUMNS FROM hawala_order_receivers LIKE 'receiver_cnic'"
-                )->fetchColumn();
-            } catch (\Throwable $e) {
-                $exists = false;
-            }
-        }
-        return $exists;
+        return self::hawalaColumnExists($pdo, 'hawala_order_receivers', 'receiver_cnic');
     }
 
     /** Whether migration 030 has run on this database. */
     private static function paymentCnicColumnExists(PDO $pdo): bool
     {
-        static $exists = null;
-        if ($exists === null) {
-            try {
-                $exists = (bool)$pdo->query(
-                    "SHOW COLUMNS FROM hawala_payments LIKE 'receiver_cnic'"
-                )->fetchColumn();
-            } catch (\Throwable $e) {
-                $exists = false;
-            }
+        return self::hawalaColumnExists($pdo, 'hawala_payments', 'receiver_cnic');
+    }
+
+    /** Whether migration 031 has run for order receivers. */
+    private static function cnicHashColumnExists(PDO $pdo): bool
+    {
+        return self::hawalaColumnExists($pdo, 'hawala_order_receivers', 'receiver_cnic_hash');
+    }
+
+    /** Whether migration 031 has run for direct payments. */
+    private static function paymentCnicHashColumnExists(PDO $pdo): bool
+    {
+        return self::hawalaColumnExists($pdo, 'hawala_payments', 'receiver_cnic_hash');
+    }
+
+    /**
+     * Why a CNIC write must be refused right now, as
+     * [message, HTTP status], or null when it may proceed.
+     * No key configured = legacy plaintext behaviour, allowed.
+     * Key configured but invalid, or valid but migration 031 has
+     * not widened the column/added the hash: refuse, rather than
+     * silently storing plaintext (or truncating ciphertext into
+     * VARCHAR(15)) on a server the operator believes encrypts.
+     *
+     * @return ?array{0: string, 1: int}
+     */
+    private static function cnicWriteBlocker(bool $hashColumnExists): ?array
+    {
+        if (!CnicCrypto::keyConfigured()) {
+            return null;
         }
-        return $exists;
+        if (!CnicCrypto::encryptionEnabled()) {
+            return [
+                'CNIC_ENCRYPTION_KEY is set on this server but is not a valid '
+                . '32-byte key (64 hex characters or base64), so the CNIC cannot '
+                . 'be stored safely. Fix the key in php-backend/.env first; '
+                . 'nothing was recorded.',
+                503,
+            ];
+        }
+        if (!$hashColumnExists) {
+            return [
+                'CNIC encryption is configured but migration 031 has not run '
+                . 'on this server yet. Please run migration 031 first; '
+                . 'nothing was recorded.',
+                409,
+            ];
+        }
+        return null;
     }
 
     /**
@@ -180,7 +255,22 @@ class HawalaController
         if (preg_match('/^\d{4}-\d{2}$/', $month) !== 1) {
             $month = date('Y-m');
         }
+        // FE-01 pagination: limit/offset page the direct payments,
+        // orders_limit/orders_offset page the orders (so a pending
+        // order older than the newest page stays reachable), and
+        // funds_limit/funds_offset page the client funds. Defaults
+        // (200 / 100 / 100, offset 0) preserve the old behaviour;
+        // total / orders_total / funds_total report full match counts.
+        // `search` matches sender/receiver name or receiver mobile on
+        // payments and orders — never CNIC (masked data must not be
+        // searchable, or the match itself would leak it).
         $limit = max(1, min(500, (int)$request->query('limit', 200)));
+        $offset = max(0, (int)$request->query('offset', 0));
+        $ordersLimit = max(1, min(500, (int)$request->query('orders_limit', 100)));
+        $ordersOffset = max(0, (int)$request->query('orders_offset', 0));
+        $fundsLimit = max(1, min(500, (int)$request->query('funds_limit', 100)));
+        $fundsOffset = max(0, (int)$request->query('funds_offset', 0));
+        $search = trim((string)$request->query('search', ''));
 
         $where = ' WHERE 1=1';
         $bindings = [];
@@ -192,6 +282,18 @@ class HawalaController
             $where .= ' AND p.status = :status COLLATE utf8mb4_unicode_ci';
             $bindings[':status'] = $status;
         }
+        if ($search !== '') {
+            $where .= ' AND (' . SearchHelper::clause('p.sender_name', ':search_1')
+                . ' OR ' . SearchHelper::clause('p.receiver_name', ':search_2')
+                . ' OR ' . SearchHelper::clause('p.receiver_mobile', ':search_3') . ')';
+            foreach ([':search_1', ':search_2', ':search_3'] as $k) {
+                $bindings[$k] = SearchHelper::contains($search);
+            }
+        }
+
+        $countStmt = $pdo->prepare("SELECT COUNT(*) FROM hawala_payments p" . $where);
+        $countStmt->execute($bindings);
+        $total = (int)$countStmt->fetchColumn();
 
         $stmt = $pdo->prepare(
             "SELECT p.*, b.name AS branch_name, u.name AS created_by_name
@@ -199,12 +301,13 @@ class HawalaController
              LEFT JOIN branches b ON b.id = p.branch_id
              LEFT JOIN users u ON u.id = p.created_by"
             . $where .
-            " ORDER BY p.payment_date DESC, p.id DESC LIMIT :limit"
+            " ORDER BY p.payment_date DESC, p.id DESC LIMIT :limit OFFSET :offset"
         );
         foreach ($bindings as $k => $v) {
             $stmt->bindValue($k, $v);
         }
         $stmt->bindValue(':limit', $limit, PDO::PARAM_INT);
+        $stmt->bindValue(':offset', $offset, PDO::PARAM_INT);
         $stmt->execute();
         $payments = $stmt->fetchAll(PDO::FETCH_ASSOC);
         foreach ($payments as &$p) {
@@ -212,6 +315,9 @@ class HawalaController
             $p['branch_id'] = (int)$p['branch_id'];
             $p['amount'] = (float)$p['amount'];
             $p['receiver_cnic'] = self::cnicForRole($p['receiver_cnic'] ?? null, $isAdmin);
+            // Lookup hash is server-side only (also stripped
+            // centrally in Response); never send it to any role.
+            unset($p['receiver_cnic_hash']);
         }
         unset($p);
 
@@ -270,9 +376,10 @@ class HawalaController
         }
         $totalPaidOut = round($directPaidOut + $orderPaidOut, 2);
 
+        // BIZ-16: reversed client funds no longer count.
         $fundStmt = $pdo->prepare(
             "SELECT type, COALESCE(SUM(amount), 0) AS total
-             FROM hawala_client_funds WHERE 1=1" . $scopeSql . " GROUP BY type"
+             FROM hawala_client_funds WHERE status = 'ACTIVE'" . $scopeSql . " GROUP BY type"
         );
         $fundStmt->execute($scopeBindings);
         $totalAdvance = 0.0;
@@ -320,9 +427,20 @@ class HawalaController
              LEFT JOIN branches b ON b.id = f.branch_id
              LEFT JOIN users u ON u.id = f.created_by"
             . $fundWhere .
-            " ORDER BY f.fund_date DESC, f.id DESC LIMIT 100"
+            " ORDER BY f.fund_date DESC, f.id DESC LIMIT :funds_limit OFFSET :funds_offset"
         );
-        $fundsStmt->execute($fundBindings);
+        foreach ($fundBindings as $k => $v) {
+            $fundsStmt->bindValue($k, $v);
+        }
+        $fundsStmt->bindValue(':funds_limit', $fundsLimit, PDO::PARAM_INT);
+        $fundsStmt->bindValue(':funds_offset', $fundsOffset, PDO::PARAM_INT);
+        $fundsStmt->execute();
+
+        $fundsCountStmt = $pdo->prepare(
+            "SELECT COUNT(*) FROM hawala_client_funds f" . $fundWhere
+        );
+        $fundsCountStmt->execute($fundBindings);
+        $fundsTotal = (int)$fundsCountStmt->fetchColumn();
         $funds = $fundsStmt->fetchAll(PDO::FETCH_ASSOC);
         foreach ($funds as &$f) {
             $f['id'] = (int)$f['id'];
@@ -334,6 +452,7 @@ class HawalaController
         // Orders with their receiver checklist, newest first, same
         // branch scope and status filter as payments.
         $orders = [];
+        $ordersTotal = 0;
         if ($ordersExist) {
             $orderWhere = ' WHERE 1=1';
             $orderBindings = [];
@@ -345,15 +464,37 @@ class HawalaController
                 $orderWhere .= ' AND o.status = :status COLLATE utf8mb4_unicode_ci';
                 $orderBindings[':status'] = $status;
             }
+            if ($search !== '') {
+                $orderWhere .= ' AND (' . SearchHelper::clause('o.sender_name', ':osearch_1')
+                    . ' OR EXISTS (SELECT 1 FROM hawala_order_receivers sr'
+                    . ' WHERE sr.order_id = o.id AND ('
+                    . SearchHelper::clause('sr.receiver_name', ':osearch_2')
+                    . ' OR ' . SearchHelper::clause('sr.receiver_mobile', ':osearch_3')
+                    . ')))';
+                foreach ([':osearch_1', ':osearch_2', ':osearch_3'] as $k) {
+                    $orderBindings[$k] = SearchHelper::contains($search);
+                }
+            }
+
+            $ordersCountStmt = $pdo->prepare(
+                "SELECT COUNT(*) FROM hawala_orders o" . $orderWhere
+            );
+            $ordersCountStmt->execute($orderBindings);
+            $ordersTotal = (int)$ordersCountStmt->fetchColumn();
             $ordersStmt = $pdo->prepare(
                 "SELECT o.*, b.name AS branch_name, u.name AS created_by_name
                  FROM hawala_orders o
                  LEFT JOIN branches b ON b.id = o.branch_id
                  LEFT JOIN users u ON u.id = o.created_by"
                 . $orderWhere .
-                " ORDER BY o.order_date DESC, o.id DESC LIMIT 100"
+                " ORDER BY o.order_date DESC, o.id DESC LIMIT :orders_limit OFFSET :orders_offset"
             );
-            $ordersStmt->execute($orderBindings);
+            foreach ($orderBindings as $k => $v) {
+                $ordersStmt->bindValue($k, $v);
+            }
+            $ordersStmt->bindValue(':orders_limit', $ordersLimit, PDO::PARAM_INT);
+            $ordersStmt->bindValue(':orders_offset', $ordersOffset, PDO::PARAM_INT);
+            $ordersStmt->execute();
             $orderRows = $ordersStmt->fetchAll(PDO::FETCH_ASSOC);
 
             if ($orderRows) {
@@ -377,9 +518,44 @@ class HawalaController
             }
         }
 
+        // BIZ-17: there is ONE hawala client (no client identity in
+        // the schema — adding client IDs is an owner decision, not
+        // built here), so the client balance is GLOBAL across
+        // branches. The branch-scoped figures above are branch
+        // ACTIVITY only; presenting them as "the client balance"
+        // for one branch was misleading when funds were received in
+        // another branch. Always return the true global balance
+        // alongside, clearly labelled.
+        $globalPaidOut = (float)$pdo->query(
+            "SELECT COALESCE(SUM(amount), 0) FROM hawala_payments WHERE status = 'ACTIVE'"
+        )->fetchColumn();
+        if ($ordersExist) {
+            $globalPaidOut += (float)$pdo->query(
+                "SELECT COALESCE(SUM(r.amount), 0)
+                 FROM hawala_order_receivers r
+                 INNER JOIN hawala_orders o ON o.id = r.order_id AND o.status = 'ACTIVE'
+                 WHERE r.status = 'PAID'"
+            )->fetchColumn();
+        }
+        $globalFunds = (float)$pdo->query(
+            "SELECT COALESCE(SUM(amount), 0) FROM hawala_client_funds WHERE status = 'ACTIVE'"
+        )->fetchColumn();
+        $globalClientBalance = round($globalFunds - $globalPaidOut, 2);
+
         Response::success($payments, '', 200, [
+            'total' => $total,
+            'limit' => $limit,
+            'offset' => $offset,
+            'orders_total' => $ordersTotal,
+            'funds_total' => $fundsTotal,
             'funds' => $funds,
             'orders' => $orders,
+            // SEC-03: ADMIN-only nudge when CNICs are being stored
+            // in plaintext (or the key is invalid); cashiers and the
+            // public endpoints never see key configuration state.
+            'cnic_encryption_warning' => $isAdmin
+                ? CnicCrypto::configurationWarning()
+                : null,
             'summary' => [
                 'month' => $month,
                 'total_paid_out' => round($totalPaidOut, 2),
@@ -388,7 +564,15 @@ class HawalaController
                 'total_advance' => round($totalAdvance, 2),
                 'total_settlement' => round($totalSettlement, 2),
                 'total_received_from_client' => round($totalAdvance + $totalSettlement, 2),
+                // Branch-scoped activity balance (kept for the
+                // existing UI) + the true single-client GLOBAL
+                // balance, which is the figure that matters (BIZ-17).
                 'client_balance' => $clientBalance,
+                'branch_activity_balance' => $clientBalance,
+                'global_client_balance' => $globalClientBalance,
+                'global_pending_receivable' => round(max(0, -$globalClientBalance), 2),
+                'client_balance_scope' => 'GLOBAL_SINGLE_CLIENT',
+                'client_balance_note' => 'One hawala client for the whole shop: the client balance is global across all branches. Branch figures show that branch activity only.',
                 'pending_receivable' => round(max(0, $totalPaidOut - $totalAdvance - $totalSettlement), 2),
                 'payments_count' => (int)$paid['payments_count'],
                 'order_receivers_paid_count' => $orderPaidCount,
@@ -411,13 +595,11 @@ class HawalaController
     {
         $session = Auth::requireAuth($request);
         $isAdmin = ($session['role'] ?? '') === 'ADMIN';
-        $idempotencyKey = Idempotency::parseKey($request);
-        $idempotencyHash = $idempotencyKey !== null
-            ? Idempotency::requestHash(
-                ['scope' => 'hawala_payment', 'user_id' => (int)$session['userId']],
-                $request->body()
-            )
-            : null;
+        $idempotencyKey = Idempotency::requireKey($request, 'record a hawala payment');
+        $idempotencyHash = Idempotency::requestHash(
+            ['scope' => 'hawala_payment', 'user_id' => (int)$session['userId']],
+            $request->body()
+        );
         $pdo = Database::getConnection();
 
         if ($idempotencyKey !== null) {
@@ -467,6 +649,17 @@ class HawalaController
             Response::error('Hawala payment CNIC is not set up on this server yet. Please run migration 030 first.', 409);
             return;
         }
+        if ($receiverCnic !== null) {
+            $blocker = self::cnicWriteBlocker(self::paymentCnicHashColumnExists($pdo));
+            if ($blocker !== null) {
+                Response::error($blocker[0], $blocker[1]);
+                return;
+            }
+        }
+        // SEC-03: ciphertext + lookup hash when a key is configured,
+        // plaintext + null hash when it is not (legacy behaviour).
+        $storedCnic = CnicCrypto::encryptForStorage($receiverCnic);
+        $cnicHash = CnicCrypto::lookupHash($receiverCnic);
         if ($amount <= 0) {
             Response::error('Enter the amount paid to the receiver.', 422);
             return;
@@ -485,7 +678,22 @@ class HawalaController
                 return;
             }
 
-            if (self::paymentCnicColumnExists($pdo)) {
+            if (self::paymentCnicColumnExists($pdo)
+                && self::paymentCnicHashColumnExists($pdo)) {
+                $stmt = $pdo->prepare(
+                    "INSERT INTO hawala_payments
+                        (branch_id, shift_id, sender_name, receiver_name, receiver_mobile,
+                         receiver_cnic, receiver_cnic_hash, amount, payment_date, note,
+                         created_by, idempotency_key, idempotency_request_hash)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                );
+                $stmt->execute([
+                    $branchId, $shiftId, $senderName, $receiverName, $receiverMobile,
+                    $storedCnic, $cnicHash, $amount, $paymentDate, $note,
+                    (int)$session['userId'],
+                    $idempotencyKey, $idempotencyKey !== null ? $idempotencyHash : null,
+                ]);
+            } elseif (self::paymentCnicColumnExists($pdo)) {
                 $stmt = $pdo->prepare(
                     "INSERT INTO hawala_payments
                         (branch_id, shift_id, sender_name, receiver_name, receiver_mobile,
@@ -495,7 +703,7 @@ class HawalaController
                 );
                 $stmt->execute([
                     $branchId, $shiftId, $senderName, $receiverName, $receiverMobile,
-                    $receiverCnic, $amount, $paymentDate, $note, (int)$session['userId'],
+                    $storedCnic, $amount, $paymentDate, $note, (int)$session['userId'],
                     $idempotencyKey, $idempotencyKey !== null ? $idempotencyHash : null,
                 ]);
             } else {
@@ -566,13 +774,11 @@ class HawalaController
     {
         $session = Auth::requireAuth($request);
         $isAdmin = ($session['role'] ?? '') === 'ADMIN';
-        $idempotencyKey = Idempotency::parseKey($request);
-        $idempotencyHash = $idempotencyKey !== null
-            ? Idempotency::requestHash(
-                ['scope' => 'hawala_fund', 'user_id' => (int)$session['userId']],
-                $request->body()
-            )
-            : null;
+        $idempotencyKey = Idempotency::requireKey($request, 'record hawala client funds');
+        $idempotencyHash = Idempotency::requestHash(
+            ['scope' => 'hawala_fund', 'user_id' => (int)$session['userId']],
+            $request->body()
+        );
         $pdo = Database::getConnection();
 
         if ($idempotencyKey !== null) {
@@ -769,13 +975,11 @@ class HawalaController
     {
         $session = Auth::requireAuth($request);
         $isAdmin = ($session['role'] ?? '') === 'ADMIN';
-        $idempotencyKey = Idempotency::parseKey($request);
-        $idempotencyHash = $idempotencyKey !== null
-            ? Idempotency::requestHash(
-                ['scope' => 'hawala_order', 'user_id' => (int)$session['userId']],
-                $request->body()
-            )
-            : null;
+        $idempotencyKey = Idempotency::requireKey($request, 'create a hawala order');
+        $idempotencyHash = Idempotency::requestHash(
+            ['scope' => 'hawala_order', 'user_id' => (int)$session['userId']],
+            $request->body()
+        );
         $pdo = Database::getConnection();
 
         if (!self::ordersTablesExist($pdo)) {
@@ -867,6 +1071,14 @@ class HawalaController
         }
         $totalAmount = round($totalAmount, 2);
 
+        if (array_filter(array_column($receivers, 'receiver_cnic'))) {
+            $blocker = self::cnicWriteBlocker(self::cnicHashColumnExists($pdo));
+            if ($blocker !== null) {
+                Response::error($blocker[0], $blocker[1]);
+                return;
+            }
+        }
+
         Database::beginTransaction();
         try {
             $stmt = $pdo->prepare(
@@ -888,21 +1100,36 @@ class HawalaController
                 Response::error('Receiver CNIC is not set up on this server yet. Please run migration 029 first.', 409);
                 return;
             }
-            $recvStmt = $pdo->prepare($hasCnicColumn
-                ? "INSERT INTO hawala_order_receivers
+            $hasCnicHashColumn = $hasCnicColumn && self::cnicHashColumnExists($pdo);
+            if ($hasCnicHashColumn) {
+                $recvSql = "INSERT INTO hawala_order_receivers
+                    (order_id, branch_id, receiver_name, receiver_mobile, receiver_cnic,
+                     receiver_cnic_hash, receiver_address, amount, created_by)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)";
+            } elseif ($hasCnicColumn) {
+                $recvSql = "INSERT INTO hawala_order_receivers
                     (order_id, branch_id, receiver_name, receiver_mobile, receiver_cnic,
                      receiver_address, amount, created_by)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
-                : "INSERT INTO hawala_order_receivers
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)";
+            } else {
+                $recvSql = "INSERT INTO hawala_order_receivers
                     (order_id, branch_id, receiver_name, receiver_mobile,
                      receiver_address, amount, created_by)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)");
+                   VALUES (?, ?, ?, ?, ?, ?, ?)";
+            }
+            $recvStmt = $pdo->prepare($recvSql);
             foreach ($receivers as $r) {
                 $values = [
                     $orderId, $branchId, $r['receiver_name'], $r['receiver_mobile'],
                 ];
                 if ($hasCnicColumn) {
-                    $values[] = $r['receiver_cnic'];
+                    // SEC-03: ciphertext when a key is configured,
+                    // plaintext when it is not (blocker above already
+                    // refused an invalid key / missing migration 031).
+                    $values[] = CnicCrypto::encryptForStorage($r['receiver_cnic']);
+                }
+                if ($hasCnicHashColumn) {
+                    $values[] = CnicCrypto::lookupHash($r['receiver_cnic']);
                 }
                 $values[] = $r['receiver_address'];
                 $values[] = $r['amount'];
@@ -968,8 +1195,27 @@ class HawalaController
             return;
         }
 
+        // BE-14: cash payout requires a stable key (frontend sends
+        // one per pay attempt); a retry replays the original Paid
+        // result instead of a bare already-Paid 409. The CNIC in the
+        // body is part of the request hash, never stored in the
+        // replay payload beyond the role-masked form.
+        $idempotencyKey = Idempotency::requireKey($request, 'pay a hawala receiver');
+        $idempotencyHash = Idempotency::requestHash(
+            ['scope' => 'hawala_receiver_pay', 'user_id' => (int)$session['userId'],
+             'receiver_id' => $id],
+            $request->body()
+        );
+        $record = Idempotency::findRecord($pdo, 'hawala_receiver_pay', $idempotencyKey, $idempotencyHash);
+        if ($record !== null) {
+            Idempotency::replayRecord($record, 'Receiver already marked Paid. Returning the original payment.');
+        }
+
         Database::beginTransaction();
         try {
+            $idempotencyRecordId = Idempotency::claim(
+                $pdo, 'hawala_receiver_pay', $idempotencyKey, $idempotencyHash, (int)$session['userId']
+            );
             $stmt = $pdo->prepare(
                 "SELECT r.*, o.status AS order_status, o.sender_name
                  FROM hawala_order_receivers r
@@ -1013,12 +1259,30 @@ class HawalaController
                     return;
                 }
             } else {
-                $cnic = self::normalizeCnic($row['receiver_cnic'] ?? null);
+                // Stored value may be legacy plaintext or SEC-03
+                // ciphertext; decrypt before validating. An
+                // unreadable encrypted CNIC (key missing/wrong) is
+                // not silently replaced: the operator must fix the
+                // key or explicitly enter the CNIC again above.
+                try {
+                    $storedPlain = CnicCrypto::decryptFromStorage($row['receiver_cnic'] ?? null);
+                } catch (\RuntimeException $e) {
+                    Database::rollBack();
+                    Response::error("The stored CNIC for {$row['receiver_name']} is encrypted but cannot be read on this server (CNIC_ENCRYPTION_KEY missing or wrong). Fix the key in php-backend/.env, or enter the receiver CNIC again to record it fresh. The receiver stays Pending.", 409);
+                    return;
+                }
+                $cnic = self::normalizeCnic($storedPlain);
                 if ($cnic === null) {
                     Database::rollBack();
                     Response::error("Enter the receiver CNIC for {$row['receiver_name']} before paying, e.g. 35202-1234567-1. The CNIC is the proof this person received the cash.", 422);
                     return;
                 }
+            }
+            $blocker = self::cnicWriteBlocker(self::cnicHashColumnExists($pdo));
+            if ($blocker !== null) {
+                Database::rollBack();
+                Response::error($blocker[0], $blocker[1]);
+                return;
             }
 
             $shiftId = self::lockOpenShift($pdo, (int)$session['userId'], (int)$row['branch_id']);
@@ -1028,11 +1292,26 @@ class HawalaController
                 return;
             }
 
-            $pdo->prepare(
-                "UPDATE hawala_order_receivers
-                 SET status = 'PAID', receiver_cnic = ?, shift_id = ?, paid_at = NOW(), paid_by = ?
-                 WHERE id = ? AND status = 'PENDING'"
-            )->execute([$cnic, $shiftId, (int)$session['userId'], $id]);
+            // Re-store on every pay: a legacy plaintext CNIC becomes
+            // ciphertext here once a key is configured (SEC-03).
+            $storedCnic = CnicCrypto::encryptForStorage($cnic);
+            if (self::cnicHashColumnExists($pdo)) {
+                $pdo->prepare(
+                    "UPDATE hawala_order_receivers
+                     SET status = 'PAID', receiver_cnic = ?, receiver_cnic_hash = ?,
+                         shift_id = ?, paid_at = NOW(), paid_by = ?
+                     WHERE id = ? AND status = 'PENDING'"
+                )->execute([
+                    $storedCnic, CnicCrypto::lookupHash($cnic),
+                    $shiftId, (int)$session['userId'], $id,
+                ]);
+            } else {
+                $pdo->prepare(
+                    "UPDATE hawala_order_receivers
+                     SET status = 'PAID', receiver_cnic = ?, shift_id = ?, paid_at = NOW(), paid_by = ?
+                     WHERE id = ? AND status = 'PENDING'"
+                )->execute([$storedCnic, $shiftId, (int)$session['userId'], $id]);
+            }
 
             Auth::logAudit(
                 (int)$session['userId'],
@@ -1044,15 +1323,24 @@ class HawalaController
                 $request->getClientIp()
             );
 
+            $resultPayload = ['id' => $id, 'status' => 'PAID', 'shift_id' => $shiftId,
+             'receiver_cnic' => self::cnicForRole($cnic, $isAdmin)];
+            Idempotency::complete($pdo, $idempotencyRecordId, 'hawala_order_receiver', $id, $resultPayload);
             Database::commit();
         } catch (\Throwable $e) {
             Database::rollBack();
+            if (Idempotency::isUniqueViolation($e)) {
+                $record = Idempotency::findRecord($pdo, 'hawala_receiver_pay', $idempotencyKey, $idempotencyHash);
+                if ($record !== null) {
+                    Idempotency::replayRecord($record, 'Receiver already marked Paid. Returning the original payment.');
+                }
+            }
             throw $e;
         }
 
+        $resultPayload['idempotent_replay'] = false;
         Response::success(
-            ['id' => $id, 'status' => 'PAID', 'shift_id' => $shiftId,
-             'receiver_cnic' => self::cnicForRole($cnic, $isAdmin)],
+            $resultPayload,
             'Receiver marked Paid. The cash is out of your drawer and receivable from the client until settled.'
         );
     }
@@ -1291,6 +1579,93 @@ class HawalaController
         ];
     }
 
+    /**
+     * POST /api/hawala/funds/{id}/reverse (ADMIN only, BIZ-16).
+     * A wrong client advance/settlement used to be permanent. The
+     * row flips to REVERSED with reason/audit and stops counting
+     * in the client balance. Cash: receiving shift still OPEN ->
+     * drawer term drops there; closed -> cash handed back from
+     * the ADMIN's current OPEN shift in the branch
+     * (reversal_shift_id), closed Z-report untouched. Bank funds
+     * never touched the drawer.
+     */
+    public function reverseFund(Request $request, array $params = []): void
+    {
+        $session = Auth::requireAuth($request);
+        Auth::requireAdmin($session);
+        $id = (int)($params['id'] ?? 0);
+        $reason = trim((string)$request->body('reason', ''));
+        if ($reason === '') {
+            Response::error('A reason is required to reverse a client fund entry.', 422);
+            return;
+        }
+        $pdo = Database::getConnection();
+        Database::beginTransaction();
+        try {
+            $stmt = $pdo->prepare(
+                "SELECT * FROM hawala_client_funds WHERE id = ? FOR UPDATE"
+            );
+            $stmt->execute([$id]);
+            $row = $stmt->fetch(PDO::FETCH_ASSOC);
+            if (!$row) {
+                Database::rollBack();
+                Response::error('Client fund entry not found.', 404);
+                return;
+            }
+            if (($row['status'] ?? 'ACTIVE') === 'REVERSED') {
+                Database::rollBack();
+                Response::error('This client fund entry is already reversed.', 409);
+                return;
+            }
+            $reversalShiftId = null;
+            if ($row['method'] === 'Cash' && !empty($row['shift_id'])) {
+                $shiftStmt = $pdo->prepare(
+                    "SELECT status FROM cash_drawer_shifts WHERE id = ? FOR UPDATE"
+                );
+                $shiftStmt->execute([(int)$row['shift_id']]);
+                if ($shiftStmt->fetchColumn() !== 'OPEN') {
+                    $reversalShiftId = self::lockOpenShift(
+                        $pdo, (int)$session['userId'], (int)$row['branch_id']);
+                    if ($reversalShiftId === null) {
+                        Database::rollBack();
+                        Response::error('This cash was received in a closed shift. Open your drawer shift in that branch first so the reversal cash-out is recorded there.', 409);
+                        return;
+                    }
+                }
+            }
+            $pdo->prepare(
+                "UPDATE hawala_client_funds
+                 SET status = 'REVERSED', reversal_reason = ?,
+                     reversed_by = ?, reversed_at = NOW(),
+                     reversal_shift_id = ?
+                 WHERE id = ?"
+            )->execute([
+                substr($reason, 0, 255), (int)$session['userId'],
+                $reversalShiftId, $id,
+            ]);
+            Auth::logAudit(
+                (int)$session['userId'],
+                'REVERSE_HAWALA_FUND',
+                'Hawala',
+                $id,
+                "Reversed hawala client {$row['type']} #{$id} (Rs. "
+                    . number_format((float)$row['amount'], 2)
+                    . " via {$row['method']}): {$reason}"
+                    . ($reversalShiftId !== null
+                        ? ", cash out of drawer shift #{$reversalShiftId}" : ''),
+                $request->getClientIp()
+            );
+            Database::commit();
+        } catch (\Throwable $e) {
+            Database::rollBack();
+            throw $e;
+        }
+        Response::success(
+            ['id' => $id, 'status' => 'REVERSED'],
+            'Client fund entry reversed. The global client balance is updated.'
+        );
+    }
+
     private static function findByIdempotencyKey(PDO $pdo, string $table, string $key): ?array
     {
         $stmt = $pdo->prepare("SELECT * FROM {$table} WHERE idempotency_key = ? COLLATE utf8mb4_unicode_ci LIMIT 1");
@@ -1326,6 +1701,9 @@ class HawalaController
             'amount' => (float)$row['amount'],
             'method' => $row['method'],
             'fund_date' => $row['fund_date'],
+            'status' => $row['status'] ?? 'ACTIVE',
+            'reversal_reason' => $row['reversal_reason'] ?? null,
+            'reversed_at' => $row['reversed_at'] ?? null,
             'idempotent_replay' => $replay,
         ];
     }

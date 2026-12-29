@@ -145,7 +145,7 @@ export const ProfitLossView: React.FC = () => {
           </h1>
           <p className="text-xs text-stone-600 mt-0.5">
             Full retail trade accounting: Revenue, Cost of Goods Sold (COGS), Gross Profit, Operating Expenses & Net Income.
-            Sales returns count in the period they are recorded in, so a later return never changes an earlier month.
+            <strong>Event-period basis:</strong> sales count in their sale period at original values; returns and voids count in the period they are recorded in, so a later return never changes an earlier month. Dashboard and branch analytics use sale-date basis at current net values, so totals can differ for the same dates.
           </p>
         </div>
 

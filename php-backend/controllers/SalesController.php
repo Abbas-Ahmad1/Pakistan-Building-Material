@@ -12,6 +12,7 @@ use App\Core\Response;
 use App\Core\Idempotency;
 use App\Core\InvoiceHelper;
 use App\Core\Policy;
+use App\Core\Quantity;
 use App\Core\InventoryBatchHelper;
 use App\Core\PhoneNumber;
 use App\Core\SearchHelper;
@@ -60,7 +61,7 @@ class SalesController
             $oldWac = (float)$prod['weighted_avg_cost'] > 0
                 ? (float)$prod['weighted_avg_cost'] : (float)$prod['purchase_price'];
             $before = max(0.0, $avcoStockBefore);
-            $newWac = round(($before * $oldWac + $avcoInValue) / $globalStock, 2);
+            $newWac = round(($before * $oldWac + $avcoInValue) / $globalStock, 4);
         } else {
             $batchStmt = $pdo->prepare(
                 'SELECT COALESCE(SUM(remaining_quantity), 0) AS qty,
@@ -73,7 +74,7 @@ class SalesController
             $legacyQty = max(0.0, $globalStock - (float)$batch['qty']);
             $newWac = round(
                 ((float)$batch['value'] + $legacyQty * (float)$prod['purchase_price'])
-                / $globalStock, 2);
+                / $globalStock, 4);
         }
         if ($newWac >= 0) {
             $pdo->prepare('UPDATE products SET weighted_avg_cost = ? WHERE id = ?')
@@ -327,6 +328,24 @@ class SalesController
         if (!$isAdmin) {
             $sale['cogs_total'] = 0.00;
             $sale['gross_profit'] = 0.00;
+            // BE-04: customer_current_balance is the customer's GLOBAL
+            // khata balance (all branches). A cashier only sees this
+            // branch's derived balance (branch sale dues + branch
+            // opening receivables, the CustomersController branchMoney
+            // rule), never other branches' debt.
+            $branchBalanceStmt = $pdo->prepare(
+                "SELECT
+                   (SELECT COALESCE(SUM(due_amount), 0) FROM sales
+                     WHERE customer_id = ? AND branch_id = ? AND status = 'COMPLETED')
+                 + (SELECT COALESCE(SUM(remaining_amount), 0) FROM customer_opening_receivables
+                     WHERE customer_id = ? AND branch_id = ?)"
+            );
+            $branchBalanceStmt->execute([
+                (int)($sale['customer_id'] ?? 0), (int)$session['branchId'],
+                (int)($sale['customer_id'] ?? 0), (int)$session['branchId'],
+            ]);
+            $sale['customer_current_balance'] = (float)$branchBalanceStmt->fetchColumn();
+            $sale['customer_balance_scope'] = 'BRANCH';
             // Customer email/address are ADMIN-only (name + phone
             // stay for khata); invoice view must not leak address.
             $sale['customer_address'] = null;
@@ -376,6 +395,7 @@ class SalesController
             $item['unit_price'] = (float)$item['unit_price'];
             $item['unit_cost'] = $isAdmin ? (float)$item['unit_cost'] : 0.00;
             $item['discount'] = (float)$item['discount'];
+            $item['order_discount_allocated'] = (float)($item['order_discount_allocated'] ?? 0);
             $item['line_total'] = (float)$item['line_total'];
             $item['line_profit'] = $isAdmin ? (float)$item['line_profit'] : 0.00;
             $item['returned_quantity'] = (float)$item['returned_quantity'];
@@ -383,6 +403,16 @@ class SalesController
             $item['delivered_quantity'] = $item['delivered_quantity'] !== null ? (float)$item['delivered_quantity'] : 0.00;
         }
         $sale['items'] = $items;
+        // BIZ-18 reconciliation (ADMIN): header gross_profit =
+        // SUM(line_profit) + loading_fee_income. Legacy lines carry
+        // order_discount_allocated = 0, so their line_profit sum is
+        // before the order discount — flagged, not hidden.
+        $sale['loading_fee_income'] = (float)($sale['loading_fee'] ?? 0);
+        $sale['line_profit_total'] = $isAdmin
+            ? round(array_sum(array_column($items, 'line_profit')), 2) : 0.00;
+        $sale['line_profit_includes_order_discount'] = array_sum(
+            array_column($items, 'order_discount_allocated')) > 0.005
+            || (float)($sale['discount_amount'] ?? 0) <= 0.005;
 
         // Fetch returns history
         $returnsStmt = $pdo->prepare("
@@ -696,19 +726,12 @@ class SalesController
 
             foreach ($items as $item) {
                 $pId = (int)($item['product_id'] ?? 0);
-                $qtyRaw = $item['quantity'] ?? 0;
-                $qty = is_numeric($qtyRaw) ? (float)$qtyRaw : 0.0;
+                // BIZ-11: shared 2dp quantity validator (F-15 rule).
+                $qty = Quantity::positive($item['quantity'] ?? null);
                 $discount = round((float)($item['discount'] ?? 0), 2);
-
-                // F-15: quantities are DECIMAL(12,2) everywhere. A
-                // finer fraction (0.001, 1.005) would be rounded by
-                // the database while money/stock math used the raw
-                // value, desyncing the two. Reject, never silently
-                // round a quantity the cashier typed.
-                if ($pId <= 0 || $qty <= 0 || abs($qty - round($qty, 2)) > 0.0000001) {
+                if ($pId <= 0 || $qty === null) {
                     throw new \Exception('Each sale item needs a valid product and a positive quantity with at most 2 decimal places.');
                 }
-                $qty = round($qty, 2);
 
                 $prodStmt->execute([$pId]);
                 $prod = $prodStmt->fetch(PDO::FETCH_ASSOC);
@@ -747,12 +770,10 @@ class SalesController
                 // 0..quantity and is stored truthfully with its
                 // remaining balance, never forced to full delivery.
                 if (isset($item['delivered_quantity']) && $item['delivered_quantity'] !== null && $item['delivered_quantity'] !== '') {
-                    if (!is_numeric($item['delivered_quantity'])
-                        || abs((float)$item['delivered_quantity']
-                               - round((float)$item['delivered_quantity'], 2)) > 0.0000001) {
+                    $deliveredQty = Quantity::nonNegative($item['delivered_quantity']);
+                    if ($deliveredQty === null) {
                         throw new \Exception("Invalid delivered quantity for '{$prod['name']}' (at most 2 decimal places).");
                     }
-                    $deliveredQty = round((float)$item['delivered_quantity'], 2);
                     if ($deliveredQty < -0.001 || $deliveredQty > $qty + 0.001) {
                         throw new \Exception("Delivered quantity for '{$prod['name']}' must be between 0 and {$qty}.");
                     }
@@ -886,6 +907,39 @@ class SalesController
             if ($grandTotal < 0) {
                 throw new \Exception('Sale total cannot be negative.');
             }
+            // BIZ-18: allocate the ORDER discount to lines (exact
+            // cents, largest remainder, proportional to line_total
+            // after line discount — the same factor returns use), so
+            // line_profit is net of every discount. The loading fee
+            // is NOT allocated to lines: it is separate income, and
+            // header gross_profit = SUM(line_profit) + loading_fee
+            // reconciles exactly.
+            {
+                $netGoodsCents = 0;
+                foreach ($processedItems as $piAlloc) {
+                    $netGoodsCents += (int)round((float)$piAlloc['line_total'] * 100);
+                }
+                $orderDiscountCents = (int)round($discountAmount * 100);
+                $allocatedCents = 0;
+                $remainders = [];
+                foreach ($processedItems as $idx => $piAlloc) {
+                    $exact = $netGoodsCents > 0
+                        ? $orderDiscountCents * (int)round((float)$piAlloc['line_total'] * 100) / $netGoodsCents
+                        : 0.0;
+                    $floor = (int)floor($exact);
+                    $processedItems[$idx]['order_discount_allocated'] = $floor / 100;
+                    $remainders[$idx] = $exact - $floor;
+                    $allocatedCents += $floor;
+                }
+                $order = array_keys($remainders);
+                usort($order, static fn($a, $b) => $remainders[$b] <=> $remainders[$a]);
+                for ($i = 0; $allocatedCents < $orderDiscountCents && $order !== []; $i++) {
+                    $idx = $order[$i % count($order)];
+                    $processedItems[$idx]['order_discount_allocated'] = round(
+                        $processedItems[$idx]['order_discount_allocated'] + 0.01, 2);
+                    $allocatedCents++;
+                }
+            }
             $taxRateStmt = $pdo->query("SELECT `value` FROM settings WHERE `key` = 'tax_rate' LIMIT 1");
             $taxRate = max(0.00, (float)($taxRateStmt ? $taxRateStmt->fetchColumn() : 0));
             $taxAmount = $taxRate > 0 ? round($grandTotal * $taxRate / (100 + $taxRate), 2) : 0.00;
@@ -983,8 +1037,9 @@ class SalesController
             $itemInsert = $pdo->prepare("
                 INSERT INTO sale_items (
                     sale_id, product_id, quantity, unit_cost, unit_price, discount,
+                    order_discount_allocated,
                     line_total, line_profit, returned_quantity, remaining_quantity, delivered_quantity
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ");
 
             $stockUpdateGlobal = $pdo->prepare("
@@ -1021,7 +1076,8 @@ class SalesController
                 // the sale_item_id they belong to (Stage G returns).
                 $itemInsert->execute([
                     $saleId, $pi['product_id'], $pi['quantity'], $pi['unit_cost'], $pi['unit_price'],
-                    $pi['discount'], $pi['line_total'], $pi['line_profit'],
+                    $pi['discount'], $pi['order_discount_allocated'] ?? 0.00,
+                    $pi['line_total'], $pi['line_profit'],
                     $pi['returned_quantity'], $pi['remaining_quantity'], $pi['delivered_quantity']
                 ]);
                 $saleItemId = (int)$pdo->lastInsertId();
@@ -1052,7 +1108,9 @@ class SalesController
 
                 $actualUnitCost = $consumption['effective_unit_cost'] > 0 ? $consumption['effective_unit_cost'] : $pi['unit_cost'];
                 $actualLineCost = $consumption['cogs'] > 0 ? $consumption['cogs'] : round($pi['quantity'] * $actualUnitCost, 2);
-                $actualLineProfit = round($pi['line_total'] - $actualLineCost, 2);
+                // BIZ-18: net of the allocated order discount.
+                $actualLineProfit = round(
+                    $pi['line_total'] - ($pi['order_discount_allocated'] ?? 0.00) - $actualLineCost, 2);
                 $cogsTotal += $actualLineCost;
                 $pdo->prepare(
                     "UPDATE sale_items SET unit_cost = ?, line_profit = ? WHERE id = ?"
@@ -1064,6 +1122,8 @@ class SalesController
                     'price_tier' => $pi['price_tier'],
                     'unit_price' => $pi['unit_price'],
                     'line_revenue' => $pi['quoted_revenue'],
+                    'order_discount_allocated' => $pi['order_discount_allocated'] ?? 0.00,
+                    'line_profit' => (($session['role'] ?? '') === 'ADMIN') ? $actualLineProfit : 0.0,
                     'line_cogs' => $actualLineCost,
                     'batch_layers' => $consumption['consumed_layers'],
                 ];
@@ -1225,6 +1285,11 @@ class SalesController
                 'advance_remaining' => $advanceRemaining,
                 'cogs_total'     => (($session['role'] ?? '') === 'ADMIN') ? round($cogsTotal, 2) : 0.0,
                 'gross_profit'   => (($session['role'] ?? '') === 'ADMIN') ? $grossProfit : 0.0,
+                // BIZ-18 reconciliation: gross_profit =
+                // line_profit_total + loading_fee_income.
+                'line_profit_total' => (($session['role'] ?? '') === 'ADMIN')
+                    ? round($grossProfit - $loadingFee, 2) : 0.0,
+                'loading_fee_income' => $loadingFee,
                 'items'          => $saleItemSummaries,
             ], "Invoice #{$invoiceNumber} created successfully!", 201);
         } catch (\Throwable $e) {
@@ -2354,12 +2419,11 @@ class SalesController
                 if (!is_array($ri)) {
                     throw new CustomerPaymentException('Each return item must be an object with quantity.', 422);
                 }
-                $qtyRaw = $ri['quantity'] ?? $ri['return_quantity'] ?? null;
-                if ($qtyRaw === null || !is_numeric($qtyRaw)
-                    || abs((float)$qtyRaw - round((float)$qtyRaw, 2)) > 0.0000001) {
+                // BIZ-11: shared 2dp quantity validator.
+                $returnQty = Quantity::nonNegative($ri['quantity'] ?? $ri['return_quantity'] ?? null);
+                if ($returnQty === null) {
                     throw new CustomerPaymentException('Each return item needs a numeric quantity with at most 2 decimal places.', 422);
                 }
-                $returnQty = round((float)$qtyRaw, 2);
                 if ($returnQty < 0) {
                     throw new CustomerPaymentException('Return quantity cannot be negative.', 422);
                 }
@@ -2992,13 +3056,9 @@ class SalesController
             return;
         }
 
-        $headerKey = $request->header('idempotency-key');
-        $bodyKey = $request->body('idempotency_key');
-        if ($headerKey !== null && $bodyKey !== null
-            && (!is_string($bodyKey) || trim($headerKey) !== trim($bodyKey))) {
-            Response::error('Idempotency-Key header and idempotency_key field do not match.', 422);
-            return;
-        }
+        // BE-14: required; the frontend sends a stable key and the
+        // payment service replays a retry instead of duplicating it.
+        $idempotencyKey = Idempotency::requireKey($request, 'record an invoice payment');
 
         try {
             $result = CustomerPaymentService::recordInvoicePayment($session, $saleId, [
@@ -3006,7 +3066,7 @@ class SalesController
                 'payment_method' => $request->body('payment_method', 'Cash'),
                 'reference_no' => $request->body('reference_no'),
                 'notes' => $request->body('notes'),
-                'idempotency_key' => $headerKey ?? $bodyKey,
+                'idempotency_key' => $idempotencyKey,
             ], $request->getClientIp());
         } catch (CustomerPaymentException $e) {
             Response::error($e->getMessage(), $e->status());
@@ -3015,6 +3075,25 @@ class SalesController
             error_log('Failed to record invoice payment: ' . $e->getMessage());
             Response::error('Unable to record payment. Please check details and try again.', 500);
             return;
+        }
+
+        if (($session['role'] ?? '') !== 'ADMIN' && isset($result['customer_id'])) {
+            // BE-04: the service reports the GLOBAL khata balance; a
+            // cashier gets the session-branch derived balance instead
+            // (same rule as sale detail / CustomersController).
+            $branchBalanceStmt = Database::getConnection()->prepare(
+                "SELECT
+                   (SELECT COALESCE(SUM(due_amount), 0) FROM sales
+                     WHERE customer_id = ? AND branch_id = ? AND status = 'COMPLETED')
+                 + (SELECT COALESCE(SUM(remaining_amount), 0) FROM customer_opening_receivables
+                     WHERE customer_id = ? AND branch_id = ?)"
+            );
+            $branchBalanceStmt->execute([
+                (int)$result['customer_id'], (int)$session['branchId'],
+                (int)$result['customer_id'], (int)$session['branchId'],
+            ]);
+            $result['new_balance'] = round((float)$branchBalanceStmt->fetchColumn(), 2);
+            $result['balance_scope'] = 'BRANCH';
         }
 
         Response::success(
@@ -3066,13 +3145,11 @@ class SalesController
         }
         // Idempotency (major 12): a retried pickup must not deliver
         // the same goods twice.
-        $idempotencyKey = Idempotency::parseKey($request);
-        $idempotencyHash = $idempotencyKey !== null
-            ? Idempotency::requestHash(
-                ['scope' => 'sale_delivery', 'sale_id' => $saleId, 'user_id' => (int)$session['userId']],
-                $request->body()
-            )
-            : null;
+        $idempotencyKey = Idempotency::requireKey($request, 'record a delivery');
+        $idempotencyHash = Idempotency::requestHash(
+            ['scope' => 'sale_delivery', 'sale_id' => $saleId, 'user_id' => (int)$session['userId']],
+            $request->body()
+        );
         if ($idempotencyKey !== null) {
             $record = Idempotency::findRecord($pdo, 'sale_delivery', $idempotencyKey, $idempotencyHash);
             if ($record !== null) {

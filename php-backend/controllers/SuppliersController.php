@@ -5,6 +5,7 @@ namespace App\Controllers;
 
 use App\Core\Auth;
 use App\Core\Database;
+use App\Core\Idempotency;
 use App\Core\Request;
 use App\Core\Response;
 use App\Core\SupplierPaymentException;
@@ -287,20 +288,16 @@ class SuppliersController
             Response::error('Invalid supplier ID.', 422);
             return;
         }
-        $headerKey = $request->header('idempotency-key');
-        $bodyKey = $request->body('idempotency_key');
-        if ($headerKey !== null && $bodyKey !== null
-            && (!is_string($bodyKey) || trim($headerKey) !== trim($bodyKey))) {
-            Response::error('Idempotency-Key header and idempotency_key field do not match.', 422);
-            return;
-        }
+        // BE-14: required; the frontend sends a stable key and the
+        // payment service replays a retry instead of duplicating it.
+        $idempotencyKey = Idempotency::requireKey($request, 'record a supplier payment');
         try {
             $result = SupplierPaymentService::recordGeneralPayment($session, $id, [
                 'amount' => $request->body('amount'),
                 'payment_method' => $request->body('payment_method', 'Bank Transfer'),
                 'reference_no' => $request->body('reference_no'),
                 'notes' => $request->body('notes'),
-                'idempotency_key' => $headerKey ?? $bodyKey,
+                'idempotency_key' => $idempotencyKey,
             ], $request->getClientIp());
         } catch (SupplierPaymentException $e) {
             Response::error($e->getMessage(), $e->status());

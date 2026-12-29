@@ -97,6 +97,19 @@
 DirectoryIndex index.html
 
 <IfModule mod_headers.c>
+    # SEC-02 Content-Security-Policy for the SPA. script-src 'self'
+    # only (Vite bundle, no inline scripts in index.html; print
+    # popups/iframes are about:blank documents written by our own
+    # script). style-src needs 'unsafe-inline': React inline style
+    # attributes and <style> blocks (print/barcode views) are part
+    # of the app. img-src allows https: because product/logo image
+    # URLs may be external https links, plus data:/blob: for
+    # canvas barcode/QR images and generated bill PDFs. connect-src
+    # 'self' (same-origin /api only). No external fonts are loaded.
+    # The auth token remains in localStorage (AuthContext) by
+    # design for now; this policy is the XSS containment layer
+    # until a cookie-session migration is separately approved.
+    Header always set Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https: data: blob:; font-src 'self' data:; connect-src 'self'; media-src 'self' blob:; worker-src 'self' blob:; frame-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'; manifest-src 'self'"
     Header always set X-Content-Type-Options "nosniff"
     Header always set X-Frame-Options "SAMEORIGIN"
     Header always set Referrer-Policy "strict-origin-when-cross-origin"

@@ -45,6 +45,8 @@ interface ClientFund {
   amount: number;
   method: string;
   fund_date: string;
+  status?: 'ACTIVE' | 'REVERSED';
+  reversal_reason?: string | null;
   note: string | null;
   branch_name?: string;
   created_by_name?: string;
@@ -87,6 +89,8 @@ interface HawalaSummary {
   total_settlement: number;
   total_received_from_client: number;
   client_balance: number;
+  global_client_balance?: number;
+  client_balance_note?: string;
   pending_receivable: number;
   payments_count: number;
   month_paid_out: number;
@@ -162,6 +166,23 @@ export const HawalaView: React.FC = () => {
   const [pageError, setPageError] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
 
+  // FE-01 pagination/search: server pages + totals, Load More appends.
+  // Orders page separately so a pending order older than the newest
+  // page stays reachable (search by sender/receiver/mobile too).
+  const PAYMENTS_PAGE = 50;
+  const ORDERS_PAGE = 25;
+  const FUNDS_PAGE = 50;
+  const [paymentsTotal, setPaymentsTotal] = useState<number | null>(null);
+  const [ordersTotal, setOrdersTotal] = useState<number | null>(null);
+  const [fundsTotal, setFundsTotal] = useState<number | null>(null);
+  const [loadingMore, setLoadingMore] = useState<'payments' | 'orders' | 'funds' | null>(null);
+  const [search, setSearch] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
+  useEffect(() => {
+    const t = setTimeout(() => setDebouncedSearch(search.trim()), 300);
+    return () => clearTimeout(t);
+  }, [search]);
+
   // Filters
   const [filterStatus, setFilterStatus] = useState('ACTIVE');
   const [filterMonth, setFilterMonth] = useState(currentMonth());
@@ -212,6 +233,7 @@ export const HawalaView: React.FC = () => {
   const [payCnic, setPayCnic] = useState('');
   const [payError, setPayError] = useState<string | null>(null);
   const [isPayingReceiver, setIsPayingReceiver] = useState(false);
+  const payReceiverIdempotencyRef = useRef<IdempotencyRef>(null);
   const [isVoidingOrder, setIsVoidingOrder] = useState(false);
 
   // Void confirm
@@ -219,16 +241,42 @@ export const HawalaView: React.FC = () => {
   const [voidError, setVoidError] = useState<string | null>(null);
   const [isVoiding, setIsVoiding] = useState(false);
 
-  const fetchData = useCallback(async () => {
+  const buildParams = useCallback((paymentsOffset: number, ordersOffset: number, fundsOffset: number) => {
+    const params = new URLSearchParams({
+      status: filterStatus,
+      month: filterMonth,
+      limit: String(PAYMENTS_PAGE),
+      offset: String(paymentsOffset),
+      orders_limit: String(ORDERS_PAGE),
+      orders_offset: String(ordersOffset),
+      funds_limit: String(FUNDS_PAGE),
+      funds_offset: String(fundsOffset),
+    });
+    if (debouncedSearch) params.set('search', debouncedSearch);
+    return params;
+  }, [filterStatus, filterMonth, debouncedSearch]);
+
+  // Loaded-row counts, so a refresh after paying a receiver keeps
+  // every Load-More page on screen (a pending order found via Load
+  // More must not vanish when ticked).
+  const loadedCountsRef = useRef({ payments: 0, orders: 0, funds: 0 });
+  loadedCountsRef.current = { payments: payments.length, orders: orders.length, funds: funds.length };
+
+  const fetchData = useCallback(async (keepLoaded = false) => {
     setIsLoading(true);
     try {
-      const params = new URLSearchParams({
-        status: filterStatus,
-        month: filterMonth,
-      });
+      const params = buildParams(0, 0, 0);
+      if (keepLoaded) {
+        params.set('limit', String(Math.min(500, Math.max(PAYMENTS_PAGE, loadedCountsRef.current.payments))));
+        params.set('orders_limit', String(Math.min(500, Math.max(ORDERS_PAGE, loadedCountsRef.current.orders))));
+        params.set('funds_limit', String(Math.min(500, Math.max(FUNDS_PAGE, loadedCountsRef.current.funds))));
+      }
       const res = await apiRequest<HawalaPayment[]>(`/api/hawala?${params.toString()}`);
       if (res.success) {
         setPayments(Array.isArray(res.data) ? res.data : []);
+        setPaymentsTotal(res.total !== undefined && res.total !== null ? Number(res.total) : null);
+        setOrdersTotal(res.orders_total !== undefined && res.orders_total !== null ? Number(res.orders_total) : null);
+        setFundsTotal(res.funds_total !== undefined && res.funds_total !== null ? Number(res.funds_total) : null);
         setFunds(res.funds || []);
         setOrders(Array.isArray(res.orders) ? res.orders : []);
         if (res.summary) setSummary(res.summary);
@@ -241,7 +289,43 @@ export const HawalaView: React.FC = () => {
     } finally {
       setIsLoading(false);
     }
-  }, [filterStatus, filterMonth]);
+  }, [buildParams]);
+
+  // Append the next page of one list; the other lists stay as loaded.
+  const loadMore = async (kind: 'payments' | 'orders' | 'funds') => {
+    if (loadingMore) return;
+    setLoadingMore(kind);
+    try {
+      const params = kind === 'payments'
+        ? buildParams(payments.length, 0, 0)
+        : kind === 'orders'
+        ? buildParams(0, orders.length, 0)
+        : buildParams(0, 0, funds.length);
+      const res = await apiRequest<HawalaPayment[]>(`/api/hawala?${params.toString()}`);
+      if (res.success) {
+        if (kind === 'payments') {
+          const rows = Array.isArray(res.data) ? res.data : [];
+          setPayments((prev) => [...prev, ...rows.filter((r) => !prev.some((x) => x.id === r.id))]);
+          if (res.total !== undefined && res.total !== null) setPaymentsTotal(Number(res.total));
+        } else if (kind === 'orders') {
+          const rows: HawalaOrder[] = Array.isArray(res.orders) ? res.orders : [];
+          setOrders((prev) => [...prev, ...rows.filter((r) => !prev.some((x) => x.id === r.id))]);
+          if (res.orders_total !== undefined && res.orders_total !== null) setOrdersTotal(Number(res.orders_total));
+        } else {
+          const rows: ClientFund[] = res.funds || [];
+          setFunds((prev) => [...prev, ...rows.filter((r) => !prev.some((x) => x.id === r.id))]);
+          if (res.funds_total !== undefined && res.funds_total !== null) setFundsTotal(Number(res.funds_total));
+        }
+        setPageError(null);
+      } else {
+        setPageError(res.message || 'Could not load more rows. Loaded rows are unchanged.');
+      }
+    } catch (err: any) {
+      setPageError(err?.message || 'Could not load more rows. Loaded rows are unchanged.');
+    } finally {
+      setLoadingMore(null);
+    }
+  };
 
   useEffect(() => {
     fetchData();
@@ -307,7 +391,7 @@ export const HawalaView: React.FC = () => {
         setShowPaymentModal(false);
         setPaymentForm({ sender_name: '', receiver_name: '', receiver_mobile: '', receiver_cnic: '', amount: '', note: '' });
         setSuccessMessage(res.message || 'Hawala payment recorded.');
-        fetchData();
+        fetchData(true);
       } else {
         setPaymentError(res.message || 'Could not record the hawala payment. Please check the details and try again.');
       }
@@ -356,7 +440,7 @@ export const HawalaView: React.FC = () => {
         setShowFundModal(false);
         setFundForm({ type: 'ADVANCE', amount: '', method: 'Cash', fund_date: todayLocal(), note: '' });
         setSuccessMessage(res.message || 'Client money recorded.');
-        fetchData();
+        fetchData(true);
       } else {
         setFundError(res.message || 'Could not record the client money. Please check the details and try again.');
       }
@@ -443,7 +527,7 @@ export const HawalaView: React.FC = () => {
         setShowOrderModal(false);
         setOrderForm({ sender_name: '', order_date: todayLocal(), note: '', receivers: [emptyReceiverRow()] });
         setSuccessMessage(res.message || 'Hawala order recorded.');
-        fetchData();
+        fetchData(true);
       } else {
         setOrderError(res.message || 'Could not record the hawala order. Please check the details and try again.');
       }
@@ -483,7 +567,7 @@ export const HawalaView: React.FC = () => {
       );
       if (res.success) {
         setSuccessMessage(res.message || 'Receiver is Pending again.');
-        await fetchData();
+        await fetchData(true);
       } else {
         setOrdersError(res.message || 'Could not update this receiver. Please try again.');
       }
@@ -511,15 +595,24 @@ export const HawalaView: React.FC = () => {
     setPayError(null);
     setIsPayingReceiver(true);
     try {
+      const payPayload = payCnic.trim() ? { cnic: formatCnic(payCnic) } : {};
       const res = await apiRequest(`/api/hawala/receivers/${payTarget.id}/pay`, {
         method: 'POST',
-        body: JSON.stringify(payCnic.trim() ? { cnic: formatCnic(payCnic) } : {}),
+        headers: {
+          'Idempotency-Key': idempotencyKeyFor(
+            payReceiverIdempotencyRef,
+            { receiver_id: payTarget.id, ...payPayload },
+            'hawala-receiver-pay'
+          ),
+        },
+        body: JSON.stringify(payPayload),
       });
       if (res.success) {
+        payReceiverIdempotencyRef.current = null;
         setPayTarget(null);
         setPayCnic('');
         setSuccessMessage(res.message || 'Receiver marked Paid.');
-        await fetchData();
+        await fetchData(true);
       } else {
         setPayError(res.message || 'Could not mark this receiver Paid. Please try again.');
       }
@@ -543,7 +636,7 @@ export const HawalaView: React.FC = () => {
       if (res.success) {
         setVoidOrderTarget(null);
         setSuccessMessage(res.message || 'Hawala order voided.');
-        fetchData();
+        fetchData(true);
       } else {
         setVoidOrderTarget(null);
         setOrdersError(res.message || 'Could not void this hawala order.');
@@ -569,7 +662,7 @@ export const HawalaView: React.FC = () => {
       if (res.success) {
         setVoidTarget(null);
         setSuccessMessage(res.message || 'Hawala payment voided.');
-        fetchData();
+        fetchData(true);
       } else {
         setVoidError(res.message || 'Could not void this hawala payment.');
       }
@@ -580,10 +673,37 @@ export const HawalaView: React.FC = () => {
     }
   };
 
+  // BIZ-16: ADMIN reversal of a wrong client fund entry.
+  const reverseFund = async (fund: ClientFund) => {
+    const reason = window.prompt(
+      `Reverse this ${fund.type === 'ADVANCE' ? 'advance' : 'settlement'} of ${rs(fund.amount)}? Enter the reason (required):`
+    );
+    if (!reason || !reason.trim()) return;
+    setPageError(null);
+    setSuccessMessage(null);
+    try {
+      const res = await apiRequest(`/api/hawala/funds/${fund.id}/reverse`, {
+        method: 'POST',
+        body: JSON.stringify({ reason: reason.trim() }),
+      });
+      if (res.success) {
+        setSuccessMessage(res.message || 'Client fund entry reversed.');
+        fetchData();
+      } else {
+        setPageError(res.message || 'Could not reverse this client fund entry.');
+      }
+    } catch (err: any) {
+      setPageError(err?.message || 'Could not reverse this client fund entry.');
+    }
+  };
+
   const inputClass =
     'w-full min-w-0 px-3 py-2.5 bg-white border border-stone-300 rounded-lg text-sm text-stone-900 placeholder-stone-400 focus:outline-none focus:border-amber-600 focus:ring-2 focus:ring-amber-600/20';
   const labelClass = 'block text-xs font-bold text-stone-700 mb-1';
-  const receivable = summary.client_balance < 0;
+  // BIZ-17: one client for the whole shop — the balance that
+  // matters is GLOBAL across branches; branch figures are activity.
+  const globalBalance = summary.global_client_balance ?? summary.client_balance;
+  const receivable = globalBalance < 0;
 
   return (
     <div className="flex-1 p-3 sm:p-6 lg:p-8 bg-stone-50 overflow-y-auto space-y-4">
@@ -625,7 +745,7 @@ export const HawalaView: React.FC = () => {
           </button>
           <button
             type="button"
-            onClick={fetchData}
+            onClick={() => fetchData(true)}
             title="Refresh"
             aria-label="Refresh"
             className="shrink-0 p-2 border border-stone-300 bg-white rounded-lg text-stone-600 hover:text-stone-900 hover:bg-stone-100 transition-colors"
@@ -655,10 +775,13 @@ export const HawalaView: React.FC = () => {
         </div>
         <div className="bg-white border border-stone-200 rounded-xl p-3">
           <span className="block text-[11px] uppercase font-bold text-stone-500">
-            {receivable ? 'Receivable from Client' : 'Advance Balance (Client Money with Shop)'}
+            {receivable ? 'Receivable from Client (Global)' : 'Advance Balance — Client Money with Shop (Global)'}
           </span>
           <span className={`text-lg font-black ${receivable ? 'text-rose-700' : 'text-emerald-700'}`}>
-            {rs(Math.abs(summary.client_balance))}
+            {rs(Math.abs(globalBalance))}
+          </span>
+          <span className="block text-[11px] text-stone-500">
+            One client for all branches — this balance is global. Branch figures show branch activity only.
           </span>
         </div>
         <div className="bg-white border border-stone-200 rounded-xl p-3">
@@ -692,6 +815,14 @@ export const HawalaView: React.FC = () => {
 
       {/* Filters */}
       <div className="flex flex-wrap gap-2">
+        <input
+          type="search"
+          aria-label="Search orders and payments by sender, receiver or mobile"
+          placeholder="Search sender, receiver or mobile..."
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+          className="flex-1 min-w-[200px] px-3 py-2 bg-white border border-stone-300 rounded-lg text-xs focus:outline-none focus:ring-2 focus:ring-amber-600/30"
+        />
         <select
           aria-label="Filter by status"
           value={filterStatus}
@@ -728,7 +859,9 @@ export const HawalaView: React.FC = () => {
         )}
         {orders.length === 0 ? (
           <div className="py-10 text-center text-stone-400 text-xs px-4">
-            No hawala orders yet. Use the New Order button when one order has money for several people.
+            {debouncedSearch
+              ? `No hawala orders match "${debouncedSearch}". Clear the search to see all orders.`
+              : 'No hawala orders yet. Use the New Order button when one order has money for several people.'}
           </div>
         ) : (
           <div className="divide-y divide-stone-200">
@@ -833,6 +966,15 @@ export const HawalaView: React.FC = () => {
             ))}
           </div>
         )}
+      {ordersTotal !== null && orders.length < ordersTotal && (
+        <div className="p-3 border-t border-stone-200 flex flex-wrap items-center justify-between gap-2">
+          <span className="text-[11px] text-stone-500">Showing {orders.length} of {ordersTotal}</span>
+          <button type="button" onClick={() => loadMore('orders')} disabled={loadingMore === 'orders'}
+            className="px-4 py-2 bg-amber-700 hover:bg-amber-800 disabled:opacity-50 text-white rounded-lg text-xs font-bold">
+            {loadingMore === 'orders' ? 'Loading...' : 'Load More'}
+          </button>
+        </div>
+      )}
       </div>
 
       {/* Payments list */}
@@ -848,7 +990,9 @@ export const HawalaView: React.FC = () => {
           </div>
         ) : payments.length === 0 ? (
           <div className="py-10 text-center text-stone-400 text-xs px-4">
-            No hawala payments yet. When money arrives from Saudi Arabia, record the payout with the Pay Receiver button.
+            {debouncedSearch
+              ? `No hawala payments match "${debouncedSearch}". Clear the search to see all payments.`
+              : 'No hawala payments yet. When money arrives from Saudi Arabia, record the payout with the Pay Receiver button.'}
           </div>
         ) : (
           <div className="overflow-x-auto">
@@ -922,6 +1066,15 @@ export const HawalaView: React.FC = () => {
             </table>
           </div>
         )}
+      {paymentsTotal !== null && payments.length < paymentsTotal && (
+        <div className="p-3 border-t border-stone-200 flex flex-wrap items-center justify-between gap-2">
+          <span className="text-[11px] text-stone-500">Showing {payments.length} of {paymentsTotal}</span>
+          <button type="button" onClick={() => loadMore('payments')} disabled={loadingMore === 'payments'}
+            className="px-4 py-2 bg-amber-700 hover:bg-amber-800 disabled:opacity-50 text-white rounded-lg text-xs font-bold">
+            {loadingMore === 'payments' ? 'Loading...' : 'Load More'}
+          </button>
+        </div>
+      )}
       </div>
 
       {/* Client funds */}
@@ -942,6 +1095,7 @@ export const HawalaView: React.FC = () => {
                   <th className="py-3 px-4">Method</th>
                   <th className="py-3 px-4">Note</th>
                   <th className="py-3 px-4 text-right">Amount</th>
+                  <th className="py-3 px-4 text-right">Action</th>
                 </tr>
               </thead>
               <tbody>
@@ -954,14 +1108,39 @@ export const HawalaView: React.FC = () => {
                       </span>
                     </td>
                     <td className="py-3 px-4">{f.method}</td>
-                    <td className="py-3 px-4 text-stone-500">{f.note || '—'}</td>
-                    <td className="py-3 px-4 text-right font-black text-emerald-700">{rs(f.amount)}</td>
+                    <td className="py-3 px-4 text-stone-500">
+                      {f.status === 'REVERSED'
+                        ? `Reversed${f.reversal_reason ? `: ${f.reversal_reason}` : ''}`
+                        : (f.note || '—')}
+                    </td>
+                    <td className={`py-3 px-4 text-right font-black ${f.status === 'REVERSED' ? 'text-stone-400 line-through' : 'text-emerald-700'}`}>{rs(f.amount)}</td>
+                    <td className="py-3 px-4 text-right">
+                      {isAdmin && f.status !== 'REVERSED' && (
+                        <button
+                          type="button"
+                          onClick={() => reverseFund(f)}
+                          className="shrink-0 whitespace-nowrap inline-flex items-center gap-1 px-2.5 py-1.5 border border-rose-300 text-rose-700 hover:bg-rose-50 rounded-lg text-[11px] font-bold transition-colors"
+                        >
+                          <Ban className="w-3.5 h-3.5" />
+                          <span>Reverse</span>
+                        </button>
+                      )}
+                    </td>
                   </tr>
                 ))}
               </tbody>
             </table>
           </div>
         )}
+      {fundsTotal !== null && funds.length < fundsTotal && (
+        <div className="p-3 border-t border-stone-200 flex flex-wrap items-center justify-between gap-2">
+          <span className="text-[11px] text-stone-500">Showing {funds.length} of {fundsTotal}</span>
+          <button type="button" onClick={() => loadMore('funds')} disabled={loadingMore === 'funds'}
+            className="px-4 py-2 bg-amber-700 hover:bg-amber-800 disabled:opacity-50 text-white rounded-lg text-xs font-bold">
+            {loadingMore === 'funds' ? 'Loading...' : 'Load More'}
+          </button>
+        </div>
+      )}
       </div>
 
 

@@ -4,6 +4,10 @@
 -- demo balances used by regression tests (e.g. product 2 selling price 620).
 -- Import AFTER database.sql + seed.sql (clean fresh-start seed) in a
 -- disposable test database only.
+-- SEC-08: all identities below are fictional demo data (example.invalid
+-- emails, 0300-000000x phones, Demo addresses). Settings rows are
+-- insert-only no-ops on duplicate key, so importing this file can
+-- never overwrite a live shop identity.
 -- ============================================================================
 
 
@@ -19,9 +23,9 @@ INSERT INTO `roles` (`id`, `name`, `description`, `created_at`) VALUES (2, 'CASH
 -- ----------------------------------------------------------------------------
 -- Table: branches (3 rows)
 -- ----------------------------------------------------------------------------
-INSERT INTO `branches` (`id`, `name`, `code`, `address`, `phone`, `manager_name`, `is_main`, `status`, `created_at`) VALUES (1, 'Branch 1 - Main Store & Central Warehouse', 'BR-01', 'Kumber Bazar Lower Dir Maidan', '+92 300 5936652', 'Imtayaz Ali (Owner)', 1, 'ACTIVE', '2026-09-09 09:39:10') ON DUPLICATE KEY UPDATE `id`=`id`;
-INSERT INTO `branches` (`id`, `name`, `code`, `address`, `phone`, `manager_name`, `is_main`, `status`, `created_at`) VALUES (2, 'Branch 2 - City Commercial Center', 'BR-02', 'Shop #12-14, Main Commercial Market, Timergara', '+92 300 1801818', 'Majid Mashwani', 0, 'ACTIVE', '2026-09-09 09:39:10') ON DUPLICATE KEY UPDATE `id`=`id`;
-INSERT INTO `branches` (`id`, `name`, `code`, `address`, `phone`, `manager_name`, `is_main`, `status`, `created_at`) VALUES (3, 'Branch 3 - Highway Industrial Depot', 'BR-03', 'Plot 28, Bypass Road, Chakdara Zone', '+92 300 1234567', 'Tariq Khan', 0, 'ACTIVE', '2026-09-09 09:39:10') ON DUPLICATE KEY UPDATE `id`=`id`;
+INSERT INTO `branches` (`id`, `name`, `code`, `address`, `phone`, `manager_name`, `is_main`, `status`, `created_at`) VALUES (1, 'Branch 1 - Main Store & Central Warehouse', 'BR-01', 'Demo Address 1, Demo Town', '+92 300 0000001', 'Demo Owner', 1, 'ACTIVE', '2026-09-09 09:39:10') ON DUPLICATE KEY UPDATE `id`=`id`;
+INSERT INTO `branches` (`id`, `name`, `code`, `address`, `phone`, `manager_name`, `is_main`, `status`, `created_at`) VALUES (2, 'Branch 2 - City Commercial Center', 'BR-02', 'Demo Address 2, Demo Town', '+92 300 0000002', 'Demo Manager 2', 0, 'ACTIVE', '2026-09-09 09:39:10') ON DUPLICATE KEY UPDATE `id`=`id`;
+INSERT INTO `branches` (`id`, `name`, `code`, `address`, `phone`, `manager_name`, `is_main`, `status`, `created_at`) VALUES (3, 'Branch 3 - Highway Industrial Depot', 'BR-03', 'Demo Address 3, Demo Town', '+92 300 0000003', 'Demo Manager 3', 0, 'ACTIVE', '2026-09-09 09:39:10') ON DUPLICATE KEY UPDATE `id`=`id`;
 
 -- ----------------------------------------------------------------------------
 -- Table: users (none seeded; first ADMIN is created via one-time setup)
@@ -70,10 +74,10 @@ INSERT INTO `subcategories` (`id`, `category_id`, `name`, `created_at`) VALUES (
 -- ----------------------------------------------------------------------------
 -- Table: suppliers (4 rows)
 -- ----------------------------------------------------------------------------
-INSERT INTO `suppliers` (`id`, `name`, `company`, `phone`, `email`, `address`, `total_purchases`, `paid_amount`, `payable_balance`, `created_at`, `updated_at`, `status`) VALUES (1, 'Tariq Mehmood', 'Popular Pipes & Sanitary Ltd', '0321-4567890', 'sales@popularpipes.com', 'Plot 45, Industrial Estate', 850000, 650000, 200000, '2026-09-05 06:14:28', '2026-09-05 06:14:28', 'ACTIVE') ON DUPLICATE KEY UPDATE `id`=`id`;
-INSERT INTO `suppliers` (`id`, `name`, `company`, `phone`, `email`, `address`, `total_purchases`, `paid_amount`, `payable_balance`, `created_at`, `updated_at`, `status`) VALUES (2, 'Sheikh Nadeem', 'Lucky Cement Regional Depot', '0300-9876543', 'orders@luckycement.com', 'Silo #4, Railway Yard', 1250000, 1100000, 150000, '2026-09-05 06:14:28', '2026-09-05 06:14:28', 'ACTIVE') ON DUPLICATE KEY UPDATE `id`=`id`;
-INSERT INTO `suppliers` (`id`, `name`, `company`, `phone`, `email`, `address`, `total_purchases`, `paid_amount`, `payable_balance`, `created_at`, `updated_at`, `status`) VALUES (3, 'Master Ceramics Corp', 'Master Sanitary Industries', '042-3789456', 'info@masterceramics.com', 'G.T. Road, Gujranwala', 980000, 980000, 0, '2026-09-05 06:14:28', '2026-09-05 06:14:28', 'ACTIVE') ON DUPLICATE KEY UPDATE `id`=`id`;
-INSERT INTO `suppliers` (`id`, `name`, `company`, `phone`, `email`, `address`, `total_purchases`, `paid_amount`, `payable_balance`, `created_at`, `updated_at`, `status`) VALUES (4, 'Faisal Iron & Hardware', 'Crown Valves & Tool Importers', '0333-1122334', 'crownvalves@gmail.com', 'Circular Road Hardware Plaza', 420000, 350000, 70000, '2026-09-05 06:14:28', '2026-09-05 06:14:28', 'ACTIVE') ON DUPLICATE KEY UPDATE `id`=`id`;
+INSERT INTO `suppliers` (`id`, `name`, `company`, `phone`, `email`, `address`, `total_purchases`, `paid_amount`, `payable_balance`, `created_at`, `updated_at`, `status`) VALUES (1, 'Demo Supplier Contact 1', 'Demo Pipes & Sanitary Ltd', '0300-0000011', 'supplier1@example.invalid', 'Demo Industrial Estate', 850000, 650000, 200000, '2026-09-05 06:14:28', '2026-09-05 06:14:28', 'ACTIVE') ON DUPLICATE KEY UPDATE `id`=`id`;
+INSERT INTO `suppliers` (`id`, `name`, `company`, `phone`, `email`, `address`, `total_purchases`, `paid_amount`, `payable_balance`, `created_at`, `updated_at`, `status`) VALUES (2, 'Demo Supplier Contact 2', 'Demo Cement Depot', '0300-0000012', 'supplier2@example.invalid', 'Demo Depot Yard', 1250000, 1100000, 150000, '2026-09-05 06:14:28', '2026-09-05 06:14:28', 'ACTIVE') ON DUPLICATE KEY UPDATE `id`=`id`;
+INSERT INTO `suppliers` (`id`, `name`, `company`, `phone`, `email`, `address`, `total_purchases`, `paid_amount`, `payable_balance`, `created_at`, `updated_at`, `status`) VALUES (3, 'Demo Ceramics Corp', 'Demo Sanitary Industries', '0300-0000013', 'supplier3@example.invalid', 'Demo Road, Demo City', 980000, 980000, 0, '2026-09-05 06:14:28', '2026-09-05 06:14:28', 'ACTIVE') ON DUPLICATE KEY UPDATE `id`=`id`;
+INSERT INTO `suppliers` (`id`, `name`, `company`, `phone`, `email`, `address`, `total_purchases`, `paid_amount`, `payable_balance`, `created_at`, `updated_at`, `status`) VALUES (4, 'Demo Iron & Hardware', 'Demo Valves & Tool Importers', '0300-0000014', 'supplier4@example.invalid', 'Demo Hardware Plaza', 420000, 350000, 70000, '2026-09-05 06:14:28', '2026-09-05 06:14:28', 'ACTIVE') ON DUPLICATE KEY UPDATE `id`=`id`;
 
 -- ----------------------------------------------------------------------------
 -- Table: products (30 rows)
@@ -213,8 +217,8 @@ INSERT INTO `branch_stocks` (`id`, `branch_id`, `product_id`, `current_stock`, `
 UPDATE `products` SET `previous_cost` = `purchase_price`, `weighted_avg_cost` = `purchase_price` WHERE `purchase_price` > 0;
 
 -- 003: Create legacy opening batches for existing stock so existing inventory works seamlessly with FIFO
--- NOTE: The NOT EXISTS guard below is a deliberate deviation from migration 003:
--- it makes seed.sql re-runnable by skipping BATCH-INIT rows that already exist.
+-- NOTE: The NOT EXISTS guard below matches migration 003 (DB-03):
+-- it makes this seed re-runnable by skipping BATCH-INIT rows that already exist.
 INSERT INTO `inventory_batches` (
   `product_id`, `branch_id`, `supplier_id`, `purchase_id`, `batch_number`,
   `unit_cost`, `initial_quantity`, `remaining_quantity`, `received_date`, `notes`
@@ -247,29 +251,29 @@ WHERE ib.retail_selling_price = 0.00;
 -- Table: customers (5 rows)
 -- ----------------------------------------------------------------------------
 INSERT INTO `customers` (`id`, `name`, `phone`, `email`, `address`, `credit_limit`, `total_purchases`, `total_paid`, `outstanding_balance`, `is_walk_in`, `created_at`, `updated_at`) VALUES (1, 'Walk-in Customer (General Counter)', '0000-0000000', '', 'Over the counter', 0, 245790, 245790, 0, 1, '2026-09-05 06:14:28', '2026-09-09 09:57:27') ON DUPLICATE KEY UPDATE `id`=`id`;
-INSERT INTO `customers` (`id`, `name`, `phone`, `email`, `address`, `credit_limit`, `total_purchases`, `total_paid`, `outstanding_balance`, `is_walk_in`, `created_at`, `updated_at`) VALUES (2, 'Malik Rizwan (Plumbing Contractor)', '0301-7788990', 'rizwan.plumbing@gmail.com', 'DHA Phase 6 Site Office', 150000, 320000, 240000, 71000, 0, '2026-09-05 06:14:28', '2026-09-09 07:51:15') ON DUPLICATE KEY UPDATE `id`=`id`;
-INSERT INTO `customers` (`id`, `name`, `phone`, `email`, `address`, `credit_limit`, `total_purchases`, `total_paid`, `outstanding_balance`, `is_walk_in`, `created_at`, `updated_at`) VALUES (3, 'Al-Madina Construction Co.', '0322-5544332', 'contact@almadinabuilders.com', 'Gulberg III Commercial Plaza', 500000, 740000, 600000, 140000, 0, '2026-09-05 06:14:28', '2026-09-05 06:14:28') ON DUPLICATE KEY UPDATE `id`=`id`;
-INSERT INTO `customers` (`id`, `name`, `phone`, `email`, `address`, `credit_limit`, `total_purchases`, `total_paid`, `outstanding_balance`, `is_walk_in`, `created_at`, `updated_at`) VALUES (4, 'Engr. Zafar Iqbal', '0334-9988776', 'zafar.engineer@outlook.com', 'House 112, Johar Town', 50000, 124500, 124500, 0, 0, '2026-09-05 06:14:28', '2026-09-09 07:43:34') ON DUPLICATE KEY UPDATE `id`=`id`;
-INSERT INTO `customers` (`id`, `name`, `phone`, `email`, `address`, `credit_limit`, `total_purchases`, `total_paid`, `outstanding_balance`, `is_walk_in`, `created_at`, `updated_at`) VALUES (5, 'Khan', '2345', '', 'Lal Qilla', 0, 11200, 5600, 0, 0, '2026-09-09 09:46:25', '2026-09-09 10:29:21') ON DUPLICATE KEY UPDATE `id`=`id`;
+INSERT INTO `customers` (`id`, `name`, `phone`, `email`, `address`, `credit_limit`, `total_purchases`, `total_paid`, `outstanding_balance`, `is_walk_in`, `created_at`, `updated_at`) VALUES (2, 'Demo Customer 2 (Plumbing Contractor)', '0300-0000022', 'customer2@example.invalid', 'Demo Site Office', 150000, 320000, 240000, 71000, 0, '2026-09-05 06:14:28', '2026-09-09 07:51:15') ON DUPLICATE KEY UPDATE `id`=`id`;
+INSERT INTO `customers` (`id`, `name`, `phone`, `email`, `address`, `credit_limit`, `total_purchases`, `total_paid`, `outstanding_balance`, `is_walk_in`, `created_at`, `updated_at`) VALUES (3, 'Demo Construction Co.', '0300-0000023', 'customer3@example.invalid', 'Demo Commercial Plaza', 500000, 740000, 600000, 140000, 0, '2026-09-05 06:14:28', '2026-09-05 06:14:28') ON DUPLICATE KEY UPDATE `id`=`id`;
+INSERT INTO `customers` (`id`, `name`, `phone`, `email`, `address`, `credit_limit`, `total_purchases`, `total_paid`, `outstanding_balance`, `is_walk_in`, `created_at`, `updated_at`) VALUES (4, 'Demo Customer 4', '0300-0000024', 'customer4@example.invalid', 'Demo House, Demo Town', 50000, 124500, 124500, 0, 0, '2026-09-05 06:14:28', '2026-09-09 07:43:34') ON DUPLICATE KEY UPDATE `id`=`id`;
+INSERT INTO `customers` (`id`, `name`, `phone`, `email`, `address`, `credit_limit`, `total_purchases`, `total_paid`, `outstanding_balance`, `is_walk_in`, `created_at`, `updated_at`) VALUES (5, 'Demo Customer 5', '0300-0000025', '', 'Demo Town', 0, 11200, 5600, 0, 0, '2026-09-09 09:46:25', '2026-09-09 10:29:21') ON DUPLICATE KEY UPDATE `id`=`id`;
 
 -- ----------------------------------------------------------------------------
--- Table: settings (16 rows)
+-- Table: settings (16 rows; SEC-08 insert-only, never overwrites existing/live settings)
 -- ----------------------------------------------------------------------------
-INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('store_name', 'Pakistan Building Materials & paint store', '2026-09-05 06:14:28') ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);
-INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('currency', 'Rs.', '2026-09-05 06:14:28') ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);
-INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('invoice_prefix', 'INV-', '2026-09-05 06:14:28') ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);
-INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('tax_rate', '0', '2026-09-05 06:14:28') ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);
-INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('default_discount', '0', '2026-09-05 06:14:28') ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);
-INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('low_stock_threshold', '10', '2026-09-05 06:14:28') ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);
-INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('zakat_rate', '2.5', '2026-09-05 06:14:28') ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);
-INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('invoice_footer', 'Goods once sold can be exchanged within 7 days with original invoice.', '2026-09-05 06:14:28') ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);
-INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('email', 'imtayazautos@gmail.com', '2026-09-12 18:19:09') ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);
-INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('owner_name', 'Imtayaz Ali', '2026-09-12 18:19:09') ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);
-INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('address', 'Kumber Bazar Lower Dir Maidan', '2026-09-12 18:19:09') ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);
-INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('phone', '+92 300 5936652 / +92 300 1801818', '2026-09-12 18:19:09') ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);
-INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('phone_primary', '+92 300 5936652', '2026-09-12 18:19:09') ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);
-INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('phone_secondary', '+92 300 1801818', '2026-09-12 18:19:09') ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);
-INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('allow_negative_stock', 'false', '2026-09-12 18:19:09') ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);
-INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('inventory_costing_method', 'FIFO', '2026-09-12 18:19:09') ON DUPLICATE KEY UPDATE `value`=VALUES(`value`);
+INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('store_name', 'Demo Building Materials Store', '2026-09-05 06:14:28') ON DUPLICATE KEY UPDATE `key`=`key`;
+INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('currency', 'Rs.', '2026-09-05 06:14:28') ON DUPLICATE KEY UPDATE `key`=`key`;
+INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('invoice_prefix', 'INV-', '2026-09-05 06:14:28') ON DUPLICATE KEY UPDATE `key`=`key`;
+INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('tax_rate', '0', '2026-09-05 06:14:28') ON DUPLICATE KEY UPDATE `key`=`key`;
+INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('default_discount', '0', '2026-09-05 06:14:28') ON DUPLICATE KEY UPDATE `key`=`key`;
+INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('low_stock_threshold', '10', '2026-09-05 06:14:28') ON DUPLICATE KEY UPDATE `key`=`key`;
+INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('zakat_rate', '2.5', '2026-09-05 06:14:28') ON DUPLICATE KEY UPDATE `key`=`key`;
+INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('invoice_footer', 'Goods once sold can be exchanged within 7 days with original invoice.', '2026-09-05 06:14:28') ON DUPLICATE KEY UPDATE `key`=`key`;
+INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('email', 'demo@example.invalid', '2026-09-12 18:19:09') ON DUPLICATE KEY UPDATE `key`=`key`;
+INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('owner_name', 'Demo Owner', '2026-09-12 18:19:09') ON DUPLICATE KEY UPDATE `key`=`key`;
+INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('address', 'Demo Address 1, Demo Town', '2026-09-12 18:19:09') ON DUPLICATE KEY UPDATE `key`=`key`;
+INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('phone', '+92 300 0000001 / +92 300 0000002', '2026-09-12 18:19:09') ON DUPLICATE KEY UPDATE `key`=`key`;
+INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('phone_primary', '+92 300 0000001', '2026-09-12 18:19:09') ON DUPLICATE KEY UPDATE `key`=`key`;
+INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('phone_secondary', '+92 300 0000002', '2026-09-12 18:19:09') ON DUPLICATE KEY UPDATE `key`=`key`;
+INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('allow_negative_stock', 'false', '2026-09-12 18:19:09') ON DUPLICATE KEY UPDATE `key`=`key`;
+INSERT INTO `settings` (`key`, `value`, `updated_at`) VALUES ('inventory_costing_method', 'FIFO', '2026-09-12 18:19:09') ON DUPLICATE KEY UPDATE `key`=`key`;
 
 SET FOREIGN_KEY_CHECKS = 1;
