@@ -34,3 +34,37 @@ export const normalizeWhatsAppNumber = (raw: unknown): string => {
  */
 export const isTruthyFlag = (value: unknown): boolean =>
   value === true || value === 1 || value === '1';
+
+/**
+ * Amount in English words, Pakistani numbering (thousand / lakh /
+ * crore), for printed receipts: 150000 -> "One Lakh Fifty Thousand
+ * Rupees Only". Paisa are spelled out when present.
+ */
+export const amountInWords = (amount: unknown): string => {
+  const n = Math.round(Math.abs(Number(amount) || 0) * 100) / 100;
+  const rupees = Math.floor(n);
+  const paisa = Math.round((n - rupees) * 100);
+  const ones = ['', 'One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 'Eight', 'Nine',
+    'Ten', 'Eleven', 'Twelve', 'Thirteen', 'Fourteen', 'Fifteen', 'Sixteen', 'Seventeen', 'Eighteen', 'Nineteen'];
+  const tens = ['', '', 'Twenty', 'Thirty', 'Forty', 'Fifty', 'Sixty', 'Seventy', 'Eighty', 'Ninety'];
+  const two = (v: number): string =>
+    v < 20 ? ones[v] : tens[Math.floor(v / 10)] + (v % 10 ? ' ' + ones[v % 10] : '');
+  const three = (v: number): string =>
+    (v >= 100 ? ones[Math.floor(v / 100)] + ' Hundred' + (v % 100 ? ' ' : '') : '') + (v % 100 ? two(v % 100) : '');
+  const words = (v: number): string => {
+    if (v === 0) return 'Zero';
+    const parts: string[] = [];
+    const crore = Math.floor(v / 10000000);
+    const lakh = Math.floor((v % 10000000) / 100000);
+    const thousand = Math.floor((v % 100000) / 1000);
+    const rest = v % 1000;
+    if (crore) parts.push(words(crore) + ' Crore');
+    if (lakh) parts.push(two(lakh) + ' Lakh');
+    if (thousand) parts.push(two(thousand) + ' Thousand');
+    if (rest) parts.push(three(rest));
+    return parts.join(' ');
+  };
+  let out = words(rupees) + (rupees === 1 ? ' Rupee' : ' Rupees');
+  if (paisa) out += ' and ' + two(paisa) + (paisa === 1 ? ' Paisa' : ' Paisa');
+  return out + ' Only';
+};

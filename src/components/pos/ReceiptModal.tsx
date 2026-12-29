@@ -56,6 +56,10 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
   const confirmedLoadingFeeRef = useRef(Number(sale.loading_fee || 0));
   const [showCopiedToast, setShowCopiedToast] = useState(false);
   const [isSharingWhatsApp, setIsSharingWhatsApp] = useState(false);
+  // SEC-15: sharing opens a recipient confirmation first, so a bill
+  // (with khata balance) is never sent to a wrong/stale number by a
+  // single tap. The number shown is exactly what will be used.
+  const [showWhatsAppConfirm, setShowWhatsAppConfirm] = useState(false);
   const [pdfNotification, setPdfNotification] = useState<string | null>(null);
   const [downloadNotification, setDownloadNotification] = useState<{
     isOpen: boolean;
@@ -70,6 +74,10 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
   const { settings: contextSettings, refreshSettings } = useSettings();
   useEffect(() => { refreshSettings(); }, []);
   const settings: Record<string, any> = { ...contextSettings, ...(sale.settings || {}) };
+  // SEC-16: bill contact is the sale branch's own phone/address,
+  // falling back to global settings only when the branch has none.
+  const billAddress = (sale.branch_address || '').trim() || settings.address || '';
+  const billPhone = (sale.branch_phone || '').trim() || settings.phone || '';
   const isVoidSale = sale.status === 'VOID';
   const billDateText = new Date(sale.sale_date).toLocaleString('en-PK', { dateStyle: 'medium', timeStyle: 'short' });
   const printDateText = new Date().toLocaleString('en-PK', { dateStyle: 'medium', timeStyle: 'short' });
@@ -122,8 +130,8 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
   const generateReceiptHtml = (format: 'thermal' | 'a4') => {
     const storeName = settings.store_name || 'Store';
     const ownerName = settings.owner_name || '';
-    const address = settings.address || '';
-    const phone = settings.phone || '';
+    const address = billAddress;
+    const phone = billPhone;
     const email = settings.email || '';
     const footer = cleanInvoiceFooter(settings.invoice_footer);
     const saleDateObj = new Date(sale.sale_date);
@@ -738,7 +746,10 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
       setTimeout(() => {
         try {
           printWin.print();
-        } catch (e) {}
+        } catch (e) {
+          setPdfNotification('Receipt window opened, but printing could not start. Press Ctrl+P in that window to print.');
+          setTimeout(() => setPdfNotification(null), 6000);
+        }
       }, 200);
       setPdfNotification('✓ Clean receipt window opened!');
       setTimeout(() => setPdfNotification(null), 3500);
@@ -840,7 +851,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
   // Generate formatted invoice summary for WhatsApp
   const generateWhatsAppMessage = () => {
     const storeName = settings.store_name || 'Store';
-    const storePhone = settings.phone || '';
+    const storePhone = billPhone;
     const invoiceNum = sale.invoice_number;
     const customerName = sale.customer_name || 'Valued Customer';
     const customerPhone = sale.customer_phone || '';
@@ -984,7 +995,13 @@ _Store Contact: ${storePhone}_`;
   // sheet (user picks WhatsApp, bill goes as PDF attachment). Where file
   // sharing is unsupported (most desktops), download the PDF and open the
   // WhatsApp text link so the user can attach the downloaded bill there.
-  const handleShareWhatsApp = async () => {
+  const handleShareWhatsApp = () => {
+    if (isSharingWhatsApp) return;
+    setShowWhatsAppConfirm(true);
+  };
+
+  const confirmShareWhatsApp = async () => {
+    setShowWhatsAppConfirm(false);
     if (isSharingWhatsApp) return;
     setIsSharingWhatsApp(true);
     const message = generateWhatsAppMessage();
@@ -1025,31 +1042,51 @@ _Store Contact: ${storePhone}_`;
       // Desktop / unsupported fallback: PDF downloads, WhatsApp opens
       // with the text summary; attach the downloaded PDF in the chat.
       downloadBillFile(billFile);
-      window.open(whatsappUrl, '_blank', 'noopener,noreferrer');
-      setPdfNotification(`✓ Bill PDF downloaded (${billFile.name}) — attach it in the WhatsApp chat.`);
+      const waWin = window.open(whatsappUrl, '_blank', 'noopener,noreferrer');
+      setPdfNotification(
+        waWin
+          ? `✓ Bill PDF downloaded (${billFile.name}) — attach it in the WhatsApp chat.`
+          : `Bill PDF downloaded (${billFile.name}), but WhatsApp was blocked by the browser. Please allow popups for this site, then share again.`
+      );
       setTimeout(() => setPdfNotification(null), 6000);
     } catch (err) {
       // PDF generation itself failed — keep the old text-only behaviour
       // so sharing never dead-ends.
       console.warn('Bill PDF generation failed, sharing text only:', err);
+      let copied = false;
       if (navigator.clipboard) {
-        navigator.clipboard.writeText(message).catch(() => {});
+        try {
+          await navigator.clipboard.writeText(message);
+          copied = true;
+        } catch (_) {
+          copied = false;
+        }
       }
-      window.open(whatsappUrl, '_blank', 'noopener,noreferrer');
-      setPdfNotification('Bill PDF could not be created — the WhatsApp text message has opened instead.');
-      setTimeout(() => setPdfNotification(null), 5000);
+      const waWin = window.open(whatsappUrl, '_blank', 'noopener,noreferrer');
+      setPdfNotification(
+        !waWin
+          ? 'Bill PDF could not be created and WhatsApp was blocked by the browser. Please allow popups for this site, then share again.' +
+              (copied ? ' The bill text was copied — you can paste it into WhatsApp.' : '')
+          : copied
+            ? 'Bill PDF could not be created — WhatsApp has opened and the bill text was copied, so you can paste it in the chat.'
+            : 'Bill PDF could not be created — WhatsApp has opened with the bill text instead.'
+      );
+      setTimeout(() => setPdfNotification(null), 6000);
     } finally {
       setIsSharingWhatsApp(false);
     }
   };
 
-  const handleCopyWhatsAppText = () => {
+  const handleCopyWhatsAppText = async () => {
     const message = generateWhatsAppMessage();
-    if (navigator.clipboard) {
-      navigator.clipboard.writeText(message).then(() => {
-        setShowCopiedToast(true);
-        setTimeout(() => setShowCopiedToast(false), 3000);
-      });
+    try {
+      if (!navigator.clipboard) throw new Error('Clipboard unavailable');
+      await navigator.clipboard.writeText(message);
+      setShowCopiedToast(true);
+      setTimeout(() => setShowCopiedToast(false), 3000);
+    } catch (_) {
+      setPdfNotification('Copy failed — this browser did not allow clipboard access. Please copy the bill text manually.');
+      setTimeout(() => setPdfNotification(null), 5000);
     }
   };
 
@@ -1151,10 +1188,10 @@ _Store Contact: ${storePhone}_`;
                   {settings.store_name}
                 </h2>
                 <p className="text-[10px] text-stone-600 font-sans leading-tight">
-                  {settings.address}
+                  {billAddress}
                 </p>
                 <p className="text-[10px] text-stone-600 font-sans">
-                  Tel: {settings.phone}
+                  Tel: {billPhone}
                 </p>
                 <div className="inline-block mt-1 px-2 py-0.5 bg-stone-900 text-white text-[10px] font-bold rounded uppercase">
                   Cash Memo / Sales Invoice
@@ -1514,8 +1551,8 @@ _Store Contact: ${storePhone}_`;
                     Proprietor: {settings.owner_name || ''}
                   </p>
                   <p className="text-stone-600 text-xs mt-0.5">Hardware, Sanitary, Pipes, Paints & Building Materials</p>
-                  <p className="text-stone-500 text-xs mt-0.5">{settings.address}</p>
-                  <p className="text-stone-600 text-xs font-semibold mt-0.5">Phone: {settings.phone} | Email: {settings.email}</p>
+                  <p className="text-stone-500 text-xs mt-0.5">{billAddress}</p>
+                  <p className="text-stone-600 text-xs font-semibold mt-0.5">Phone: {billPhone} | Email: {settings.email}</p>
                 </div>
                 <div className="text-right">
                   <span className="inline-block px-3 py-1 bg-stone-900 text-white font-bold text-xs uppercase tracking-wider rounded">
@@ -2054,6 +2091,43 @@ _Store Contact: ${storePhone}_`;
               >
                 <ExternalLink className="w-3.5 h-3.5" />
                 <span>Open / View Receipt</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {showWhatsAppConfirm && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-stone-900/70 p-4 no-print" role="dialog" aria-modal="true" aria-label="Confirm WhatsApp recipient">
+          <div className="bg-white rounded-xl shadow-2xl max-w-sm w-full p-5 space-y-4">
+            <h3 className="text-base font-bold text-stone-900">Send bill on WhatsApp?</h3>
+            <div className="text-sm text-stone-700 space-y-1">
+              <p>Customer: <span className="font-semibold">{sale.customer_name || 'Walk-in Customer'}</span></p>
+              <p>
+                WhatsApp number:{' '}
+                <span className="font-bold text-stone-900 break-all">
+                  {normalizeWhatsAppNumber(sale.customer_phone)
+                    ? `+${normalizeWhatsAppNumber(sale.customer_phone)}`
+                    : 'No valid number on this bill — you will pick the chat yourself'}
+                </span>
+              </p>
+              <p className="text-xs text-stone-500">
+                Invoice {sale.invoice_number} PDF will be shared. Please check the number is correct before sending.
+              </p>
+            </div>
+            <div className="flex flex-wrap justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowWhatsAppConfirm(false)}
+                className="shrink-0 whitespace-nowrap px-4 py-2 border border-stone-300 text-stone-700 rounded-lg text-xs font-semibold hover:bg-stone-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={confirmShareWhatsApp}
+                className="shrink-0 whitespace-nowrap px-4 py-2 bg-[#25D366] hover:bg-[#20ba59] text-white rounded-lg text-xs font-bold"
+              >
+                Yes, Send Bill
               </button>
             </div>
           </div>

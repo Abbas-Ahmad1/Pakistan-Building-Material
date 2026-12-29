@@ -19,6 +19,7 @@ import { ShiftThermalSlip } from './ShiftThermalSlip';
 import { formatMoney } from '../../utils/format';
 import { idempotencyKeyFor, IdempotencyRef } from '../../utils/idempotency';
 import { useAuth } from '../../context/AuthContext';
+import { CASHIER_CASH_EXPENSE_MAX, CASHIER_CASH_EXPENSE_DAILY_MAX, cashierCashExpenseCapMessage } from '../../utils/policy';
 
 interface CashDrawerModalProps {
   branchId: number;
@@ -190,8 +191,8 @@ export const CashDrawerModal: React.FC<CashDrawerModalProps> = ({
       setErrorMsg('Please enter a short description/note for this payout');
       return;
     }
-    if (!isAdmin && amt > 5000) {
-      setErrorMsg('Cashier cash expense limit is Rs. 5,000 per entry (Rs. 10,000 per day). Ask an ADMIN to record a larger cash expense.');
+    if (!isAdmin && amt > CASHIER_CASH_EXPENSE_MAX) {
+      setErrorMsg(cashierCashExpenseCapMessage());
       return;
     }
 
@@ -777,7 +778,7 @@ export const CashDrawerModal: React.FC<CashDrawerModalProps> = ({
                     />
                   </div>
                   {!isAdmin && (
-                    <p className="text-[11px] text-stone-500 mt-1">Cashier cash limit: Rs. 5,000 per entry, Rs. 10,000 per day.</p>
+                    <p className="text-[11px] text-stone-500 mt-1">Cashier cash limit: Rs. {CASHIER_CASH_EXPENSE_MAX.toLocaleString()} per entry, Rs. {CASHIER_CASH_EXPENSE_DAILY_MAX.toLocaleString()} per day.</p>
                   )}
                   {/* Quick Amount Chips */}
                   <div className="flex flex-wrap gap-1.5 mt-2">

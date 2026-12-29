@@ -7,6 +7,33 @@ use PDO;
 
 class Auth
 {
+    // SEC-09: new passwords need at least 10 characters and are
+    // hashed with bcrypt cost 12. Existing passwords/hashes keep
+    // working (login has no length rule); a successful login
+    // transparently rehashes an older-cost hash. The 72-byte cap is
+    // bcrypt's input limit: longer input would be silently
+    // truncated, so it is refused instead of pretending to count.
+    public const PASSWORD_MIN_LENGTH = 10;
+    public const PASSWORD_MAX_BYTES = 72;
+    public const PASSWORD_BCRYPT_COST = 12;
+
+    /** Error message when a NEW password breaks policy, else null. */
+    public static function newPasswordError(string $password): ?string
+    {
+        if (strlen($password) < self::PASSWORD_MIN_LENGTH) {
+            return 'Password must be at least ' . self::PASSWORD_MIN_LENGTH . ' characters.';
+        }
+        if (strlen($password) > self::PASSWORD_MAX_BYTES) {
+            return 'Password must be at most ' . self::PASSWORD_MAX_BYTES . ' characters.';
+        }
+        return null;
+    }
+
+    public static function hashPassword(string $password): string
+    {
+        return password_hash($password, PASSWORD_BCRYPT, ['cost' => self::PASSWORD_BCRYPT_COST]);
+    }
+
     /**
      * Verify token and return user session object or null
      */
@@ -98,6 +125,33 @@ class Auth
         }
 
         return $session;
+    }
+
+    /**
+     * BE-07: throttle an unauthenticated (public storefront) GET.
+     * Authenticated traffic is throttled in requireAuth() above, but
+     * the public catalog/categories/settings/health endpoints never
+     * reach it, so one IP could scrape/hammer them (and the DB)
+     * without limit. Per-endpoint bucket plus an overall public-IP
+     * bucket (3x, a storefront page load fires several GETs and
+     * shared NATs put many shoppers on one IP). Default 300/min per
+     * endpoint is far above browsing; RATE_LIMIT_PUBLIC_GET_PER_MINUTE
+     * in .env overrides (0 disables, like the auth buckets).
+     * Fails open only if the counter store is unavailable (see
+     * RateLimiter); the payloads stay the safe public shapes.
+     */
+    public static function throttlePublic(Request $request, string $bucket): void
+    {
+        $ip = $request->getClientIp();
+        $limit = RateLimiter::limitFromEnv('RATE_LIMIT_PUBLIC_GET_PER_MINUTE', 300);
+        if (!RateLimiter::hit('public:' . $bucket . ':' . $ip, $limit)
+            || !RateLimiter::hit('public:ip:' . $ip, $limit > 0 ? $limit * 3 : 0)) {
+            if (!headers_sent()) {
+                header('Retry-After: 60');
+            }
+            Response::error('Too many requests. Please slow down and try again shortly.', 429);
+            exit;
+        }
     }
 
     /**

@@ -515,7 +515,7 @@ class InventoryController
                 }
             }
             error_log("Failed to adjust stock: " . $e->getMessage());
-            Response::error('Unable to adjust stock. Please check inputs and try again.', 400);
+            Response::error('Unable to adjust stock. Please check inputs and try again.', 500);
         }
     }
 }

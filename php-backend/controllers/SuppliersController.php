@@ -160,7 +160,7 @@ class SuppliersController
         }
 
         if ($name === '' && $company === '') {
-            Response::error('Supplier contact person or company name is required.', 400);
+            Response::error('Supplier contact person or company name is required.', 422);
             return;
         }
 

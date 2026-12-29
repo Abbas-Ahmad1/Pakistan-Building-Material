@@ -41,6 +41,7 @@ class UsersController
             INNER JOIN roles r ON u.role_id = r.id
             LEFT JOIN branches b ON u.branch_id = b.id
             ORDER BY u.id ASC
+            LIMIT 500
         ");
         $users = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
@@ -85,8 +86,13 @@ class UsersController
             Response::error('A valid email address is required for the user account.', 422);
             return;
         }
-        if (strlen($password) < 8) {
-            Response::error('Password must be at least 8 characters.', 422);
+        $passwordError = Auth::newPasswordError($password);
+        if ($passwordError !== null) {
+            Response::error($passwordError, 422);
+            return;
+        }
+        if (strlen($password) > 72) { // BE-11 bcrypt 72-byte limit (bytes, not characters)
+            Response::error('Password is too long: maximum 72 bytes (bcrypt limit). Please choose a shorter password.', 422);
             return;
         }
         if (!in_array($roleId, [1, 2], true)) {
@@ -133,7 +139,7 @@ class UsersController
             return;
         }
 
-        $hash = password_hash($password, PASSWORD_BCRYPT);
+        $hash = Auth::hashPassword($password);
 
         // Insert + audit in one transaction. The pre-checks above
         // can race a concurrent create; the UNIQUE indexes are the
@@ -254,8 +260,12 @@ class UsersController
                 $fail('Assigned branch must exist and be active.', 422);
                 return;
             }
-            if ($password !== '' && strlen($password) < 8) {
-                $fail('Password must be at least 8 characters.', 422);
+            if ($password !== '' && ($passwordError = Auth::newPasswordError($password)) !== null) {
+                $fail($passwordError, 422);
+                return;
+            }
+            if ($password !== '' && strlen($password) > 72) { // BE-11
+                $fail('Password is too long: maximum 72 bytes (bcrypt limit). Please choose a shorter password.', 422);
                 return;
             }
             // Prevent lockout: an admin cannot demote/deactivate themselves,
@@ -273,7 +283,7 @@ class UsersController
             }
 
             if ($password !== '') {
-                $hash = password_hash($password, PASSWORD_BCRYPT);
+                $hash = Auth::hashPassword($password);
                 $stmt = $pdo->prepare("
                     UPDATE users SET name = ?, email = ?, role_id = ?, branch_id = ?, status = ?, password_hash = ?
                     WHERE id = ?

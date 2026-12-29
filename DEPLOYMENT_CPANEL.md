@@ -146,7 +146,7 @@ Then open **phpMyAdmin**, select the new database, *Import* tab, and
 import from your computer, in this order:
 
 1. `php-backend/database.sql` — all tables. A fresh install already
-   includes and records **migrations 001-032** in `schema_migrations`;
+   includes and records **migrations 001-035** in `schema_migrations`;
    do **not** import the individual files in `php-backend/migrations/`
    on a fresh install.
 2. `php-backend/seed.sql` — clean fresh-start seed: roles, one main
@@ -221,6 +221,13 @@ Rules:
   backend is ever the document root (`/uploads/<file>`). An absolute
   base silently sends image/API fallthrough requests to the domain
   root (the SPA) while `/api/*` still appears to work.
+- **Subfolder deployment (e.g. `example.com/pos/`) is NOT supported**
+  (OPS-12). The built frontend calls absolute `/api/*`, `/assets/*`
+  and `/images/*` paths (Vite base `/`), so the app must be served
+  from a domain or subdomain root (`public_html/` itself, or a
+  subdomain's document root). The relative `.htaccess` rewrites do
+  not make a `/pos/` prefix work; supporting one would need a Vite
+  `base` change plus API/image path changes and a full retest.
 - After uploading, confirm the sensitive paths are refused (403, not
   file contents): `/php-backend/.env`, `/php-backend/config/config.php`,
   `/php-backend/database.sql` (if still present),
@@ -309,10 +316,10 @@ Notes:
     writes with a clear error instead of silently storing
     plaintext. Fix the value; do not work around it by unsetting
     the key on a server that already has encrypted CNICs.
-- Do not set `MIGRATION_KEY`. Direct web access to
-  `migrate_schema.php` is blocked by `php-backend/.htaccess` anyway,
-  and neither the CLI runner nor the ADMIN-only migration API route
-  needs the key (step 8).
+- `migrate_schema.php` is CLI-only: no key or token enables web
+  access to it, and `php-backend/.htaccess` blocks it as a second
+  layer. Use the CLI runner or the ADMIN-only migration API route
+  (step 8).
 - Copying `.env.example` as-is must leave `CORS_ORIGINS` commented
   out (the example origin is a placeholder, not a real setting). If
   your `.env` has an active `CORS_ORIGINS=...example.com` line,
@@ -354,9 +361,10 @@ They are served at `https://your-domain.example/php-backend/uploads/<file>`
 (the API returns that URL; `/uploads/...` without the `php-backend`
 prefix is the frontend app, not the image). The API derives that
 prefix from its own script path, so the same code returns
-`/uploads/<file>` if the backend is ever the document root, and
-`/<prefix>/php-backend/uploads/<file>` under a subfolder — provided
-neither `.htaccess` gains an absolute `RewriteBase` (step 4). Leave
+`/uploads/<file>` if the backend is ever the document root — provided
+neither `.htaccess` gains an absolute `RewriteBase` (step 4). (A
+whole-app subfolder prefix such as `/pos/` is not a supported layout;
+see step 4.) Leave
 `UPLOAD_URL` unset for these layouts — set it in `php-backend/.env`
 only if uploads are served from another path or a CDN. Only
 jpg/png/webp/gif files are served from `uploads/`; a missing or
@@ -401,7 +409,7 @@ if you see the POS login/storefront instead, the URL prefix or an
 ## 8. Migrations and updates (CLI preferred; ADMIN API route exists)
 
 - **Fresh install:** nothing to run; `database.sql` already records
-  migrations **001-032**. If you have shell access, confirm:
+  migrations **001-035**. If you have shell access, confirm:
   `cd ~/public_html/php-backend && php migrate_schema.php --status`
   → `Pending Migrations: 0`.
 - **Migration 023 pre-flight (existing databases):** it adds foreign
@@ -452,9 +460,9 @@ if you see the POS login/storefront instead, the URL prefix or an
   reports nothing pending. There is no UI button for it; it is an API
   call, so prefer CLI whenever shell access is available.
 - Opening `php-backend/migrate_schema.php` directly in a browser is
-  **not** a route: `php-backend/.htaccess` refuses it (403), and with
-  `MIGRATION_KEY` unset (step 5) the script itself also refuses web
-  calls. Do not remove that block or set the key to work around it.
+  **not** a route: the script is CLI-only and refuses every web
+  request (403), and `php-backend/.htaccess` blocks it as a second
+  layer. Do not remove either block to work around it.
 - `migrate.php` is a one-time legacy SQLite→MySQL script that truncates
   tables. It is CLI-only by design and must **never** be opened in a
   browser or left reachable on the server; a fresh MySQL install does
@@ -567,6 +575,16 @@ screen shows a one-time **Create Administrator Account** form.
    this immediately after deployment, before sharing the link. Then
    remove the `SETUP_TOKEN` line from `.env` (or rotate it); it has
    done its job and must not stay there.
+
+> **Password length (BE-11):** passwords are capped at **72 bytes** (bcrypt
+> silently ignores anything past 72 bytes, so longer ones are now rejected
+> with a clear message instead of being quietly truncated; multibyte
+> characters count as more than one byte). Anyone whose existing password
+> is longer than 72 bytes can still log in, but only its first 72 bytes
+> ever mattered — **rotate it** (change password, or ADMIN reset) to a
+> password within the limit, and do the same for any password that shared
+> that 72-byte prefix.
+
 2. Sign in → **Settings**: real store name, address and phone
    numbers (the seed is neutral on purpose, with the phone fields
    blank). **Primary Phone is the shop's WhatsApp number**: it drives
@@ -630,7 +648,7 @@ screen shows a one-time **Create Administrator Account** form.
       number (not a built-in fallback); test inquiry submitted
       successfully
 - [ ] Page refresh on an inner route (e.g. `/sales`) does not 404
-- [ ] `php migrate_schema.php --status` → 0 pending (001-032 applied)
+- [ ] `php migrate_schema.php --status` → 0 pending (001-035 applied)
       and `Schema Shape Check: OK` (DB-02; any `[SCHEMA]` line means
       stop and fix the named table/column manually, backup first)
 - [ ] CNIC encryption decision made (SEC-03): `CNIC_ENCRYPTION_KEY`

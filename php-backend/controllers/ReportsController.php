@@ -14,8 +14,8 @@ class ReportsController
     /**
      * OPS-03: exclusive upper bound (date_to + 1 day) for half-open
      * ranges on raw datetime columns, replacing index-defeating
-     * DATE(col) predicates with identical semantics. Invalid dates
-     * fall back to the raw value (empty result, as before).
+     * DATE(col) predicates with identical semantics. Callers validate
+     * dates first (BIZ-24, 422); the raw fallback is only defensive.
      */
     private static function dayAfter(mixed $date): string
     {
@@ -28,6 +28,59 @@ class ReportsController
     }
 
     /**
+     * BIZ-24: report parameters are validated, never silently cast.
+     * Before, date_from=garbage / branch_id=abc / date_from>date_to
+     * returned a misleading empty report (200) instead of a clear 422.
+     */
+    private static function dateParam(Request $request, string $name, string $default): string
+    {
+        $raw = $request->query($name);
+        if ($raw === null || $raw === '') {
+            return $default;
+        }
+        $raw = is_scalar($raw) ? trim((string)$raw) : '';
+        $parsed = \DateTimeImmutable::createFromFormat('!Y-m-d', $raw);
+        if ($parsed === false || $parsed->format('Y-m-d') !== $raw) {
+            Response::error("{$name} must be a valid date (YYYY-MM-DD).", 422);
+        }
+        return $raw;
+    }
+
+    /** @return array{0:string,1:string} validated [date_from, date_to] */
+    private static function dateRange(Request $request): array
+    {
+        $from = self::dateParam($request, 'date_from', date('Y-m-01'));
+        $to = self::dateParam($request, 'date_to', date('Y-m-d'));
+        if ($from > $to) {
+            Response::error('date_from must be on or before date_to.', 422);
+        }
+        return [$from, $to];
+    }
+
+    /**
+     * Optional branch filter: absent/''/'all' = all branches (null).
+     * Anything else must be a positive branch id that exists.
+     */
+    private static function branchParam(Request $request, PDO $pdo): ?int
+    {
+        $raw = $request->query('branch_id');
+        if ($raw === null || $raw === '' || $raw === 'all') {
+            return null;
+        }
+        if (!is_scalar($raw) || !preg_match('/^\d+$/', trim((string)$raw))
+            || (int)$raw <= 0) {
+            Response::error('branch_id must be a valid branch id, or all.', 422);
+        }
+        $branchId = (int)$raw;
+        $stmt = $pdo->prepare('SELECT id FROM branches WHERE id = ? LIMIT 1');
+        $stmt->execute([$branchId]);
+        if (!$stmt->fetchColumn()) {
+            Response::error('Selected branch does not exist.', 422);
+        }
+        return $branchId;
+    }
+
+    /**
      * GET /api/reports/profit-loss (P&L Financial Analysis)
      */
     public function profitLoss(Request $request, array $params = []): void
@@ -35,11 +88,9 @@ class ReportsController
         $session = Auth::requireAuth($request);
         Auth::requireAdmin($session);
 
-        $dateFrom = $request->query('date_from', date('Y-m-01'));
-        $dateTo = $request->query('date_to', date('Y-m-d'));
-        $branchId = $request->query('branch_id');
-
+        [$dateFrom, $dateTo] = self::dateRange($request);
         $pdo = Database::getConnection();
+        $branchId = self::branchParam($request, $pdo);
 
         // 1. Sales & Gross Profit. One period policy (F-08): a sale
         // counts in its sale period at its ORIGINAL values; a return
@@ -88,9 +139,9 @@ class ReportsController
         ";
 
         $bindings = [':d_from' => $dateFrom, ':d_to' => self::dayAfter($dateTo)];
-        if ($branchId && $branchId !== 'all') {
+        if ($branchId !== null) {
             $salesQuery .= " AND s.branch_id = :b_id";
-            $bindings[':b_id'] = (int)$branchId;
+            $bindings[':b_id'] = $branchId;
         }
 
         $sStmt = $pdo->prepare($salesQuery);
@@ -109,9 +160,9 @@ class ReportsController
             WHERE sr.created_at >= :d_from AND sr.created_at < :d_to
         ";
         $returnsBindings = [':d_from' => $dateFrom, ':d_to' => self::dayAfter($dateTo)];
-        if ($branchId && $branchId !== 'all') {
+        if ($branchId !== null) {
             $returnsQuery .= " AND COALESCE(sr.branch_id, s.branch_id) = :b_id";
-            $returnsBindings[':b_id'] = (int)$branchId;
+            $returnsBindings[':b_id'] = $branchId;
         }
         $rStmt = $pdo->prepare($returnsQuery);
         $rStmt->execute($returnsBindings);
@@ -138,9 +189,9 @@ class ReportsController
               AND s.voided_at >= :d_from AND s.voided_at < :d_to
         ";
         $voidBindings = [':d_from' => $dateFrom, ':d_to' => self::dayAfter($dateTo)];
-        if ($branchId && $branchId !== 'all') {
+        if ($branchId !== null) {
             $voidQuery .= " AND s.branch_id = :b_id";
-            $voidBindings[':b_id'] = (int)$branchId;
+            $voidBindings[':b_id'] = $branchId;
         }
         $vStmt = $pdo->prepare($voidQuery);
         $vStmt->execute($voidBindings);
@@ -181,9 +232,9 @@ class ReportsController
                 ':d_from2' => $dateFrom, ':d_from3' => $dateFrom,
                 ':d_to3' => self::dayAfter($dateTo),
             ];
-            if ($branchId && $branchId !== 'all') {
+            if ($branchId !== null) {
                 $adjQuery .= " AND s.branch_id = :b_id";
-                $adjBindings[':b_id'] = (int)$branchId;
+                $adjBindings[':b_id'] = $branchId;
             }
             $adjStmt = $pdo->prepare($adjQuery);
             $adjStmt->execute($adjBindings);
@@ -209,9 +260,9 @@ class ReportsController
               AND created_at >= :d_from AND created_at < :d_to
         ";
         $invAdjBindings = [':d_from' => $dateFrom, ':d_to' => self::dayAfter($dateTo)];
-        if ($branchId && $branchId !== 'all') {
+        if ($branchId !== null) {
             $invAdjQuery .= " AND branch_id = :b_id";
-            $invAdjBindings[':b_id'] = (int)$branchId;
+            $invAdjBindings[':b_id'] = $branchId;
         }
         $invAdjStmt = $pdo->prepare($invAdjQuery);
         $invAdjStmt->execute($invAdjBindings);
@@ -227,9 +278,9 @@ class ReportsController
             WHERE expense_date >= :d_from AND expense_date < :d_to
         ";
         $expBindings = [':d_from' => $dateFrom, ':d_to' => self::dayAfter($dateTo)];
-        if ($branchId && $branchId !== 'all') {
+        if ($branchId !== null) {
             $expQuery .= " AND branch_id = :b_id";
-            $expBindings[':b_id'] = (int)$branchId;
+            $expBindings[':b_id'] = $branchId;
         }
         $expQuery .= " GROUP BY category ORDER BY category_total DESC";
         $expStmt = $pdo->prepare($expQuery);
@@ -290,15 +341,20 @@ class ReportsController
         $session = Auth::requireAuth($request);
         Auth::requireAdmin($session);
 
-        $limit = max(1, min(100, (int)($request->query('limit', 10))));
-        $dateFrom = $request->query('date_from', date('Y-m-01'));
-        $dateTo = $request->query('date_to', date('Y-m-d'));
+        $rawLimit = $request->query('limit');
+        if ($rawLimit !== null && $rawLimit !== ''
+            && (!is_scalar($rawLimit) || !preg_match('/^\d+$/', trim((string)$rawLimit))
+                || (int)$rawLimit < 1 || (int)$rawLimit > 100)) {
+            Response::error('limit must be a whole number between 1 and 100.', 422);
+            return;
+        }
+        $limit = $rawLimit === null || $rawLimit === '' ? 10 : (int)$rawLimit;
+        [$dateFrom, $dateTo] = self::dateRange($request);
         // F-10: optional branch filter, same contract as profit-loss
         // (absent/'all' = every branch). ADMIN-only endpoint, so no
         // cashier scope guard is needed here.
-        $branchId = $request->query('branch_id');
-
         $pdo = Database::getConnection();
+        $branchId = self::branchParam($request, $pdo);
 
         // Batch 2 (audit item 31): bestsellers are net of returns —
         // units subtract sale_items.returned_quantity, revenue
@@ -355,7 +411,7 @@ class ReportsController
                 GROUP BY sale_item_id
             ) ret ON ret.sale_item_id = si.id
             WHERE s.sale_date >= :s_from AND s.sale_date < :s_to AND s.status = 'COMPLETED'
-            " . (($branchId && $branchId !== 'all') ? " AND s.branch_id = :b_id" : "") . "
+            " . ($branchId !== null ? " AND s.branch_id = :b_id" : "") . "
             GROUP BY p.id, p.name, p.sku, p.unit, c.name
             HAVING units_sold > 0
             ORDER BY units_sold DESC
@@ -364,8 +420,8 @@ class ReportsController
 
         $stmt->bindValue(':s_from', $dateFrom);
         $stmt->bindValue(':s_to', self::dayAfter($dateTo));
-        if ($branchId && $branchId !== 'all') {
-            $stmt->bindValue(':b_id', (int)$branchId, PDO::PARAM_INT);
+        if ($branchId !== null) {
+            $stmt->bindValue(':b_id', $branchId, PDO::PARAM_INT);
         }
         $stmt->bindValue(':limit', $limit, PDO::PARAM_INT);
         $stmt->execute();
@@ -381,6 +437,9 @@ class ReportsController
     {
         $session = Auth::requireAuth($request);
         $isAdmin = ($session['role'] ?? '') === 'ADMIN';
+        // BIZ-24: validate any date params even though summary is
+        // today/month based; bad dates must not silently return 200.
+        self::dateRange($request);
 
         $pdo = Database::getConnection();
 
@@ -391,13 +450,20 @@ class ReportsController
         if (!$isAdmin) {
             $requestedBranch = $request->query('branch_id');
             if ($requestedBranch !== null && $requestedBranch !== ''
+                && $requestedBranch !== 'all'
+                && (!is_scalar($requestedBranch)
+                    || !preg_match('/^\d+$/', trim((string)$requestedBranch)))) {
+                Response::error('branch_id must be a valid branch id, or all.', 422);
+                return;
+            }
+            if ($requestedBranch !== null && $requestedBranch !== ''
                 && ($requestedBranch === 'all' || (int)$requestedBranch !== (int)$session['branchId'])) {
                 Response::error('Forbidden: cashiers can only view their own branch.', 403);
                 return;
             }
             $summaryBranchId = (int)$session['branchId'];
-        } elseif ($request->query('branch_id') && $request->query('branch_id') !== 'all') {
-            $summaryBranchId = (int)$request->query('branch_id');
+        } else {
+            $summaryBranchId = self::branchParam($request, $pdo);
         }
 
         // Today / month sales (F-18): same period policy as P&L
@@ -541,7 +607,14 @@ class ReportsController
         $session = Auth::requireAuth($request);
         Auth::requireAdmin($session);
 
-        $days = (int)($request->query('days', 60));
+        $rawDays = $request->query('days');
+        if ($rawDays !== null && $rawDays !== ''
+            && (!is_scalar($rawDays) || !preg_match('/^\d+$/', trim((string)$rawDays))
+                || (int)$rawDays < 1 || (int)$rawDays > 3650)) {
+            Response::error('days must be a whole number between 1 and 3650.', 422);
+            return;
+        }
+        $days = $rawDays === null || $rawDays === '' ? 60 : (int)$rawDays;
         $cutoffDate = date('Y-m-d', strtotime("-{$days} days"));
 
         $pdo = Database::getConnection();
@@ -596,7 +669,14 @@ class ReportsController
         $session = Auth::requireAuth($request);
         Auth::requireAdmin($session);
 
-        $threshold = (float)($request->query('threshold', 5.0));
+        $rawThreshold = $request->query('threshold');
+        if ($rawThreshold !== null && $rawThreshold !== ''
+            && (!is_scalar($rawThreshold) || !is_numeric(trim((string)$rawThreshold))
+                || (float)$rawThreshold < 0 || (float)$rawThreshold > 1000)) {
+            Response::error('threshold must be a number between 0 and 1000.', 422);
+            return;
+        }
+        $threshold = $rawThreshold === null || $rawThreshold === '' ? 5.0 : (float)$rawThreshold;
         $pdo = Database::getConnection();
 
         $stmt = $pdo->prepare("
@@ -625,6 +705,7 @@ class ReportsController
             WHERE p.status = 'active'
               AND (ABS(p.cost_change_percent) >= :threshold OR (p.previous_cost > 0 AND p.purchase_price != p.previous_cost))
             ORDER BY ABS(p.cost_change_percent) DESC, p.last_cost_update DESC
+            LIMIT 500
         ");
         $stmt->execute([':threshold' => $threshold]);
         $alerts = $stmt->fetchAll(PDO::FETCH_ASSOC);
@@ -732,6 +813,10 @@ class ReportsController
         $parsed = \DateTimeImmutable::createFromFormat('!Y-m-d', $date, $zone);
         if ($parsed === false || $parsed->format('Y-m-d') !== $date) {
             Response::error('date must be a valid YYYY-MM-DD date.', 422);
+            return;
+        }
+        if ($request->query('branch_id') !== null && $request->query('branch_id') !== '') {
+            Response::error('branch_id is not supported on the daily report; it returns every branch (cashiers see only their own).', 422);
             return;
         }
 

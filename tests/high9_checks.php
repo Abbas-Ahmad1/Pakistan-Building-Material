@@ -139,7 +139,7 @@ check(str_contains($sql, 'information_schema.TABLES') && str_contains($sql, 'PRE
 
 preg_match_all('/^DROP TABLE IF EXISTS `(\w+)`;/m', $sql, $dropMatches);
 $drops = $dropMatches[1];
-check(count($drops) === 49, 'database.sql drops exactly 49 tables',
+check(count($drops) === 50, 'database.sql drops exactly 50 tables',
     'found ' . count($drops));
 
 $guardList = [];
@@ -162,7 +162,7 @@ check(!in_array('schema_migrations', $guardList, true)
     'migration bookkeeping tables are neither dropped nor guard-checked');
 
 preg_match_all('/^CREATE TABLE (?:IF NOT EXISTS )?`(\w+)`/m', $sql, $createMatches);
-check(count($createMatches[1]) === 51, 'database.sql creates 51 tables (49 dropped + 2 bookkeeping)',
+check(count($createMatches[1]) === 52, 'database.sql creates 52 tables (50 dropped + 2 bookkeeping)',
     'found ' . count($createMatches[1]));
 
 preg_match_all("/\\('(\\d{3}_[a-z0-9_]+\\.sql)'\\)/", $sql, $migrationMatches);
@@ -175,10 +175,10 @@ sort($migrationFiles);
 check($recorded === $migrationFiles,
     'fresh install records exactly the migrations on disk, in order',
     'recorded=' . count($recorded) . ' on-disk=' . count($migrationFiles));
-check(count($recorded) === 32
+check(count($recorded) === 35
     && str_starts_with($recorded[0] ?? '', '001_')
-    && str_starts_with($recorded[31] ?? '', '032_'),
-    'recorded migrations run 001-032');
+    && str_starts_with($recorded[34] ?? '', '035_'),
+    'recorded migrations run 001-035');
 
 echo "\n== Docs describe the guards ==\n";
 
@@ -189,8 +189,8 @@ check(str_contains($deployment, 'ABORT_existing_data_found_do_not_reimport_datab
     'DEPLOYMENT_CPANEL.md names the guard abort error');
 check(str_contains($deployment, 'setup_blocked') && str_contains($deployment, 'fail closed'),
     'DEPLOYMENT_CPANEL.md documents SEC-01 fail-closed setup');
-check(str_contains($deployment, '001-032') && !str_contains($deployment, '001-024'),
-    'DEPLOYMENT_CPANEL.md migration range is 001-032, not stale 001-024');
+check(str_contains($deployment, '001-035') && !str_contains($deployment, '001-024'),
+    'DEPLOYMENT_CPANEL.md migration range is 001-035, not stale 001-024');
 
 $backendEnv = slurp($root . '/php-backend/.env.example');
 check(str_contains($backendEnv, 'SEC-01') && str_contains($backendEnv, '32 characters'),

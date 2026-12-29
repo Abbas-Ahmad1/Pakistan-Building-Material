@@ -82,8 +82,8 @@ export const Login: React.FC<LoginProps> = ({ onBackToWebsite }) => {
         setFeedback({ type: 'error', text: setupBlockedReason });
         return;
       }
-      if (password.length < 8) {
-        setFeedback({ type: 'error', text: 'Password must be at least 8 characters.' });
+      if (password.length < 10) {
+        setFeedback({ type: 'error', text: 'Password must be at least 10 characters.' });
         return;
       }
       if (password !== confirmPassword) {
@@ -302,7 +302,7 @@ export const Login: React.FC<LoginProps> = ({ onBackToWebsite }) => {
                   </button>
                 </div>
                 {setupRequired && (
-                  <p className="mt-1 text-[11px] text-stone-500">Minimum 8 characters. Choose a strong password only you know.</p>
+                  <p className="mt-1 text-[11px] text-stone-500">Minimum 10 characters. Choose a strong password only you know.</p>
                 )}
               </div>
 

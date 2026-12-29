@@ -38,6 +38,22 @@ class ExpensesController
         return $exists;
     }
 
+    /** BIZ-20: recorded ADMIN drawer-bypass reason column (035). */
+    private static function hasDrawerBypassColumn(PDO $pdo): bool
+    {
+        static $exists = null;
+        if ($exists === null) {
+            try {
+                $exists = (bool)$pdo->query(
+                    "SHOW COLUMNS FROM expenses LIKE 'drawer_bypass_reason'"
+                )->fetchColumn();
+            } catch (\Throwable $e) {
+                $exists = false;
+            }
+        }
+        return $exists;
+    }
+
     /** Replay response for an already-recorded expense key. */
     private static function replayExpense(PDO $pdo, string $key, array $session, ?string $requestHash = null): bool
     {
@@ -110,6 +126,11 @@ class ExpensesController
         } elseif ($branchFilter === 'unknown') {
             $where .= " AND e.branch_id IS NULL";
         } elseif ($branchFilter !== null && $branchFilter !== '' && $branchFilter !== 'all') {
+            // BE-12: '1abc' must not silently mean branch 1.
+            if (!is_string($branchFilter) || !preg_match('/^\d+$/', trim($branchFilter))) {
+                Response::error('branch_id must be a valid branch.', 422);
+                return;
+            }
             $where .= " AND e.branch_id = :branch_scope";
             $bindings[':branch_scope'] = (int)$branchFilter;
         }
@@ -178,15 +199,36 @@ class ExpensesController
      */
     public function categories(Request $request, array $params = []): void
     {
-        Auth::requireAuth($request);
+        $session = Auth::requireAuth($request);
         $pdo = Database::getConnection();
 
-        $cats = $pdo->query("
-            SELECT DISTINCT category FROM expenses WHERE category IS NOT NULL AND category != ''
+        // BE-12: category names were DISTINCT across ALL branches, so
+        // a cashier saw (and could pick) other branches' categories.
+        // Cashier = own branch only; ADMIN = all, or ?branch_id= to
+        // scope like the expense list. Legacy NULL-branch rows stay
+        // visible to ADMIN-unscoped only.
+        $isAdmin = ($session['role'] ?? '') === 'ADMIN';
+        $branchFilter = $request->query('branch_id');
+        $scopeBranch = null;
+        if (!$isAdmin) {
+            $scopeBranch = (int)$session['branchId'];
+        } elseif ($branchFilter !== null && $branchFilter !== '' && $branchFilter !== 'all') {
+            if (!is_string($branchFilter) || !preg_match('/^\d+$/', trim($branchFilter))) {
+                Response::error('branch_id must be a valid branch.', 422);
+                return;
+            }
+            $scopeBranch = (int)$branchFilter;
+        }
+        $scopeSql = $scopeBranch !== null ? ' AND branch_id = ?' : '';
+        $stmt = $pdo->prepare("
+            SELECT DISTINCT category FROM expenses WHERE category IS NOT NULL AND category != ''{$scopeSql}
             UNION
-            SELECT DISTINCT category FROM drawer_expenses WHERE category IS NOT NULL AND category != ''
+            SELECT DISTINCT category FROM drawer_expenses WHERE category IS NOT NULL AND category != ''{$scopeSql}
             ORDER BY category ASC
-        ")->fetchAll(PDO::FETCH_COLUMN);
+            LIMIT 500
+        ");
+        $stmt->execute($scopeBranch !== null ? [$scopeBranch, $scopeBranch] : []);
+        $cats = $stmt->fetchAll(PDO::FETCH_COLUMN);
 
         if (empty($cats)) {
             $cats = ['Electricity', 'Shop Rent', 'Salaries', 'Tea & Refreshments', 'Maintenance', 'Transportation', 'Labor/Mazdoori', 'Miscellaneous'];
@@ -239,9 +281,13 @@ class ExpensesController
      *   transaction (the reverse of the petty-cash mirror), so the
      *   Z-report expected cash drops by the expense. An ADMIN cash
      *   expense dated today links to the admin's own OPEN shift the
-     *   same way when one exists; with no open shift (or a backdated
-     *   date) the admin expense is recorded without a drawer entry,
-     *   as before — it did not come out of a live drawer.
+     *   same way when one exists. BIZ-20: with no open shift (or a
+     *   backdated date, which can never touch today's drawer) an
+     *   ADMIN cash expense is no longer a silent bypass — it needs
+     *   an explicit drawer_bypass_reason, recorded on the expense
+     *   (migration 035 column when present, plus description and
+     *   audit log), or it is refused with 409. Idempotency-Key is
+     *   required above (both expense screens already send one).
      * - Non-cash expenses never touch the drawer.
      */
     public function store(Request $request, array $params = []): void
@@ -258,14 +304,53 @@ class ExpensesController
             self::replayExpense($pdo, $idempotencyKey, $session, $idempotencyHash);
         }
 
-        $title = trim((string)$request->body('title', ''));
-        $category = trim((string)$request->body('category', 'Miscellaneous'));
-        $amount = round((float)$request->body('amount', 0), 2);
+        // BE-12 strict input: (float)'100abc' used to record Rs. 100,
+        // (string) on an array became the literal "Array", and
+        // '100.999' silently rounded. Reject non-scalar text,
+        // non-numeric/boolean amounts and >2dp money with 422.
+        $titleRaw = $request->stringBody('title', '');
+        $categoryRaw = $request->stringBody('category', 'Miscellaneous');
+        $descriptionRaw = $request->stringBody('description', '');
+        if ($titleRaw === null || $categoryRaw === null || $descriptionRaw === null) {
+            Response::error('Title, category and description must be text.', 422);
+            return;
+        }
+        $title = trim($titleRaw);
+        $category = trim($categoryRaw) ?: 'Miscellaneous';
+        $description = trim($descriptionRaw) ?: null;
+        $amountRaw = $request->body('amount', 0);
+        $amount = null;
+        if (is_int($amountRaw) || is_float($amountRaw)) {
+            $amount = is_finite((float)$amountRaw) ? (float)$amountRaw : null;
+        } elseif (is_string($amountRaw) && preg_match('/^\d+(\.\d{1,2})?$/', trim($amountRaw))) {
+            $amount = (float)trim($amountRaw);
+        }
+        if ($amount !== null && (!is_finite($amount)
+            || abs($amount - round($amount, 2)) > 0.000001
+            || $amount > 999999999999.99)) {
+            $amount = null; // >2dp, non-finite, or beyond DECIMAL(14,2)
+        }
         $paymentMethod = self::canonicalMethod($request->body('payment_method', 'Cash'));
         $description = trim((string)$request->body('description', '')) ?: null;
+        $rawBypassReason = $request->body('drawer_bypass_reason');
+        if ($rawBypassReason !== null && !is_string($rawBypassReason)) {
+            Response::error('drawer_bypass_reason must be text.', 422);
+            return;
+        }
+        $drawerBypassReason = trim((string)($rawBypassReason ?? '')) ?: null;
+        if ($drawerBypassReason !== null && mb_strlen($drawerBypassReason) > 255) {
+            Response::error('drawer_bypass_reason must be at most 255 characters.', 422);
+            return;
+        }
 
-        if ($title === '' || $amount <= 0) {
-            Response::error('Title and a valid positive amount are required.', 400);
+        if ($title === '' || $amount === null || $amount <= 0) {
+            Response::error('Title and a valid positive amount are required.', 422);
+            return;
+        }
+        $amount = round($amount, 2);
+        if (strlen($title) > 255 || strlen($category) > 100
+            || ($description !== null && strlen($description) > 5000)) {
+            Response::error('Expense title, category or description is too long.', 422);
             return;
         }
         if ($paymentMethod === null) {
@@ -326,14 +411,25 @@ class ExpensesController
         // branch_id is rejected, never silently honoured.
         $branchId = (int)$session['branchId'];
         $requestedBranch = $request->body('branch_id');
-        if ($requestedBranch !== null && $requestedBranch !== '' && (int)$requestedBranch !== $branchId) {
+        $requestedBranchId = is_int($requestedBranch)
+            || (is_string($requestedBranch) && preg_match('/^\d+$/', trim($requestedBranch)))
+            ? (int)$requestedBranch : null;
+        if ($requestedBranch !== null && $requestedBranch !== ''
+            && $requestedBranchId !== $branchId) {
             Response::error('Expense branch must be your session branch. Switch branch first.', 422);
             return;
         }
 
         $isCash = $paymentMethod === 'Cash';
         $linkDrawer = $isCash && $expenseDay === $today;
+        // BIZ-20: a backdated ADMIN cash expense cannot come out of
+        // today's drawer; recording it is an explicit bypass.
+        if ($isCash && $isAdmin && $expenseDay !== $today && $drawerBypassReason === null) {
+            Response::error('A backdated cash expense does not come out of today\'s drawer. Give a drawer_bypass_reason (why this cash did not come from a drawer shift), or record it as a non-cash payment.', 409);
+            return;
+        }
 
+        $usedBypassReason = null;
         Database::beginTransaction();
         try {
             // Daily cashier cash cap Rs. 10,000 (Task 1): locks the
@@ -367,13 +463,34 @@ class ExpensesController
                     Response::error('Cash expense ke liye pehle apni cash drawer shift open karein. (Open your cash drawer shift before recording a cash expense.)', 409);
                     return;
                 }
+                // BIZ-20: ADMIN with no open shift must say why this
+                // cash is not drawer money; no silent bypass.
+                if ($shiftId === null && $isAdmin && $drawerBypassReason === null) {
+                    Database::rollBack();
+                    Response::error('No open cash drawer shift found. Open a shift so this cash expense comes out of the drawer, or give a drawer_bypass_reason (why this cash did not come from a drawer shift).', 409);
+                    return;
+                }
             }
 
-            $stmt = $pdo->prepare("
-                INSERT INTO expenses (title, category, amount, expense_date, payment_method, description, recorded_by, branch_id, idempotency_key, idempotency_request_hash)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ");
-            $stmt->execute([$title, $category, $amount, $expenseDate, $paymentMethod, $description, $session['userId'], $branchId, $idempotencyKey, $idempotencyKey !== null ? $idempotencyHash : null]);
+            // A bypass is only "used" when no drawer shift took the
+            // cash; a reason sent alongside a linked shift is dropped.
+            $usedBypassReason = ($isCash && $shiftId === null) ? $drawerBypassReason : null;
+            if ($usedBypassReason !== null) {
+                $description = trim(($description ?? '') . " [Drawer bypass: {$usedBypassReason}]");
+            }
+            if ($usedBypassReason !== null && self::hasDrawerBypassColumn($pdo)) {
+                $stmt = $pdo->prepare("
+                    INSERT INTO expenses (title, category, amount, expense_date, payment_method, description, recorded_by, branch_id, idempotency_key, idempotency_request_hash, drawer_bypass_reason)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ");
+                $stmt->execute([$title, $category, $amount, $expenseDate, $paymentMethod, $description, $session['userId'], $branchId, $idempotencyKey, $idempotencyKey !== null ? $idempotencyHash : null, $usedBypassReason]);
+            } else {
+                $stmt = $pdo->prepare("
+                    INSERT INTO expenses (title, category, amount, expense_date, payment_method, description, recorded_by, branch_id, idempotency_key, idempotency_request_hash)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ");
+                $stmt->execute([$title, $category, $amount, $expenseDate, $paymentMethod, $description, $session['userId'], $branchId, $idempotencyKey, $idempotencyKey !== null ? $idempotencyHash : null]);
+            }
             $id = (int)$pdo->lastInsertId();
 
             if ($shiftId !== null) {
@@ -401,7 +518,7 @@ class ExpensesController
                 ")->execute([$amount, $shiftId]);
             }
 
-            Auth::logAudit($session['userId'], 'CREATE_EXPENSE', 'Expenses', $id, "Recorded expense: {$title} (Rs. " . number_format($amount, 2) . ", {$paymentMethod}" . ($shiftId !== null ? ", drawer shift #{$shiftId}" : '') . ")", $request->getClientIp());
+            Auth::logAudit($session['userId'], 'CREATE_EXPENSE', 'Expenses', $id, "Recorded expense: {$title} (Rs. " . number_format($amount, 2) . ", {$paymentMethod}" . ($shiftId !== null ? ", drawer shift #{$shiftId}" : '') . ($usedBypassReason !== null ? ", drawer bypass: {$usedBypassReason}" : '') . ")", $request->getClientIp());
 
             Database::commit();
         } catch (\PDOException $e) {
@@ -426,6 +543,8 @@ class ExpensesController
             'payment_method' => $paymentMethod,
             'shift_id' => $shiftId,
             'drawer_expense_id' => $drawerExpenseId,
+            'drawer_bypass' => $usedBypassReason !== null,
+            'drawer_bypass_reason' => $usedBypassReason,
         ], 'Expense recorded successfully', 201);
     }
 

@@ -29,9 +29,9 @@ Requires only PHP 8 CLI. It asserts, and exits non-zero on any failure:
   49 tables the file drops (parsed from the file, so adding a table
   without guarding it fails this script); the 2 migration-bookkeeping
   tables are neither dropped nor checked; the 51 `CREATE TABLE`s and the
-  recorded migrations match `php-backend/migrations/` on disk (001–032).
+  recorded migrations match `php-backend/migrations/` on disk (001–035).
 - **Docs:** deployment checklist, guard abort name, fail-closed setup,
-  and the 001–032 range are present and not stale.
+  and the 001–035 range are present and not stale.
 
 Not covered here: the live HTTP setup flow and actually executing the
 SQL guard. For the guard, run this against a **disposable** MariaDB/MySQL
@@ -87,6 +87,26 @@ table (e.g. drop `hawala_payments.receiver_cnic_hash`) → `[SCHEMA]`
 mismatch named, nothing auto-fixed; CNIC write/read/masking with and
 without `CNIC_ENCRYPTION_KEY`; backfill dry-run then `--apply` twice
 (second run changes nothing).
+
+## 1c. `tests/low_be_checks.php` — LOW backend checks, no database
+
+```powershell
+php tests\low_be_checks.php   # Windows / laptop
+php tests/low_be_checks.php   # Linux / macOS
+```
+
+Static assertions for the LOW backend batch: public-GET throttling
+(BE-07), branch delete/deactivate guards (BE-08), no 400 responses
+left (BE-09), logout/migration audit + module list (BE-10/SEC-11),
+bcrypt 72-byte password cap (BE-11), branch-scoped expense
+categories + strict expense input (BE-12), transfer pagination/4dp
+cost (BE-13), and migration 033 money widening / RESTRICT FKs /
+017-index retry / MariaDB migrator codes with `database.sql`
+parity (DB-05..DB-08). Executing 033 needs the disposable-database
+suite: fresh import, incremental upgrade from 032, duplicate-mobile
+database (index skipped + status warning), then merged duplicates
+(index added by 033 retry path on a re-run database), and a manual
+parent-delete attempt on sale/purchase/shift rows (must RESTRICT).
 
 ## 2. Laptop PowerShell suite — Hawala / Paint / storefront-toggle / void
 

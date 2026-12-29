@@ -1,7 +1,14 @@
 import React, { useState, useEffect } from 'react';
 import { useSettings } from '../context/SettingsContext';
 import { apiRequest } from '../services/api';
-import { User } from '../types';
+import {
+  BranchOption,
+  fetchManagedUsers,
+  roleIdForUser,
+  assignableBranches,
+  validateUserEdit,
+  updateUserCredentials,
+} from '../services/users';
 import {
   ArrowLeft,
   Save,
@@ -67,26 +74,24 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack }) => {
 
   // User credentials management
   const [userStates, setUserStates] = useState<{ [id: number]: UserEditState }>({});
-  const [branches, setBranches] = useState<{ id: number; name: string; status?: string }[]>([]);
+  const [branches, setBranches] = useState<BranchOption[]>([]);
   const [loadingUsers, setLoadingUsers] = useState(false);
   const [usersError, setUsersError] = useState<string | null>(null);
 
   const fetchUsers = async () => {
     setLoadingUsers(true);
-    const [res, branchRes] = await Promise.all([
-      apiRequest<(User & { role_id?: number })[]>('/api/users'),
-      apiRequest<{ id: number; name: string; status?: string }[]>('/api/branches'),
-    ]);
-    if (res.success && Array.isArray(res.data)) {
+    const { users: loadedUsers, branches: loadedBranches, usersError, branchesError } =
+      await fetchManagedUsers();
+    if (loadedUsers) {
       const initialStates: { [id: number]: UserEditState } = {};
-      res.data.forEach((u) => {
+      loadedUsers.forEach((u) => {
         initialStates[u.id] = {
           id: u.id,
           name: u.name,
           username: u.username,
           email: u.email || '',
           role: u.role,
-          role_id: Number(u.role_id) || (u.role === 'ADMIN' ? 1 : 2),
+          role_id: roleIdForUser(u),
           branch_id: Number(u.branch_id) || 1,
           status: u.status || 'active',
           newPassword: '',
@@ -97,13 +102,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack }) => {
         };
       });
       setUserStates(initialStates);
-      setUsersError(null);
-    } else {
-      setUsersError(res.message || 'Failed to load user accounts.');
     }
-    if (branchRes.success && Array.isArray(branchRes.data)) {
-      setBranches(branchRes.data);
-    }
+    if (loadedBranches) setBranches(loadedBranches);
+    // FE-08: a branches failure is shown too (it was silently dropped,
+    // leaving an empty Assigned Branch dropdown with no explanation).
+    setUsersError(usersError || branchesError);
     setLoadingUsers(false);
   };
 
@@ -156,57 +159,30 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack }) => {
     const uState = userStates[userId];
     if (!uState) return;
 
-    if (!uState.name.trim()) {
+    const fields = {
+      name: uState.name,
+      email: uState.email,
+      role_id: uState.role_id,
+      branch_id: uState.branch_id,
+      status: uState.status,
+      password: uState.newPassword,
+      confirmPassword: uState.confirmPassword,
+    };
+    const validationError = validateUserEdit(fields);
+    if (validationError) {
       setUserStates((prev) => ({
         ...prev,
-        [userId]: { ...prev[userId], feedback: { type: 'error', text: 'Full name cannot be empty.' } },
+        [userId]: { ...prev[userId], feedback: { type: 'error', text: validationError } },
       }));
       return;
     }
 
-    if (uState.newPassword) {
-      if (uState.newPassword.length < 8) {
-        setUserStates((prev) => ({
-          ...prev,
-          [userId]: {
-            ...prev[userId],
-            feedback: { type: 'error', text: 'New password must be at least 8 characters long.' },
-          },
-        }));
-        return;
-      }
-      if (uState.newPassword !== uState.confirmPassword) {
-        setUserStates((prev) => ({
-          ...prev,
-          [userId]: {
-            ...prev[userId],
-            feedback: { type: 'error', text: 'Passwords do not match. Please verify both fields.' },
-          },
-        }));
-        return;
-      }
-    }
-
-    // Set saving
     setUserStates((prev) => ({
       ...prev,
       [userId]: { ...prev[userId], isSaving: true, feedback: null },
     }));
 
-    // PUT /api/users/{id}: username is not editable on the backend (shown
-    // read-only, not sent). A non-empty password resets the password.
-    const res = await apiRequest(`/api/users/${uState.id}`, {
-      method: 'PUT',
-      body: JSON.stringify({
-        name: uState.name.trim(),
-        email: uState.email.trim(),
-        role_id: uState.role_id,
-        branch_id: uState.branch_id,
-        status: uState.status,
-        password: uState.newPassword || undefined,
-      }),
-    });
-
+    const res = await updateUserCredentials(uState.id, fields);
     if (res.success) {
       setUserStates((prev) => ({
         ...prev,
@@ -804,12 +780,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack }) => {
                             onChange={(e) => handleUserInputChange(u.id, 'branch_id', Number(e.target.value))}
                             className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs bg-white focus:ring-2 focus:ring-amber-600 focus:outline-none"
                           >
-                            {branches
-                              .filter(
-                                (b) =>
-                                  !b.status || b.status === 'ACTIVE' || Number(b.id) === Number(u.branch_id)
-                              )
-                              .map((b) => (
+                            {assignableBranches(branches, u.branch_id).map((b) => (
                                 <option key={b.id} value={b.id}>
                                   {b.name}
                                 </option>

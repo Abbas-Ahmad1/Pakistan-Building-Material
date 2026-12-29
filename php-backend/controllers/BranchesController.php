@@ -311,6 +311,26 @@ class BranchesController
                 );
                 $userStmt->execute([$id]);
                 $activeUsers = (int)$userStmt->fetchColumn();
+                // BE-08: an ADMIN who switched into this branch is not
+                // counted above (their users.branch_id is elsewhere),
+                // yet deactivating kills their own session mid-request
+                // (verifySession requires an ACTIVE session branch).
+                if ((int)$session['branchId'] === $id) {
+                    Database::rollBack();
+                    Response::error('Aap khud is branch par hain; deactivate karne se aap ka session band ho jayega. Pehle doosri branch par switch karein. (You are currently on this branch; switch to another branch before deactivating it.)', 422);
+                    return;
+                }
+                // BE-08: an OPEN shift on this branch would be stranded
+                // (its cashier can no longer log in to close it).
+                $openShiftStmt = $pdo->prepare(
+                    "SELECT COUNT(*) FROM cash_drawer_shifts WHERE branch_id = ? AND status = 'OPEN'"
+                );
+                $openShiftStmt->execute([$id]);
+                if ((int)$openShiftStmt->fetchColumn() > 0) {
+                    Database::rollBack();
+                    Response::error('Is branch par OPEN cash drawer shift hai; pehle shift close karein, phir branch deactivate karein. (This branch has an open cash drawer shift; close it before deactivating.)', 422);
+                    return;
+                }
                 if ($activeUsers > 0) {
                     Database::rollBack();
                     Response::error(
@@ -415,6 +435,17 @@ class BranchesController
                 'inventory transactions' => ["SELECT COUNT(*) FROM inventory_transactions WHERE branch_id = ?", [$id]],
                 'stock transfers' => ["SELECT COUNT(*) FROM stock_transfers WHERE from_branch_id = ? OR to_branch_id = ?", [$id, $id]],
                 'price history' => ["SELECT COUNT(*) FROM product_price_history WHERE branch_id = ?", [$id]],
+                // BE-08: paint/hawala/loading-fee tables were missing,
+                // so those branches hit the generic FK 409 instead of
+                // the named-blocker message (and SET NULL on
+                // loading-fee adjustments would have orphaned them).
+                'paint card returns' => ["SELECT COUNT(*) FROM paint_card_returns WHERE branch_id = ?", [$id]],
+                'paint card settlements' => ["SELECT COUNT(*) FROM paint_card_claim_settlements WHERE branch_id = ?", [$id]],
+                'hawala payments' => ["SELECT COUNT(*) FROM hawala_payments WHERE branch_id = ?", [$id]],
+                'hawala client funds' => ["SELECT COUNT(*) FROM hawala_client_funds WHERE branch_id = ?", [$id]],
+                'hawala orders' => ["SELECT COUNT(*) FROM hawala_orders WHERE branch_id = ?", [$id]],
+                'hawala order receivers' => ["SELECT COUNT(*) FROM hawala_order_receivers WHERE branch_id = ?", [$id]],
+                'loading fee adjustments' => ["SELECT COUNT(*) FROM sale_loading_fee_adjustments WHERE branch_id = ?", [$id]],
                 'assigned users' => ["SELECT COUNT(*) FROM users WHERE branch_id = ?", [$id]],
                 'active sessions' => ["SELECT COUNT(*) FROM user_sessions WHERE branch_id = ?", [$id]],
             ];
@@ -479,20 +510,45 @@ class BranchesController
         Auth::requireAdmin($session);
         $pdo = Database::getConnection();
 
-        // Fetch all active branches
-        $branches = $pdo->query("SELECT id, name, code FROM branches WHERE status = 'ACTIVE' ORDER BY id ASC")->fetchAll(PDO::FETCH_ASSOC);
+        // OPS-04: paginated (limit/offset, max 1000/page) instead of
+        // loading every product and every branch_stock row. The
+        // frontend pages through with `total` until it has them all,
+        // so the matrix/transfer picker still see the full catalog.
+        $limit = max(1, min(1000, (int)($request->query('limit', 1000))));
+        $offset = max(0, (int)($request->query('offset', 0)));
 
-        // Fetch all active products
-        $products = $pdo->query("
+        // Fetch all active branches (few by nature)
+        $branches = $pdo->query("SELECT id, name, code FROM branches WHERE status = 'ACTIVE' ORDER BY id ASC LIMIT 1000")->fetchAll(PDO::FETCH_ASSOC);
+
+        $total = (int)$pdo->query(
+            "SELECT COUNT(*) FROM products WHERE status = 'active'"
+        )->fetchColumn();
+
+        $productStmt = $pdo->prepare("
             SELECT p.id, p.sku, p.name, p.unit, p.selling_price, p.current_stock as global_stock, c.name as category_name
             FROM products p
             LEFT JOIN categories c ON p.category_id = c.id
             WHERE p.status = 'active'
-            ORDER BY p.name ASC
-        ")->fetchAll(PDO::FETCH_ASSOC);
+            ORDER BY p.name ASC, p.id ASC
+            LIMIT :limit OFFSET :offset
+        ");
+        $productStmt->bindValue(':limit', $limit, PDO::PARAM_INT);
+        $productStmt->bindValue(':offset', $offset, PDO::PARAM_INT);
+        $productStmt->execute();
+        $products = $productStmt->fetchAll(PDO::FETCH_ASSOC);
 
-        // Fetch all branch stocks
-        $bsData = $pdo->query("SELECT branch_id, product_id, current_stock, minimum_stock FROM branch_stocks")->fetchAll(PDO::FETCH_ASSOC);
+        // Branch stocks only for this page of products.
+        $bsData = [];
+        if ($products !== []) {
+            $productIds = array_map(static fn($p) => (int)$p['id'], $products);
+            $placeholders = implode(',', array_fill(0, count($productIds), '?'));
+            $bsStmt = $pdo->prepare(
+                "SELECT branch_id, product_id, current_stock, minimum_stock
+                 FROM branch_stocks WHERE product_id IN ({$placeholders})"
+            );
+            $bsStmt->execute($productIds);
+            $bsData = $bsStmt->fetchAll(PDO::FETCH_ASSOC);
+        }
 
         $stockMap = [];
         foreach ($bsData as $bs) {
@@ -512,6 +568,9 @@ class BranchesController
         Response::success([
             'branches' => $branches,
             'products' => $products,
+            'total' => $total,
+            'limit' => $limit,
+            'offset' => $offset,
         ]);
     }
 
@@ -805,7 +864,10 @@ class BranchesController
                     ]);
                     $weightedCost += $remaining * $legacyCost;
                 }
-                $unitCost = $qty > 0 ? round($weightedCost / $qty, 2) : 0.0;
+                // BE-13: unit_cost columns are DECIMAL(14,4) since 032;
+                // rounding the transfer cost to 2dp reintroduced the
+                // landed-cost distortion BIZ-07 removed.
+                $unitCost = $qty > 0 ? round($weightedCost / $qty, 4) : 0.0;
 
                 $invTx->execute([
                     $pId, 'ADJUSTMENT_OUT', $transferId, -$qty, $unitCost,
@@ -871,7 +933,15 @@ class BranchesController
         Auth::requireAdmin($session);
         $pdo = Database::getConnection();
 
-        $stmt = $pdo->query("
+        // BE-13: was a silent LIMIT 100 with an N+1 item query per
+        // transfer. Same default page (100, newest first) so the UI
+        // is unchanged, but limit/offset + top-level total make the
+        // rest reachable, and items load in one query.
+        $limit = max(1, min(1000, (int)($request->query('limit', 100))));
+        $offset = max(0, (int)($request->query('offset', 0)));
+        $total = (int)$pdo->query("SELECT COUNT(*) FROM stock_transfers")->fetchColumn();
+
+        $stmt = $pdo->prepare("
             SELECT
                 st.id, st.transfer_number, st.from_branch_id, st.to_branch_id,
                 st.transfer_date, st.status, st.notes, st.created_by, st.created_at,
@@ -885,26 +955,43 @@ class BranchesController
             LEFT JOIN branches b2 ON st.to_branch_id = b2.id
             LEFT JOIN users u ON st.created_by = u.id
             ORDER BY st.transfer_date DESC, st.id DESC
-            LIMIT 100
+            LIMIT :limit OFFSET :offset
         ");
+        $stmt->bindValue(':limit', $limit, PDO::PARAM_INT);
+        $stmt->bindValue(':offset', $offset, PDO::PARAM_INT);
+        $stmt->execute();
         $transfers = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
-        $itemStmt = $pdo->prepare("
-            SELECT
-                sti.id, sti.transfer_id, sti.product_id, sti.quantity, sti.created_at,
-                p.name as product_name,
-                p.sku,
-                p.unit
-            FROM stock_transfer_items sti
-            LEFT JOIN products p ON sti.product_id = p.id
-            WHERE sti.transfer_id = ?
-        ");
-
-        foreach ($transfers as &$t) {
-            $itemStmt->execute([$t['id']]);
-            $t['items'] = $itemStmt->fetchAll(PDO::FETCH_ASSOC);
+        // OPS-04: one IN query for all transfer items (was N+1).
+        $itemsByTransfer = [];
+        if ($transfers !== []) {
+            $transferIds = array_map(static fn($t) => (int)$t['id'], $transfers);
+            $placeholders = implode(',', array_fill(0, count($transferIds), '?'));
+            $itemStmt = $pdo->prepare("
+                SELECT
+                    sti.id, sti.transfer_id, sti.product_id, sti.quantity, sti.created_at,
+                    p.name as product_name,
+                    p.sku,
+                    p.unit
+                FROM stock_transfer_items sti
+                LEFT JOIN products p ON sti.product_id = p.id
+                WHERE sti.transfer_id IN ({$placeholders})
+                ORDER BY sti.transfer_id ASC, sti.id ASC
+            ");
+            $itemStmt->execute($transferIds);
+            foreach ($itemStmt->fetchAll(PDO::FETCH_ASSOC) as $item) {
+                $itemsByTransfer[(int)$item['transfer_id']][] = $item;
+            }
         }
+        foreach ($transfers as &$t) {
+            $t['items'] = $itemsByTransfer[(int)$t['id']] ?? [];
+        }
+        unset($t);
 
-        Response::success($transfers);
+        Response::success($transfers, '', 200, [
+            'total' => $total,
+            'limit' => $limit,
+            'offset' => $offset,
+        ]);
     }
 }

@@ -26,6 +26,7 @@ class SettingsController
     public function index(Request $request, array $params = []): void
     {
         if (!$request->getBearerToken()) {
+            Auth::throttlePublic($request, 'settings');
             $this->publicIndex();
             return;
         }
@@ -96,7 +97,7 @@ class SettingsController
 
         $data = $request->body();
         if (empty($data) || !is_array($data)) {
-            Response::error('Settings data must be an object of key-value pairs.', 400);
+            Response::error('Settings data must be an object of key-value pairs.', 422);
             return;
         }
 

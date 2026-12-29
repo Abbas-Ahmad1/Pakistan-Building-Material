@@ -16,6 +16,7 @@ import { apiRequest } from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import { useSettings } from '../context/SettingsContext';
 import { idempotencyKeyFor, IdempotencyRef } from '../utils/idempotency';
+import { amountInWords } from '../utils/format';
 
 // Hawala Hundi: a person in Saudi Arabia sends money through the
 // client (hawala operator); the shop pays the receiver here from
@@ -120,6 +121,11 @@ const maskCnic = (v?: string | null) => {
   return d.length === 13 ? `${d.slice(0, 5)}-*******-${d.slice(12)}` : v;
 };
 interface HawalaReceipt {
+  // SEC-14/BIZ-22: every printed receipt carries a unique reference
+  // (direct payment id, or order+receiver id) and its status, so a
+  // paper copy can be matched to exactly one record later.
+  receipt_no: string;
+  status: string;
   title: string;
   sender_name: string;
   receiver_name: string;
@@ -231,6 +237,7 @@ export const HawalaView: React.FC = () => {
   // (proof of who received the cash) before any money moves.
   const [payTarget, setPayTarget] = useState<OrderReceiver | null>(null);
   const [payCnic, setPayCnic] = useState('');
+  const [payCnicChangeConfirmed, setPayCnicChangeConfirmed] = useState(false);
   const [payError, setPayError] = useState<string | null>(null);
   const [isPayingReceiver, setIsPayingReceiver] = useState(false);
   const payReceiverIdempotencyRef = useRef<IdempotencyRef>(null);
@@ -553,6 +560,7 @@ export const HawalaView: React.FC = () => {
       setPayCnic(receiver.receiver_cnic && !receiver.receiver_cnic.includes('*')
         ? receiver.receiver_cnic
         : '');
+      setPayCnicChangeConfirmed(false);
       setPayTarget(receiver);
       return;
     }
@@ -595,7 +603,9 @@ export const HawalaView: React.FC = () => {
     setPayError(null);
     setIsPayingReceiver(true);
     try {
-      const payPayload = payCnic.trim() ? { cnic: formatCnic(payCnic) } : {};
+      const payPayload = payCnic.trim()
+        ? { cnic: formatCnic(payCnic), ...(payCnicChangeConfirmed ? { cnic_change_confirmed: true } : {}) }
+        : {};
       const res = await apiRequest(`/api/hawala/receivers/${payTarget.id}/pay`, {
         method: 'POST',
         headers: {
@@ -611,6 +621,7 @@ export const HawalaView: React.FC = () => {
         payReceiverIdempotencyRef.current = null;
         setPayTarget(null);
         setPayCnic('');
+        setPayCnicChangeConfirmed(false);
         setSuccessMessage(res.message || 'Receiver marked Paid.');
         await fetchData(true);
       } else {
@@ -941,6 +952,8 @@ export const HawalaView: React.FC = () => {
                             <button
                               type="button"
                               onClick={() => setReceipt({
+                                receipt_no: `HWL-O${order.id}-R${r.id}`,
+                                status: r.status,
                                 title: 'Hawala Payment Receipt',
                                 sender_name: order.sender_name,
                                 receiver_name: r.receiver_name,
@@ -1031,6 +1044,8 @@ export const HawalaView: React.FC = () => {
                           <button
                             type="button"
                             onClick={() => setReceipt({
+                              receipt_no: `HWL-P${p.id}`,
+                              status: p.status === 'ACTIVE' ? 'PAID' : p.status,
                               title: 'Hawala Payment Receipt',
                               sender_name: p.sender_name,
                               receiver_name: p.receiver_name,
@@ -1392,6 +1407,20 @@ export const HawalaView: React.FC = () => {
                     CNIC already recorded ({payTarget.receiver_cnic}). Leave blank to use it, or enter the full CNIC to update it.
                   </p>
                 )}
+                {payTarget.receiver_cnic && payCnic.trim() && isValidCnic(payCnic)
+                  && (payTarget.receiver_cnic.includes('*') || formatCnic(payCnic) !== payTarget.receiver_cnic) && (
+                  <label className="mt-2 flex items-start gap-2 text-[11px] font-semibold text-amber-900 bg-amber-50 border border-amber-200 rounded-lg px-2 py-1.5">
+                    <input
+                      type="checkbox"
+                      checked={payCnicChangeConfirmed}
+                      onChange={(e) => { setPayCnicChangeConfirmed(e.target.checked); setPayError(null); }}
+                      className="mt-0.5"
+                    />
+                    <span>
+                      If this CNIC is different from the recorded CNIC ({payTarget.receiver_cnic}), I confirm the change after checking the receiver identity.
+                    </span>
+                  </label>
+                )}
               </div>
               {payError && (
                 <div role="alert" className="p-3 bg-rose-50 border border-rose-200 rounded-lg text-rose-800 text-xs font-semibold flex items-start gap-2">
@@ -1460,6 +1489,9 @@ export const HawalaView: React.FC = () => {
                 <h3 className="text-base font-black">{settings.store_name || 'Store'}</h3>
                 {settings.address && <p className="text-[11px] text-stone-500">{settings.address}</p>}
                 <p className="text-xs font-bold mt-1">{receipt.title}</p>
+                <p className="text-[11px] font-semibold text-stone-600">
+                  Receipt No: {receipt.receipt_no} · Status: {receipt.status}
+                </p>
               </div>
               <dl className="text-xs space-y-1.5 py-3">
                 <div className="flex justify-between gap-3"><dt className="text-stone-500">Sender</dt><dd className="font-semibold text-right">{receipt.sender_name}</dd></div>
@@ -1481,6 +1513,9 @@ export const HawalaView: React.FC = () => {
                 <span className="text-xs font-bold">Amount Paid</span>
                 <span className="text-base font-black">{rs(receipt.amount)}</span>
               </div>
+              <p className="text-[11px] text-stone-600 mt-1">
+                In words: <span className="font-semibold">{amountInWords(receipt.amount)}</span>
+              </p>
               <p className="text-center text-[11px] text-stone-500 mt-4">
                 Received by: ____________________
               </p>

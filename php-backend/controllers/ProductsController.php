@@ -23,6 +23,7 @@ class ProductsController
         // A token that is present but invalid/expired still gets 401 so
         // staff screens never silently fall back to the public payload.
         if (!$request->getBearerToken()) {
+            Auth::throttlePublic($request, 'products');
             $this->publicIndex($request);
             return;
         }
@@ -467,7 +468,7 @@ class ProductsController
         $sellingPrice = (float)$request->body('selling_price', 0);
 
         if ($name === '' || $categoryId <= 0) {
-            Response::error('Product name and category are required.', 400);
+            Response::error('Product name and category are required.', 422);
             return;
         }
 
@@ -482,7 +483,7 @@ class ProductsController
         $checkStmt = $pdo->prepare("SELECT id FROM products WHERE sku = ?");
         $checkStmt->execute([$sku]);
         if ($checkStmt->fetch()) {
-            Response::error('A product with this SKU already exists.', 400);
+            Response::error('A product with this SKU already exists.', 409);
             return;
         }
 
@@ -491,7 +492,7 @@ class ProductsController
             $bcStmt = $pdo->prepare("SELECT id FROM products WHERE barcode = ?");
             $bcStmt->execute([$barcode]);
             if ($bcStmt->fetch()) {
-                Response::error('A product with this Barcode already exists.', 400);
+                Response::error('A product with this Barcode already exists.', 409);
                 return;
             }
         }
@@ -592,23 +593,23 @@ class ProductsController
 
         // Validation: price values must be non-negative
         if ($purchasePrice < 0 || $sellingPrice < 0 || $wholesalePrice < 0) {
-            Response::error('Purchase price, selling price, and wholesale price cannot be negative.', 400);
+            Response::error('Purchase price, selling price, and wholesale price cannot be negative.', 422);
             return;
         }
 
         // Validation: Margin percentage cannot be 100% or greater
         if ($pricingMode === 'MARGIN' && $marginPercentage >= 100) {
-            Response::error('Target margin percentage must be strictly less than 100%.', 400);
+            Response::error('Target margin percentage must be strictly less than 100%.', 422);
             return;
         }
 
         if ($pricingMode === 'MARKUP' && $markupPercentage < 0) {
-            Response::error('Markup percentage cannot be negative.', 400);
+            Response::error('Markup percentage cannot be negative.', 422);
             return;
         }
 
         if ($pricingMode === 'MARGIN' && $marginPercentage < 0) {
-            Response::error('Margin percentage cannot be negative.', 400);
+            Response::error('Margin percentage cannot be negative.', 422);
             return;
         }
 
@@ -747,7 +748,7 @@ class ProductsController
                 }
             }
             error_log("Failed to create product: " . $e->getMessage());
-            Response::error('Unable to create product. Please verify inputs and try again.', 400);
+            Response::error('Unable to create product. Please verify inputs and try again.', 500);
         }
     }
 
@@ -815,23 +816,23 @@ class ProductsController
 
         // Validation: price values must be non-negative
         if ($purchasePrice < 0 || $sellingPrice < 0 || $wholesalePrice < 0) {
-            Response::error('Purchase price, selling price, and wholesale price cannot be negative.', 400);
+            Response::error('Purchase price, selling price, and wholesale price cannot be negative.', 422);
             return;
         }
 
         // Validation: Margin percentage cannot be 100% or greater (Cost / (1 - margin/100) would be division by zero or negative)
         if ($pricingMode === 'MARGIN' && $marginPercentage >= 100) {
-            Response::error('Target margin percentage must be strictly less than 100%.', 400);
+            Response::error('Target margin percentage must be strictly less than 100%.', 422);
             return;
         }
 
         if ($pricingMode === 'MARKUP' && $markupPercentage < 0) {
-            Response::error('Markup percentage cannot be negative.', 400);
+            Response::error('Markup percentage cannot be negative.', 422);
             return;
         }
 
         if ($pricingMode === 'MARGIN' && $marginPercentage < 0) {
-            Response::error('Margin percentage cannot be negative.', 400);
+            Response::error('Margin percentage cannot be negative.', 422);
             return;
         }
 
@@ -855,7 +856,7 @@ class ProductsController
         $skuCheck = $pdo->prepare("SELECT id FROM products WHERE sku = ? AND id != ?");
         $skuCheck->execute([$sku, $id]);
         if ($skuCheck->fetch()) {
-            Response::error('Another product with this SKU already exists.', 400);
+            Response::error('Another product with this SKU already exists.', 409);
             return;
         }
 
@@ -1039,7 +1040,7 @@ class ProductsController
         } catch (\Throwable $e) {
             Database::rollBack();
             error_log("Failed to update product: " . $e->getMessage());
-            Response::error('Unable to update product. Please verify inputs and try again.', 400);
+            Response::error('Unable to update product. Please verify inputs and try again.', 500);
         }
     }
 
@@ -1064,6 +1065,7 @@ class ProductsController
             LEFT JOIN branches b ON ph.branch_id = b.id
             WHERE ph.product_id = ?
             ORDER BY ph.created_at DESC, ph.id DESC
+            LIMIT 200
         ");
         $stmt->execute([$id]);
         $history = $stmt->fetchAll(PDO::FETCH_ASSOC);
@@ -1110,7 +1112,7 @@ class ProductsController
             $query .= " AND ib.branch_id = ?";
             $bindings[] = (int)$branchId;
         }
-        $query .= " ORDER BY ib.remaining_quantity > 0 DESC, ib.received_date DESC, ib.id DESC";
+        $query .= " ORDER BY ib.remaining_quantity > 0 DESC, ib.received_date DESC, ib.id DESC LIMIT 500";
 
         $stmt = $pdo->prepare($query);
         $stmt->execute($bindings);
@@ -1383,7 +1385,7 @@ class ProductsController
                 }
             }
             error_log("Failed bulk price update: " . $e->getMessage());
-            Response::error('Failed to perform bulk price update.', 400);
+            Response::error('Failed to perform bulk price update.', 500);
         }
     }
 

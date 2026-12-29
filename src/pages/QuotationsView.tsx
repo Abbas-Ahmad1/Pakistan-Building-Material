@@ -17,6 +17,7 @@ import { useAuth } from '../context/AuthContext';
 import { Product, Customer } from '../types';
 import { idempotencyKeyFor, IdempotencyRef } from '../utils/idempotency';
 import { formatMoney } from '../utils/format';
+import { CASHIER_DISCOUNT_CAP_PERCENT, cashierDiscountCapRs } from '../utils/policy';
 
 // Print HTML is built as a string and written into an iframe document,
 // so every interpolated field must be escaped (React does not help here).
@@ -302,8 +303,8 @@ export const QuotationsView: React.FC = () => {
       setErrorMessage(`Discount cannot be negative or exceed the subtotal (Rs. ${subtotal.toLocaleString()}).`);
       return;
     }
-    if (!isAdmin && discount > Math.floor(subtotal * 5) / 100 + 0.005) {
-      setErrorMessage(`Cashier discount limit is 5% (max Rs. ${(Math.floor(subtotal * 5) / 100).toLocaleString()} on this quotation). Ask an ADMIN for a larger discount.`);
+    if (!isAdmin && discount > cashierDiscountCapRs(subtotal) + 0.005) {
+      setErrorMessage(`Cashier discount limit is ${CASHIER_DISCOUNT_CAP_PERCENT}% (max Rs. ${cashierDiscountCapRs(subtotal).toLocaleString()} on this quotation). Ask an ADMIN for a larger discount.`);
       return;
     }
     if (!validUntil || validUntil < new Date().toLocaleDateString('en-CA')) {
@@ -615,12 +616,20 @@ export const QuotationsView: React.FC = () => {
       doc.write(htmlContent);
       doc.close();
       setTimeout(() => {
-        iframe.contentWindow?.focus();
-        iframe.contentWindow?.print();
+        try {
+          iframe.contentWindow?.focus();
+          iframe.contentWindow?.print();
+        } catch (e) {
+          // FE-08: never fail silently — the user is waiting for paper.
+          setPageError('Printing could not start in this browser. Please allow popups/printing for this site and try again.');
+        }
         setTimeout(() => {
           try { iframe.remove(); } catch (e) {}
         }, 30000);
       }, 250);
+    } else {
+      iframe.remove();
+      setPageError('Printing could not start in this browser. Please allow popups/printing for this site and try again.');
     }
   };
 
@@ -1003,7 +1012,16 @@ export const QuotationsView: React.FC = () => {
                           <Printer className="w-4 h-4" />
                         </button>
 
-                        {q.status !== 'CONVERTED' && q.status !== 'EXPIRED' && !isExpiredByDate(q) && (
+                        {q.status !== 'CONVERTED' && q.status !== 'EXPIRED' && !isExpiredByDate(q) && !isAdmin && (q.requires_admin_conversion || Number(q.loading_fee || 0) > 0) && (
+                          <span
+                            className="inline-flex items-center px-2.5 py-1 bg-amber-100 text-amber-900 rounded text-[11px] font-bold"
+                            title="This estimate includes a loading fee, so an ADMIN must convert it to a sale. A cashier cannot convert it."
+                          >
+                            ADMIN must convert (loading fee)
+                          </span>
+                        )}
+
+                        {q.status !== 'CONVERTED' && q.status !== 'EXPIRED' && !isExpiredByDate(q) && (isAdmin || !(q.requires_admin_conversion || Number(q.loading_fee || 0) > 0)) && (
                           <button
                             type="button"
                             onClick={() => handleOpenConvert(q)}
@@ -1335,7 +1353,7 @@ export const QuotationsView: React.FC = () => {
                       Project Discount (Rs.):
                       {!isAdmin && (
                         <span className="block text-[11px] text-stone-400">
-                          Cashier limit 5% (max Rs. {(Math.floor(subtotal * 5) / 100).toLocaleString()})
+                          Cashier limit {CASHIER_DISCOUNT_CAP_PERCENT}% (max Rs. {cashierDiscountCapRs(subtotal).toLocaleString()})
                         </span>
                       )}
                     </span>

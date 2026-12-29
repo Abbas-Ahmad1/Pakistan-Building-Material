@@ -442,7 +442,7 @@ class CustomersController
         }
 
         if ($name === '') {
-            Response::error('Customer name is required.', 400);
+            Response::error('Customer name is required.', 422);
             return;
         }
 
@@ -460,7 +460,7 @@ class CustomersController
         }
         $phone = $canonicalPhone;
         if (PhoneNumber::findCustomerIdByMobile($pdo, $canonicalPhone) !== null) {
-            Response::error('A customer with this phone number already exists.', 400);
+            Response::error('A customer with this phone number already exists.', 409);
             return;
         }
 
@@ -474,7 +474,7 @@ class CustomersController
             // Migration 017 canonical-mobile unique index (race-safe
             // backstop for the duplicate pre-check above).
             if ((string)$e->getCode() === '23000') {
-                Response::error('A customer with this phone number already exists.', 400);
+                Response::error('A customer with this phone number already exists.', 409);
                 return;
             }
             throw $e;
@@ -559,7 +559,7 @@ class CustomersController
         if ($canonicalPhone !== null) {
             $phone = $canonicalPhone;
             if (PhoneNumber::findCustomerIdByMobile($pdo, $canonicalPhone, $id) !== null) {
-                Response::error('Another customer with this phone number already exists.', 400);
+                Response::error('Another customer with this phone number already exists.', 409);
                 return;
             }
         } elseif ($phone && !$phoneChanged) {
@@ -576,9 +576,9 @@ class CustomersController
         } catch (\PDOException $e) {
             // Migration 017 unique index on the canonical mobile: the
             // pre-check above can race a concurrent create/update, so a
-            // duplicate must surface as a clean 400, never a 500.
+            // duplicate must surface as a clean 409, never a 500.
             if ((string)$e->getCode() === '23000') {
-                Response::error('Another customer with this phone number already exists.', 400);
+                Response::error('Another customer with this phone number already exists.', 409);
                 return;
             }
             throw $e;

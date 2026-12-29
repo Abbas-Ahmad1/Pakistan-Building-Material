@@ -1251,12 +1251,42 @@ class HawalaController
                 return;
             }
             $rawCnic = $request->body('receiver_cnic', $request->body('cnic'));
+            $cnicChanged = false;
+            $storedCnicMasked = null;
             if ($rawCnic !== null && trim((string)$rawCnic) !== '') {
                 $cnic = self::normalizeCnic($rawCnic);
                 if ($cnic === null) {
                     Database::rollBack();
                     Response::error("Enter a valid 13-digit CNIC for {$row['receiver_name']}, e.g. 35202-1234567-1. The receiver stays Pending until the CNIC is recorded.", 422);
                     return;
+                }
+                // BIZ-21: a supplied CNIC must not silently replace a
+                // different stored CNIC (format-only check before).
+                // Compare against the stored value when it is readable;
+                // a change needs explicit cnic_change_confirmed=true.
+                // An unreadable stored CNIC keeps the existing rule:
+                // explicitly entering it again records it fresh.
+                try {
+                    $storedPlain = CnicCrypto::decryptFromStorage($row['receiver_cnic'] ?? null);
+                    $storedCnic = self::normalizeCnic($storedPlain);
+                } catch (\RuntimeException $e) {
+                    $storedCnic = null;
+                }
+                if ($storedCnic !== null && $storedCnic !== $cnic) {
+                    $confirmRaw = $request->body('cnic_change_confirmed');
+                    $confirmed = $confirmRaw === true || $confirmRaw === 1
+                        || (is_string($confirmRaw) && in_array(strtolower(trim($confirmRaw)), ['1', 'true', 'yes'], true));
+                    $storedCnicMasked = self::cnicForRole($storedCnic, false);
+                    if (!$confirmed) {
+                        Database::rollBack();
+                        Response::error(
+                            "The CNIC entered (" . self::cnicForRole($cnic, false) . ") is different from the CNIC already recorded for {$row['receiver_name']} ({$storedCnicMasked}). "
+                            . 'Check the receiver identity. If the new CNIC is correct, confirm the CNIC change and pay again; the receiver stays Pending until then.',
+                            422
+                        );
+                        return;
+                    }
+                    $cnicChanged = true;
                 }
             } else {
                 // Stored value may be legacy plaintext or SEC-03
@@ -1319,12 +1349,13 @@ class HawalaController
                 'Hawala',
                 $id,
                 "Paid hawala order receiver Rs. " . number_format((float)$row['amount'], 2)
-                    . " to {$row['receiver_name']} ({$row['receiver_mobile']}, CNIC " . self::cnicForRole($cnic, false) . "), sent by {$row['sender_name']}, drawer shift #{$shiftId}",
+                    . " to {$row['receiver_name']} ({$row['receiver_mobile']}, CNIC " . self::cnicForRole($cnic, false) . ($cnicChanged ? ", CNIC changed from {$storedCnicMasked} (confirmed)" : '') . "), sent by {$row['sender_name']}, drawer shift #{$shiftId}",
                 $request->getClientIp()
             );
 
             $resultPayload = ['id' => $id, 'status' => 'PAID', 'shift_id' => $shiftId,
-             'receiver_cnic' => self::cnicForRole($cnic, $isAdmin)];
+             'receiver_cnic' => self::cnicForRole($cnic, $isAdmin),
+             'cnic_changed' => $cnicChanged];
             Idempotency::complete($pdo, $idempotencyRecordId, 'hawala_order_receiver', $id, $resultPayload);
             Database::commit();
         } catch (\Throwable $e) {

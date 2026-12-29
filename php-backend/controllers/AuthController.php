@@ -15,7 +15,9 @@ class AuthController
 {
     // Valid bcrypt hash of a random throwaway value, used so that login
     // attempts for nonexistent users take the same time as real ones.
-    private const DUMMY_HASH = '$2y$10$usesomesillystringfore7hnbRJHxXVLeakoG8K30oukPsA.ztMG';
+    // Cost 12 to match SEC-09 hashes, so unknown-user timing
+    // matches a real (rehashed) account.
+    private const DUMMY_HASH = '$2y$12$s0ORNHQ/eYdHsOzeGa6g7uAoHREaiVLy4hCSP7JHoUZNTSQsfKQ5K';
     private const MAX_FAILED_ATTEMPTS = 5;
     private const LOCKOUT_MINUTES = 15;
     // Distributed-attack guard (re-audit major 7): this many failures
@@ -108,7 +110,7 @@ class AuthController
     {
         // Unauthenticated + touches the DB: throttle per IP.
         if (!RateLimiter::hit('auth:setup-status:' . $request->getClientIp(),
-                RateLimiter::limitFromEnv('RATE_LIMIT_PUBLIC_PER_MINUTE', 120))) {
+                RateLimiter::limitFromEnv('RATE_LIMIT_PUBLIC_PER_MINUTE', 120), 60, true)) {
             Response::error('Too many requests. Please try again shortly.', 429);
             return;
         }
@@ -196,8 +198,18 @@ class AuthController
             Response::error('A valid email address is required.', 422);
             return;
         }
-        if (strlen($password) < 8) {
-            Response::error('Password must be at least 8 characters.', 422);
+        $passwordError = Auth::newPasswordError($password);
+        if ($passwordError !== null) {
+            Response::error($passwordError, 422);
+            return;
+        }
+        // BE-11: bcrypt silently truncates past 72 BYTES (strlen is
+        // bytes, so multibyte characters count double+). Reject
+        // instead of storing a hash of only the first 72 bytes.
+        // Existing >72-byte passwords still log in (verify truncates
+        // the same way); rotation note in DEPLOYMENT_CPANEL.md.
+        if (strlen($password) > 72) {
+            Response::error('Password is too long: maximum 72 bytes (bcrypt limit). Please choose a shorter password.', 422);
             return;
         }
         // Username and email are both login identifiers: a username
@@ -247,7 +259,7 @@ class AuthController
                 $name,
                 $username,
                 $email,
-                password_hash($password, PASSWORD_BCRYPT),
+                Auth::hashPassword($password),
                 (int)$roleId,
                 (int)$branchId,
             ]);
@@ -291,7 +303,7 @@ class AuthController
         // failure lockouts below do not stop bcrypt-cost flooding
         // or success-path abuse. Generous for a shared shop NAT.
         if (!RateLimiter::hit('auth:login:' . $ip,
-                RateLimiter::limitFromEnv('RATE_LIMIT_LOGIN_PER_MINUTE', 120))) {
+                RateLimiter::limitFromEnv('RATE_LIMIT_LOGIN_PER_MINUTE', 120), 60, true)) {
             Response::error('Too many login attempts. Please try again shortly.', 429);
             return;
         }
@@ -369,6 +381,13 @@ class AuthController
         // session insert does not clear the failure history.
         $pdo->beginTransaction();
         try {
+            // SEC-09: upgrade an older-cost hash (e.g. cost 10) to
+            // cost 12 now that the password is proven; existing
+            // passwords themselves are never invalidated.
+            if (password_needs_rehash((string)$user['password_hash'], PASSWORD_BCRYPT, ['cost' => Auth::PASSWORD_BCRYPT_COST])) {
+                $pdo->prepare("UPDATE users SET password_hash = ? WHERE id = ?")
+                    ->execute([Auth::hashPassword($password), (int)$user['id']]);
+            }
             $this->recordAttempt($pdo, $attemptKey, $ip, true);
             $this->clearFailedAttempts($pdo, $identifiers, $ip);
             $token = Auth::createSession(
@@ -526,8 +545,13 @@ class AuthController
             Response::error('Current and new password are required.', 422);
             return;
         }
-        if (strlen($new) < 8) {
-            Response::error('New password must be at least 8 characters.', 422);
+        $passwordError = Auth::newPasswordError($new);
+        if ($passwordError !== null) {
+            Response::error(str_replace('Password', 'New password', $passwordError), 422);
+            return;
+        }
+        if (strlen($new) > 72) { // BE-11 bcrypt 72-byte limit
+            Response::error('New password is too long: maximum 72 bytes (bcrypt limit). Please choose a shorter password.', 422);
             return;
         }
         if (hash_equals($current, $new)) {
@@ -564,7 +588,7 @@ class AuthController
         $pdo->beginTransaction();
         try {
             $pdo->prepare("UPDATE users SET password_hash = ? WHERE id = ?")
-                ->execute([password_hash($new, PASSWORD_BCRYPT), $session['userId']]);
+                ->execute([Auth::hashPassword($new), $session['userId']]);
             if ($token) {
                 Auth::revokeOtherSessions((int)$session['userId'], $token);
             }
@@ -629,6 +653,13 @@ class AuthController
     {
         $token = $request->getBearerToken();
         if ($token) {
+            // BE-10: LOGIN was audited but LOGOUT was not. Audit only
+            // a real session (an invalid/expired token stays a silent
+            // success, as before) and before destroying it.
+            $session = Auth::verifySession($token);
+            if ($session) {
+                Auth::logAudit((int)$session['userId'], 'LOGOUT', 'Auth', (int)$session['userId'], 'User logged out', $request->getClientIp());
+            }
             Auth::destroySession($token);
         }
 

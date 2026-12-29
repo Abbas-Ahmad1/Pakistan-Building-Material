@@ -304,6 +304,7 @@ class PurchasesController
             LEFT JOIN users u ON sp.paid_by = u.id
             WHERE sp.purchase_id = ?
             ORDER BY sp.payment_date DESC, sp.id DESC
+            LIMIT 200
         ");
         $payStmt->execute([$id]);
         $purchase['payments'] = $payStmt->fetchAll(PDO::FETCH_ASSOC);
@@ -316,18 +317,28 @@ class PurchasesController
             LEFT JOIN users u ON pr.created_by = u.id
             WHERE pr.purchase_id = ?
             ORDER BY pr.created_at DESC, pr.id DESC
+            LIMIT 100
         ");
         $retStmt->execute([$id]);
         $returns = $retStmt->fetchAll(PDO::FETCH_ASSOC);
-        foreach ($returns as &$ret) {
+        // OPS-04: one IN query for all return items (was N+1).
+        $itemsByReturn = [];
+        if ($returns !== []) {
+            $returnIds = array_map(static fn($r) => (int)$r['id'], $returns);
+            $placeholders = implode(',', array_fill(0, count($returnIds), '?'));
             $retItems = $pdo->prepare("
                 SELECT pri.*, p.name as product_name
                 FROM purchase_return_items pri
                 LEFT JOIN products p ON p.id = pri.product_id
-                WHERE pri.return_id = ? ORDER BY pri.id ASC
+                WHERE pri.return_id IN ({$placeholders}) ORDER BY pri.return_id ASC, pri.id ASC
             ");
-            $retItems->execute([(int)$ret['id']]);
-            $ret['items'] = $retItems->fetchAll(PDO::FETCH_ASSOC);
+            $retItems->execute($returnIds);
+            foreach ($retItems->fetchAll(PDO::FETCH_ASSOC) as $item) {
+                $itemsByReturn[(int)$item['return_id']][] = $item;
+            }
+        }
+        foreach ($returns as &$ret) {
+            $ret['items'] = $itemsByReturn[(int)$ret['id']] ?? [];
         }
         $purchase['returns'] = $returns;
 
@@ -374,12 +385,12 @@ class PurchasesController
         }
 
         if ($supplierId <= 0) {
-            Response::error('Supplier is required.', 400);
+            Response::error('Supplier is required.', 422);
             return;
         }
 
         if (empty($items) || !is_array($items)) {
-            Response::error('Purchase order must contain at least one item.', 400);
+            Response::error('Purchase order must contain at least one item.', 422);
             return;
         }
 
@@ -690,17 +701,18 @@ class PurchasesController
                 self::replayPurchase($pdo, $idempotencyKey, $idempotencyHash);
             }
             error_log("Failed to record purchase order: " . $e->getMessage());
-            Response::error('Unable to process purchase order. Please verify items and try again.', 400);
+            Response::error('Unable to process purchase order. Please verify items and try again.', 500);
         } catch (SupplierPaymentException $e) {
             Database::rollBack();
             Response::error($e->getMessage(), $e->status());
         } catch (\Throwable $e) {
             Database::rollBack();
             error_log("Failed to record purchase order: " . $e->getMessage());
-            $userMsg = str_contains($e->getMessage(), 'not found in catalog')
+            $notInCatalog = str_contains($e->getMessage(), 'not found in catalog');
+            $userMsg = $notInCatalog
                 ? $e->getMessage()
                 : 'Unable to process purchase order. Please verify items and try again.';
-            Response::error($userMsg, 400);
+            Response::error($userMsg, $notInCatalog ? 422 : 500); // BE-09
         }
     }
 

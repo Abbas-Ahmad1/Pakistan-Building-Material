@@ -16,6 +16,7 @@ import { apiRequest } from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import { Branch, Expense } from '../types';
 import { idempotencyKeyFor, IdempotencyRef } from '../utils/idempotency';
+import { CASHIER_CASH_EXPENSE_MAX, CASHIER_CASH_EXPENSE_DAILY_MAX, cashierCashExpenseCapMessage } from '../utils/policy';
 
 
 export const ExpensesView: React.FC = () => {
@@ -60,6 +61,7 @@ export const ExpensesView: React.FC = () => {
     payment_method: 'Cash',
     expense_date: new Date().toLocaleDateString('en-CA'),
     description: '',
+    drawer_bypass_reason: '',
   });
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -178,8 +180,8 @@ export const ExpensesView: React.FC = () => {
       setErrorMessage('Please enter a valid amount.');
       return;
     }
-    if (!isAdmin && formData.payment_method === 'Cash' && Number(formData.amount) > 5000) {
-      setErrorMessage('Cashier cash expense limit is Rs. 5,000 per entry (Rs. 10,000 per day). Ask an ADMIN to record a larger cash expense.');
+    if (!isAdmin && formData.payment_method === 'Cash' && Number(formData.amount) > CASHIER_CASH_EXPENSE_MAX) {
+      setErrorMessage(cashierCashExpenseCapMessage());
       return;
     }
 
@@ -192,6 +194,11 @@ export const ExpensesView: React.FC = () => {
         payment_method: formData.payment_method,
         expense_date: formData.expense_date,
         description: formData.description.trim(),
+        // BIZ-20: ADMIN cash with no open shift (or backdated) needs
+        // this recorded reason; with an open shift it is ignored.
+        ...(isAdmin && formData.payment_method === 'Cash' && formData.drawer_bypass_reason.trim()
+          ? { drawer_bypass_reason: formData.drawer_bypass_reason.trim() }
+          : {}),
       };
       const res = await apiRequest('/api/expenses', {
         method: 'POST',
@@ -212,6 +219,7 @@ export const ExpensesView: React.FC = () => {
           payment_method: 'Cash',
           expense_date: new Date().toLocaleDateString('en-CA'),
           description: '',
+          drawer_bypass_reason: '',
         });
         fetchExpenses();
         fetchCategories();
@@ -635,7 +643,7 @@ export const ExpensesView: React.FC = () => {
                     className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs font-bold text-rose-700 focus:ring-1 focus:ring-amber-500"
                   />
                   {!isAdmin && (
-                    <p className="text-[11px] text-stone-500 mt-1">Cashier cash limit: Rs. 5,000 per entry, Rs. 10,000 per day.</p>
+                    <p className="text-[11px] text-stone-500 mt-1">Cashier cash limit: Rs. {CASHIER_CASH_EXPENSE_MAX.toLocaleString()} per entry, Rs. {CASHIER_CASH_EXPENSE_DAILY_MAX.toLocaleString()} per day.</p>
                   )}
                 </div>
               </div>
@@ -685,6 +693,25 @@ export const ExpensesView: React.FC = () => {
                   />
                 </div>
               </div>
+
+              {isAdmin && formData.payment_method === 'Cash' && (
+                <div>
+                  <label className="block text-xs font-bold text-stone-700 mb-1">
+                    Drawer Bypass Reason (only if no drawer shift is open, or the date is not today)
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={255}
+                    placeholder="e.g. Paid from owner pocket, no shift open"
+                    value={formData.drawer_bypass_reason}
+                    onChange={(e) => setFormData({ ...formData, drawer_bypass_reason: e.target.value })}
+                    className="w-full px-3 py-2 border border-amber-300 bg-amber-50 rounded-lg text-xs"
+                  />
+                  <p className="text-[11px] text-stone-500 mt-1">
+                    With your open shift, a cash expense today comes out of the drawer and this is not needed. Without a shift (or backdated), this reason is required and recorded.
+                  </p>
+                </div>
+              )}
 
               <div>
                 <label className="block text-xs font-bold text-stone-700 mb-1">

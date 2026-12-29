@@ -16,13 +16,24 @@ export interface ApiRequestOptions extends RequestInit {
   // only when no token is sent, and a stale/expired token would turn a
   // public call into a 401.
   skipAuth?: boolean;
+  // Per-request timeout override (ms). Defaults below; 0 disables.
+  timeoutMs?: number;
 }
+
+// FE-12: a hung connection (loadshedding, dead host) must not leave a
+// screen spinning forever. Normal API calls time out after 30s; file
+// uploads (FormData, up to 5MB on a slow link) get 120s. On timeout the
+// caller gets the usual { success: false } shape with a visible English
+// message — and is told to check before retrying a save, because the
+// server may have completed it before the connection died.
+export const API_TIMEOUT_MS = 30000;
+export const API_UPLOAD_TIMEOUT_MS = 120000;
 
 export async function apiRequest<T = any>(
   endpoint: string,
   options: ApiRequestOptions = {}
 ): Promise<{ success: boolean; data?: T; total?: number; summary?: any; message?: string; errors?: any; http_status?: number; [key: string]: any }> {
-  const { skipAuth, ...requestOptions } = options;
+  const { skipAuth, timeoutMs, signal: callerSignal, ...requestOptions } = options;
   const token = skipAuth ? null : localStorage.getItem(TOKEN_KEY);
   const headers = new Headers(requestOptions.headers || {});
 
@@ -36,10 +47,29 @@ export async function apiRequest<T = any>(
 
   const resolvedUrl = endpoint.startsWith('http') ? endpoint : `${API_BASE_URL}${endpoint}`;
 
+  const effectiveTimeout =
+    timeoutMs ?? (requestOptions.body instanceof FormData ? API_UPLOAD_TIMEOUT_MS : API_TIMEOUT_MS);
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer =
+    effectiveTimeout > 0
+      ? setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, effectiveTimeout)
+      : null;
+  // A caller-supplied signal still cancels the request (not a timeout).
+  const onCallerAbort = () => controller.abort();
+  if (callerSignal) {
+    if (callerSignal.aborted) controller.abort();
+    else callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+  }
+
   try {
     const res = await fetch(resolvedUrl, {
       ...requestOptions,
       headers,
+      signal: controller.signal,
     });
 
     // Session expired/revoked mid-use: clear the dead token and notify
@@ -78,7 +108,13 @@ export async function apiRequest<T = any>(
     return {
       success: false,
       http_status: 0,
-      message: 'Unable to connect to the server. Please try again.',
+      message: timedOut
+        ? 'The server took too long to respond. Please check your connection and try again. ' +
+          'If you were saving something, first check whether it was saved before submitting again.'
+        : 'Unable to connect to the server. Please try again.',
     };
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (callerSignal) callerSignal.removeEventListener('abort', onCallerAbort);
   }
 }

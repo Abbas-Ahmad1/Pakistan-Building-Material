@@ -40,8 +40,8 @@ export const Navbar: React.FC<NavbarProps> = ({
 
   const handleChangePassword = async () => {
     setPasswordFeedback(null);
-    if (newPassword.length < 8) {
-      setPasswordFeedback('New password must be at least 8 characters.');
+    if (newPassword.length < 10) {
+      setPasswordFeedback('New password must be at least 10 characters.');
       return;
     }
     if (newPassword !== confirmPassword) {
@@ -202,7 +202,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                   <input id="navbar-current-password" type="password" value={currentPassword} onChange={(e) => setCurrentPassword(e.target.value)} autoComplete="current-password" className="w-full rounded-lg border border-stone-300 px-3 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-amber-600" />
                 </div>
                 <div>
-                  <label htmlFor="navbar-new-password" className="mb-1 block text-xs font-semibold text-stone-700">New password (min 8 characters)</label>
+                  <label htmlFor="navbar-new-password" className="mb-1 block text-xs font-semibold text-stone-700">New password (min 10 characters)</label>
                   <input id="navbar-new-password" type="password" value={newPassword} onChange={(e) => setNewPassword(e.target.value)} autoComplete="new-password" className="w-full rounded-lg border border-stone-300 px-3 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-amber-600" />
                 </div>
                 <div>

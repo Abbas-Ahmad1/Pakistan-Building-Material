@@ -34,9 +34,20 @@ use PDO;
  * must be revisited (release explicitly after commit instead).
  *
  * Callers must insert the document in the same request (all current
- * callers do, inside a transaction). A rolled-back transaction may
- * leave a gap in the sequence; numbers are never reused while a
- * committed row carries them.
+ * callers do, inside a transaction).
+ *
+ * BIZ-23 sequence gaps: allocation is MAX(sequence)+1 under the named
+ * lock, so a rolled-back transaction leaves NO gap (the next caller
+ * recomputes the same MAX) and a committed number is never reused.
+ * Gaps can therefore only come from a document row being deleted
+ * afterwards (e.g. a deleted quotation), a mid-day invoice-prefix
+ * change (new prefix, own sequence), or manual database edits.
+ * That is expected and must NOT be "fixed" by renumbering: invoice,
+ * purchase and quotation numbers are UNIQUE in the schema
+ * (database.sql; migration 035 adds the unique index to any older
+ * database missing it, skipping only if duplicates already exist),
+ * and a number once printed on a bill stays that bill's number
+ * forever, gap or no gap.
  */
 class InvoiceHelper
 {

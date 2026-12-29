@@ -116,8 +116,8 @@ const writeHash = (route: string, replace = false) => {
 };
 
 const MainLayout: React.FC = () => {
-  const { user, isAuthenticated, isLoading } = useAuth();
-  const { settings } = useSettings();
+  const { user, isAuthenticated, isLoading, branchesError, refreshBranches } = useAuth();
+  const { settings, settingsError, refreshSettings } = useSettings();
   const initialRoute = parseHash();
   const [currentView, setCurrentView] = useState<string>(
     initialRoute && initialRoute !== 'login' && initialRoute !== 'store' ? initialRoute : 'dashboard'
@@ -402,6 +402,36 @@ const MainLayout: React.FC = () => {
           onToggleSidebar={() => setIsSidebarOpen(!isSidebarOpen)}
           isSidebarOpen={isSidebarOpen}
         />
+        {/* FE-08: settings/branch load failures are visible here, with
+            retry, instead of silently running on placeholder data. */}
+        {(settingsError || branchesError) && (
+          <div className="shrink-0 space-y-1.5 px-3 pt-2 sm:px-4" role="alert">
+            {settingsError && (
+              <div className="flex flex-wrap items-center gap-2 rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-xs font-semibold text-red-800">
+                <span className="min-w-0 flex-1">{settingsError}</span>
+                <button
+                  type="button"
+                  onClick={() => void refreshSettings()}
+                  className="shrink-0 rounded bg-red-700 px-2.5 py-1 font-bold text-white hover:bg-red-800"
+                >
+                  Retry
+                </button>
+              </div>
+            )}
+            {branchesError && (
+              <div className="flex flex-wrap items-center gap-2 rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-xs font-semibold text-red-800">
+                <span className="min-w-0 flex-1">{branchesError}</span>
+                <button
+                  type="button"
+                  onClick={() => void refreshBranches()}
+                  className="shrink-0 rounded bg-red-700 px-2.5 py-1 font-bold text-white hover:bg-red-800"
+                >
+                  Retry
+                </button>
+              </div>
+            )}
+          </div>
+        )}
         <main
           key={user?.id ?? 'guest'}
           className="flex-1 flex flex-col min-h-0 md:overflow-hidden overflow-y-auto touch-scroll"

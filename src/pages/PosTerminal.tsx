@@ -36,11 +36,11 @@ import { InvoiceLookupModal } from '../components/pos/InvoiceLookupModal';
 import { CashDrawerModal } from '../components/pos/CashDrawerModal';
 import { useAuth } from '../context/AuthContext';
 import { useSettings } from '../context/SettingsContext';
+import { CASHIER_DISCOUNT_CAP_PERCENT, cashierDiscountCapRs } from '../utils/policy';
 
-// Cashier limits (UI hints + guards; server remains the authority):
-// a cashier's order discount is capped at 5% of the cart subtotal and
-// wholesale pricing is ADMIN-only. Keep in sync with the backend cap.
-export const CASHIER_DISCOUNT_CAP_PERCENT = 5;
+// Cashier discount cap comes from utils/policy (FE-09, mirrors backend
+// Policy.php); re-exported for any existing importers.
+export { CASHIER_DISCOUNT_CAP_PERCENT };
 
 // Customer mobile is the unique khata identity (Abbas, 2026-12-20).
 // Canonical form 03xxxxxxxxx; +92 / 0092 / spaces / dashes of the same
@@ -365,7 +365,6 @@ export const PosTerminal: React.FC = () => {
       if (catRes.success && catRes.data) setCategories(catRes.data);
       else failures.push(catRes.message || 'Categories could not be loaded.');
       if (!custRes.success) failures.push(custRes.message || 'Customers could not be loaded; khata lookup may be incomplete.');
-      if (failures.length) setErrorMsg(failures.join(' '));
       if (custRes.success && custRes.data) {
         setCustomers(custRes.data);
         setCustomersTotal(custRes.total !== undefined && custRes.total !== null ? Number(custRes.total) : null);
@@ -373,21 +372,24 @@ export const PosTerminal: React.FC = () => {
         // Keep an existing selection only if it is a real customer.
       }
 
-      // Also fetch recent invoices for quick lookup chips
-      try {
-        const salesRes = await apiRequest<Sale[]>('/api/sales?limit=5');
-        if (salesRes.success && salesRes.data) {
-          setRecentInvoices(
-            salesRes.data.map((s) => ({
-              id: s.id,
-              invoice_number: s.invoice_number,
-              payment_status: s.payment_status,
-            }))
-          );
-        }
-      } catch (_) {}
+      // Also fetch recent invoices for quick lookup chips (FE-08: a
+      // failure is shown, not silently an empty chip row).
+      const salesRes = await apiRequest<Sale[]>('/api/sales?limit=5');
+      if (salesRes.success && salesRes.data) {
+        setRecentInvoices(
+          salesRes.data.map((s) => ({
+            id: s.id,
+            invoice_number: s.invoice_number,
+            payment_status: s.payment_status,
+          }))
+        );
+      } else {
+        failures.push(salesRes.message || 'Recent bills could not be loaded.');
+      }
+      if (failures.length) setErrorMsg(failures.join(' '));
     } catch (err: any) {
       console.error('Error loading POS data:', err);
+      setErrorMsg('POS data could not be loaded. Please check the connection and refresh.');
     }
   };
 
@@ -884,7 +886,7 @@ export const PosTerminal: React.FC = () => {
   // Cashier discount cap: 5% of subtotal (ADMIN uncapped). Shown as a
   // hint under the discount input and enforced before checkout /
   // estimate so the cashier is not surprised by a server rejection.
-  const cashierDiscountCap = Math.floor(cartSubtotal * CASHIER_DISCOUNT_CAP_PERCENT) / 100;
+  const cashierDiscountCap = cashierDiscountCapRs(cartSubtotal);
   const discountOverCashierCap =
     !isAdmin && (Number(orderDiscount) || 0) > cashierDiscountCap + 0.005;
   const cashierCapError = `Cashier discount limit is ${CASHIER_DISCOUNT_CAP_PERCENT}% (max Rs. ${cashierDiscountCap.toLocaleString()} on this bill). Ask an ADMIN for a larger discount.`;
@@ -1312,6 +1314,10 @@ export const PosTerminal: React.FC = () => {
         customer_name?: string;
         customer_phone?: string;
         customer_created?: boolean;
+        branch_id?: number;
+        branch_name?: string | null;
+        branch_address?: string | null;
+        branch_phone?: string | null;
         invoice_number: string;
         grand_total: number;
         paid_amount: number;
@@ -1380,7 +1386,9 @@ export const PosTerminal: React.FC = () => {
             cashier_id: user?.id || 0,
             cashier_name: user?.name || '',
             branch_id: activeBranchId,
-            branch_name: currentBranch?.name,
+            branch_name: res.data.branch_name || currentBranch?.name,
+            branch_address: res.data.branch_address || currentBranch?.address || undefined,
+            branch_phone: res.data.branch_phone || currentBranch?.phone || undefined,
             items: lines.map((item) => ({
               product_id: item.product.id,
               product_name: item.product.name,
@@ -1563,7 +1571,10 @@ export const PosTerminal: React.FC = () => {
         : '',
     ].join('');
     const win = window.open('', '_blank');
-    if (!win) return;
+    if (!win) {
+      setErrorMsg('Print window was blocked by the browser. Please allow popups for this site, then print the estimate again.');
+      return;
+    }
     win.document.write(`<!DOCTYPE html><html><head><title>Estimate ${escapeHtml(estimateSuccess.quotation_number)}</title>
       <style>body{font-family:Arial,sans-serif;padding:24px;color:#1c1917}table{width:100%;border-collapse:collapse;margin-top:16px}th,td{border:1px solid #d6d3d1;padding:8px;font-size:13px;text-align:left}th{background:#f5f5f4}</style></head><body>
       <h2>${escapeHtml(settings.store_name || 'Store')}</h2>
@@ -1833,7 +1844,7 @@ export const PosTerminal: React.FC = () => {
             className="shrink-0 whitespace-nowrap px-3 py-1.5 bg-stone-800 hover:bg-stone-700 text-stone-200 hover:text-white rounded-lg text-xs font-bold border border-stone-700 flex items-center space-x-1.5 transition-colors"
           >
             <RotateCcw className="w-3.5 h-3.5 text-rose-400" />
-            <span>Return Items & Restock</span>
+            <span>{isAdmin ? 'Return Items & Restock' : 'Invoice Lookup'}</span>
           </button>
         </div>
       </div>
@@ -3276,6 +3287,11 @@ export const PosTerminal: React.FC = () => {
                 <p className="text-[11px] text-stone-500 mt-1">
                   Stock was not deducted and no bill was created. If the customer agrees, convert this estimate to a bill from the Quotations page.
                 </p>
+                {estimateSuccess.loading_fee > 0 && (
+                  <p className="text-[11px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2 py-1.5 mt-2">
+                    This estimate includes a loading fee, so an ADMIN must convert it to a sale. A cashier cannot convert it.
+                  </p>
+                )}
               </div>
             </div>
             <div className="grid grid-cols-2 gap-2">

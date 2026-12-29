@@ -144,7 +144,8 @@ $router = new Router();
 // ==========================================
 
 // Health Check
-$router->get('/api/health', function () {
+$router->get('/api/health', function (Request $req) {
+    Auth::throttlePublic($req, 'health');
     Response::success(['status' => 'healthy']);
 });
 

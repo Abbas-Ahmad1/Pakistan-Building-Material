@@ -6,6 +6,9 @@ interface AuthContextType {
   user: User | null;
   token: string | null;
   branches: Branch[];
+  // FE-08: set when the branch list fails to load (branch switching and
+  // branch labels would otherwise silently use stale/empty data).
+  branchesError: string | null;
   currentBranch: Branch | null;
   isAuthenticated: boolean;
   isLoading: boolean;
@@ -32,6 +35,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [user, setUser] = useState<User | null>(null);
   const [token, setToken] = useState<string | null>(() => localStorage.getItem(TOKEN_KEY));
   const [branches, setBranches] = useState<Branch[]>([]);
+  const [branchesError, setBranchesError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [idleSecondsLeft, setIdleSecondsLeft] = useState<number | null>(null);
   const idleWarningRef = useRef(false);
@@ -50,9 +54,18 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       const res = await apiRequest<Branch[]>('/api/branches');
       if (res.success && res.data) {
         setBranches(res.data);
+        setBranchesError(null);
+      } else {
+        setBranchesError(
+          res.message ||
+            'Branch list could not be loaded. Branch names and switching may be unavailable — please retry.'
+        );
       }
     } catch (e) {
       console.error('Failed to load branches:', e);
+      setBranchesError(
+        'Branch list could not be loaded. Branch names and switching may be unavailable — please retry.'
+      );
     }
   };
 
@@ -128,6 +141,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setToken(null);
     setUser(null);
     setBranches([]);
+    setBranchesError(null);
   };
 
   // Audit item 20: any authenticated API call returning 401 (expired or
@@ -223,6 +237,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         user,
         token,
         branches,
+        branchesError,
         currentBranch,
         isAuthenticated: !!user,
         isLoading,

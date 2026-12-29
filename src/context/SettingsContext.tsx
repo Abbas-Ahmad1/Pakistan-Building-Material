@@ -24,13 +24,18 @@ const defaultSettings: StoreSettings = {
   zakat_rate: 2.5,
   allow_negative_stock: 'false',
   store_logo: '',
-  silver_rate_per_gram: 260,
+  // No hard-coded silver rate (FE-10): 0 until settings load; the Zakat
+  // screen reads the real rate from its API and blocks saving without one.
+  silver_rate_per_gram: 0,
   invoice_footer: '',
 };
 
 interface SettingsContextType {
   settings: StoreSettings;
   isLoading: boolean;
+  // FE-08: set when the settings fetch fails, so the staff layout can
+  // show it instead of silently running on placeholder defaults.
+  settingsError: string | null;
   refreshSettings: () => Promise<void>;
   formatCurrency: (amount: number) => string;
 }
@@ -41,6 +46,7 @@ export const SettingsProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const { user } = useAuth();
   const [settings, setSettings] = useState<StoreSettings>(defaultSettings);
   const [isLoading, setIsLoading] = useState<boolean>(true);
+  const [settingsError, setSettingsError] = useState<string | null>(null);
 
   // Item 17: logged out, GET /api/settings (skipAuth, so no stale token
   // can 401 it) returns only the safe public identity subset
@@ -64,6 +70,12 @@ export const SettingsProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         if (data[key] !== undefined) data[key] = Number(data[key]) || 0;
       }
       setSettings({ ...defaultSettings, ...data });
+      setSettingsError(null);
+    } else {
+      setSettingsError(
+        res.message ||
+          'Store settings could not be loaded. Names, phones and rates on screen may be placeholders — please retry.'
+      );
     }
     setIsLoading(false);
   };
@@ -73,6 +85,7 @@ export const SettingsProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   // settings are dropped first either way).
   useEffect(() => {
     setSettings(defaultSettings);
+    setSettingsError(null);
     refreshSettings();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [user?.id]);
@@ -85,6 +98,7 @@ export const SettingsProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       value={{
         settings,
         isLoading,
+        settingsError,
         refreshSettings,
         formatCurrency,
       }}

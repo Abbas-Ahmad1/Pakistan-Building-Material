@@ -128,6 +128,8 @@ class SalesController
                 u.name as cashier_name,
                 s.branch_id,
                 b.name as branch_name,
+                b.address as branch_address,
+                b.phone as branch_phone,
                 s.shift_id,
                 s.delivery_status,
                 s.loading_fee,
@@ -423,19 +425,30 @@ class SalesController
             LEFT JOIN users u ON sr.processed_by = u.id
             WHERE sr.sale_id = ?
             ORDER BY sr.id DESC
+            LIMIT 100
         ");
         $returnsStmt->execute([$id]);
         $returns = $returnsStmt->fetchAll(PDO::FETCH_ASSOC);
 
-        foreach ($returns as &$ret) {
+        // OPS-04: one IN query for all return items (was N+1).
+        $itemsByReturn = [];
+        if ($returns !== []) {
+            $returnIds = array_map(static fn($r) => (int)$r['id'], $returns);
+            $placeholders = implode(',', array_fill(0, count($returnIds), '?'));
             $retItemsStmt = $pdo->prepare("
                 SELECT sri.*, p.name as product_name, p.unit
                 FROM sales_return_items sri
                 LEFT JOIN products p ON sri.product_id = p.id
-                WHERE sri.return_id = ?
+                WHERE sri.return_id IN ({$placeholders})
+                ORDER BY sri.return_id ASC, sri.id ASC
             ");
-            $retItemsStmt->execute([$ret['id']]);
-            $ret['items'] = $retItemsStmt->fetchAll(PDO::FETCH_ASSOC);
+            $retItemsStmt->execute($returnIds);
+            foreach ($retItemsStmt->fetchAll(PDO::FETCH_ASSOC) as $item) {
+                $itemsByReturn[(int)$item['return_id']][] = $item;
+            }
+        }
+        foreach ($returns as &$ret) {
+            $ret['items'] = $itemsByReturn[(int)$ret['id']] ?? [];
         }
         $sale['returns'] = $returns;
 
@@ -448,6 +461,7 @@ class SalesController
             LEFT JOIN users u ON dl.recorded_by = u.id
             WHERE dl.sale_id = ?
             ORDER BY dl.id DESC
+            LIMIT 200
         ");
         $delStmt->execute([$id]);
         $sale['delivery_logs'] = $delStmt->fetchAll(PDO::FETCH_ASSOC);
@@ -473,7 +487,7 @@ class SalesController
 
         $items = $request->body('items', []);
         if (empty($items) || !is_array($items)) {
-            Response::error('Sale must contain at least one item.', 400);
+            Response::error('Sale must contain at least one item.', 422);
             return;
         }
 
@@ -1262,8 +1276,17 @@ class SalesController
                 $phoneLock = null;
             }
 
+            // SEC-16: bill header uses the sale branch's own
+            // phone/address (settings fallback in the UI).
+            $branchContactStmt = $pdo->prepare('SELECT name, address, phone FROM branches WHERE id = ?');
+            $branchContactStmt->execute([$branchId]);
+            $branchContact = $branchContactStmt->fetch(PDO::FETCH_ASSOC) ?: [];
             Response::success([
                 'sale_id'        => $saleId,
+                'branch_id'      => $branchId,
+                'branch_name'    => $branchContact['name'] ?? null,
+                'branch_address' => $branchContact['address'] ?? null,
+                'branch_phone'   => $branchContact['phone'] ?? null,
                 'customer_id'    => $customerId,
                 'customer_name'  => $resolvedCustomerName,
                 'customer_phone' => $resolvedCustomerPhone,
@@ -1499,9 +1522,16 @@ class SalesController
                 'remaining_quantity' => $it['remaining_quantity'] !== null ? (float)$it['remaining_quantity'] : null,
             ];
         }
+        $branchStmt = $pdo->prepare('SELECT name, address, phone FROM branches WHERE id = ?');
+        $branchStmt->execute([(int)($sale['branch_id'] ?? 0)]);
+        $branchContact = $branchStmt->fetch(PDO::FETCH_ASSOC) ?: [];
         $isAdmin = ($session['role'] ?? '') === 'ADMIN';
         Response::success([
             'sale_id' => (int)$sale['id'],
+            'branch_id' => (int)($sale['branch_id'] ?? 0),
+            'branch_name' => $branchContact['name'] ?? null,
+            'branch_address' => $branchContact['address'] ?? null,
+            'branch_phone' => $branchContact['phone'] ?? null,
             'customer_id' => (int)$sale['customer_id'],
             'customer_name' => (string)($customer['name'] ?? ''),
             'customer_phone' => PhoneNumber::normalizePkMobile((string)($customer['phone'] ?? '')),
@@ -2289,7 +2319,7 @@ class SalesController
 
         $returnItems = $request->body('items', []);
         if (empty($returnItems) || !is_array($returnItems)) {
-            Response::error('At least one item must be specified for return.', 400);
+            Response::error('At least one item must be specified for return.', 422);
             return;
         }
         $rawRefund = strtoupper(trim((string)$request->body('refund_type', 'CASH_REFUND')));
@@ -3127,7 +3157,7 @@ class SalesController
         $notes = trim((string)$request->body('notes', ''));
 
         if (empty($items) || !is_array($items)) {
-            Response::error('Delivery items list is required.', 400);
+            Response::error('Delivery items list is required.', 422);
             return;
         }
 

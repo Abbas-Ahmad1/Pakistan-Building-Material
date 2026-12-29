@@ -75,7 +75,9 @@ export const MultiBranchView: React.FC = () => {
   //   global_stock,category_name, branch_stocks: { [branch_id]: stock } }] }
   const fetchStockMatrix = async () => {
     try {
-      const res = await apiRequest<{
+      // OPS-04: matrix endpoint is paginated (max 1000/page); page
+      // through until `total` so no product silently disappears.
+      type MatrixPage = {
         branches: { id: number; name: string; code: string }[];
         products: {
           id: number;
@@ -87,13 +89,32 @@ export const MultiBranchView: React.FC = () => {
           category_name?: string | null;
           branch_stocks: Record<string, number>;
         }[];
-      }>('/api/branches/matrix/stock');
-      if (res.success && res.data) {
+        total?: number;
+      };
+      const PAGE = 1000;
+      let offset = 0;
+      let allProducts: MatrixPage['products'] = [];
+      let matrixBranchList: MatrixPage['branches'] = [];
+      for (;;) {
+        const page = await apiRequest<MatrixPage>(
+          `/api/branches/matrix/stock?limit=${PAGE}&offset=${offset}`
+        );
+        if (!page.success || !page.data) {
+          setSourceError('matrix', page.message || 'Failed to load branch stock matrix.');
+          return;
+        }
+        matrixBranchList = page.data.branches || matrixBranchList;
+        const rows = page.data.products || [];
+        allProducts = [...allProducts, ...rows];
+        offset += rows.length;
+        const total = Number(page.data.total ?? allProducts.length);
+        if (rows.length === 0 || offset >= total) break;
+      }
+      {
         setSourceError('matrix', null);
-        const matrixBranchList = res.data.branches || [];
         setMatrixBranches(matrixBranchList);
         setStockMatrix(
-          (res.data.products || []).map((prod) => {
+          allProducts.map((prod) => {
             const breakdown = matrixBranchList.map((b) => ({
               branch_id: Number(b.id),
               branch_name: b.name,
@@ -119,8 +140,6 @@ export const MultiBranchView: React.FC = () => {
             };
           })
         );
-      } else {
-        setSourceError('matrix', res.message || 'Failed to load branch stock matrix.');
       }
     } catch (e) {
       console.error('Error fetching stock matrix:', e);

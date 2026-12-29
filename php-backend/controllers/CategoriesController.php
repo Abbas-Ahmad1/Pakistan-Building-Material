@@ -19,27 +19,36 @@ class CategoriesController
         // Public storefront: no token at all => read-only category list.
         // A present-but-invalid token still gets 401 (see ProductsController).
         $isPublic = !$request->getBearerToken();
-        if (!$isPublic) {
+        if ($isPublic) {
+            Auth::throttlePublic($request, 'categories');
+        } else {
             Auth::requireAuth($request);
         }
         $pdo = Database::getConnection();
 
+        // SEC-06: public counts must match the public product list
+        // (active + show_on_storefront=1) so hidden POS-only products
+        // do not leak the size of the internal catalogue. Signed-in
+        // staff still see the full count.
+        $publicOnly = $isPublic ? " AND status = 'active' AND show_on_storefront = 1" : '';
         $stmt = $pdo->query("
-            SELECT 
+            SELECT
                 c.*,
-                (SELECT COUNT(*) FROM products WHERE category_id = c.id) as products_count
+                (SELECT COUNT(*) FROM products WHERE category_id = c.id{$publicOnly}) as products_count
             FROM categories c
             ORDER BY c.name ASC
+            LIMIT 1000
         ");
         $categories = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
         // Fetch subcategories
         $subStmt = $pdo->query("
-            SELECT 
+            SELECT
                 sc.*,
-                (SELECT COUNT(*) FROM products WHERE subcategory_id = sc.id) as products_count
+                (SELECT COUNT(*) FROM products WHERE subcategory_id = sc.id{$publicOnly}) as products_count
             FROM subcategories sc
             ORDER BY sc.name ASC
+            LIMIT 1000
         ");
         $subcategories = $subStmt->fetchAll(PDO::FETCH_ASSOC);
 
@@ -87,7 +96,7 @@ class CategoriesController
         $description = trim((string)$request->body('description', '')) ?: null;
 
         if ($name === '') {
-            Response::error('Category name is required.', 400);
+            Response::error('Category name is required.', 422);
             return;
         }
         if ($code === '') {
@@ -130,7 +139,7 @@ class CategoriesController
         $description = trim((string)$request->body('description', '')) ?: null;
 
         if ($name === '') {
-            Response::error('Category name is required.', 400);
+            Response::error('Category name is required.', 422);
             return;
         }
 
@@ -184,7 +193,7 @@ class CategoriesController
             $check->execute([$id]);
             if ((int)$check->fetchColumn() > 0) {
                 Database::rollBack();
-                Response::error('Cannot delete category containing products. Reassign or delete products first.', 400);
+                Response::error('Cannot delete category containing products. Reassign or delete products first.', 409);
                 return;
             }
             $pdo->prepare("DELETE FROM subcategories WHERE category_id = ?")->execute([$id]);
@@ -220,7 +229,7 @@ class CategoriesController
         $name = trim((string)$request->body('name', ''));
 
         if ($name === '') {
-            Response::error('Subcategory name is required.', 400);
+            Response::error('Subcategory name is required.', 422);
             return;
         }
 

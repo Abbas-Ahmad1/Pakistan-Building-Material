@@ -203,10 +203,14 @@ const ProductPicture: React.FC<{ product: PublicProduct }> = ({ product }) => {
   );
 };
 
-// Major department cards mapped to the real catalog categories (seed
-// names). A department may cover more than one category; selecting a
-// department filters by these category names/ids, never by the card id.
-const DEPARTMENTS = [
+// Major department cards (FE-10): preferred groupings of catalog
+// categories, matched against the categories the API actually returns.
+// A grouping is only shown when at least one of its categories exists,
+// and any API category not covered by a grouping gets its own card — so
+// renaming/adding a category in the POS can never leave a dead card or
+// an unreachable category. Selecting a department filters by these
+// category names/ids, never by the card id.
+const DEPARTMENT_GROUPS = [
   { id: 'paints', label: 'Paints & Finishes', icon: Paintbrush, color: 'text-rose-600 bg-rose-50 border-rose-200', categories: ['Paints & Wall Finishes'] },
   { id: 'sanitary', label: 'Sanitary Ware', icon: Sparkles, color: 'text-stone-700 bg-stone-100 border-stone-300', categories: ['Sanitary Ware & Ceramics'] },
   { id: 'pipes', label: 'Pipes & Fittings', icon: Layers, color: 'text-emerald-600 bg-emerald-50 border-emerald-200', categories: ['Pipes & Fittings'] },
@@ -258,6 +262,33 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
   const inquiryIdempotencyRef = useRef<IdempotencyRef>(null);
   // Item 22: a failed catalog request must not look like an empty shop.
   const [catalogError, setCatalogError] = useState<string | null>(null);
+
+  // Department cards derived from the loaded API categories (FE-10).
+  // While categories are still loading (or if that fetch failed, which
+  // catalogError already reports) the preferred groupings are shown as
+  // a placeholder so the section does not flash empty.
+  const departments = useMemo(() => {
+    if (categories.length === 0) return DEPARTMENT_GROUPS;
+    const apiNames = new Set(categories.map((c) => c.name.toLowerCase()));
+    const covered = new Set<string>();
+    const groups = DEPARTMENT_GROUPS.filter((dept) =>
+      dept.categories.some((name) => apiNames.has(name.toLowerCase()))
+    ).map((dept) => {
+      const present = dept.categories.filter((name) => apiNames.has(name.toLowerCase()));
+      present.forEach((name) => covered.add(name.toLowerCase()));
+      return { ...dept, categories: present };
+    });
+    const extras = categories
+      .filter((c) => !covered.has(c.name.toLowerCase()))
+      .map((c) => ({
+        id: `cat-${c.id}`,
+        label: c.name,
+        icon: Package,
+        color: 'text-stone-700 bg-stone-100 border-stone-300',
+        categories: [c.name],
+      }));
+    return [...groups, ...extras];
+  }, [categories]);
 
   // Audit item 20: landed here because the staff session expired —
   // go straight to the login form instead of the public page.
@@ -398,7 +429,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
       // (department cards, mapped to real category names above).
       let matchesCat = selectedCategory === 'all';
       if (!matchesCat && selectedCategory.startsWith('dept:')) {
-        const dept = DEPARTMENTS.find((d) => `dept:${d.id}` === selectedCategory);
+        const dept = departments.find((d) => `dept:${d.id}` === selectedCategory);
         const names = (dept?.categories || []).map((n) => n.toLowerCase());
         const deptCategoryIds = categories
           .filter((c) => names.includes(c.name.toLowerCase()))
@@ -417,7 +448,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
 
       return matchesSearch && matchesCat && matchesStock;
     });
-  }, [products, categories, searchQuery, selectedCategory, onlyInStock]);
+  }, [products, categories, departments, searchQuery, selectedCategory, onlyInStock]);
 
   // Cart operations
   const addToCart = (product: PublicProduct) => {
@@ -509,6 +540,32 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
     ? ownerName.split(/\s+/).slice(0, 2).map((w) => w[0]).join('').toUpperCase()
     : '';
   const waGreetingName = ownerName ? ` ${ownerName} Sahib` : '';
+
+  // FE-10/SEO: once the real store identity loads from settings, point
+  // the page title and share-preview meta at it instead of the static
+  // index.html copy. (Crawlers that do not run JavaScript still see the
+  // static tags — those are updated at deployment when the domain and
+  // final identity are confirmed; og:image stays relative until then,
+  // see the note in index.html / OPS-13.)
+  const seoStoreName = String((store as any).store_name || '').trim();
+  useEffect(() => {
+    if (!seoStoreName || seoStoreName === 'Store') return;
+    const title = ownerName ? `${seoStoreName} - ${ownerName}` : seoStoreName;
+    const description =
+      `Official website and catalog for ${seoStoreName}` +
+      (ownerName ? ` owned by ${ownerName}` : '') +
+      (storeAddress ? ` at ${storeAddress}` : '') +
+      '. Quality paints, bathroom sanitary, pipes, hardware & building materials.';
+    document.title = title;
+    const setMeta = (selector: string, value: string) => {
+      document.querySelector(selector)?.setAttribute('content', value);
+    };
+    setMeta('meta[name="description"]', description);
+    setMeta('meta[property="og:title"]', title);
+    setMeta('meta[property="og:description"]', description);
+    setMeta('meta[name="twitter:title"]', title);
+    setMeta('meta[name="twitter:description"]', description);
+  }, [seoStoreName, ownerName, storeAddress]);
 
   // Generate WhatsApp inquiry link and save quotation to backend
   const sendWhatsAppInquiry = async () => {
@@ -993,7 +1050,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
 
         {/* Categories Grid */}
         <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-3">
-          {DEPARTMENTS.map((cat) => {
+          {departments.map((cat) => {
             const Icon = cat.icon;
             const isSelected = selectedCategory === `dept:${cat.id}`;
             return (
@@ -1047,7 +1104,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
               {categories.map((c) => {
                 // Pill stays highlighted when its category is part of the
                 // selected department, so pills and cards stay in sync.
-                const activeDept = DEPARTMENTS.find(
+                const activeDept = departments.find(
                   (d) => selectedCategory === `dept:${d.id}`
                 );
                 const isPillActive =

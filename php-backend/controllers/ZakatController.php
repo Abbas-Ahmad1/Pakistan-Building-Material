@@ -508,8 +508,9 @@ class ZakatController
         $pdo = Database::getConnection();
 
         $stmt = $pdo->query("
-            SELECT * FROM zakat_records 
+            SELECT * FROM zakat_records
             ORDER BY created_at DESC, id DESC
+            LIMIT 200
         ");
         $records = $stmt->fetchAll(PDO::FETCH_ASSOC);
 

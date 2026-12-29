@@ -1,7 +1,20 @@
 import React, { useState, useEffect } from 'react';
 import { useAuth } from '../context/AuthContext';
 import { apiRequest } from '../services/api';
-import { User } from '../types';
+import {
+  ManagedUser,
+  BranchOption,
+  fetchManagedUsers,
+  roleIdForUser,
+  assignableBranches,
+  validateUserEdit,
+  updateUserCredentials,
+} from '../services/users';
+import {
+  CASHIER_DISCOUNT_CAP_PERCENT,
+  CASHIER_CASH_EXPENSE_MAX,
+  CASHIER_CASH_EXPENSE_DAILY_MAX,
+} from '../utils/policy';
 import {
   ShieldCheck,
   User as UserIcon,
@@ -18,17 +31,6 @@ import {
 
 interface UsersManagementProps {
   onBack: () => void;
-}
-
-// GET /api/users rows also carry role_id / branch_id / branch_name.
-interface ManagedUser extends User {
-  role_id?: number;
-}
-
-interface BranchOption {
-  id: number;
-  name: string;
-  status?: string;
 }
 
 export const UsersManagement: React.FC<UsersManagementProps> = ({ onBack }) => {
@@ -69,30 +71,16 @@ export const UsersManagement: React.FC<UsersManagementProps> = ({ onBack }) => {
 
   const fetchUsers = async () => {
     setIsLoading(true);
-    const [res, branchRes] = await Promise.all([
-      apiRequest<ManagedUser[]>('/api/users'),
-      apiRequest<BranchOption[]>('/api/branches'),
-    ]);
-    if (res.success && Array.isArray(res.data)) {
-      setUsers(res.data);
-      setListError(null);
-    } else {
-      setListError(res.message || 'Failed to load user accounts.');
-    }
-    if (branchRes.success && Array.isArray(branchRes.data)) {
-      setBranches(branchRes.data);
-    } else {
-      setListError((prev) => prev || branchRes.message || 'Branches could not be loaded for user assignment.');
-    }
+    const { users: loadedUsers, branches: loadedBranches, usersError, branchesError } =
+      await fetchManagedUsers();
+    if (loadedUsers) setUsers(loadedUsers);
+    if (loadedBranches) setBranches(loadedBranches);
+    setListError(usersError || branchesError);
     setIsLoading(false);
   };
 
-  // Only ACTIVE branches can be assigned (backend rejects others on create);
-  // keep a user's current branch selectable even if it was later deactivated.
   const branchOptions = (currentBranchId?: number) =>
-    branches.filter(
-      (b) => !b.status || b.status === 'ACTIVE' || Number(b.id) === Number(currentBranchId)
-    );
+    assignableBranches(branches, currentBranchId);
 
   useEffect(() => {
     fetchUsers();
@@ -103,7 +91,7 @@ export const UsersManagement: React.FC<UsersManagementProps> = ({ onBack }) => {
     setEditName(u.name);
     setEditUsername(u.username);
     setEditEmail(u.email || '');
-    setEditRoleId(Number(u.role_id) || (u.role === 'ADMIN' ? 1 : 2));
+    setEditRoleId(roleIdForUser(u));
     setEditBranchId(Number(u.branch_id) || 1);
     setEditStatus(u.status === 'inactive' ? 'inactive' : 'active');
     setEditPassword('');
@@ -121,40 +109,24 @@ export const UsersManagement: React.FC<UsersManagementProps> = ({ onBack }) => {
     e.preventDefault();
     if (!editModalUser) return;
 
-    if (!editName.trim()) {
-      setModalError('Full name is required.');
+    const fields = {
+      name: editName,
+      email: editEmail,
+      role_id: editRoleId,
+      branch_id: editBranchId,
+      status: editStatus,
+      password: editPassword,
+      confirmPassword,
+    };
+    const validationError = validateUserEdit(fields);
+    if (validationError) {
+      setModalError(validationError);
       return;
-    }
-
-    if (editPassword) {
-      if (editPassword.length < 8) {
-        setModalError('Password must be at least 8 characters long.');
-        return;
-      }
-      if (editPassword !== confirmPassword) {
-        setModalError('Passwords do not match. Please re-enter.');
-        return;
-      }
     }
 
     setIsSaving(true);
     setModalError(null);
-
-    // PUT /api/users/{id}: username is not editable on the backend, so it is
-    // shown read-only and not sent. A non-empty password resets the password
-    // (and revokes that user's sessions server-side).
-    const res = await apiRequest(`/api/users/${editModalUser.id}`, {
-      method: 'PUT',
-      body: JSON.stringify({
-        name: editName.trim(),
-        email: editEmail.trim(),
-        role_id: editRoleId,
-        branch_id: editBranchId,
-        status: editStatus,
-        password: editPassword || undefined,
-      }),
-    });
-
+    const res = await updateUserCredentials(editModalUser.id, fields);
     if (res.success) {
       setSuccessToast(res.message || `User ${editUsername} updated successfully!`);
       setTimeout(() => setSuccessToast(null), 4000);
@@ -174,7 +146,7 @@ export const UsersManagement: React.FC<UsersManagementProps> = ({ onBack }) => {
       return;
     }
     if (createForm.password.length < 8) {
-      setCreateError('Password must be at least 8 characters long.');
+      setCreateError('Password must be at least 10 characters long.');
       return;
     }
     if (createForm.password !== createForm.confirmPassword) {
@@ -625,7 +597,7 @@ export const UsersManagement: React.FC<UsersManagementProps> = ({ onBack }) => {
                 </div>
                 <div>
                   <label className="block text-[11px] font-bold text-stone-800 uppercase mb-1">
-                    Password (min. 8 characters)
+                    Password (min. 10 characters)
                   </label>
                   <input
                     type="password"
@@ -695,8 +667,8 @@ export const UsersManagement: React.FC<UsersManagementProps> = ({ onBack }) => {
               <li>POS checkout, product search & barcode scanning (own branch)</li>
               <li>Sales register, customer khata and quotations (own branch)</li>
               <li>Thermal & A4 invoice printing; cash drawer shift</li>
-              <li>Caps: discount max 5%, retail price only, no loading fee or void</li>
-              <li>Cash expenses max Rs. 5,000 per entry and Rs. 10,000 per day</li>
+              <li>Caps: discount max {CASHIER_DISCOUNT_CAP_PERCENT}%, retail price only, no loading fee or void</li>
+              <li>Cash expenses max Rs. {CASHIER_CASH_EXPENSE_MAX.toLocaleString()} per entry and Rs. {CASHIER_CASH_EXPENSE_DAILY_MAX.toLocaleString()} per day</li>
               <li>Blocked from: profit, purchase/supplier costs, settings, audits</li>
             </ul>
           </div>

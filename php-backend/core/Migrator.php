@@ -301,16 +301,38 @@ class Migrator
     }
 
     /**
-     * MySQL errors that mean "this DDL statement's effect is already
-     * in place": 1050 table exists, 1060 duplicate column, 1061
-     * duplicate key name, 1068 multiple primary key, 1091 cannot drop
-     * (already dropped), 1826 duplicate foreign-key constraint name,
-     * 1359 trigger already exists, 3822 duplicate CHECK constraint name.
+     * Errors that mean "this DDL statement's effect is already in
+     * place", on MySQL AND MariaDB (DB-08; production is MariaDB):
+     * 1050 table exists, 1060 duplicate column, 1061 duplicate key
+     * name, 1068 multiple primary key, 1091 cannot drop (already
+     * dropped), 1359 trigger already exists, 1826 duplicate
+     * constraint name (MySQL: foreign key; MariaDB:
+     * ER_DUP_CONSTRAINT_NAME, incl. duplicate CHECK name), 3822
+     * duplicate CHECK constraint name (MySQL 8 only; MariaDB uses
+     * 1826 for that).
+     *
+     * MariaDB reports a duplicate FOREIGN KEY constraint name
+     * differently: 1005 "Can't create table ... (errno: 121
+     * \"Duplicate key on write or update\")" on 10.6-11.8 (MySQL
+     * 5.7 used 1022 for the same). 1005/1022 also cover real
+     * create-table failures, so they count as already-applied ONLY
+     * when the message carries the duplicate-key marker; any other
+     * 1005 (errno 150 FK mismatch, missing referenced table, ...)
+     * still halts the migration.
      */
     private static function isAlreadyAppliedError(PDOException $e): bool
     {
         $code = isset($e->errorInfo[1]) ? (int)$e->errorInfo[1] : 0;
-        return in_array($code, [1050, 1060, 1061, 1068, 1091, 1359, 1826, 3822], true);
+        if (in_array($code, [1050, 1060, 1061, 1068, 1091, 1359, 1826, 3822], true)) {
+            return true;
+        }
+        if ($code === 1005 || $code === 1022) {
+            $message = $e->getMessage();
+            return str_contains($message, 'errno: 121')
+                || str_contains($message, 'Duplicate key on write or update')
+                || str_contains($message, "Can't write; duplicate key in table");
+        }
+        return false;
     }
 
     /**

@@ -19,7 +19,7 @@
 -- A fresh empty database imports normally; so does a schema-only database
 -- whose tables are all still empty (e.g. retrying a failed first import
 -- before seed.sql ran). The schema_migrations bookkeeping tables are not
--- checked and never dropped: this file records migrations 001-032 there.
+-- checked and never dropped: this file records migrations 001-033 there.
 -- If the guard aborts on a database you truly mean to wipe: take a backup
 -- first, then drop and recreate the whole database yourself and re-import
 -- into the empty database. Do not edit out the guard to force it through.
@@ -49,7 +49,7 @@ SELECT GROUP_CONCAT(CONCAT('(SELECT 1 FROM `', TABLE_NAME, '` LIMIT 1)') SEPARAT
      'purchase_returns', 'purchase_return_items', 'supplier_payment_allocations', 'login_attempts',
      'opening_balances', 'idempotency_records', 'sale_loading_fee_adjustments', 'paint_card_returns',
      'paint_card_claim_settlements', 'hawala_payments', 'hawala_client_funds', 'hawala_orders',
-     'hawala_order_receivers'
+     'hawala_order_receivers', 'rate_limit_buckets'
    );
 
 -- Guard step 2: count how many guarded tables hold at least one row.
@@ -202,8 +202,8 @@ CREATE TABLE `products` (
   `purchase_price` DECIMAL(14,4) NOT NULL DEFAULT 0.0000,
   `previous_cost` DECIMAL(14,4) NOT NULL DEFAULT 0.00,
   `cost_change_percent` DECIMAL(8,2) NOT NULL DEFAULT 0.00,
-  `selling_price` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
-  `wholesale_price` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  `selling_price` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+  `wholesale_price` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
   `pricing_mode` ENUM('FIXED', 'MARKUP', 'MARGIN') NOT NULL DEFAULT 'FIXED',
   `markup_percentage` DECIMAL(8,2) NOT NULL DEFAULT 0.00,
   `margin_percentage` DECIMAL(8,2) NOT NULL DEFAULT 0.00,
@@ -275,7 +275,7 @@ CREATE TABLE `stock_transfer_items` (
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   INDEX `idx_transfer_items_transfer` (`transfer_id`),
   INDEX `idx_transfer_items_product` (`product_id`),
-  CONSTRAINT `fk_transfer_items_transfer` FOREIGN KEY (`transfer_id`) REFERENCES `stock_transfers` (`id`) ON DELETE CASCADE,
+  CONSTRAINT `fk_transfer_items_transfer` FOREIGN KEY (`transfer_id`) REFERENCES `stock_transfers` (`id`) ON DELETE RESTRICT,
   CONSTRAINT `fk_transfer_items_product` FOREIGN KEY (`product_id`) REFERENCES `products` (`id`),
   CONSTRAINT `chk_transfer_items_qty` CHECK (`quantity` > 0)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
@@ -293,16 +293,16 @@ CREATE TABLE `cash_drawer_shifts` (
   `status` ENUM('OPEN', 'CLOSED') NOT NULL DEFAULT 'OPEN',
   -- Migration 023: one OPEN shift per cashier, DB-enforced.
   `open_cashier_id` INT GENERATED ALWAYS AS (IF(`status` = 'OPEN', `cashier_id`, NULL)) STORED,
-  `opening_balance` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  `opening_balance` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
   `opening_notes` TEXT DEFAULT NULL,
-  `cash_sales_amount` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
-  `other_sales_amount` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
-  `total_sales_amount` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
-  `cash_refunds_amount` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
-  `drawer_expenses_amount` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
-  `expected_closing_cash` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
-  `actual_closing_cash` DECIMAL(12,2) DEFAULT NULL,
-  `cash_difference` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  `cash_sales_amount` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+  `other_sales_amount` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+  `total_sales_amount` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+  `cash_refunds_amount` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+  `drawer_expenses_amount` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+  `expected_closing_cash` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+  `actual_closing_cash` DECIMAL(14,2) DEFAULT NULL,
+  `cash_difference` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
   `closing_notes` TEXT DEFAULT NULL,
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   INDEX `idx_shifts_branch` (`branch_id`),
@@ -323,13 +323,13 @@ CREATE TABLE `drawer_expenses` (
   `cashier_id` INT NOT NULL,
   `cashier_name` VARCHAR(100) NOT NULL,
   `category` VARCHAR(100) NOT NULL,
-  `amount` DECIMAL(12,2) NOT NULL,
+  `amount` DECIMAL(14,2) NOT NULL,
   `note` TEXT NOT NULL,
   `paid_to` VARCHAR(150) DEFAULT NULL,
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   INDEX `idx_drawer_expenses_shift` (`shift_id`),
   INDEX `idx_drawer_expenses_branch` (`branch_id`),
-  CONSTRAINT `fk_drawer_exp_shift` FOREIGN KEY (`shift_id`) REFERENCES `cash_drawer_shifts` (`id`) ON DELETE CASCADE,
+  CONSTRAINT `fk_drawer_exp_shift` FOREIGN KEY (`shift_id`) REFERENCES `cash_drawer_shifts` (`id`) ON DELETE RESTRICT,
   CONSTRAINT `fk_drawer_exp_branch` FOREIGN KEY (`branch_id`) REFERENCES `branches` (`id`),
   CONSTRAINT `fk_drawer_exp_cashier` FOREIGN KEY (`cashier_id`) REFERENCES `users` (`id`),
   CONSTRAINT `chk_drawer_expenses_amount` CHECK (`amount` > 0)
@@ -343,7 +343,7 @@ CREATE TABLE `customers` (
   `phone` VARCHAR(50) DEFAULT NULL,
   `email` VARCHAR(100) DEFAULT NULL,
   `address` TEXT DEFAULT NULL,
-  `credit_limit` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  `credit_limit` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
   `total_purchases` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
   `total_paid` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
   `outstanding_balance` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
@@ -386,7 +386,7 @@ CREATE TABLE `customer_payments` (
   `branch_id` INT NULL,
   `shift_id` INT NULL,
   `sale_id` INT DEFAULT NULL,
-  `amount` DECIMAL(12,2) NOT NULL,
+  `amount` DECIMAL(14,2) NOT NULL,
   `payment_method` VARCHAR(50) NOT NULL,
   `status` ENUM('COMPLETED', 'REVERSED') NOT NULL DEFAULT 'COMPLETED',
   `payment_date` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -430,8 +430,8 @@ CREATE TABLE `purchases` (
   `branch_id` INT NULL,
   `purchase_date` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   `subtotal` DECIMAL(14,2) NOT NULL,
-  `tax_amount` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
-  `discount_amount` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  `tax_amount` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+  `discount_amount` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
   `grand_total` DECIMAL(14,2) NOT NULL,
   `paid_amount` DECIMAL(14,2) NOT NULL,
   `due_amount` DECIMAL(14,2) NOT NULL,
@@ -458,12 +458,12 @@ CREATE TABLE `purchase_items` (
   `purchase_id` INT NOT NULL,
   `product_id` INT NOT NULL,
   `quantity` DECIMAL(12,2) NOT NULL,
-  `unit_cost` DECIMAL(12,2) NOT NULL,
+  `unit_cost` DECIMAL(14,4) NOT NULL,
   `line_total` DECIMAL(14,2) NOT NULL,
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   INDEX `idx_purchase_items_purchase` (`purchase_id`),
   INDEX `idx_purchase_items_product` (`product_id`),
-  CONSTRAINT `fk_purchase_items_purchase` FOREIGN KEY (`purchase_id`) REFERENCES `purchases` (`id`) ON DELETE CASCADE,
+  CONSTRAINT `fk_purchase_items_purchase` FOREIGN KEY (`purchase_id`) REFERENCES `purchases` (`id`) ON DELETE RESTRICT,
   CONSTRAINT `fk_purchase_items_product` FOREIGN KEY (`product_id`) REFERENCES `products` (`id`),
   CONSTRAINT `chk_purchase_items_qty` CHECK (`quantity` > 0 AND `unit_cost` >= 0)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
@@ -476,7 +476,7 @@ CREATE TABLE `supplier_payments` (
   `branch_id` INT NULL,
   `shift_id` INT NULL,
   `purchase_id` INT DEFAULT NULL,
-  `amount` DECIMAL(12,2) NOT NULL,
+  `amount` DECIMAL(14,2) NOT NULL,
   `payment_method` VARCHAR(50) NOT NULL,
   `status` ENUM('COMPLETED', 'REVERSED') NOT NULL DEFAULT 'COMPLETED',
   `payment_date` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -519,8 +519,8 @@ CREATE TABLE `sales` (
   `customer_id` INT NOT NULL,
   `sale_date` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   `subtotal` DECIMAL(14,2) NOT NULL,
-  `tax_amount` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
-  `discount_amount` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  `tax_amount` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+  `discount_amount` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
   `grand_total` DECIMAL(14,2) NOT NULL,
   `original_grand_total` DECIMAL(14,2) DEFAULT NULL,
   `net_total` DECIMAL(14,2) DEFAULT NULL,
@@ -538,7 +538,7 @@ CREATE TABLE `sales` (
   `branch_id` INT NULL DEFAULT NULL,
   `shift_id` INT DEFAULT NULL,
   `delivery_status` VARCHAR(30) NOT NULL DEFAULT 'DELIVERED',
-  `loading_fee` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  `loading_fee` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
   -- Sale void (migration 014): grand_total/paid_amount/cogs/gross_profit
   -- stay as the pre-void snapshot; status='VOID' excludes the sale from
   -- revenue/profit/due aggregations, due_amount/net_total are zeroed by
@@ -593,8 +593,8 @@ CREATE TABLE `sale_items` (
   `product_id` INT NOT NULL,
   `quantity` DECIMAL(12,2) NOT NULL,
   `unit_cost` DECIMAL(14,4) NOT NULL,
-  `unit_price` DECIMAL(12,2) NOT NULL,
-  `discount` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  `unit_price` DECIMAL(14,2) NOT NULL,
+  `discount` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
   `order_discount_allocated` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
   `line_total` DECIMAL(14,2) NOT NULL,
   `line_profit` DECIMAL(14,2) NOT NULL,
@@ -604,7 +604,7 @@ CREATE TABLE `sale_items` (
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   INDEX `idx_sale_items_sale` (`sale_id`),
   INDEX `idx_sale_items_product` (`product_id`),
-  CONSTRAINT `fk_sale_items_sale` FOREIGN KEY (`sale_id`) REFERENCES `sales` (`id`) ON DELETE CASCADE,
+  CONSTRAINT `fk_sale_items_sale` FOREIGN KEY (`sale_id`) REFERENCES `sales` (`id`) ON DELETE RESTRICT,
   CONSTRAINT `fk_sale_items_product` FOREIGN KEY (`product_id`) REFERENCES `products` (`id`),
   CONSTRAINT `chk_sale_items_qty` CHECK (`quantity` > 0 AND `unit_price` >= 0 AND `discount` >= 0 AND `returned_quantity` >= 0 AND `returned_quantity` <= `quantity`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
@@ -623,8 +623,8 @@ CREATE TABLE `sale_delivery_logs` (
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   INDEX `idx_delivery_sale` (`sale_id`),
   INDEX `idx_delivery_item` (`sale_item_id`),
-  CONSTRAINT `fk_del_sale` FOREIGN KEY (`sale_id`) REFERENCES `sales` (`id`) ON DELETE CASCADE,
-  CONSTRAINT `fk_del_item` FOREIGN KEY (`sale_item_id`) REFERENCES `sale_items` (`id`) ON DELETE CASCADE,
+  CONSTRAINT `fk_del_sale` FOREIGN KEY (`sale_id`) REFERENCES `sales` (`id`) ON DELETE RESTRICT,
+  CONSTRAINT `fk_del_item` FOREIGN KEY (`sale_item_id`) REFERENCES `sale_items` (`id`) ON DELETE RESTRICT,
   CONSTRAINT `fk_del_recorded_by` FOREIGN KEY (`recorded_by`) REFERENCES `users` (`id`) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
@@ -671,13 +671,13 @@ CREATE TABLE `sales_return_items` (
   `sale_item_id` INT NOT NULL,
   `product_id` INT NOT NULL,
   `returned_quantity` DECIMAL(12,2) NOT NULL,
-  `unit_price` DECIMAL(12,2) NOT NULL,
+  `unit_price` DECIMAL(14,2) NOT NULL,
   `refund_line_total` DECIMAL(14,2) NOT NULL,
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   INDEX `idx_ret_items_return` (`return_id`),
   INDEX `idx_ret_items_sale_item` (`sale_item_id`),
   INDEX `idx_ret_items_product` (`product_id`),
-  CONSTRAINT `fk_ret_items_return` FOREIGN KEY (`return_id`) REFERENCES `sales_returns` (`id`) ON DELETE CASCADE,
+  CONSTRAINT `fk_ret_items_return` FOREIGN KEY (`return_id`) REFERENCES `sales_returns` (`id`) ON DELETE RESTRICT,
   CONSTRAINT `fk_ret_items_sale_item` FOREIGN KEY (`sale_item_id`) REFERENCES `sale_items` (`id`),
   CONSTRAINT `fk_ret_items_product` FOREIGN KEY (`product_id`) REFERENCES `products` (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
@@ -718,8 +718,8 @@ CREATE TABLE `inventory_batches` (
   `purchase_item_id` INT DEFAULT NULL,
   `batch_number` VARCHAR(100) NOT NULL,
   `unit_cost` DECIMAL(14,4) NOT NULL DEFAULT 0.0000,
-  `retail_selling_price` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
-  `wholesale_selling_price` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  `retail_selling_price` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+  `wholesale_selling_price` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
   `initial_quantity` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
   `remaining_quantity` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
   `received_date` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -749,13 +749,13 @@ CREATE TABLE `inventory_batch_transactions` (
   `quantity` DECIMAL(12,2) NOT NULL,
   `unit_cost` DECIMAL(14,4) NOT NULL,
   `cogs_unit_cost` DECIMAL(14,4) DEFAULT NULL,
-  `unit_price` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  `unit_price` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
   `remaining_quantity_after` DECIMAL(12,2) NOT NULL,
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   INDEX `idx_batch_tx_batch` (`batch_id`),
   INDEX `idx_batch_tx_ref` (`reference_type`, `reference_id`),
   INDEX `idx_batch_tx_sale_item` (`sale_item_id`),
-  CONSTRAINT `fk_batch_tx_batch` FOREIGN KEY (`batch_id`) REFERENCES `inventory_batches` (`id`) ON DELETE CASCADE,
+  CONSTRAINT `fk_batch_tx_batch` FOREIGN KEY (`batch_id`) REFERENCES `inventory_batches` (`id`) ON DELETE RESTRICT,
   CONSTRAINT `fk_batch_tx_sale_item` FOREIGN KEY (`sale_item_id`) REFERENCES `sale_items` (`id`) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
@@ -768,8 +768,8 @@ CREATE TABLE `product_price_history` (
   `old_cost` DECIMAL(14,4) NOT NULL DEFAULT 0.0000,
   `new_cost` DECIMAL(14,4) NOT NULL DEFAULT 0.00,
   `cost_change_percent` DECIMAL(8,2) NOT NULL DEFAULT 0.00,
-  `old_selling_price` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
-  `new_selling_price` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  `old_selling_price` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+  `new_selling_price` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
   `price_change_percent` DECIMAL(8,2) NOT NULL DEFAULT 0.00,
   `pricing_mode` VARCHAR(50) NOT NULL DEFAULT 'FIXED',
   `reason` TEXT NOT NULL,
@@ -794,6 +794,7 @@ CREATE TABLE `expenses` (
   `recorded_by` INT DEFAULT NULL,
   `branch_id` INT NULL,
   `drawer_expense_id` INT DEFAULT NULL,
+  `drawer_bypass_reason` VARCHAR(255) DEFAULT NULL,
   `idempotency_key` VARCHAR(128) NULL,
   `idempotency_request_hash` CHAR(64) NULL,
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -819,8 +820,8 @@ CREATE TABLE `quotations` (
   `project_title` VARCHAR(200) DEFAULT NULL,
   `valid_until` DATE DEFAULT NULL,
   `subtotal` DECIMAL(14,2) NOT NULL,
-  `discount_amount` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
-  `loading_fee` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+  `discount_amount` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+  `loading_fee` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
   `grand_total` DECIMAL(14,2) NOT NULL,
   `status` ENUM('DRAFT', 'SENT', 'ACCEPTED', 'CONVERTED', 'EXPIRED') NOT NULL DEFAULT 'SENT',
   `notes` TEXT DEFAULT NULL,
@@ -848,7 +849,7 @@ CREATE TABLE `quotation_items` (
   `quotation_id` INT NOT NULL,
   `product_id` INT NOT NULL,
   `quantity` DECIMAL(12,2) NOT NULL,
-  `unit_price` DECIMAL(12,2) NOT NULL,
+  `unit_price` DECIMAL(14,2) NOT NULL,
   `line_total` DECIMAL(14,2) NOT NULL,
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   INDEX `idx_quotation_items_q` (`quotation_id`),
@@ -1060,7 +1061,7 @@ CREATE TABLE `purchase_return_items` (
   `batch_id` INT DEFAULT NULL,
   `product_id` INT NOT NULL,
   `quantity` DECIMAL(12,2) NOT NULL,
-  `unit_cost` DECIMAL(12,2) NOT NULL,
+  `unit_cost` DECIMAL(14,4) NOT NULL,
   `line_total` DECIMAL(14,2) NOT NULL,
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   INDEX `idx_purchase_return_items_return` (`return_id`),
@@ -1205,7 +1206,7 @@ CREATE TABLE `paint_card_returns` (
   `supplier_id` INT NOT NULL,
   `branch_id` INT NOT NULL,
   `shift_id` INT DEFAULT NULL,
-  `card_amount` DECIMAL(12,2) NOT NULL,
+  `card_amount` DECIMAL(14,2) NOT NULL,
   `card_number` VARCHAR(100) DEFAULT NULL,
   `paid_to_name` VARCHAR(150) NOT NULL,
   `paid_to_mobile` VARCHAR(20) NOT NULL,
@@ -1239,7 +1240,7 @@ CREATE TABLE `paint_card_claim_settlements` (
   `supplier_id` INT NOT NULL,
   `branch_id` INT NOT NULL,
   `shift_id` INT DEFAULT NULL,
-  `amount` DECIMAL(12,2) NOT NULL,
+  `amount` DECIMAL(14,2) NOT NULL,
   `method` ENUM('Cash', 'Bank', 'Adjusted in Purchase Bill') NOT NULL DEFAULT 'Cash',
   `status` ENUM('ACTIVE', 'REVERSED') NOT NULL DEFAULT 'ACTIVE',
   `settlement_date` DATE NOT NULL,
@@ -1281,7 +1282,7 @@ CREATE TABLE `hawala_payments` (
   `receiver_mobile` VARCHAR(20) NOT NULL,
   `receiver_cnic` VARCHAR(255) DEFAULT NULL,
   `receiver_cnic_hash` CHAR(64) DEFAULT NULL,
-  `amount` DECIMAL(12,2) NOT NULL,
+  `amount` DECIMAL(14,2) NOT NULL,
   `payment_date` DATE NOT NULL,
   `status` ENUM('ACTIVE', 'VOID') NOT NULL DEFAULT 'ACTIVE',
   `void_reason` VARCHAR(255) DEFAULT NULL,
@@ -1311,7 +1312,7 @@ CREATE TABLE `hawala_client_funds` (
   `branch_id` INT NOT NULL,
   `shift_id` INT DEFAULT NULL,
   `type` ENUM('ADVANCE', 'SETTLEMENT') NOT NULL,
-  `amount` DECIMAL(12,2) NOT NULL,
+  `amount` DECIMAL(14,2) NOT NULL,
   `method` ENUM('Cash', 'Bank') NOT NULL DEFAULT 'Cash',
   `status` ENUM('ACTIVE', 'REVERSED') NOT NULL DEFAULT 'ACTIVE',
   `fund_date` DATE NOT NULL,
@@ -1344,7 +1345,7 @@ CREATE TABLE `hawala_orders` (
   `id` INT AUTO_INCREMENT PRIMARY KEY,
   `branch_id` INT NOT NULL,
   `sender_name` VARCHAR(150) NOT NULL,
-  `total_amount` DECIMAL(12,2) NOT NULL,
+  `total_amount` DECIMAL(14,2) NOT NULL,
   `order_date` DATE NOT NULL,
   `note` VARCHAR(255) DEFAULT NULL,
   `status` ENUM('ACTIVE', 'VOID') NOT NULL DEFAULT 'ACTIVE',
@@ -1376,7 +1377,7 @@ CREATE TABLE `hawala_order_receivers` (
   `receiver_cnic` VARCHAR(255) DEFAULT NULL,
   `receiver_cnic_hash` CHAR(64) DEFAULT NULL,
   `receiver_address` VARCHAR(255) DEFAULT NULL,
-  `amount` DECIMAL(12,2) NOT NULL,
+  `amount` DECIMAL(14,2) NOT NULL,
   `status` ENUM('PENDING', 'PAID', 'VOID') NOT NULL DEFAULT 'PENDING',
   `paid_at` DATETIME DEFAULT NULL,
   `paid_by` INT DEFAULT NULL,
@@ -1396,8 +1397,20 @@ CREATE TABLE `hawala_order_receivers` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 
+-- 32f. RATE LIMIT BUCKETS (migration 034, SEC-10)
+-- DB-backed fixed-window throttle counters; bucket_key is a SHA-256
+-- hash, never a raw IP/user id. Rows are pruned opportunistically.
+DROP TABLE IF EXISTS `rate_limit_buckets`;
+CREATE TABLE `rate_limit_buckets` (
+  `bucket_key` CHAR(64) NOT NULL,
+  `window_start` INT UNSIGNED NOT NULL,
+  `hit_count` INT UNSIGNED NOT NULL DEFAULT 0,
+  PRIMARY KEY (`bucket_key`),
+  INDEX `idx_rate_limit_buckets_window` (`window_start`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 -- 33. SCHEMA MIGRATIONS (Migration tracking)
--- NOTE: Migrations 001-032 are pre-applied in fresh installs: their schema changes
+-- NOTE: Migrations 001-033 are pre-applied in fresh installs: their schema changes
 -- are already reflected in the table definitions above and their data changes in
 -- seed.sql, so they are recorded here as applied to keep the migrator in sync.
 -- DB-03 parity: migration 003's opening-batch INSERT only converts stock that
@@ -1452,7 +1465,10 @@ INSERT INTO `schema_migrations` (`migration`) VALUES
   ('029_hawala_receiver_cnic.sql'),
   ('030_hawala_payment_cnic.sql'),
   ('031_cnic_encryption.sql'),
-  ('032_medium_business_money_fixes.sql')
+  ('032_medium_business_money_fixes.sql'),
+  ('033_low_backend.sql'),
+  ('034_low_security.sql'),
+  ('035_low_business.sql')
 ON DUPLICATE KEY UPDATE `migration` = `migration`;
 
 SET FOREIGN_KEY_CHECKS = 1;

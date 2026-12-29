@@ -61,7 +61,6 @@ return [
     'app_name'        => 'Hardware Store POS & ERP',
     'timezone'        => $appTimezone,
     'session_lifetime'=> (int)(getenv('SESSION_LIFETIME') ?: 86400), // 24 hours in seconds
-    'migration_key'   => getenv('MIGRATION_KEY') ?: null, // No default: unset disables web migration access
     'upload_dir'      => __DIR__ . '/../uploads',
     'upload_url'      => rtrim($uploadUrl, '/'),
     'cors' => [

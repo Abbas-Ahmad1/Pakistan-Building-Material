@@ -204,7 +204,7 @@ class CashDrawerController
         $openingNotes = trim((string)$openingNotesRaw) ?: null;
 
         if ($openingFloat < 0) {
-            Response::error('Opening balance cannot be negative.', 400);
+            Response::error('Opening balance cannot be negative.', 422);
             return;
         }
 
@@ -316,12 +316,12 @@ class CashDrawerController
         $shiftId = (int)$request->body('shift_id', 0);
 
         if ($amount <= 0) {
-            Response::error('Expense amount must be greater than zero.', 400);
+            Response::error('Expense amount must be greater than zero.', 422);
             return;
         }
 
         if ($note === '') {
-            Response::error('A reason or description for the petty cash expense is required.', 400);
+            Response::error('A reason or description for the petty cash expense is required.', 422);
             return;
         }
         // Drawer petty cash is a cash expense: cashier cap Rs. 5,000
@@ -375,7 +375,7 @@ class CashDrawerController
         }
 
         if ($shiftId <= 0) {
-            Response::error('No active cash drawer shift found. Please open a shift first.', 400);
+            Response::error('No active cash drawer shift found. Please open a shift first.', 409);
             return;
         }
 
@@ -485,7 +485,7 @@ class CashDrawerController
                 }
             }
             error_log("Failed to record drawer expense: " . $e->getMessage());
-            Response::error('Unable to record drawer expense. Please try again.', 400);
+            Response::error('Unable to record drawer expense. Please try again.', 500);
         }
     }
 
@@ -619,7 +619,7 @@ class CashDrawerController
         } catch (\Throwable $e) {
             Database::rollBack();
             error_log("Failed to close cash drawer: " . $e->getMessage());
-            Response::error('Unable to close cash drawer. Please check values and try again.', 400);
+            Response::error('Unable to close cash drawer. Please check values and try again.', 500);
         }
     }
 

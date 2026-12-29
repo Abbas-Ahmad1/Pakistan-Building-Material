@@ -57,10 +57,12 @@ export const ZakatCalculatorView: React.FC = () => {
   const [notes, setNotes] = useState('');
 
   // Silver rate (Rs./gram) is editable — market rate changes, so the
-  // Nisab must not be hard-coded. Loaded from the backend
-  // (settings silver_rate_per_gram, fallback Rs. 260/g) and saved back
-  // to settings on Save. Nisab = 612.36g (52.5 tolas) x rate.
-  const [silverRatePerGram, setSilverRatePerGram] = useState(260);
+  // Nisab must not be hard-coded (FE-10). Starts at 0 (no invented
+  // fallback rate) and is loaded from the backend
+  // (settings silver_rate_per_gram via /api/zakat/calculate), then saved
+  // back to settings on Save. Until a real rate loads, the >0 validation
+  // below blocks saving and says why. Nisab = 612.36g (52.5 tolas) x rate.
+  const [silverRatePerGram, setSilverRatePerGram] = useState(0);
   const nisabSilver = Math.round(612.36 * (Number(silverRatePerGram) || 0) * 100) / 100;
   const [zakatRate, setZakatRate] = useState(2.5);
 

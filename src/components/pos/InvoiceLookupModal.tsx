@@ -254,7 +254,8 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
     }
 
     try {
-      // POST /api/sales/{id}/pay (alias of /payments) accepts
+      // POST /api/sales/{id}/payments (canonical route; the old /pay
+      // alias is no longer used by the frontend) accepts
       // { amount, payment_method, reference_no?, notes? } and returns the
       // flat payment result, not a full Sale.
       const res = await apiRequest<{
@@ -266,7 +267,7 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
         due_amount: number;
         payment_status: string;
         new_balance: number;
-      }>(`/api/sales/${currentSale.id}/pay`, {
+      }>(`/api/sales/${currentSale.id}/payments`, {
         method: 'POST',
         headers: {
           'Idempotency-Key': idempotencyKeyFor(
@@ -430,6 +431,14 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
 
   // Process Item Returns & Inventory Restock
   const handleProcessReturn = async () => {
+    // FE-07: returns are ADMIN-only on the backend
+    // (SalesController::returns requireAdmin -> 403). Never let a
+    // cashier fill the whole form only to be rejected at submit.
+    if (!isAdmin) {
+      setReturnError('Returns are ADMIN only. Please ask an ADMIN to process this return.');
+      setErrorMessage('Returns are ADMIN only. Please ask an ADMIN to process this return.');
+      return;
+    }
     if (currentSale?.status === 'VOID') {
       setErrorMessage('This sale is VOID. Returns cannot be processed against it.');
       return;
@@ -886,8 +895,14 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
 
                   <button
                     type="button"
-                    disabled={isVoidSale}
-                    title={isVoidSale ? 'Disabled: this sale is VOID' : undefined}
+                    disabled={isVoidSale || !isAdmin}
+                    title={
+                      isVoidSale
+                        ? 'Disabled: this sale is VOID'
+                        : !isAdmin
+                          ? 'Returns are ADMIN only. Please ask an ADMIN to process a return.'
+                          : undefined
+                    }
                     onClick={() => setActiveTab('returns')}
                     className={`shrink-0 whitespace-nowrap px-3.5 py-1.5 rounded-lg text-xs font-bold flex items-center space-x-1.5 transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
                       activeTab === 'returns'
@@ -896,7 +911,7 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                     }`}
                   >
                     <RotateCcw className="w-3.5 h-3.5" />
-                    <span>Return / Edit Items</span>
+                    <span>Return / Edit Items{!isAdmin ? ' (Admin only)' : ''}</span>
                   </button>
 
                   {currentSale.returns && currentSale.returns.length > 0 && (
@@ -939,6 +954,15 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                   </button>
                 </div>
               </div>
+
+              {!isAdmin && !isVoidSale && (
+                <div className="px-4 pt-3">
+                  <p className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-900">
+                    Returns are ADMIN only. You can view this bill, take payment and manage
+                    delivery; please ask an ADMIN to process a return.
+                  </p>
+                </div>
+              )}
 
               {/* VOID sale opened directly on an action tab (e.g. Delivery) */}
               {isVoidSale && (activeTab === 'payment' || activeTab === 'delivery' || activeTab === 'returns') && (
@@ -1043,13 +1067,19 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                       </button>
                       <button
                         type="button"
-                        disabled={isVoidSale}
-                        title={isVoidSale ? 'Disabled: this sale is VOID' : undefined}
+                        disabled={isVoidSale || !isAdmin}
+                        title={
+                          isVoidSale
+                            ? 'Disabled: this sale is VOID'
+                            : !isAdmin
+                              ? 'Returns are ADMIN only. Please ask an ADMIN to process a return.'
+                              : undefined
+                        }
                         onClick={() => setActiveTab('returns')}
                         className="px-3.5 py-2 bg-stone-100 hover:bg-stone-200 disabled:opacity-40 disabled:cursor-not-allowed text-stone-700 rounded-lg text-xs font-bold flex items-center space-x-1.5 transition-colors"
                       >
                         <RotateCcw className="w-4 h-4" />
-                        <span>Return Items</span>
+                        <span>Return Items{!isAdmin ? ' (Admin only)' : ''}</span>
                       </button>
                     </div>
                   </div>
@@ -1390,8 +1420,27 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                 </div>
               )}
 
+              {/* Cashier opened directly on the returns tab */}
+              {activeTab === 'returns' && !isVoidSale && !isAdmin && (
+                <div className="p-8 text-center text-stone-500 space-y-2">
+                  <ShieldCheck className="w-8 h-8 mx-auto text-amber-700" />
+                  <p className="font-bold text-stone-800 text-sm">Returns are ADMIN only</p>
+                  <p className="text-xs">
+                    Please ask an ADMIN to process this return. You can still view the bill,
+                    take payment and manage delivery from the other tabs.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('details')}
+                    className="px-4 py-2 bg-stone-800 hover:bg-stone-900 text-white rounded-lg text-xs font-bold transition-colors"
+                  >
+                    View Bill Items
+                  </button>
+                </div>
+              )}
+
               {/* Tab 3: Sales Return & Refund Management */}
-              {activeTab === 'returns' && !isVoidSale && (
+              {activeTab === 'returns' && !isVoidSale && isAdmin && (
                 <div className="p-4 flex-1 flex flex-col space-y-4">
                   {/* Explanation Banner */}
                   <div className="p-3 bg-amber-50/80 border border-amber-200 rounded-lg text-xs text-amber-900 flex items-start space-x-2">

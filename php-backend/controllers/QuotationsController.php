@@ -170,6 +170,14 @@ class QuotationsController
             ? $columnFee
             : self::loadingFeeFromNotes($quote['notes'] ?? null);
         $quote['notes'] = self::notesWithoutLoadingMarker($quote['notes'] ?? null);
+        // BIZ-19: a loading-fee estimate may be created by a cashier,
+        // but only an ADMIN may convert it (cashier caps at convert).
+        // Say so on every quote payload instead of letting the cashier
+        // discover it as a dead-end error inside the convert modal.
+        $quote['requires_admin_conversion'] = $quote['loading_fee'] > 0.005;
+        $quote['conversion_note'] = $quote['requires_admin_conversion']
+            ? 'This estimate includes a loading fee, so an ADMIN must convert it to a sale. A cashier cannot convert it.'
+            : null;
         $quote['subtotal'] = (float)($quote['subtotal'] ?? 0);
         $quote['discount_amount'] = (float)($quote['discount_amount'] ?? 0);
         if ($session !== null && !self::isAdmin($session)) {
@@ -229,6 +237,10 @@ class QuotationsController
             'grand_total' => (float)$existing['grand_total'],
             'status' => $existing['status'],
             'branch_id' => $existing['branch_id'] !== null ? (int)$existing['branch_id'] : null,
+            'requires_admin_conversion' => (float)$existing['loading_fee'] > 0.005,
+            'conversion_note' => (float)$existing['loading_fee'] > 0.005
+                ? 'This estimate includes a loading fee, so an ADMIN must convert it to a sale. A cashier cannot convert it.'
+                : null,
             'idempotent_replay' => true,
         ], 'Quotation already recorded. Returning the original quotation.', 200);
         return true; // unreachable: Response::success exits
@@ -441,7 +453,7 @@ class QuotationsController
 
         $items = $request->body('items', []);
         if (empty($items) || !is_array($items)) {
-            Response::error('Quotation must contain at least one item.', 400);
+            Response::error('Quotation must contain at least one item.', 422);
             return;
         }
         if (count($items) > 100) {
@@ -791,7 +803,13 @@ class QuotationsController
                     ? round($grandTotal * $taxRate / (100 + $taxRate), 2) : 0.00,
                 'status' => $status,
                 'branch_id' => $branchId,
-            ], 'Quotation created successfully', 201);
+                'requires_admin_conversion' => $loadingFee > 0.005,
+                'conversion_note' => $loadingFee > 0.005
+                    ? 'This estimate includes a loading fee, so an ADMIN must convert it to a sale. A cashier cannot convert it.'
+                    : null,
+            ], $loadingFee > 0.005 && !self::isAdmin($session)
+                ? 'Quotation created successfully. It includes a loading fee, so an ADMIN must convert it to a sale.'
+                : 'Quotation created successfully', 201);
         } catch (\PDOException $e) {
             Database::rollBack();
             foreach ($publicLocks as $lockName) {
@@ -1076,7 +1094,7 @@ class QuotationsController
 
             if (empty($items)) {
                 Database::rollBack();
-                Response::error('Quotation has no items to convert.', 400);
+                Response::error('Quotation has no items to convert.', 422);
                 return;
             }
             // F-17: a product discontinued after quoting cannot be
@@ -1677,7 +1695,7 @@ class QuotationsController
             }
             if (str_starts_with($msg, 'Insufficient stock')
                 || str_starts_with($msg, 'Insufficient branch stock')) {
-                Response::error($msg, 400);
+                Response::error($msg, 409); // BE-09 insufficient stock = state conflict
                 return;
             }
             if (str_starts_with($msg, 'Quotation discount exceeds the goods total')) {

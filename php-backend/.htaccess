@@ -35,7 +35,7 @@
     # --- Deny sensitive files/directories (before any pass-through) ---
     # Source/config/migration/backup directories: never web-accessible,
     # even though index.php includes files from them server-side.
-    RewriteRule ^(?:config|core|controllers|migrations|scripts|backups)(?:/|$) - [F,L]
+    RewriteRule ^(?:config|core|controllers|migrations|scripts|backups|storage)(?:/|$) - [F,L]
     # Dotfiles anywhere under the backend: .env, .env.example, .htaccess,
     # uploads/.htaccess, VCS leftovers.
     RewriteRule (^|/)\. - [F,L]
