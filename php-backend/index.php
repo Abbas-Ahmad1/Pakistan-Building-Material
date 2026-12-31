@@ -77,6 +77,7 @@ use App\Controllers\ExpensesController;
 use App\Controllers\PaintCardsController;
 use App\Controllers\HawalaController;
 use App\Controllers\HawalaFormController;
+use App\Controllers\RiyalController;
 use App\Controllers\LoadingFeesController;
 use App\Controllers\GeneralUdhaarController;
 use App\Controllers\ReportsController;
@@ -239,6 +240,7 @@ $router->get('/api/branches/analytics/comparison', [BranchesController::class, '
 $router->get('/api/branches/transfers/list', [BranchesController::class, 'transfersList']);
 $router->get('/api/branches/transfers', [BranchesController::class, 'transfersList']);
 $router->post('/api/branches/transfers', [BranchesController::class, 'transfer']);
+$router->post('/api/branches/transfers/{id}/reverse', [BranchesController::class, 'reverseTransfer']);
 $router->get('/api/branches', [BranchesController::class, 'index']);
 $router->get('/api/branches/{id}', [BranchesController::class, 'show']);
 $router->post('/api/branches', [BranchesController::class, 'store']);
@@ -298,6 +300,10 @@ $router->post('/api/hawala/requests/{id}/approve', [HawalaFormController::class,
 $router->post('/api/hawala/requests/{id}/reject', [HawalaFormController::class, 'rejectRequest']);
 $router->get('/api/public/hawala-form/{token}', [HawalaFormController::class, 'publicInfo']);
 $router->post('/api/public/hawala-form/{token}', [HawalaFormController::class, 'publicSubmit']);
+// Riyal received/sold + profit (migration 043, ADMIN only, no drawer)
+$router->get('/api/hawala/riyal', [RiyalController::class, 'index']);
+$router->post('/api/hawala/riyal', [RiyalController::class, 'store']);
+$router->post('/api/hawala/riyal/{id}/void', [RiyalController::class, 'void']);
 
 // Loading / Unloading Routes (mazdoor fee = customer-paid amanat, not income)
 $router->get('/api/loading-fees', [LoadingFeesController::class, 'index']);

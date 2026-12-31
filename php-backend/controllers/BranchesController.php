@@ -799,7 +799,7 @@ class BranchesController
                 ) VALUES (?, ?, 'TRANSFER', ?, ?, ?, ?, ?, ?, ?, ?)
             ");
             $batchStmt = $pdo->prepare("
-                SELECT id, supplier_id, purchase_id, batch_number, unit_cost,
+                SELECT id, supplier_id, purchase_id, purchase_item_id, batch_number, unit_cost,
                        retail_selling_price, wholesale_selling_price,
                        remaining_quantity, received_date
                 FROM inventory_batches
@@ -816,6 +816,17 @@ class BranchesController
                     unit_cost, retail_selling_price, wholesale_selling_price,
                     initial_quantity, remaining_quantity, received_date, notes
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ");
+            // M-20 (migration 041): record every moved slice so a
+            // later reversal can restore the exact layers/costs
+            // instead of re-running FIFO at the destination.
+            $layerIns = $pdo->prepare("
+                INSERT INTO stock_transfer_batch_layers (
+                    transfer_id, product_id, source_batch_id, destination_batch_id,
+                    supplier_id, purchase_id, purchase_item_id, batch_number,
+                    unit_cost, retail_selling_price, wholesale_selling_price,
+                    quantity, received_date
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ");
 
             foreach ($qtyByProduct as $pId => $qty) {
@@ -846,6 +857,13 @@ class BranchesController
                         $move, $move, $batch['received_date'],
                         "Transferred from Branch #{$fromBranchId} (Transfer #{$transferNumber})",
                     ]);
+                    $layerIns->execute([
+                        $transferId, $pId, $batch['id'], (int)$pdo->lastInsertId(),
+                        $batch['supplier_id'], $batch['purchase_id'], $batch['purchase_item_id'] ?? null,
+                        $batch['batch_number'], $batch['unit_cost'],
+                        $batch['retail_selling_price'], $batch['wholesale_selling_price'],
+                        $move, $batch['received_date'],
+                    ]);
                     $weightedCost += $move * (float)$batch['unit_cost'];
                     $remaining -= $move;
                 }
@@ -856,11 +874,18 @@ class BranchesController
                     $legacyRetail = (float)($prod['selling_price'] ?? 0);
                     $legacyWholesale = (float)($prod['wholesale_price'] ?? 0) > 0
                         ? (float)$prod['wholesale_price'] : $legacyRetail;
+                    $legacyReceivedDate = date('Y-m-d H:i:s');
                     $batchIns->execute([
                         $pId, $toBranchId, null, null,
                         'TRF-' . $transferNumber, $legacyCost, $legacyRetail, $legacyWholesale,
-                        $remaining, $remaining, date('Y-m-d H:i:s'),
+                        $remaining, $remaining, $legacyReceivedDate,
                         "Transferred from Branch #{$fromBranchId} without batch cover (Transfer #{$transferNumber})",
+                    ]);
+                    $layerIns->execute([
+                        $transferId, $pId, null, (int)$pdo->lastInsertId(),
+                        null, null, null,
+                        'TRF-' . $transferNumber, $legacyCost, $legacyRetail, $legacyWholesale,
+                        $remaining, $legacyReceivedDate,
                     ]);
                     $weightedCost += $remaining * $legacyCost;
                 }
@@ -925,6 +950,545 @@ class BranchesController
     }
 
     /**
+     * POST /api/branches/transfers/{id}/reverse (M-20, ADMIN only)
+     *
+     * Reverses a COMPLETED transfer exactly: creates a linked
+     * reversal transfer (branches swapped, reversal_of_id -> the
+     * original), marks the original REVERSED, deducts the exact
+     * batch layers that arrived at the destination and restores
+     * them at the source (incrementing the original source batch
+     * when it still exists unchanged, otherwise recreating the
+     * layer from its snapshot at the same batch number/cost/
+     * prices/received date). Global product stock is unchanged.
+     *
+     * Blocked 409 with NO partial writes (one transaction, row
+     * locks) when: already reversed, the row is itself a reversal,
+     * not COMPLETED, either branch is not ACTIVE, destination
+     * branch stock is below the transferred quantity, or any
+     * destination layer is missing/partly consumed/cost-changed.
+     * Transfers made before migration 041 have no layer rows; for
+     * those the destination batches stamped "(Transfer #<number>)"
+     * in their notes must still be fully intact (remaining ==
+     * initial, sums matching the items exactly) or reversal blocks.
+     */
+    public function reverseTransfer(Request $request, array $params = []): void
+    {
+        $session = Auth::requireAuth($request);
+        Auth::requireAdmin($session);
+        $id = (int)($params['id'] ?? 0);
+        $reason = trim((string)$request->stringBody('reason', ''));
+        if (strlen($reason) > 500) {
+            Response::error('Reversal reason must be 500 characters or less.', 422);
+            return;
+        }
+        if ($id <= 0) {
+            Response::error('Transfer not found.', 404);
+            return;
+        }
+
+        $pdo = Database::getConnection();
+        Database::beginTransaction();
+        try {
+            $trfStmt = $pdo->prepare("
+                SELECT id, transfer_number, from_branch_id, to_branch_id,
+                       status, reversal_of_id, reversed_at
+                FROM stock_transfers WHERE id = ? FOR UPDATE
+            ");
+            $trfStmt->execute([$id]);
+            $transfer = $trfStmt->fetch(PDO::FETCH_ASSOC);
+            if (!$transfer) {
+                throw new \Exception('TRANSFER_REV_404: Transfer not found.');
+            }
+            $transferNumber = (string)$transfer['transfer_number'];
+            if ($transfer['reversal_of_id'] !== null) {
+                throw new \Exception(
+                    "TRANSFER_REV_409: Transfer {$transferNumber} is itself a reversal and cannot be reversed. "
+                    . 'Make a new stock transfer instead if the stock must move again.'
+                );
+            }
+            if ($transfer['status'] === 'REVERSED' || $transfer['reversed_at'] !== null) {
+                $revStmt = $pdo->prepare(
+                    "SELECT transfer_number FROM stock_transfers WHERE reversal_of_id = ?"
+                );
+                $revStmt->execute([$id]);
+                $existing = $revStmt->fetchColumn();
+                throw new \Exception(
+                    "TRANSFER_REV_409: Transfer {$transferNumber} has already been reversed"
+                    . ($existing !== false ? " by reversal {$existing}" : '')
+                    . '. It cannot be reversed again.'
+                );
+            }
+            if ($transfer['status'] !== 'COMPLETED') {
+                throw new \Exception(
+                    "TRANSFER_REV_409: Only a COMPLETED transfer can be reversed; "
+                    . "{$transferNumber} is {$transfer['status']}."
+                );
+            }
+            // Belt and braces beside the status check (the UNIQUE
+            // index on reversal_of_id is the final backstop).
+            $dupStmt = $pdo->prepare(
+                "SELECT transfer_number FROM stock_transfers WHERE reversal_of_id = ?"
+            );
+            $dupStmt->execute([$id]);
+            $dup = $dupStmt->fetchColumn();
+            if ($dup !== false) {
+                throw new \Exception(
+                    "TRANSFER_REV_409: Transfer {$transferNumber} has already been reversed by reversal {$dup}. "
+                    . 'It cannot be reversed again.'
+                );
+            }
+
+            $fromBranchId = (int)$transfer['from_branch_id'];
+            $toBranchId = (int)$transfer['to_branch_id'];
+
+            // Lock both branches in id order (same order transfer()
+            // uses, so transfers and reversals cannot deadlock).
+            $branchLockOrder = [$fromBranchId, $toBranchId];
+            sort($branchLockOrder);
+            foreach ($branchLockOrder as $bid) {
+                $bStmt = $pdo->prepare("SELECT status FROM branches WHERE id = ? FOR UPDATE");
+                $bStmt->execute([$bid]);
+                if ($bStmt->fetchColumn() !== 'ACTIVE') {
+                    throw new \Exception(
+                        'TRANSFER_REV_409: Both branches must exist and be ACTIVE to reverse this transfer. '
+                        . 'Reactivate the branch first, then reverse.'
+                    );
+                }
+            }
+
+            // Items aggregated per product (old rows could repeat a
+            // product), in deterministic product order.
+            $itemStmt = $pdo->prepare("
+                SELECT sti.product_id, SUM(sti.quantity) AS quantity,
+                       COALESCE(p.name, CONCAT('Product #', sti.product_id)) AS product_name
+                FROM stock_transfer_items sti
+                LEFT JOIN products p ON p.id = sti.product_id
+                WHERE sti.transfer_id = ?
+                GROUP BY sti.product_id, p.name
+                ORDER BY sti.product_id ASC
+            ");
+            $itemStmt->execute([$id]);
+            $qtyByProduct = [];
+            $nameByProduct = [];
+            foreach ($itemStmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+                $qtyByProduct[(int)$row['product_id']] = round((float)$row['quantity'], 2);
+                $nameByProduct[(int)$row['product_id']] = (string)$row['product_name'];
+            }
+            if ($qtyByProduct === []) {
+                throw new \Exception(
+                    "TRANSFER_REV_409: Transfer {$transferNumber} has no items, so there is nothing to reverse."
+                );
+            }
+
+            // Lock branch stock rows (branch id, then product id)
+            // and prove the destination still holds the quantity.
+            $stockStmt = $pdo->prepare(
+                "SELECT current_stock FROM branch_stocks
+                 WHERE branch_id = ? AND product_id = ? FOR UPDATE"
+            );
+            $stockBefore = [];
+            foreach ($branchLockOrder as $bid) {
+                foreach ($qtyByProduct as $pId => $qty) {
+                    $stockStmt->execute([$bid, $pId]);
+                    $current = $stockStmt->fetchColumn();
+                    $stockBefore[$bid][$pId] = $current === false ? 0.0 : (float)$current;
+                }
+            }
+            foreach ($qtyByProduct as $pId => $qty) {
+                $available = $stockBefore[$toBranchId][$pId];
+                if ($available + 0.0001 < $qty) {
+                    throw new \Exception(
+                        "TRANSFER_REV_409: Cannot reverse {$transferNumber}: destination branch stock of "
+                        . "{$nameByProduct[$pId]} is only {$available}, but the transfer moved {$qty}. "
+                        . 'Some of this stock has already been sold or moved, so exact reversal is impossible. '
+                        . 'Nothing was changed.'
+                    );
+                }
+            }
+
+            // Resolve the exact layers to take back.
+            $layerStmt = $pdo->prepare("
+                SELECT id, product_id, source_batch_id, destination_batch_id,
+                       supplier_id, purchase_id, purchase_item_id, batch_number,
+                       unit_cost, retail_selling_price, wholesale_selling_price,
+                       quantity, received_date
+                FROM stock_transfer_batch_layers
+                WHERE transfer_id = ?
+                ORDER BY product_id ASC, id ASC
+                FOR UPDATE
+            ");
+            $layerStmt->execute([$id]);
+            $layers = $layerStmt->fetchAll(PDO::FETCH_ASSOC);
+            if ($layers !== []) {
+                $layerQtyByProduct = [];
+                foreach ($layers as $layer) {
+                    $lp = (int)$layer['product_id'];
+                    $layerQtyByProduct[$lp] = round(($layerQtyByProduct[$lp] ?? 0) + (float)$layer['quantity'], 2);
+                }
+                foreach ($qtyByProduct as $pId => $qty) {
+                    if (abs(($layerQtyByProduct[$pId] ?? 0) - $qty) > 0.0001) {
+                        throw new \Exception(
+                            "TRANSFER_REV_409: Cannot reverse {$transferNumber}: the recorded batch layers for "
+                            . "{$nameByProduct[$pId]} do not add up to the transferred quantity {$qty}, "
+                            . 'so exact reversal is impossible. Nothing was changed.'
+                        );
+                    }
+                }
+            } else {
+                // Pre-041 transfer: no layer ledger. The destination
+                // batches transfer() created are stamped with this
+                // transfer number in their notes; they must still be
+                // fully intact and sum exactly to the items.
+                $productIds = array_keys($qtyByProduct);
+                $placeholders = implode(',', array_fill(0, count($productIds), '?'));
+                $legacyStmt = $pdo->prepare("
+                    SELECT id, product_id, supplier_id, purchase_id, purchase_item_id,
+                           batch_number, unit_cost, retail_selling_price,
+                           wholesale_selling_price, initial_quantity,
+                           remaining_quantity, received_date
+                    FROM inventory_batches
+                    WHERE branch_id = ? AND product_id IN ({$placeholders})
+                      AND notes LIKE 'Transferred from Branch #%'
+                      AND LOCATE(?, notes) > 0
+                    ORDER BY id ASC
+                    FOR UPDATE
+                ");
+                $legacyStmt->execute(array_merge(
+                    [$toBranchId],
+                    $productIds,
+                    ['(Transfer #' . $transferNumber . ')']
+                ));
+                $legacyByProduct = [];
+                foreach ($legacyStmt->fetchAll(PDO::FETCH_ASSOC) as $batch) {
+                    $legacyByProduct[(int)$batch['product_id']][] = $batch;
+                }
+                foreach ($qtyByProduct as $pId => $qty) {
+                    $batches = $legacyByProduct[$pId] ?? [];
+                    $initialSum = 0.0;
+                    foreach ($batches as $batch) {
+                        $initialSum = round($initialSum + (float)$batch['initial_quantity'], 2);
+                    }
+                    if (abs($initialSum - $qty) > 0.0001) {
+                        throw new \Exception(
+                            "TRANSFER_REV_409: Cannot reverse {$transferNumber}: the exact batch layers for "
+                            . "{$nameByProduct[$pId]} at the destination branch could not be identified "
+                            . "(found {$initialSum} of {$qty}). The stock may already have been sold, moved "
+                            . 'or adjusted, so exact reversal is impossible. Nothing was changed.'
+                        );
+                    }
+                    foreach ($batches as $batch) {
+                        if (abs((float)$batch['remaining_quantity'] - (float)$batch['initial_quantity']) > 0.0001) {
+                            throw new \Exception(
+                                "TRANSFER_REV_409: Cannot reverse {$transferNumber}: batch {$batch['batch_number']} "
+                                . "of {$nameByProduct[$pId]} at the destination branch has "
+                                . "{$batch['remaining_quantity']} left of the {$batch['initial_quantity']} that arrived. "
+                                . 'Some of this stock has already been sold or moved, so exact reversal is '
+                                . 'impossible. Nothing was changed.'
+                            );
+                        }
+                        $layers[] = [
+                            'product_id' => $pId,
+                            'source_batch_id' => null,
+                            'destination_batch_id' => (int)$batch['id'],
+                            'supplier_id' => $batch['supplier_id'],
+                            'purchase_id' => $batch['purchase_id'],
+                            'purchase_item_id' => $batch['purchase_item_id'],
+                            'batch_number' => $batch['batch_number'],
+                            'unit_cost' => $batch['unit_cost'],
+                            'retail_selling_price' => $batch['retail_selling_price'],
+                            'wholesale_selling_price' => $batch['wholesale_selling_price'],
+                            'quantity' => $batch['initial_quantity'],
+                            'received_date' => $batch['received_date'],
+                        ];
+                    }
+                }
+            }
+
+            // Lock every involved batch (destination layers and the
+            // original source batches) in id order, then validate
+            // the destination layers are still whole.
+            $batchIds = [];
+            foreach ($layers as $layer) {
+                if ($layer['destination_batch_id'] !== null) {
+                    $batchIds[(int)$layer['destination_batch_id']] = true;
+                }
+                if ($layer['source_batch_id'] !== null) {
+                    $batchIds[(int)$layer['source_batch_id']] = true;
+                }
+            }
+            $batchById = [];
+            if ($batchIds !== []) {
+                $ids = array_keys($batchIds);
+                sort($ids);
+                $placeholders = implode(',', array_fill(0, count($ids), '?'));
+                $batchLockStmt = $pdo->prepare("
+                    SELECT id, product_id, branch_id, batch_number, unit_cost, remaining_quantity
+                    FROM inventory_batches WHERE id IN ({$placeholders})
+                    ORDER BY id ASC FOR UPDATE
+                ");
+                $batchLockStmt->execute($ids);
+                foreach ($batchLockStmt->fetchAll(PDO::FETCH_ASSOC) as $batch) {
+                    $batchById[(int)$batch['id']] = $batch;
+                }
+            }
+            $destDeductByBatch = [];
+            $weightedCostByProduct = [];
+            foreach ($layers as $layer) {
+                $pId = (int)$layer['product_id'];
+                $layerQty = round((float)$layer['quantity'], 2);
+                $destId = $layer['destination_batch_id'] !== null
+                    ? (int)$layer['destination_batch_id'] : 0;
+                $dest = $batchById[$destId] ?? null;
+                if ($dest === null
+                    || (int)$dest['product_id'] !== $pId
+                    || (int)$dest['branch_id'] !== $toBranchId) {
+                    throw new \Exception(
+                        "TRANSFER_REV_409: Cannot reverse {$transferNumber}: a batch layer of "
+                        . "{$nameByProduct[$pId]} is missing at the destination branch. "
+                        . 'The stock may already have been sold, moved or deleted, so exact reversal '
+                        . 'is impossible. Nothing was changed.'
+                    );
+                }
+                if ((string)$dest['batch_number'] !== (string)$layer['batch_number']
+                    || abs((float)$dest['unit_cost'] - (float)$layer['unit_cost']) > 0.00005) {
+                    throw new \Exception(
+                        "TRANSFER_REV_409: Cannot reverse {$transferNumber}: batch {$layer['batch_number']} of "
+                        . "{$nameByProduct[$pId]} at the destination branch no longer has its original cost, "
+                        . 'so exact reversal is impossible. Nothing was changed.'
+                    );
+                }
+                $destDeductByBatch[$destId] = round(($destDeductByBatch[$destId] ?? 0) + $layerQty, 2);
+                if ($destDeductByBatch[$destId] > (float)$dest['remaining_quantity'] + 0.0001) {
+                    throw new \Exception(
+                        "TRANSFER_REV_409: Cannot reverse {$transferNumber}: batch {$dest['batch_number']} of "
+                        . "{$nameByProduct[$pId]} at the destination branch has only "
+                        . "{$dest['remaining_quantity']} left, but the transfer brought {$layerQty}. "
+                        . 'Some of this stock has already been sold or moved, so exact reversal is '
+                        . 'impossible. Nothing was changed.'
+                    );
+                }
+                $weightedCostByProduct[$pId] = ($weightedCostByProduct[$pId] ?? 0)
+                    + $layerQty * (float)$layer['unit_cost'];
+            }
+
+            // All checks passed: write the reversal.
+            $reversalNotes = "Reversal of transfer {$transferNumber}"
+                . ($reason !== '' ? ". Reason: {$reason}" : '');
+            $insRev = $pdo->prepare("
+                INSERT INTO stock_transfers (
+                    transfer_number, from_branch_id, to_branch_id, transfer_date,
+                    status, reversal_of_id, notes, created_by
+                ) VALUES (?, ?, ?, NOW(), 'COMPLETED', ?, ?, ?)
+            ");
+            $insRev->execute([
+                'REV-TMP-' . bin2hex(random_bytes(8)),
+                $toBranchId, $fromBranchId, $id, $reversalNotes, $session['userId'],
+            ]);
+            $reversalId = (int)$pdo->lastInsertId();
+            $reversalNumber = 'REV-' . date('Ymd') . '-' . sprintf('%06d', $reversalId);
+            $pdo->prepare("UPDATE stock_transfers SET transfer_number = ? WHERE id = ?")
+                ->execute([$reversalNumber, $reversalId]);
+
+            $insRevItem = $pdo->prepare("
+                INSERT INTO stock_transfer_items (transfer_id, product_id, quantity)
+                VALUES (?, ?, ?)
+            ");
+            $deductDest = $pdo->prepare("
+                UPDATE branch_stocks SET current_stock = current_stock - ?
+                WHERE branch_id = ? AND product_id = ?
+            ");
+            $addSource = $pdo->prepare("
+                INSERT INTO branch_stocks (branch_id, product_id, current_stock, minimum_stock)
+                VALUES (?, ?, ?, 5.00)
+                ON DUPLICATE KEY UPDATE current_stock = current_stock + VALUES(current_stock)
+            ");
+            foreach ($qtyByProduct as $pId => $qty) {
+                $insRevItem->execute([$reversalId, $pId, $qty]);
+                $deductDest->execute([$qty, $toBranchId, $pId]);
+                $addSource->execute([$fromBranchId, $pId, $qty]);
+            }
+
+            $batchDec = $pdo->prepare(
+                "UPDATE inventory_batches SET remaining_quantity = remaining_quantity - ? WHERE id = ?"
+            );
+            $batchInc = $pdo->prepare(
+                "UPDATE inventory_batches SET remaining_quantity = remaining_quantity + ? WHERE id = ?"
+            );
+            $batchIns = $pdo->prepare("
+                INSERT INTO inventory_batches (
+                    product_id, branch_id, supplier_id, purchase_id, purchase_item_id,
+                    batch_number, unit_cost, retail_selling_price, wholesale_selling_price,
+                    initial_quantity, remaining_quantity, received_date, notes
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ");
+            $layerIns = $pdo->prepare("
+                INSERT INTO stock_transfer_batch_layers (
+                    transfer_id, product_id, source_batch_id, destination_batch_id,
+                    supplier_id, purchase_id, purchase_item_id, batch_number,
+                    unit_cost, retail_selling_price, wholesale_selling_price,
+                    quantity, received_date
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ");
+            // Snapshot references (supplier/purchase) may have been
+            // deleted since the transfer; restore them only when
+            // they still exist, never fail the reversal on an FK.
+            $refCache = [];
+            $validRef = function (string $table, mixed $refId) use ($pdo, &$refCache): ?int {
+                if ($refId === null || (int)$refId <= 0) {
+                    return null;
+                }
+                $refId = (int)$refId;
+                $key = $table . ':' . $refId;
+                if (!array_key_exists($key, $refCache)) {
+                    $stmt = $pdo->prepare("SELECT id FROM {$table} WHERE id = ?");
+                    $stmt->execute([$refId]);
+                    $refCache[$key] = $stmt->fetchColumn() !== false;
+                }
+                return $refCache[$key] ? $refId : null;
+            };
+
+            foreach ($layers as $layer) {
+                $pId = (int)$layer['product_id'];
+                $layerQty = round((float)$layer['quantity'], 2);
+                $destId = (int)$layer['destination_batch_id'];
+                $batchDec->execute([$layerQty, $destId]);
+
+                $sourceId = $layer['source_batch_id'] !== null
+                    ? (int)$layer['source_batch_id'] : 0;
+                $source = $batchById[$sourceId] ?? null;
+                if ($source !== null
+                    && (int)$source['product_id'] === $pId
+                    && (int)$source['branch_id'] === $fromBranchId
+                    && (string)$source['batch_number'] === (string)$layer['batch_number']
+                    && abs((float)$source['unit_cost'] - (float)$layer['unit_cost']) <= 0.00005) {
+                    // The original source batch is still there:
+                    // put the quantity back into that exact layer.
+                    $batchInc->execute([$layerQty, $sourceId]);
+                    $restoredId = $sourceId;
+                } else {
+                    $batchIns->execute([
+                        $pId, $fromBranchId,
+                        $validRef('suppliers', $layer['supplier_id']),
+                        $validRef('purchases', $layer['purchase_id']),
+                        $validRef('purchase_items', $layer['purchase_item_id']),
+                        $layer['batch_number'], $layer['unit_cost'],
+                        $layer['retail_selling_price'], $layer['wholesale_selling_price'],
+                        $layerQty, $layerQty, $layer['received_date'],
+                        "Restored by reversal {$reversalNumber} of original transfer "
+                        . "{$transferNumber} from Branch #{$toBranchId}",
+                    ]);
+                    $restoredId = (int)$pdo->lastInsertId();
+                }
+                $layerIns->execute([
+                    $reversalId, $pId, $destId, $restoredId,
+                    $layer['supplier_id'], $layer['purchase_id'], $layer['purchase_item_id'],
+                    $layer['batch_number'], $layer['unit_cost'],
+                    $layer['retail_selling_price'], $layer['wholesale_selling_price'],
+                    $layerQty, $layer['received_date'],
+                ]);
+            }
+
+            $invTx = $pdo->prepare("
+                INSERT INTO inventory_transactions (
+                    product_id, transaction_type, reference_type, reference_id,
+                    quantity, unit_cost, stock_before, stock_after, notes, created_by, branch_id
+                ) VALUES (?, ?, 'TRANSFER', ?, ?, ?, ?, ?, ?, ?, ?)
+            ");
+            foreach ($qtyByProduct as $pId => $qty) {
+                $unitCost = $qty > 0
+                    ? round(($weightedCostByProduct[$pId] ?? 0) / $qty, 4) : 0.0;
+                $destBefore = $stockBefore[$toBranchId][$pId];
+                $sourceBefore = $stockBefore[$fromBranchId][$pId];
+                $invTx->execute([
+                    $pId, 'ADJUSTMENT_OUT', $reversalId, -$qty, $unitCost,
+                    $destBefore, $destBefore - $qty,
+                    "Reversal {$reversalNumber} of transfer {$transferNumber}: "
+                    . "returned to Branch #{$fromBranchId}",
+                    $session['userId'], $toBranchId,
+                ]);
+                $invTx->execute([
+                    $pId, 'ADJUSTMENT_IN', $reversalId, $qty, $unitCost,
+                    $sourceBefore, $sourceBefore + $qty,
+                    "Reversal {$reversalNumber} of transfer {$transferNumber}: "
+                    . "restored from Branch #{$toBranchId}",
+                    $session['userId'], $fromBranchId,
+                ]);
+            }
+
+            $markReversed = $pdo->prepare("
+                UPDATE stock_transfers
+                SET status = 'REVERSED', reversed_at = NOW(), reversed_by = ?
+                WHERE id = ? AND status = 'COMPLETED' AND reversed_at IS NULL
+            ");
+            $markReversed->execute([(int)$session['userId'], $id]);
+            if ($markReversed->rowCount() !== 1) {
+                throw new \Exception(
+                    "TRANSFER_REV_409: Transfer {$transferNumber} has already been reversed. "
+                    . 'It cannot be reversed again.'
+                );
+            }
+            $reversedAtStmt = $pdo->prepare(
+                "SELECT reversed_at FROM stock_transfers WHERE id = ?"
+            );
+            $reversedAtStmt->execute([$id]);
+            $reversedAt = $reversedAtStmt->fetchColumn();
+
+            // Direct audit insert (not Auth::logAudit, which
+            // swallows failures) so the audit row commits or rolls
+            // back with the reversal itself.
+            $pdo->prepare(
+                'INSERT INTO audit_logs (user_id, action, module, record_id, details, ip_address)
+                 VALUES (?, ?, ?, ?, ?, ?)'
+            )->execute([
+                (int)$session['userId'],
+                'BRANCH_TRANSFER_REVERSAL',
+                'Branches',
+                $id,
+                "Reversed transfer {$transferNumber} (Branch #{$fromBranchId} to Branch #{$toBranchId}) "
+                . "as reversal {$reversalNumber}"
+                . ($reason !== '' ? ". Reason: {$reason}" : ''),
+                substr($request->getClientIp(), 0, 45),
+            ]);
+
+            Database::commit();
+            Response::success([
+                'transfer_id' => $id,
+                'transfer_number' => $transferNumber,
+                'status' => 'REVERSED',
+                'reversed_at' => $reversedAt !== false ? $reversedAt : null,
+                'reversal_id' => $reversalId,
+                'reversal_number' => $reversalNumber,
+            ], "Transfer {$transferNumber} reversed successfully as {$reversalNumber}. "
+                . 'Stock and batch layers are restored to the source branch.');
+        } catch (\Throwable $e) {
+            Database::rollBack();
+            $msg = $e->getMessage();
+            if (str_starts_with($msg, 'TRANSFER_REV_404: ')) {
+                Response::error(substr($msg, strlen('TRANSFER_REV_404: ')), 404);
+                return;
+            }
+            if (str_starts_with($msg, 'TRANSFER_REV_409: ')) {
+                Response::error(substr($msg, strlen('TRANSFER_REV_409: ')), 409);
+                return;
+            }
+            error_log('Failed to reverse stock transfer: ' . $msg);
+            if ($e instanceof \PDOException && (string)$e->getCode() === '23000') {
+                Response::error(
+                    'This transfer has already been reversed. It cannot be reversed again.',
+                    409
+                );
+                return;
+            }
+            if ($e instanceof \PDOException && isset($e->errorInfo[1])
+                && in_array((int)$e->errorInfo[1], [1205, 1213], true)) {
+                Response::error('Stock is being updated by another operation. Please retry the reversal.', 409);
+                return;
+            }
+            Response::error('Unable to reverse this transfer. Nothing was changed. Please try again.', 500);
+        }
+    }
+
+    /**
      * GET /api/branches/transfers
      */
     public function transfersList(Request $request, array $params = []): void
@@ -944,16 +1508,24 @@ class BranchesController
         $stmt = $pdo->prepare("
             SELECT
                 st.id, st.transfer_number, st.from_branch_id, st.to_branch_id,
-                st.transfer_date, st.status, st.notes, st.created_by, st.created_at,
+                st.transfer_date, st.status, st.reversal_of_id, st.reversed_at,
+                st.reversed_by, st.notes, st.created_by, st.created_at,
                 b1.name as from_branch_name,
                 b2.name as to_branch_name,
                 u.name as created_by_name,
+                ru.name as reversed_by_name,
+                rev.id as reversal_id,
+                rev.transfer_number as reversal_number,
+                orig.transfer_number as original_transfer_number,
                 (SELECT COUNT(*) FROM stock_transfer_items WHERE transfer_id = st.id) as items_count,
                 (SELECT COALESCE(SUM(quantity), 0) FROM stock_transfer_items WHERE transfer_id = st.id) as total_units
             FROM stock_transfers st
             LEFT JOIN branches b1 ON st.from_branch_id = b1.id
             LEFT JOIN branches b2 ON st.to_branch_id = b2.id
             LEFT JOIN users u ON st.created_by = u.id
+            LEFT JOIN users ru ON st.reversed_by = ru.id
+            LEFT JOIN stock_transfers rev ON rev.reversal_of_id = st.id
+            LEFT JOIN stock_transfers orig ON orig.id = st.reversal_of_id
             ORDER BY st.transfer_date DESC, st.id DESC
             LIMIT :limit OFFSET :offset
         ");

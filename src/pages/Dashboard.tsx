@@ -258,7 +258,15 @@ export const Dashboard: React.FC<DashboardProps> = ({ onNavigate }) => {
           <StatCard
             title="Total Inventory (Cost)"
             value={formatCurrency(metrics?.totalInventoryCostValue || 0)}
-            subtitle={`Retail value: ${formatCurrency(metrics?.totalInventoryRetailValue || 0)}`}
+            subtitle={`Retail value: ${formatCurrency(metrics?.totalInventoryRetailValue || 0)}${
+              (metrics as any)?.nonActiveInventoryCostValue > 0
+                ? ` · incl. inactive/discontinued ${formatCurrency((metrics as any).nonActiveInventoryCostValue)}`
+                : ''
+            }${
+              (metrics as any)?.hasInventoryBatchDesync
+                ? ` · batch desync ${(metrics as any).inventoryBatchDesyncQuantity} units excluded`
+                : ''
+            }`}
             icon={Boxes}
             variant="info"
           />

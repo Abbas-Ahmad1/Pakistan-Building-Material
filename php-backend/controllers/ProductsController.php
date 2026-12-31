@@ -7,6 +7,7 @@ use App\Core\Auth;
 use App\Core\Database;
 use App\Core\Idempotency;
 use App\Core\ImageUrl;
+use App\Core\InventoryBatchHelper;
 use App\Core\Request;
 use App\Core\Response;
 use App\Core\SearchHelper;
@@ -14,6 +15,36 @@ use PDO;
 
 class ProductsController
 {
+    /**
+     * M-11: the only units a product may be created with or
+     * changed to. Mirrors UNITS in
+     * src/components/products/ProductFormModal.tsx (and the
+     * ProductUnit type). There is no unit conversion: different
+     * units are different products, so an unknown unit is
+     * rejected instead of being stored and reinterpreted later.
+     */
+    private const ALLOWED_UNITS = [
+        'Piece', 'Box', 'Bag', 'Meter', 'Feet',
+        'Kg', 'Ton', 'Liter', 'Set', 'Roll',
+    ];
+
+    /** Canonical allowed unit for $unit (case-insensitive), or null. */
+    private static function canonicalUnit(string $unit): ?string
+    {
+        foreach (self::ALLOWED_UNITS as $allowed) {
+            if (strcasecmp(trim($unit), $allowed) === 0) {
+                return $allowed;
+            }
+        }
+        return null;
+    }
+
+    private static function invalidUnitMessage(string $unit): string
+    {
+        return "Unit '{$unit}' is not allowed. Allowed units are: "
+            . implode(', ', self::ALLOWED_UNITS) . '.';
+    }
+
     /**
      * GET /api/products
      */
@@ -501,7 +532,16 @@ class ProductsController
         $name = trim((string)$request->body('name', ''));
         $sku = trim((string)$request->body('sku', ''));
         $categoryId = (int)$request->body('category_id', 0);
-        $unit = trim((string)$request->body('unit', 'Piece'));
+        // M-11: validate the unit server-side (the form's dropdown
+        // is not a guarantee). Not supplied defaults to Piece; a
+        // supplied unknown/empty/non-text unit is a 422. Accepted
+        // units are stored in canonical casing.
+        $unitRaw = $request->stringBody('unit', 'Piece');
+        $unit = $unitRaw !== null ? self::canonicalUnit($unitRaw) : null;
+        if ($unit === null) {
+            Response::error(self::invalidUnitMessage(trim((string)$unitRaw)), 422);
+            return;
+        }
         $sellingPrice = (float)$request->body('selling_price', 0);
 
         if ($name === '' || $categoryId <= 0) {
@@ -816,7 +856,29 @@ class ProductsController
         $supplierId = $request->body('supplier_id') !== null ? (int)$request->body('supplier_id') : $prod['supplier_id'];
         $brand = $request->body('brand', $prod['brand']);
         $description = $request->body('description', $prod['description']);
-        $unit = $request->body('unit', $prod['unit']);
+        // M-11: validate only a supplied, CHANGED unit. The edit
+        // form always sends the unit, so an existing product with
+        // a legacy unit outside the allowed list must stay
+        // editable when the unit is sent back unchanged; changing
+        // to an unknown unit is a 422 naming the allowed units,
+        // and changing to an allowed one is stored canonically
+        // (the BIZ-10 stock/history lock below still applies).
+        $unit = (string)$prod['unit'];
+        if ($request->body('unit') !== null) {
+            $unitRaw = $request->stringBody('unit');
+            if ($unitRaw === null) {
+                Response::error(self::invalidUnitMessage(''), 422);
+                return;
+            }
+            if (strcasecmp(trim($unitRaw), trim((string)$prod['unit'])) !== 0) {
+                $canonical = self::canonicalUnit($unitRaw);
+                if ($canonical === null) {
+                    Response::error(self::invalidUnitMessage(trim($unitRaw)), 422);
+                    return;
+                }
+                $unit = $canonical;
+            }
+        }
         $purchasePrice = (float)$request->body('purchase_price', $prod['purchase_price']);
         $sellingPrice = (float)$request->body('selling_price', $prod['selling_price']);
         $wholesalePrice = (float)$request->body('wholesale_price', $prod['wholesale_price']);
@@ -1015,38 +1077,15 @@ class ProductsController
                 $batchesRepriced = $batchUpd->rowCount();
             }
 
-            // F-05: with no remaining batches the WAC reference
-            // follows a manual cost change (next inward blends
-            // against it); with batches present under FIFO it is
-            // re-derived from them. AVCO with stock present keeps
-            // its moving average.
+            // F-05/M-21: WAC is derived from the positive batch
+            // layers (SUM(qty*cost)/SUM(qty), qty > 0), never from
+            // net global stock, so a negative branch cannot distort
+            // it. With no remaining batches the WAC reference
+            // follows the manual cost change instead.
             if ($costChanged) {
-                $batchQtyStmt = $pdo->prepare(
-                    "SELECT COALESCE(SUM(remaining_quantity), 0),
-                            COALESCE(SUM(remaining_quantity * unit_cost), 0)
-                     FROM inventory_batches
-                     WHERE product_id = ? AND remaining_quantity > 0"
-                );
-                $batchQtyStmt->execute([$id]);
-                [$batchQty, $batchValue] = array_map('floatval', $batchQtyStmt->fetch(PDO::FETCH_NUM));
-                $globalStock = (float)($prod['current_stock'] ?? 0);
-                if ($batchQty <= 0.001) {
-                    $pdo->prepare("UPDATE products SET weighted_avg_cost = ? WHERE id = ?")
-                        ->execute([$purchasePrice, $id]);
-                } else {
-                    $methodStmt = $pdo->query(
-                        "SELECT `value` FROM settings WHERE `key` = 'inventory_costing_method' LIMIT 1"
-                    );
-                    $method = strtoupper(trim((string)($methodStmt ? $methodStmt->fetchColumn() : 'FIFO')));
-                    if (!in_array($method, ['WEIGHTED_AVERAGE', 'AVCO'], true) && $globalStock > 0.001) {
-                        $legacyQty = max(0.0, $globalStock - $batchQty);
-                        $pdo->prepare("UPDATE products SET weighted_avg_cost = ? WHERE id = ?")
-                            ->execute([
-                                round(($batchValue + $legacyQty * $purchasePrice) / $globalStock, 4),
-                                $id,
-                            ]);
-                    }
-                }
+                $batchWac = InventoryBatchHelper::batchWeightedAvgCost($pdo, $id);
+                $pdo->prepare("UPDATE products SET weighted_avg_cost = ? WHERE id = ?")
+                    ->execute([$batchWac ?? $purchasePrice, $id]);
             }
 
             // Audit price or cost history if modified (strictly record only if changed)

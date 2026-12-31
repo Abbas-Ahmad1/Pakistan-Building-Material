@@ -6,6 +6,7 @@ namespace App\Controllers;
 use App\Core\Auth;
 use App\Core\Database;
 use App\Core\Idempotency;
+use App\Core\InventoryBatchHelper;
 use App\Core\Request;
 use App\Core\Response;
 use PDO;
@@ -13,58 +14,36 @@ use PDO;
 class InventoryController
 {
     /**
-     * F-05: maintain weighted_avg_cost after an adjustment (same
-     * rule as SalesController::refreshWeightedAvgCost). FIFO derives
-     * from remaining batches with legacy cover at purchase_price;
-     * AVCO blends an inward quantity/value into the moving average
-     * and is unchanged by an outward movement.
+     * F-05/M-21: maintain weighted_avg_cost after an adjustment.
+     * WAC is derived from the positive batch layers
+     * (SUM(qty*cost)/SUM(qty) over remaining_quantity > 0, all
+     * branches — see InventoryBatchHelper::batchWeightedAvgCost),
+     * never from net global stock, so a negative branch cannot
+     * distort it and FIFO/AVCO read the same figure. Adjustment
+     * batches are reconciled to the counted branch stock before
+     * this runs, so the layers already reflect the movement. With
+     * no positive layer the WAC reference follows purchase_price.
+     * The $avco* parameters are kept for call compatibility and
+     * are no longer used.
      */
     private static function refreshWeightedAvgCost(
         PDO $pdo, int $productId,
         ?float $avcoStockBefore = null, float $avcoInQty = 0.0, float $avcoInValue = 0.0
     ): void {
-        $methodStmt = $pdo->query(
-            "SELECT `value` FROM settings WHERE `key` = 'inventory_costing_method' LIMIT 1"
-        );
-        $method = strtoupper(trim((string)($methodStmt ? $methodStmt->fetchColumn() : 'FIFO')));
-        $isAvco = in_array($method, ['WEIGHTED_AVERAGE', 'AVCO'], true);
+        $batchWac = InventoryBatchHelper::batchWeightedAvgCost($pdo, $productId);
+        if ($batchWac !== null) {
+            $pdo->prepare('UPDATE products SET weighted_avg_cost = ? WHERE id = ?')
+                ->execute([$batchWac, $productId]);
+            return;
+        }
         $prodStmt = $pdo->prepare(
-            'SELECT current_stock, purchase_price, weighted_avg_cost FROM products WHERE id = ?'
+            'SELECT purchase_price FROM products WHERE id = ?'
         );
         $prodStmt->execute([$productId]);
-        $prod = $prodStmt->fetch(PDO::FETCH_ASSOC);
-        if (!$prod) {
-            return;
-        }
-        $globalStock = (float)$prod['current_stock'];
-        if ($globalStock <= 0.001) {
-            return;
-        }
-        if ($isAvco) {
-            if ($avcoStockBefore === null || $avcoInQty <= 0.001) {
-                return;
-            }
-            $oldWac = (float)$prod['weighted_avg_cost'] > 0
-                ? (float)$prod['weighted_avg_cost'] : (float)$prod['purchase_price'];
-            $newWac = round(
-                (max(0.0, $avcoStockBefore) * $oldWac + $avcoInValue) / $globalStock, 2);
-        } else {
-            $batchStmt = $pdo->prepare(
-                'SELECT COALESCE(SUM(remaining_quantity), 0) AS qty,
-                        COALESCE(SUM(remaining_quantity * unit_cost), 0) AS value
-                 FROM inventory_batches
-                 WHERE product_id = ? AND remaining_quantity > 0'
-            );
-            $batchStmt->execute([$productId]);
-            $batch = $batchStmt->fetch(PDO::FETCH_ASSOC);
-            $legacyQty = max(0.0, $globalStock - (float)$batch['qty']);
-            $newWac = round(
-                ((float)$batch['value'] + $legacyQty * (float)$prod['purchase_price'])
-                / $globalStock, 2);
-        }
-        if ($newWac >= 0) {
+        $purchasePrice = $prodStmt->fetchColumn();
+        if ($purchasePrice !== false) {
             $pdo->prepare('UPDATE products SET weighted_avg_cost = ? WHERE id = ?')
-                ->execute([$newWac, $productId]);
+                ->execute([(float)$purchasePrice, $productId]);
         }
     }
 
@@ -100,45 +79,17 @@ class InventoryController
         $stmt->execute([$branchId]);
         $summary = $stmt->fetch(PDO::FETCH_ASSOC);
 
-        // Stage G batch-based valuation for this branch:
-        // SUM(remaining_quantity x batch unit_cost), retail at each
-        // batch's own retail price (legacy 0.00 -> product price).
-        // Branch stock beyond batch cover (pre-batch legacy stock) is
-        // valued at the product purchase/selling price as fallback.
-        $valStmt = $pdo->prepare("
-            SELECT
-              COALESCE(SUM(ib.remaining_quantity * ib.unit_cost), 0) AS batch_cost,
-              COALESCE(SUM(ib.remaining_quantity *
-                CASE WHEN ib.retail_selling_price > 0 THEN ib.retail_selling_price
-                     ELSE p.selling_price END), 0) AS batch_retail
-            FROM inventory_batches ib
-            JOIN products p ON p.id = ib.product_id
-            WHERE ib.branch_id = ? AND ib.remaining_quantity > 0 AND p.status = 'active'
-        ");
-        $valStmt->execute([$branchId]);
-        $batchVal = $valStmt->fetch(PDO::FETCH_ASSOC);
-        $fallbackStmt = $pdo->prepare("
-            SELECT
-              COALESCE(SUM(GREATEST(COALESCE(bs.current_stock, 0) - COALESCE(b.batch_qty, 0), 0)
-                * p.purchase_price), 0) AS fallback_cost,
-              COALESCE(SUM(GREATEST(COALESCE(bs.current_stock, 0) - COALESCE(b.batch_qty, 0), 0)
-                * p.selling_price), 0) AS fallback_retail
-            FROM products p
-            LEFT JOIN branch_stocks bs ON bs.product_id = p.id AND bs.branch_id = ?
-            LEFT JOIN (
-              SELECT product_id, SUM(remaining_quantity) AS batch_qty
-              FROM inventory_batches WHERE branch_id = ? AND remaining_quantity > 0
-              GROUP BY product_id
-            ) b ON b.product_id = p.id
-            WHERE p.status = 'active'
-        ");
-        $fallbackStmt->execute([$branchId, $branchId]);
-        $fallbackVal = $fallbackStmt->fetch(PDO::FETCH_ASSOC);
-
-        $costVal = $isAdmin
-            ? round((float)$batchVal['batch_cost'] + (float)$fallbackVal['fallback_cost'], 2)
-            : 0.0;
-        $retailVal = round((float)$batchVal['batch_retail'] + (float)$fallbackVal['fallback_retail'], 2);
+        // M-24: shared batch valuation for this branch (same
+        // logic as the dashboard, so the totals agree): batches
+        // valued FIFO but capped at branch stock per product,
+        // legacy stock beyond batch cover at product prices,
+        // non-active (inactive/discontinued) stock included in
+        // the total as its own line, and batch quantity beyond
+        // branch stock reported as desync instead of being
+        // counted in the asset value.
+        $valuation = InventoryBatchHelper::valuation($pdo, $branchId);
+        $costVal = $isAdmin ? $valuation['total_cost_value'] : 0.0;
+        $retailVal = $valuation['total_retail_value'];
         $potentialProfit = $isAdmin ? round($retailVal - $costVal, 2) : 0.0;
         $marginPct = ($isAdmin && $retailVal > 0) ? round(($potentialProfit / $retailVal) * 100, 2) : 0.00;
 
@@ -148,8 +99,18 @@ class InventoryController
             // Alias: inventory KPI card reads total_items.
             'total_items'        => (int)$summary['total_products'],
             'total_units'        => (float)$summary['total_units'],
+            // Totals include non-active stock; the split is below.
+            // Cost figures are ADMIN-only (0 for cashiers).
             'total_cost_value'   => $costVal,
             'total_retail_value' => $retailVal,
+            'active_cost_value'     => $isAdmin ? $valuation['active_cost_value'] : 0.0,
+            'active_retail_value'   => $valuation['active_retail_value'],
+            'non_active_cost_value'   => $isAdmin ? $valuation['non_active_cost_value'] : 0.0,
+            'non_active_retail_value' => $valuation['non_active_retail_value'],
+            'batch_desync_quantity'     => $valuation['desync_quantity'],
+            'batch_desync_cost_value'   => $isAdmin ? $valuation['desync_cost_value'] : 0.0,
+            'batch_desync_retail_value' => $valuation['desync_retail_value'],
+            'has_batch_desync'          => $valuation['has_desync'],
             'potential_profit'   => $potentialProfit,
             'profit_margin_pct'  => $marginPct,
             'out_of_stock_count' => (int)$summary['out_of_stock_count'],
@@ -480,10 +441,9 @@ class InventoryController
             $payload['unit_cost'] = $txUnitCost;
             $payload['adjustment_value'] = round($difference * $txUnitCost, 2);
 
-            // F-05: WAC follows the movement. FIFO derives from
-            // remaining batches (legacy cover at purchase_price);
-            // AVCO blends an IN at purchase price and is unchanged
-            // by an OUT.
+            // F-05/M-21: WAC is re-derived from the positive
+            // batch layers after the movement (see
+            // refreshWeightedAvgCost).
             self::refreshWeightedAvgCost(
                 $pdo, $productId, $globalStockBefore,
                 $difference > 0 ? $difference : 0.0,

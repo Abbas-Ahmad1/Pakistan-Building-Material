@@ -19,7 +19,7 @@
 -- A fresh empty database imports normally; so does a schema-only database
 -- whose tables are all still empty (e.g. retrying a failed first import
 -- before seed.sql ran). The schema_migrations bookkeeping tables are not
--- checked and never dropped: this file records migrations 001-033 there.
+-- checked and never dropped: this file records migrations 001-041 there.
 -- If the guard aborts on a database you truly mean to wipe: take a backup
 -- first, then drop and recreate the whole database yourself and re-import
 -- into the empty database. Do not edit out the guard to force it through.
@@ -39,7 +39,7 @@ SELECT GROUP_CONCAT(CONCAT('(SELECT 1 FROM `', TABLE_NAME, '` LIMIT 1)') SEPARAT
    AND TABLE_NAME IN (
      'roles', 'branches', 'users', 'user_sessions',
      'categories', 'subcategories', 'suppliers', 'products',
-     'branch_stocks', 'stock_transfers', 'stock_transfer_items', 'cash_drawer_shifts',
+     'branch_stocks', 'stock_transfers', 'stock_transfer_items', 'stock_transfer_batch_layers', 'cash_drawer_shifts',
      'drawer_expenses', 'customers', 'customer_payments', 'purchases',
      'purchase_items', 'supplier_payments', 'sales', 'sale_items',
      'sale_delivery_logs', 'sales_returns', 'sales_return_items', 'inventory_transactions',
@@ -49,7 +49,7 @@ SELECT GROUP_CONCAT(CONCAT('(SELECT 1 FROM `', TABLE_NAME, '` LIMIT 1)') SEPARAT
      'purchase_returns', 'purchase_return_items', 'supplier_payment_allocations', 'login_attempts',
      'opening_balances', 'idempotency_records', 'sale_loading_fee_adjustments', 'paint_card_returns',
      'paint_card_claim_settlements', 'hawala_payments', 'hawala_client_funds', 'hawala_orders',
-     'hawala_order_receivers', 'hawala_form_links', 'hawala_requests', 'hawala_request_receivers', 'loading_fee_payments', 'general_loans', 'general_loan_repayments', 'rate_limit_buckets'
+     'hawala_order_receivers', 'hawala_form_links', 'hawala_requests', 'hawala_request_receivers', 'loading_fee_payments', 'general_loans', 'general_loan_repayments', 'riyal_transactions', 'rate_limit_buckets'
    );
 
 -- Guard step 2: count how many guarded tables hold at least one row.
@@ -254,14 +254,24 @@ CREATE TABLE `stock_transfers` (
   `from_branch_id` INT NOT NULL,
   `to_branch_id` INT NOT NULL,
   `transfer_date` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  `status` ENUM('COMPLETED', 'PENDING', 'CANCELLED') NOT NULL DEFAULT 'COMPLETED',
+  `status` ENUM('COMPLETED', 'PENDING', 'CANCELLED', 'REVERSED') NOT NULL DEFAULT 'COMPLETED',
+  -- Migration 041: transfer reversal. A reversal row points at the
+  -- original via reversal_of_id (UNIQUE: one reversal per transfer);
+  -- the original is marked REVERSED with reversed_at/reversed_by.
+  `reversal_of_id` INT DEFAULT NULL,
+  `reversed_at` DATETIME DEFAULT NULL,
+  `reversed_by` INT DEFAULT NULL,
   `notes` TEXT DEFAULT NULL,
   `created_by` INT DEFAULT NULL,
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   INDEX `idx_transfers_from` (`from_branch_id`),
   INDEX `idx_transfers_to` (`to_branch_id`),
+  UNIQUE INDEX `uq_transfers_reversal_of` (`reversal_of_id`),
+  INDEX `idx_transfers_reversed_by` (`reversed_by`),
   CONSTRAINT `fk_transfers_from` FOREIGN KEY (`from_branch_id`) REFERENCES `branches` (`id`),
   CONSTRAINT `fk_transfers_to` FOREIGN KEY (`to_branch_id`) REFERENCES `branches` (`id`),
+  CONSTRAINT `fk_transfers_reversal_of` FOREIGN KEY (`reversal_of_id`) REFERENCES `stock_transfers` (`id`) ON DELETE RESTRICT,
+  CONSTRAINT `fk_transfers_reversed_by` FOREIGN KEY (`reversed_by`) REFERENCES `users` (`id`) ON DELETE SET NULL,
   CONSTRAINT `fk_transfers_user` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
@@ -735,6 +745,39 @@ CREATE TABLE `inventory_batches` (
   CONSTRAINT `fk_batches_purchase` FOREIGN KEY (`purchase_id`) REFERENCES `purchases` (`id`) ON DELETE SET NULL,
   CONSTRAINT `fk_batches_purchase_item` FOREIGN KEY (`purchase_item_id`) REFERENCES `purchase_items` (`id`) ON DELETE SET NULL,
   CONSTRAINT `chk_batches_quantities` CHECK (`initial_quantity` >= 0 AND `remaining_quantity` >= 0 AND `unit_cost` >= 0)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- 25b. STOCK TRANSFER BATCH LAYERS (Migration 041: exact layer
+-- traceability so a transfer reversal restores the same cost
+-- layers; placed after inventory_batches for its batch FKs)
+DROP TABLE IF EXISTS `stock_transfer_batch_layers`;
+CREATE TABLE `stock_transfer_batch_layers` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `transfer_id` INT NOT NULL,
+  `product_id` INT NOT NULL,
+  `source_batch_id` INT DEFAULT NULL,
+  `destination_batch_id` INT DEFAULT NULL,
+  `supplier_id` INT DEFAULT NULL,
+  `purchase_id` INT DEFAULT NULL,
+  `purchase_item_id` INT DEFAULT NULL,
+  `batch_number` VARCHAR(100) NOT NULL,
+  `unit_cost` DECIMAL(14,4) NOT NULL DEFAULT 0.0000,
+  `retail_selling_price` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+  `wholesale_selling_price` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+  `quantity` DECIMAL(12,2) NOT NULL,
+  `received_date` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  INDEX `idx_transfer_layers_transfer` (`transfer_id`),
+  INDEX `idx_transfer_layers_product` (`product_id`),
+  INDEX `idx_transfer_layers_dest_batch` (`destination_batch_id`),
+  CONSTRAINT `fk_transfer_layers_transfer` FOREIGN KEY (`transfer_id`) REFERENCES `stock_transfers` (`id`) ON DELETE RESTRICT,
+  CONSTRAINT `fk_transfer_layers_product` FOREIGN KEY (`product_id`) REFERENCES `products` (`id`),
+  CONSTRAINT `fk_transfer_layers_source_batch` FOREIGN KEY (`source_batch_id`) REFERENCES `inventory_batches` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `fk_transfer_layers_dest_batch` FOREIGN KEY (`destination_batch_id`) REFERENCES `inventory_batches` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `fk_transfer_layers_supplier` FOREIGN KEY (`supplier_id`) REFERENCES `suppliers` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `fk_transfer_layers_purchase` FOREIGN KEY (`purchase_id`) REFERENCES `purchases` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `fk_transfer_layers_purchase_item` FOREIGN KEY (`purchase_item_id`) REFERENCES `purchase_items` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `chk_transfer_layers_qty` CHECK (`quantity` > 0 AND `unit_cost` >= 0)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- 26. INVENTORY BATCH TRANSACTIONS (Batch Depletion & Replenishment Audit)
@@ -1459,8 +1502,12 @@ CREATE TABLE `hawala_requests` (
   `link_id` INT NOT NULL,
   `branch_id` INT NOT NULL,
   `sender_name` VARCHAR(150) NOT NULL,
-  `sender_mobile` VARCHAR(20) NOT NULL,
+  -- Migration 042: sender mobile optional on the public form.
+  `sender_mobile` VARCHAR(20) DEFAULT NULL,
   `total_amount` DECIMAL(12,2) NOT NULL,
+  -- Migration 042: Riyal rate (Rs. per Riyal) the assistant
+  -- collected at, as proof; NULL for pre-042 requests.
+  `riyal_rate` DECIMAL(10,4) DEFAULT NULL,
   `note` VARCHAR(255) DEFAULT NULL,
   -- Migration 040: public-form submit idempotency (per link).
   `idempotency_key` VARCHAR(64) DEFAULT NULL,
@@ -1478,7 +1525,8 @@ CREATE TABLE `hawala_requests` (
   CONSTRAINT `fk_hawala_req_branch` FOREIGN KEY (`branch_id`) REFERENCES `branches` (`id`),
   CONSTRAINT `fk_hawala_req_reviewer` FOREIGN KEY (`reviewed_by`) REFERENCES `users` (`id`) ON DELETE SET NULL,
   CONSTRAINT `fk_hawala_req_order` FOREIGN KEY (`approved_order_id`) REFERENCES `hawala_orders` (`id`) ON DELETE SET NULL,
-  CONSTRAINT `chk_hawala_req_total` CHECK (`total_amount` > 0)
+  CONSTRAINT `chk_hawala_req_total` CHECK (`total_amount` > 0),
+  CONSTRAINT `chk_hawala_req_riyal_rate` CHECK (`riyal_rate` IS NULL OR (`riyal_rate` > 0 AND `riyal_rate` <= 1000))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE `hawala_request_receivers` (
@@ -1555,6 +1603,38 @@ CREATE TABLE `general_loan_repayments` (
   CONSTRAINT `chk_general_repayments_amount` CHECK (`amount` > 0)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+-- 32g. RIYAL TRANSACTIONS (migration 043)
+DROP TABLE IF EXISTS `riyal_transactions`;
+CREATE TABLE `riyal_transactions` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `branch_id` INT NOT NULL,
+  `type` ENUM('RECEIVED', 'SOLD') NOT NULL,
+  `riyal_amount` DECIMAL(14,2) NOT NULL,
+  `rate` DECIMAL(10,4) NOT NULL,
+  `rs_amount` DECIMAL(14,2) NOT NULL,
+  `txn_date` DATE NOT NULL,
+  `note` VARCHAR(255) DEFAULT NULL,
+  `status` ENUM('ACTIVE', 'VOID') NOT NULL DEFAULT 'ACTIVE',
+  `created_by` INT NOT NULL,
+  `void_reason` VARCHAR(255) DEFAULT NULL,
+  `voided_by` INT DEFAULT NULL,
+  `voided_at` DATETIME DEFAULT NULL,
+  `idempotency_key` VARCHAR(128) DEFAULT NULL,
+  `idempotency_request_hash` CHAR(64) DEFAULT NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  INDEX `idx_riyal_branch_date` (`branch_id`, `txn_date`),
+  INDEX `idx_riyal_branch_type_status` (`branch_id`, `type`, `status`),
+  UNIQUE INDEX `uq_riyal_idempotency` (`idempotency_key`),
+  CONSTRAINT `fk_riyal_branch` FOREIGN KEY (`branch_id`) REFERENCES `branches` (`id`),
+  CONSTRAINT `fk_riyal_creator` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`),
+  CONSTRAINT `fk_riyal_voider` FOREIGN KEY (`voided_by`) REFERENCES `users` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `chk_riyal_amount` CHECK (`riyal_amount` > 0),
+  CONSTRAINT `chk_riyal_rate` CHECK (`rate` > 0 AND `rate` <= 1000),
+  CONSTRAINT `chk_riyal_rs` CHECK (`rs_amount` > 0)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+
 -- 32f. RATE LIMIT BUCKETS (migration 034, SEC-10)
 -- DB-backed fixed-window throttle counters; bucket_key is a SHA-256
 -- hash, never a raw IP/user id. Rows are pruned opportunistically.
@@ -1568,7 +1648,7 @@ CREATE TABLE `rate_limit_buckets` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- 33. SCHEMA MIGRATIONS (Migration tracking)
--- NOTE: Migrations 001-033 are pre-applied in fresh installs: their schema changes
+-- NOTE: Migrations 001-043 are pre-applied in fresh installs: their schema changes
 -- are already reflected in the table definitions above and their data changes in
 -- seed.sql, so they are recorded here as applied to keep the migrator in sync.
 -- DB-03 parity: migration 003's opening-batch INSERT only converts stock that
@@ -1631,7 +1711,10 @@ INSERT INTO `schema_migrations` (`migration`) VALUES
   ('037_hawala_public_form.sql'),
   ('038_general_udhaar.sql'),
   ('039_expense_reversal.sql'),
-  ('040_hawala_request_idempotency.sql')
+  ('040_hawala_request_idempotency.sql'),
+  ('041_transfer_reversal.sql'),
+  ('042_hawala_riyal_rate.sql'),
+  ('043_riyal_transactions.sql')
 ON DUPLICATE KEY UPDATE `migration` = `migration`;
 
 SET FOREIGN_KEY_CHECKS = 1;

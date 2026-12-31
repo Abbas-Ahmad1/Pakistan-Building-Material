@@ -1043,9 +1043,32 @@ class QuotationsController
             }
         }
 
+        $phoneLock = null;
+        $invoiceNumber = null;
         Database::beginTransaction();
 
         try {
+            // M-25 canonical lock order, shared with POS sale create
+            // (SalesController::store) so the two paths can never wait
+            // on each other in a cycle:
+            //   1. (conversion only) idempotency claim, quotation row
+            //   2. cust_mobile named lock (find-or-create by phone)
+            //   3. customer row
+            //   4. drawer shift row
+            //   5. product rows in ASCENDING product_id, each followed
+            //      by its branch_stocks row, then that product set's
+            //      FIFO batch rows (ascending product, received_date,
+            //      id)
+            //   6. invoice-number named lock, allocated LAST, just
+            //      before the sales INSERT, and released explicitly
+            //      right after commit/rollback below
+            //   7. advance payment rows (consumeAdvance, oldest first)
+            // Before M-25 this path locked product/branch-stock rows
+            // in quotation-item order (and only when negative stock
+            // was disallowed) BEFORE the customer/shift rows, while
+            // POS took customer/shift/invoice before products in cart
+            // order: a conversion and a sale (or two reversed item
+            // lists) could deadlock / stall on the named lock.
             $idempotencyRecordId = $idempotencyKey !== null
                 ? Idempotency::claim($pdo, 'quotation_convert', $idempotencyKey, $idempotencyHash, (int)$session['userId'])
                 : null;
@@ -1164,30 +1187,16 @@ class QuotationsController
             $negSettingStmt = $pdo->query("SELECT `value` FROM settings WHERE `key` = 'allow_negative_stock' LIMIT 1");
             $allowNegativeStock = filter_var($negSettingStmt ? $negSettingStmt->fetchColumn() : false, FILTER_VALIDATE_BOOLEAN);
 
-            // Stage G: global AND session-branch stock checks, aggregated
-            // per product so duplicate quotation lines cannot oversell.
+            // Stage G: quantities aggregated per product so duplicate
+            // quotation lines cannot oversell. M-25: the product /
+            // branch-stock row locks and the stock check itself are
+            // deferred until after the customer and shift locks
+            // (canonical step 5, below), instead of locking here in
+            // quotation-item order before those rows.
             $qtyByProduct = [];
             foreach ($items as $it) {
                 $qtyByProduct[(int)$it['product_id']] =
                     ($qtyByProduct[(int)$it['product_id']] ?? 0) + (float)$it['quantity'];
-            }
-            if (!$allowNegativeStock) {
-                $pLockStmt = $pdo->prepare("SELECT name, unit, current_stock FROM products WHERE id = ? FOR UPDATE");
-                $bsLockStmt = $pdo->prepare(
-                    "SELECT current_stock FROM branch_stocks WHERE branch_id = ? AND product_id = ? FOR UPDATE"
-                );
-                foreach ($qtyByProduct as $checkPid => $checkQty) {
-                    $pLockStmt->execute([$checkPid]);
-                    $pRow = $pLockStmt->fetch(PDO::FETCH_ASSOC);
-                    if ($pRow && (float)$pRow['current_stock'] < $checkQty) {
-                        throw new \Exception("Insufficient stock available for '{$pRow['name']}'. Requested: {$checkQty}, Available: " . max(0, (float)$pRow['current_stock']) . " {$pRow['unit']}.");
-                    }
-                    $bsLockStmt->execute([$branchId, $checkPid]);
-                    $branchAvailable = (float)($bsLockStmt->fetchColumn() ?: 0);
-                    if ($branchAvailable < $checkQty) {
-                        throw new \Exception("Insufficient branch stock available for '" . ($pRow['name'] ?? $checkPid) . "'. Requested: {$checkQty}, Available: " . max(0, $branchAvailable) . " " . ($pRow['unit'] ?? '') . ".");
-                    }
-                }
             }
 
             // COGS is finalized from FIFO batch consumption below; the
@@ -1293,6 +1302,17 @@ class QuotationsController
             $custId = $quote['customer_id'] ? (int)$quote['customer_id'] : null;
             $canonicalPhone = PhoneNumber::normalizePkMobile((string)($quote['customer_phone'] ?? ''));
             if (!$custId && $canonicalPhone !== null) {
+                // M-25 step 2: serialize find-or-create for this
+                // number exactly like POS checkout, so a conversion
+                // and a POS bill for the same new mobile cannot create
+                // duplicate customers. Released after commit/rollback
+                // below, so a waiting bill sees the committed row.
+                $phoneLock = 'cust_mobile_' . PhoneNumber::matchKey($canonicalPhone);
+                $phoneLockStmt = $pdo->prepare('SELECT GET_LOCK(?, 10)');
+                $phoneLockStmt->execute([$phoneLock]);
+                if ((int)$phoneLockStmt->fetchColumn() !== 1) {
+                    throw new \Exception('MOBILE_LOCK: Customer lookup is busy, please try again.');
+                }
                 $custId = PhoneNumber::findCustomerIdByMobile($pdo, $canonicalPhone);
             }
             if (!$custId) {
@@ -1427,13 +1447,55 @@ class QuotationsController
                     throw new \Exception('OPEN_SHIFT_REQUIRED: Open your cash drawer shift in this branch before converting a quotation with cash payment.');
                 }
             }
+            // M-25 step 5: lock every distinct product row in
+            // ASCENDING product_id (each followed by its branch stock
+            // row), whatever the quotation-item order, then run the
+            // Stage G global + branch stock check on the locked
+            // rows. The rows are locked even when negative stock is
+            // allowed: batch consumption below must stay gated by
+            // the product lock, and the stock UPDATEs would take the
+            // same row locks later in item order anyway.
+            $lockProductIds = array_keys($qtyByProduct);
+            sort($lockProductIds);
+            $pLockStmt = $pdo->prepare(
+                "SELECT name, unit, current_stock FROM products WHERE id = ? FOR UPDATE"
+            );
+            $bsLockStmt = $pdo->prepare(
+                "SELECT current_stock FROM branch_stocks WHERE branch_id = ? AND product_id = ? FOR UPDATE"
+            );
+            foreach ($lockProductIds as $checkPid) {
+                $checkQty = $qtyByProduct[$checkPid];
+                $pLockStmt->execute([$checkPid]);
+                $pRow = $pLockStmt->fetch(PDO::FETCH_ASSOC);
+                $bsLockStmt->execute([$branchId, $checkPid]);
+                $branchAvailable = (float)($bsLockStmt->fetchColumn() ?: 0);
+                if (!$allowNegativeStock) {
+                    if ($pRow && (float)$pRow['current_stock'] < $checkQty) {
+                        throw new \Exception("Insufficient stock available for '{$pRow['name']}'. Requested: {$checkQty}, Available: " . max(0, (float)$pRow['current_stock']) . " {$pRow['unit']}.");
+                    }
+                    if ($branchAvailable < $checkQty) {
+                        throw new \Exception("Insufficient branch stock available for '" . ($pRow['name'] ?? $checkPid) . "'. Requested: {$checkQty}, Available: " . max(0, $branchAvailable) . " " . ($pRow['unit'] ?? '') . ".");
+                    }
+                }
+            }
+            // M-25 step 5b: lock the FIFO batch rows of those
+            // products (ascending product, then received_date/id —
+            // the order consumeStockForSale reads them) BEFORE the
+            // invoice lock. POS checkout does the same before its
+            // pricing quote, so neither path can hold the invoice
+            // lock while waiting for a batch the other path holds.
+            $batchLockStmt = $pdo->prepare(
+                "SELECT id FROM inventory_batches
+                 WHERE product_id = ? AND branch_id = ?
+                   AND remaining_quantity > 0
+                 ORDER BY received_date ASC, id ASC
+                 FOR UPDATE"
+            );
+            foreach ($lockProductIds as $lockPid) {
+                $batchLockStmt->execute([$lockPid, $branchId]);
+                $batchLockStmt->fetchAll(PDO::FETCH_COLUMN);
+            }
             $grossProfit = round($grandTotal - $totalCogs, 2);
-
-            // Unified Invoice Number generation via InvoiceHelper.
-            // Deliberately after the customer/shift locks (same lock
-            // order as POS checkout) so the named allocation lock is
-            // held for the shortest possible time.
-            $invoiceNumber = InvoiceHelper::generateInvoiceNumber($pdo);
 
             // F-20 tax: same tax-included basis as POS — the stored
             // tax_amount is the included portion of the grand total
@@ -1442,6 +1504,15 @@ class QuotationsController
             $taxRate = max(0.00, (float)($taxRateStmt ? $taxRateStmt->fetchColumn() : 0));
             $taxAmount = $taxRate > 0
                 ? round($grandTotal * $taxRate / (100 + $taxRate), 2) : 0.00;
+
+            // M-25 step 6: allocate the invoice number LAST, after
+            // every row lock and validation, immediately before the
+            // INSERT that uses it. The named lock must still be held
+            // until commit (allocation is MAX(sequence)+1, so
+            // releasing earlier could hand the same number to a
+            // concurrent bill); it is released explicitly right after
+            // commit/rollback below instead of at connection close.
+            $invoiceNumber = InvoiceHelper::generateInvoiceNumber($pdo);
             $insSale = $pdo->prepare("
                 INSERT INTO sales (
                     invoice_number, customer_id, branch_id, sale_date, subtotal, tax_amount, discount_amount,
@@ -1716,10 +1787,32 @@ class QuotationsController
                 Idempotency::complete($pdo, $idempotencyRecordId, 'sale', $saleId, $convertPayload);
             }
             Database::commit();
+            // M-25: committed invoice is visible, so the next
+            // allocator cannot reuse the number; free both named
+            // locks now instead of at connection close.
+            self::releaseInvoiceNumberLock($pdo, $invoiceNumber);
+            if ($phoneLock !== null) {
+                try {
+                    $pdo->prepare('SELECT RELEASE_LOCK(?)')->execute([$phoneLock]);
+                } catch (\Throwable $ignored) {
+                }
+                $phoneLock = null;
+            }
             $convertPayload['idempotent_replay'] = false;
             Response::success($convertPayload, "Quotation converted to Invoice {$invoiceNumber} successfully!", 201);
         } catch (\Throwable $e) {
             Database::rollBack();
+            // Rolled back: no sale row carries the number, so freeing
+            // the allocation lock lets the next bill reuse the
+            // sequence (no gap, no duplicate).
+            self::releaseInvoiceNumberLock($pdo, $invoiceNumber);
+            if ($phoneLock !== null) {
+                try {
+                    $pdo->prepare('SELECT RELEASE_LOCK(?)')->execute([$phoneLock]);
+                } catch (\Throwable $ignored) {
+                }
+                $phoneLock = null;
+            }
             // Concurrent duplicate with the same key: the winner has
             // committed by the time the unique index rejects us, so
             // replay its conversion instead of erroring.
@@ -1755,8 +1848,11 @@ class QuotationsController
             // BE-03 allowlist: only known business messages reach the
             // client. Raw exception/SQLSTATE text (table/column names,
             // constraint detail) is logged, never leaked, like sales.
-            if (str_starts_with($msg, 'OPEN_SHIFT_REQUIRED:')) {
-                Response::error(trim(str_replace('OPEN_SHIFT_REQUIRED:', '', $msg)), 409);
+            if (str_starts_with($msg, 'OPEN_SHIFT_REQUIRED:')
+                || str_starts_with($msg, 'MOBILE_LOCK:')) {
+                Response::error(trim(str_replace(
+                    ['OPEN_SHIFT_REQUIRED:', 'MOBILE_LOCK:'], '', $msg
+                )), 409);
                 return;
             }
             if (str_starts_with($msg, 'Insufficient stock')
@@ -1775,6 +1871,32 @@ class QuotationsController
             }
             error_log('Failed to convert quotation to sale: ' . $msg);
             Response::error('Unable to convert this quotation. Please try again.', 500);
+        }
+    }
+
+    /**
+     * M-25: release the invoice-number named lock taken by
+     * InvoiceHelper::generateInvoiceNumber(), whose name is
+     * doc_number_<lowercase prefix>_<YYYYMMDD> (see InvoiceHelper).
+     * The name is derived from the allocated number itself, so a
+     * mid-request invoice_prefix setting change cannot make us
+     * release the wrong lock. Call ONLY after commit (number is
+     * visible, MAX+1 cannot reuse it) or after rollback (no row
+     * carries it) — never while the insert is uncommitted. Failure
+     * is harmless: MySQL frees named locks at connection close,
+     * which was the pre-M-25 behaviour. (Duplicated in
+     * SalesController; InvoiceHelper itself is outside this batch.)
+     */
+    private static function releaseInvoiceNumberLock(PDO $pdo, ?string $invoiceNumber): void
+    {
+        if ($invoiceNumber === null
+            || preg_match('/^(.+)-(\d{8})-\d+$/', $invoiceNumber, $m) !== 1) {
+            return;
+        }
+        try {
+            $pdo->prepare('SELECT RELEASE_LOCK(?)')
+                ->execute(['doc_number_' . strtolower($m[1]) . '_' . $m[2]]);
+        } catch (\Throwable $ignored) {
         }
     }
 

@@ -44,10 +44,16 @@ class ZakatController
      *   payments and expenses by those methods, external sales-return
      *   refunds and the external part of sale-void refunds).
      *   REVERSED payments
-     *   are excluded (money handed back). When an opening BANK
-     *   balance exists, flows before its balance_date are excluded
-     *   so the opening figure is not double-counted. Store Credit
-     *   and Credit are not bank money and never count.
+     *   are excluded (money handed back). M-19: the opening-date
+     *   exclusion is PER BRANCH — a flow is excluded only when it
+     *   falls before its own branch's opening BANK balance_date
+     *   (checkout payments are attributed through their sale, the
+     *   same for supplier payments through their purchase), so a
+     *   branch opened later is not double-counted by the earliest
+     *   branch's date and a branch with no opening BANK balance
+     *   counts all its flows. Unattributed (NULL-branch) flows keep
+     *   the old guard: excluded before the earliest opening date.
+     *   Store Credit and Credit are not bank money and never count.
      * - receivables: customer khata outstanding (> 0) plus supplier
      *   advances (payments AND purchase-return credits beyond
      *   allocations, F-13 — prepaid goods are an asset), paint-card
@@ -274,109 +280,179 @@ class ZakatController
 
     /**
      * Bank balance: opening BANK balances + net non-cash flows.
-     * Flows before the earliest opening balance_date are excluded
-     * when an opening balance exists (it already represents them).
+     *
+     * M-19 per-branch exclusion: each flow is dropped only when it
+     * predates its OWN branch's opening BANK balance_date (that
+     * opening figure already represents it). The old code excluded
+     * everything before the single earliest balance_date across all
+     * branches, so a branch whose opening balance was recorded later
+     * had its pre-opening flows counted on top of its opening figure
+     * (double count), while flows of a branch with no opening balance
+     * were wrongly dropped. A branch with no opening BANK row now
+     * counts all its flows; only unattributed NULL-branch flows keep
+     * the earliest-date guard, since no branch opening represents
+     * them specifically.
      */
     private static function bankBalance(PDO $pdo): float
     {
         $opening = 0.00;
-        $fromDate = null;
+        $openingAvailable = true;
         try {
-            $row = $pdo->query(
-                "SELECT COALESCE(SUM(amount), 0) AS total,
-                        MIN(balance_date) AS from_date
-                 FROM opening_balances WHERE account_type = 'BANK'"
-            )->fetch(PDO::FETCH_ASSOC);
-            $opening = (float)($row['total'] ?? 0);
-            $fromDate = $row['from_date'] ?? null;
+            $opening = (float)$pdo->query(
+                "SELECT COALESCE(SUM(amount), 0) FROM opening_balances
+                 WHERE account_type = 'BANK'"
+            )->fetchColumn();
         } catch (\Throwable $e) {
-            // Pre-011 database: flows only.
+            // Pre-011 database: flows only, no exclusion.
+            $openingAvailable = false;
         }
 
         $methods = "('Bank Transfer', 'Card', 'EasyPaisa/JazzCash', 'Cheque')";
-        $dateClause = $fromDate !== null ? " AND DATE(payment_date) >= ?" : "";
-        $params = $fromDate !== null ? [$fromDate] : [];
 
-        $inStmt = $pdo->prepare(
-            "SELECT COALESCE(SUM(amount), 0) FROM customer_payments
-             WHERE status = 'COMPLETED' AND payment_method IN {$methods}{$dateClause}"
+        // Checkout customer_payments carry branch_id NULL (the sale
+        // carries the branch); attribute them through the sale so the
+        // per-branch exclusion sees the right branch. Same for a
+        // supplier payment recorded against a purchase.
+        [$inJoin, $inWhere] = self::bankFlowClause(
+            $openingAvailable,
+            'COALESCE(cp.branch_id, s.branch_id)',
+            'DATE(cp.payment_date)'
         );
-        $inStmt->execute($params);
-        $moneyIn = (float)$inStmt->fetchColumn();
+        $moneyIn = (float)$pdo->query(
+            "SELECT COALESCE(SUM(cp.amount), 0) FROM customer_payments cp
+             LEFT JOIN sales s ON s.id = cp.sale_id
+             {$inJoin}
+             WHERE cp.status = 'COMPLETED' AND cp.payment_method IN {$methods}{$inWhere}"
+        )->fetchColumn();
 
-        $outStmt = $pdo->prepare(
-            "SELECT COALESCE(SUM(amount), 0) FROM supplier_payments
-             WHERE status = 'COMPLETED' AND payment_method IN {$methods}{$dateClause}"
+        [$outJoin, $outWhere] = self::bankFlowClause(
+            $openingAvailable,
+            'COALESCE(sp.branch_id, pu.branch_id)',
+            'DATE(sp.payment_date)'
         );
-        $outStmt->execute($params);
-        $moneyOut = (float)$outStmt->fetchColumn();
+        $moneyOut = (float)$pdo->query(
+            "SELECT COALESCE(SUM(sp.amount), 0) FROM supplier_payments sp
+             LEFT JOIN purchases pu ON pu.id = sp.purchase_id
+             {$outJoin}
+             WHERE sp.status = 'COMPLETED' AND sp.payment_method IN {$methods}{$outWhere}"
+        )->fetchColumn();
 
         // M-17 signed: VOID bank expenses reverse on voided_at.
-        $expDateClause = $fromDate !== null ? " AND DATE(expense_date) >= ?" : "";
-        $expStmt = $pdo->prepare(
-            "SELECT COALESCE(SUM(amount), 0) FROM expenses
-             WHERE payment_method IN {$methods}{$expDateClause}"
+        [$expJoin, $expWhere] = self::bankFlowClause(
+            $openingAvailable, 'e.branch_id', 'DATE(e.expense_date)'
         );
-        $expStmt->execute($params);
-        $moneyOut += (float)$expStmt->fetchColumn();
+        $moneyOut += (float)$pdo->query(
+            "SELECT COALESCE(SUM(e.amount), 0) FROM expenses e
+             {$expJoin}
+             WHERE e.payment_method IN {$methods}{$expWhere}"
+        )->fetchColumn();
         if (Policy::expensesHaveStatus($pdo)) {
-            $voidClause = $fromDate !== null ? " AND DATE(voided_at) >= ?" : "";
-            $voidStmt = $pdo->prepare(
-                "SELECT COALESCE(SUM(amount), 0) FROM expenses
-                 WHERE status = 'VOID' AND payment_method IN {$methods}{$voidClause}"
+            [$voidExpJoin, $voidExpWhere] = self::bankFlowClause(
+                $openingAvailable, 'e.branch_id', 'DATE(e.voided_at)'
             );
-            $voidStmt->execute($params);
-            $moneyOut -= (float)$voidStmt->fetchColumn();
+            $moneyOut -= (float)$pdo->query(
+                "SELECT COALESCE(SUM(e.amount), 0) FROM expenses e
+                 {$voidExpJoin}
+                 WHERE e.status = 'VOID' AND e.payment_method IN {$methods}{$voidExpWhere}"
+            )->fetchColumn();
         }
 
         // Non-cash refunds leave the bank (major 15): external
         // sales-return refunds (bank/card bills, migration 020) and
         // the external part of sale-void refunds. Cash refunds are
         // already reflected in drawer cash, never here.
-        $retDateClause = $fromDate !== null ? " AND DATE(created_at) >= ?" : "";
-        $retStmt = $pdo->prepare(
-            "SELECT COALESCE(SUM(external_refund_amount), 0) FROM sales_returns
-             WHERE external_refund_amount > 0{$retDateClause}"
+        [$retJoin, $retWhere] = self::bankFlowClause(
+            $openingAvailable,
+            'COALESCE(sr.branch_id, s.branch_id)',
+            'DATE(sr.created_at)'
         );
-        $retStmt->execute($params);
-        $moneyOut += (float)$retStmt->fetchColumn();
+        $moneyOut += (float)$pdo->query(
+            "SELECT COALESCE(SUM(sr.external_refund_amount), 0)
+             FROM sales_returns sr
+             LEFT JOIN sales s ON s.id = sr.sale_id
+             {$retJoin}
+             WHERE sr.external_refund_amount > 0{$retWhere}"
+        )->fetchColumn();
 
-        $voidDateClause = $fromDate !== null ? " AND DATE(voided_at) >= ?" : "";
-        $voidStmt = $pdo->prepare(
-            "SELECT COALESCE(SUM(void_checkout_refund - void_cash_refund), 0)
-             FROM sales WHERE status = 'VOID'{$voidDateClause}"
+        [$voidJoin, $voidWhere] = self::bankFlowClause(
+            $openingAvailable, 's.branch_id', 'DATE(s.voided_at)'
         );
-        $voidStmt->execute($params);
-        $moneyOut += (float)$voidStmt->fetchColumn();
+        $moneyOut += (float)$pdo->query(
+            "SELECT COALESCE(SUM(s.void_checkout_refund - s.void_cash_refund), 0)
+             FROM sales s
+             {$voidJoin}
+             WHERE s.status = 'VOID'{$voidWhere}"
+        )->fetchColumn();
 
         // BIZ-13: bank-method paint claim settlements and hawala
         // client funds are bank money in (cash ones already sit in
-        // drawer cash; adjusted-in-bill is neither). Same opening
-        // date exclusion as the other flows.
+        // drawer cash; adjusted-in-bill is neither). Same per-branch
+        // opening exclusion as the other flows.
         try {
-            $paintDateClause = $fromDate !== null ? " AND settlement_date >= ?" : "";
-            $paintStmt = $pdo->prepare(
-                "SELECT COALESCE(SUM(amount), 0) FROM paint_card_claim_settlements
-                 WHERE status = 'ACTIVE' AND method = 'Bank'{$paintDateClause}"
+            [$paintJoin, $paintWhere] = self::bankFlowClause(
+                $openingAvailable, 'st.branch_id', 'st.settlement_date'
             );
-            $paintStmt->execute($params);
-            $moneyIn += (float)$paintStmt->fetchColumn();
+            $moneyIn += (float)$pdo->query(
+                "SELECT COALESCE(SUM(st.amount), 0)
+                 FROM paint_card_claim_settlements st
+                 {$paintJoin}
+                 WHERE st.status = 'ACTIVE' AND st.method = 'Bank'{$paintWhere}"
+            )->fetchColumn();
         } catch (\Throwable $e) {
             // Pre-025/032 database: no paint bank term.
         }
         try {
-            $hawalaDateClause = $fromDate !== null ? " AND fund_date >= ?" : "";
-            $hawalaStmt = $pdo->prepare(
-                "SELECT COALESCE(SUM(amount), 0) FROM hawala_client_funds
-                 WHERE status = 'ACTIVE' AND method = 'Bank'{$hawalaDateClause}"
+            [$hawalaJoin, $hawalaWhere] = self::bankFlowClause(
+                $openingAvailable, 'hf.branch_id', 'hf.fund_date'
             );
-            $hawalaStmt->execute($params);
-            $moneyIn += (float)$hawalaStmt->fetchColumn();
+            $moneyIn += (float)$pdo->query(
+                "SELECT COALESCE(SUM(hf.amount), 0)
+                 FROM hawala_client_funds hf
+                 {$hawalaJoin}
+                 WHERE hf.status = 'ACTIVE' AND hf.method = 'Bank'{$hawalaWhere}"
+            )->fetchColumn();
         } catch (\Throwable $e) {
             // Pre-027/032 database: no hawala bank term.
         }
 
         return $opening + $moneyIn - $moneyOut;
+    }
+
+    /**
+     * M-19: JOIN + WHERE fragments applying the per-branch opening
+     * BANK exclusion to one bank flow. $branchExpr is the flow's
+     * effective branch (already COALESCE'd through a parent sale /
+     * purchase where the flow row itself is branch-less) and
+     * $dateExpr its flow date; both are fixed internal SQL
+     * expressions, never input. A flow counts when its branch has no
+     * opening BANK row, or its date is on/after that branch's
+     * balance_date (same on-the-date-counts rule as before). An
+     * unattributed flow (effective branch NULL) counts only on/after
+     * the earliest opening date, preserving the old guard for legacy
+     * rows no branch opening specifically represents.
+     *
+     * @return array{0: string, 1: string} [join, where-and-clause]
+     */
+    private static function bankFlowClause(
+        bool $openingAvailable, string $branchExpr, string $dateExpr
+    ): array {
+        if (!$openingAvailable) {
+            return ['', ''];
+        }
+        $join = "LEFT JOIN opening_balances ob
+                   ON ob.branch_id = {$branchExpr}
+                  AND ob.account_type = 'BANK'";
+        $where = " AND (
+            ({$branchExpr} IS NOT NULL
+                AND (ob.id IS NULL OR {$dateExpr} >= ob.balance_date))
+            OR ({$branchExpr} IS NULL AND {$dateExpr} >= COALESCE(
+                (SELECT MIN(balance_date) FROM opening_balances
+                 WHERE account_type = 'BANK'), '0000-01-01'))
+            OR ({$branchExpr} IS NULL AND {$dateExpr} IS NULL
+                AND NOT EXISTS (SELECT 1 FROM opening_balances
+                                WHERE account_type = 'BANK'))
+        )";
+        return [$join, $where];
     }
 
     /** Paint-card claim still owed by companies (per supplier, floored). */

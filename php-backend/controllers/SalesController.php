@@ -50,31 +50,17 @@ class SalesController
         if (!$prod) {
             return;
         }
-        $globalStock = (float)$prod['current_stock'];
-        if ($globalStock <= 0.001) {
-            return;
-        }
-        if ($isAvco) {
-            if ($avcoStockBefore === null || $avcoInQty <= 0.001) {
-                return; // Outward AVCO movement: average unchanged.
-            }
-            $oldWac = (float)$prod['weighted_avg_cost'] > 0
-                ? (float)$prod['weighted_avg_cost'] : (float)$prod['purchase_price'];
-            $before = max(0.0, $avcoStockBefore);
-            $newWac = round(($before * $oldWac + $avcoInValue) / $globalStock, 4);
+        // M-21: WAC derives from positive batch layers only, so a
+        // negative-stock branch never distorts the average (global
+        // current_stock is not the denominator). Legacy stock with
+        // no batch cover keeps the purchase-price fallback.
+        $batchWac = InventoryBatchHelper::batchWeightedAvgCost($pdo, $productId);
+        if ($batchWac !== null) {
+            $newWac = $batchWac;
+        } elseif ((float)$prod['current_stock'] > 0.001) {
+            $newWac = round((float)$prod['purchase_price'], 4);
         } else {
-            $batchStmt = $pdo->prepare(
-                'SELECT COALESCE(SUM(remaining_quantity), 0) AS qty,
-                        COALESCE(SUM(remaining_quantity * unit_cost), 0) AS value
-                 FROM inventory_batches
-                 WHERE product_id = ? AND remaining_quantity > 0'
-            );
-            $batchStmt->execute([$productId]);
-            $batch = $batchStmt->fetch(PDO::FETCH_ASSOC);
-            $legacyQty = max(0.0, $globalStock - (float)$batch['qty']);
-            $newWac = round(
-                ((float)$batch['value'] + $legacyQty * (float)$prod['purchase_price'])
-                / $globalStock, 4);
+            return; // No stock left: keep last WAC.
         }
         if ($newWac >= 0) {
             $pdo->prepare('UPDATE products SET weighted_avg_cost = ? WHERE id = ?')
@@ -629,6 +615,7 @@ class SalesController
         }
 
         $phoneLock = null;
+        $invoiceNumber = null;
         $customerCreated = false;
         $resolvedCustomerName = $custName;
         $resolvedCustomerPhone = $canonicalPhone;
@@ -636,6 +623,27 @@ class SalesController
         Database::beginTransaction();
 
         try {
+            // M-25 canonical lock order, shared with quotation
+            // conversion (QuotationsController::convertToSale) so the
+            // two paths can never wait on each other in a cycle:
+            //   1. (conversion only) idempotency claim, quotation row
+            //   2. cust_mobile named lock (find-or-create by phone)
+            //   3. customer row
+            //   4. drawer shift row
+            //   5. product rows in ASCENDING product_id, each followed
+            //      by its branch_stocks row, then that product set's
+            //      FIFO batch rows (ascending product, received_date,
+            //      id)
+            //   6. invoice-number named lock, allocated LAST, just
+            //      before the sales INSERT, and released explicitly
+            //      right after commit/rollback below
+            //   7. advance payment rows (consumeAdvance, oldest first)
+            // Before M-25 this path took the invoice lock before the
+            // product rows in cart order, while conversion took
+            // product rows (item order) before customer/shift/invoice:
+            // a sale and a conversion (or two reversed carts) could
+            // deadlock / stall on the named lock.
+            //
             // 1. Resolve Customer by mobile identity
             $customerId = null;
             if ($canonicalPhone !== null) {
@@ -723,26 +731,64 @@ class SalesController
                 }
             }
 
-            // 2. Generate Sequential Unique Invoice Number via unified InvoiceHelper
-            $invoiceNumber = InvoiceHelper::generateInvoiceNumber($pdo);
-
             // Fetch configurable negative stock policy
             $negSettingStmt = $pdo->query("SELECT `value` FROM settings WHERE `key` = 'allow_negative_stock' LIMIT 1");
             $allowNegativeStock = filter_var($negSettingStmt ? $negSettingStmt->fetchColumn() : false, FILTER_VALIDATE_BOOLEAN);
+
+            // M-25 step 5: lock every distinct product row in
+            // ASCENDING product_id (each followed by its branch stock
+            // row) BEFORE processing lines, whatever the cart order.
+            // The invoice number is deliberately NOT allocated here:
+            // it is taken last, just before the sales INSERT below,
+            // so the named allocation lock is held only across the
+            // insert/commit instead of the whole line processing.
+            $lockProductIds = [];
+            foreach ($items as $lockItem) {
+                $lockPid = is_array($lockItem) ? (int)($lockItem['product_id'] ?? 0) : 0;
+                if ($lockPid > 0) {
+                    $lockProductIds[$lockPid] = true;
+                }
+            }
+            $lockProductIds = array_keys($lockProductIds);
+            sort($lockProductIds);
+            $prodStmt = $pdo->prepare("
+                SELECT id, name, sku, unit, purchase_price, selling_price, wholesale_price, current_stock, status
+                FROM products WHERE id = ? FOR UPDATE
+            ");
+            $bsStmt = $pdo->prepare("
+                SELECT current_stock FROM branch_stocks WHERE branch_id = ? AND product_id = ? FOR UPDATE
+            ");
+            $lockedProducts = [];
+            $lockedBranchStock = [];
+            foreach ($lockProductIds as $lockPid) {
+                $prodStmt->execute([$lockPid]);
+                $lockedProducts[$lockPid] = $prodStmt->fetch(PDO::FETCH_ASSOC) ?: null;
+                $bsStmt->execute([$branchId, $lockPid]);
+                $lockedBranchStock[$lockPid] = (float)($bsStmt->fetchColumn() ?: 0.00);
+            }
+            // M-25 step 5b: lock the FIFO batch rows of those
+            // products (ascending product, then received_date/id —
+            // the order quoteBatchPricing/consumeStockForSale read
+            // them) BEFORE the invoice lock. Quotation conversion
+            // does the same, so neither path can hold the invoice
+            // lock while waiting for a batch the other path holds
+            // from its pricing quote.
+            $batchLockStmt = $pdo->prepare(
+                "SELECT id FROM inventory_batches
+                 WHERE product_id = ? AND branch_id = ?
+                   AND remaining_quantity > 0
+                 ORDER BY received_date ASC, id ASC
+                 FOR UPDATE"
+            );
+            foreach ($lockProductIds as $lockPid) {
+                $batchLockStmt->execute([$lockPid, $branchId]);
+                $batchLockStmt->fetchAll(PDO::FETCH_COLUMN);
+            }
 
             // 3. Process Items & Calculate COGS / Stock Deductions
             $cogsTotal = 0.00;
             $processedItems = [];
             $reservedByProduct = [];
-
-            $prodStmt = $pdo->prepare("
-                SELECT id, name, sku, unit, purchase_price, selling_price, wholesale_price, current_stock, status
-                FROM products WHERE id = ? FOR UPDATE
-            ");
-
-            $bsStmt = $pdo->prepare("
-                SELECT current_stock FROM branch_stocks WHERE branch_id = ? AND product_id = ? FOR UPDATE
-            ");
 
             foreach ($items as $item) {
                 $pId = (int)($item['product_id'] ?? 0);
@@ -753,8 +799,7 @@ class SalesController
                     throw new \Exception('Each sale item needs a valid product and a positive quantity with at most 2 decimal places.');
                 }
 
-                $prodStmt->execute([$pId]);
-                $prod = $prodStmt->fetch(PDO::FETCH_ASSOC);
+                $prod = $lockedProducts[$pId] ?? null;
 
                 if (!$prod) {
                     throw new \Exception("Product ID #{$pId} not found in catalog.");
@@ -766,8 +811,7 @@ class SalesController
                     throw new \Exception("'{$prod['name']}' is {$prod['status']} and cannot be sold. Reactivate it first if this is a mistake.");
                 }
 
-                $bsStmt->execute([$branchId, $pId]);
-                $branchStockBefore = (float)($bsStmt->fetchColumn() ?: 0.00);
+                $branchStockBefore = $lockedBranchStock[$pId] ?? 0.00;
 
                 // Duplicate cart lines (audit item 3): stock is checked
                 // against the AGGREGATE quantity for this product across
@@ -1040,6 +1084,15 @@ class SalesController
             }
             $grossProfit = round($grandTotal - $cogsTotal, 2);
 
+            // M-25 step 6: allocate the invoice number LAST, after
+            // every row lock and every validation, immediately before
+            // the INSERT that uses it. The named lock must still be
+            // held until commit (allocation is MAX(sequence)+1, so
+            // releasing earlier could hand the same number to a
+            // concurrent bill); it is released explicitly right after
+            // commit/rollback below instead of at connection close.
+            $invoiceNumber = InvoiceHelper::generateInvoiceNumber($pdo);
+
             // 4. Insert Sale Master Record (with placeholder cogs, updated after precise batch consumption)
             $saleInsert = $pdo->prepare("
                 INSERT INTO sales (
@@ -1311,6 +1364,11 @@ class SalesController
             }
 
             Database::commit();
+            // M-25: the invoice row is committed and visible, so the
+            // next allocator's MAX(sequence)+1 cannot reuse this
+            // number; free the named lock now instead of holding it
+            // until the connection closes at request end.
+            self::releaseInvoiceNumberLock($pdo, $invoiceNumber);
             if ($phoneLock !== null) {
                 $pdo->prepare("SELECT RELEASE_LOCK(?)")->execute([$phoneLock]);
                 $phoneLock = null;
@@ -1358,6 +1416,10 @@ class SalesController
             ], "Invoice #{$invoiceNumber} created successfully!", 201);
         } catch (\Throwable $e) {
             Database::rollBack();
+            // Rolled back: no sale row carries the number, so freeing
+            // the allocation lock lets the next bill reuse the
+            // sequence (no gap, no duplicate).
+            self::releaseInvoiceNumberLock($pdo, $invoiceNumber);
             if ($phoneLock !== null) {
                 try {
                     $pdo->prepare("SELECT RELEASE_LOCK(?)")->execute([$phoneLock]);
@@ -1522,6 +1584,31 @@ class SalesController
     }
 
 
+
+    /**
+     * M-25: release the invoice-number named lock taken by
+     * InvoiceHelper::generateInvoiceNumber(), whose name is
+     * doc_number_<lowercase prefix>_<YYYYMMDD> (see InvoiceHelper).
+     * The name is derived from the allocated number itself, so a
+     * mid-request invoice_prefix setting change cannot make us
+     * release the wrong lock. Call ONLY after commit (number is
+     * visible, MAX+1 cannot reuse it) or after rollback (no row
+     * carries it) — never while the insert is uncommitted. Failure
+     * is harmless: MySQL frees named locks at connection close,
+     * which was the pre-M-25 behaviour.
+     */
+    private static function releaseInvoiceNumberLock(PDO $pdo, ?string $invoiceNumber): void
+    {
+        if ($invoiceNumber === null
+            || preg_match('/^(.+)-(\d{8})-\d+$/', $invoiceNumber, $m) !== 1) {
+            return;
+        }
+        try {
+            $pdo->prepare('SELECT RELEASE_LOCK(?)')
+                ->execute(['doc_number_' . strtolower($m[1]) . '_' . $m[2]]);
+        } catch (\Throwable $ignored) {
+        }
+    }
 
     private static function isUniqueViolation(\Throwable $e): bool
     {

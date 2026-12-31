@@ -312,6 +312,19 @@ export const Inventory: React.FC<InventoryProps> = ({ onNavigate }) => {
             </div>
             <p className="text-[11px] text-stone-500 mt-1">
               Capital tied up at purchase prices
+              {(summary as any)?.non_active_cost_value > 0 && (
+                <>
+                  {' '}· incl. inactive/discontinued{' '}
+                  {formatCurrency((summary as any).non_active_cost_value)}
+                </>
+              )}
+              {(summary as any)?.has_batch_desync && (
+                <span className="text-amber-700 font-semibold">
+                  {' '}· batch desync {(summary as any).batch_desync_quantity} units (
+                  {formatCurrency((summary as any).batch_desync_cost_value)}) excluded — batches
+                  exceed branch stock
+                </span>
+              )}
             </p>
           </div>
         )}
@@ -325,6 +338,12 @@ export const Inventory: React.FC<InventoryProps> = ({ onNavigate }) => {
           </div>
           <p className="text-[11px] text-stone-500 mt-1">
             Realizable value at current selling prices
+            {(summary as any)?.non_active_retail_value > 0 && (
+              <>
+                {' '}· incl. inactive/discontinued{' '}
+                {formatCurrency((summary as any).non_active_retail_value)}
+              </>
+            )}
           </p>
         </div>
 

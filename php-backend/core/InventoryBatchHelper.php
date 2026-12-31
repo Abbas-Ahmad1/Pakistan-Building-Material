@@ -8,6 +8,190 @@ use PDO;
 class InventoryBatchHelper
 {
     /**
+     * M-21: weighted average cost derived from the actual batch
+     * layers, across all branches:
+     *
+     *   WAC = SUM(remaining_quantity * unit_cost)
+     *         / SUM(remaining_quantity)
+     *         over batches with remaining_quantity > 0 only.
+     *
+     * Negative branch stock never enters the numerator or the
+     * denominator. The old inward formula valued existing stock as
+     * (net global stock x old WAC), so a branch at -5 shrank the
+     * numerator while the denominator was the full batch quantity
+     * after the inward, understating WAC (audit example ~75.56
+     * against a true batch average of ~103). Returns null when the
+     * product has no positive batch layer to average.
+     */
+    public static function batchWeightedAvgCost(PDO $pdo, int $productId): ?float
+    {
+        $stmt = $pdo->prepare(
+            "SELECT COALESCE(SUM(remaining_quantity), 0) AS qty,
+                    COALESCE(SUM(remaining_quantity * unit_cost), 0) AS value
+             FROM inventory_batches
+             WHERE product_id = ? AND remaining_quantity > 0"
+        );
+        $stmt->execute([$productId]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        $qty = (float)($row['qty'] ?? 0);
+        if ($qty <= 0.0001) {
+            return null;
+        }
+        return round((float)$row['value'] / $qty, 4);
+    }
+
+    /**
+     * M-24: inventory asset valuation, shared by the dashboard and
+     * the inventory summary so the two totals always agree (the
+     * all-branches figure is exactly the sum of the per-branch
+     * figures). Branch stock is the quantity authority, per
+     * product/branch:
+     *
+     *  - Positive batches are valued FIFO (oldest received_date,
+     *    then id) but capped at max(branch_stock, 0): the valued
+     *    quantity of a batch is its share of that cap. Batch
+     *    quantity beyond the cap is a batch/stock desync — it is
+     *    NOT counted in the asset value and is reported separately
+     *    (desync_quantity / desync_cost_value / desync_retail_value,
+     *    valued at the excess layers' own cost/retail price).
+     *  - Branch stock beyond batch cover (legacy pre-batch stock)
+     *    is valued at the product purchase/selling price.
+     *  - Retail uses each batch's own retail price, falling back
+     *    to the product selling price for legacy 0.00 batches.
+     *  - Active products and non-active products (inactive /
+     *    discontinued / any other status) are totalled separately;
+     *    the grand total includes both, so stock still on the shelf
+     *    stays in the asset value as its own line.
+     *
+     * $branchId null = all branches. Cost masking for cashiers is
+     * the caller's job.
+     */
+    public static function valuation(PDO $pdo, ?int $branchId = null): array
+    {
+        if ($branchId !== null) {
+            $comboStmt = $pdo->prepare(
+                "SELECT p.id AS product_id, ? AS branch_id, p.status,
+                        p.purchase_price, p.selling_price,
+                        COALESCE(bs.current_stock, 0) AS branch_stock
+                 FROM products p
+                 LEFT JOIN branch_stocks bs
+                   ON bs.product_id = p.id AND bs.branch_id = ?"
+            );
+            $comboStmt->execute([$branchId, $branchId]);
+        } else {
+            // Every (product, branch) with a stock row, plus any
+            // batch layer whose branch has no stock row (branch
+            // stock 0, so the whole layer is desync). Products
+            // with neither contribute nothing; the global
+            // products.current_stock is deliberately not used, so
+            // this equals the sum of the per-branch valuations.
+            $comboStmt = $pdo->query(
+                "SELECT p.id AS product_id, bs.branch_id, p.status,
+                        p.purchase_price, p.selling_price,
+                        bs.current_stock AS branch_stock
+                 FROM products p
+                 JOIN branch_stocks bs ON bs.product_id = p.id
+                 UNION ALL
+                 SELECT p.id AS product_id, ib.branch_id, p.status,
+                        p.purchase_price, p.selling_price,
+                        0 AS branch_stock
+                 FROM products p
+                 JOIN (SELECT DISTINCT product_id, branch_id
+                       FROM inventory_batches
+                       WHERE remaining_quantity > 0) ib
+                   ON ib.product_id = p.id
+                 LEFT JOIN branch_stocks bs
+                   ON bs.product_id = p.id AND bs.branch_id = ib.branch_id
+                 WHERE bs.id IS NULL"
+            );
+        }
+        $combos = $comboStmt->fetchAll(PDO::FETCH_ASSOC);
+
+        $batchSql = "SELECT product_id, branch_id, remaining_quantity,
+                            unit_cost, retail_selling_price
+                     FROM inventory_batches
+                     WHERE remaining_quantity > 0"
+            . ($branchId !== null ? " AND branch_id = ?" : "")
+            . " ORDER BY received_date ASC, id ASC";
+        $batchStmt = $pdo->prepare($batchSql);
+        $batchStmt->execute($branchId !== null ? [$branchId] : []);
+        $batchesByCombo = [];
+        foreach ($batchStmt->fetchAll(PDO::FETCH_ASSOC) as $batch) {
+            $key = (int)$batch['product_id'] . ':' . (int)$batch['branch_id'];
+            $batchesByCombo[$key][] = $batch;
+        }
+
+        $activeCost = 0.0;
+        $activeRetail = 0.0;
+        $nonActiveCost = 0.0;
+        $nonActiveRetail = 0.0;
+        $desyncQty = 0.0;
+        $desyncCost = 0.0;
+        $desyncRetail = 0.0;
+
+        foreach ($combos as $combo) {
+            $isActive = ($combo['status'] ?? '') === 'active';
+            $purchasePrice = (float)$combo['purchase_price'];
+            $sellingPrice = (float)$combo['selling_price'];
+            // Valued quantity can never exceed the stock the
+            // branch actually holds; negative stock values at 0.
+            $capLeft = max(0.0, (float)$combo['branch_stock']);
+            $batchQty = 0.0;
+            $cost = 0.0;
+            $retail = 0.0;
+
+            $key = (int)$combo['product_id'] . ':' . (int)$combo['branch_id'];
+            foreach ($batchesByCombo[$key] ?? [] as $batch) {
+                $qty = (float)$batch['remaining_quantity'];
+                $batchQty = round($batchQty + $qty, 2);
+                $batchRetail = (float)$batch['retail_selling_price'] > 0
+                    ? (float)$batch['retail_selling_price'] : $sellingPrice;
+                $valuedQty = min($qty, $capLeft);
+                $excessQty = round($qty - $valuedQty, 2);
+                $capLeft = round($capLeft - $valuedQty, 2);
+                $cost += $valuedQty * (float)$batch['unit_cost'];
+                $retail += $valuedQty * $batchRetail;
+                if ($excessQty > 0.0001) {
+                    $desyncQty = round($desyncQty + $excessQty, 2);
+                    $desyncCost += $excessQty * (float)$batch['unit_cost'];
+                    $desyncRetail += $excessQty * $batchRetail;
+                }
+            }
+
+            // Legacy stock with no batch cover.
+            $fallbackQty = max(0.0, round(max(0.0, (float)$combo['branch_stock']) - $batchQty, 2));
+            $cost += $fallbackQty * $purchasePrice;
+            $retail += $fallbackQty * $sellingPrice;
+
+            if ($isActive) {
+                $activeCost += $cost;
+                $activeRetail += $retail;
+            } else {
+                $nonActiveCost += $cost;
+                $nonActiveRetail += $retail;
+            }
+        }
+
+        $activeCost = round($activeCost, 2);
+        $activeRetail = round($activeRetail, 2);
+        $nonActiveCost = round($nonActiveCost, 2);
+        $nonActiveRetail = round($nonActiveRetail, 2);
+
+        return [
+            'active_cost_value'     => $activeCost,
+            'active_retail_value'   => $activeRetail,
+            'non_active_cost_value' => $nonActiveCost,
+            'non_active_retail_value' => $nonActiveRetail,
+            'total_cost_value'      => round($activeCost + $nonActiveCost, 2),
+            'total_retail_value'    => round($activeRetail + $nonActiveRetail, 2),
+            'desync_quantity'       => round($desyncQty, 2),
+            'desync_cost_value'     => round($desyncCost, 2),
+            'desync_retail_value'   => round($desyncRetail, 2),
+            'has_desync'            => $desyncQty > 0.0001,
+        ];
+    }
+
+    /**
      * Process stock inward (e.g. from Purchase Order or Initial Stock)
      * Creates an inventory batch layer, calculates cost change, updates previous_cost / weighted_avg_cost,
      * and if auto_price_update is enabled, updates selling_price and writes price history.
@@ -88,9 +272,12 @@ class InventoryBatchHelper
         ));
         $deficitCovered = round($deficitCovered, 2);
         $surplusQty = round($quantity - $deficitCovered, 2);
-        $existingTotalVal = max(0.0, $currentStock * ($product['weighted_avg_cost'] > 0 ? (float)$product['weighted_avg_cost'] : $oldCost));
-        $newInwardVal = $surplusQty * $unitCost;
-        $newWeightedAvgCost = $totalStockAfter > 0 ? round(($existingTotalVal + $newInwardVal) / $totalStockAfter, 4) : $unitCost;
+        // M-21: WAC is derived from the actual positive batch
+        // layers after the surplus batch below is inserted (see
+        // batchWeightedAvgCost), never from net global stock: a
+        // negative branch used to shrink the numerator while the
+        // denominator counted the full batch quantity. Computed
+        // after step 4.
 
         // 2. Calculate Cost Change %
         $costChangePercent = 0.0;
@@ -162,6 +349,23 @@ class InventoryBatchHelper
                 $batchRetailPrice,
                 $surplusQty
             ]);
+        }
+
+        // M-21: WAC from the positive batch layers as they now
+        // stand (including the surplus batch just inserted; the
+        // deficit-covered part created no layer and adds nothing).
+        // With no positive layer at all there is nothing to
+        // average: keep the previous WAC reference while legacy
+        // stock remains, otherwise fall back to this inward cost.
+        $batchWac = self::batchWeightedAvgCost($pdo, $productId);
+        if ($batchWac !== null) {
+            $newWeightedAvgCost = $batchWac;
+        } elseif ($totalStockAfter > 0) {
+            $storedWac = (float)($product['weighted_avg_cost'] ?? 0);
+            $newWeightedAvgCost = $storedWac > 0 ? round($storedWac, 4)
+                : ($oldCost > 0 ? round($oldCost, 4) : $unitCost);
+        } else {
+            $newWeightedAvgCost = $unitCost;
         }
 
         // 6. Automatic Selling Price Calculation if pricing_mode != 'FIXED' and auto_price_update == 1
@@ -446,9 +650,21 @@ class InventoryBatchHelper
         $methodStmt = $pdo->query("SELECT `value` FROM settings WHERE `key` = 'inventory_costing_method' LIMIT 1");
         $costingMethod = strtoupper((string)($methodStmt ? $methodStmt->fetchColumn() : 'FIFO'));
         $isAvco = ($costingMethod === 'WEIGHTED_AVERAGE' || $costingMethod === 'AVCO');
+        // M-21: AVCO COGS uses the batch-derived WAC (positive
+        // layers only, all branches), so a negative branch or a
+        // stale stored weighted_avg_cost cannot distort it. The
+        // stored value / latest purchase price is only the
+        // fallback when no positive batch layer exists (e.g.
+        // selling into negative stock). FIFO is unchanged.
         $avgCost = ($pData && (float)($pData['weighted_avg_cost'] ?? 0) > 0)
             ? (float)$pData['weighted_avg_cost']
             : (float)($pData['purchase_price'] ?? 0.0);
+        if ($isAvco) {
+            $batchWac = self::batchWeightedAvgCost($pdo, $productId);
+            if ($batchWac !== null) {
+                $avgCost = $batchWac;
+            }
+        }
 
         $stmt = $pdo->prepare("
             SELECT id, batch_number, unit_cost, retail_selling_price,

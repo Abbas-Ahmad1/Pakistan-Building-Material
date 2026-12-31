@@ -5,6 +5,7 @@ namespace App\Controllers;
 
 use App\Core\Auth;
 use App\Core\Database;
+use App\Core\InventoryBatchHelper;
 use App\Core\Policy;
 use App\Core\Request;
 use App\Core\Response;
@@ -166,11 +167,9 @@ class DashboardController
         $todayExpStmt->execute($expBindings);
         $todayExpenseRow = $todayExpStmt->fetch(PDO::FETCH_ASSOC);
 
-        // 2. Inventory Metrics. Stage G: cost/retail value is batch
-        // based — SUM(remaining_quantity x batch unit_cost / batch
-        // retail price), scoped to the branch when one is selected.
-        // Stock beyond batch cover (legacy) falls back to product
-        // purchase/selling price. Product counts stay catalog-wide.
+        // 2. Inventory Metrics. Product counts stay active-only;
+        // cost/retail valuation is the shared M-24 batch valuation
+        // below, scoped to the branch when one is selected.
         if ($scopeBranchId !== null) {
             $invStmt = $pdo->prepare("
                 SELECT
@@ -194,62 +193,18 @@ class DashboardController
         }
         $inventoryRow = $invStmt->fetch(PDO::FETCH_ASSOC);
 
-        $batchWhere = $scopeBranchId !== null ? 'AND ib.branch_id = :branch_id' : '';
-        $batchValStmt = $pdo->prepare("
-            SELECT
-              COALESCE(SUM(ib.remaining_quantity * ib.unit_cost), 0) AS batch_cost,
-              COALESCE(SUM(ib.remaining_quantity *
-                CASE WHEN ib.retail_selling_price > 0 THEN ib.retail_selling_price
-                     ELSE p.selling_price END), 0) AS batch_retail
-            FROM inventory_batches ib
-            JOIN products p ON p.id = ib.product_id
-            WHERE ib.remaining_quantity > 0 AND p.status = 'active' {$batchWhere}
-        ");
-        $batchValStmt->execute($scopeBranchId !== null ? [':branch_id' => $scopeBranchId] : []);
-        $batchValRow = $batchValStmt->fetch(PDO::FETCH_ASSOC);
-
-        if ($scopeBranchId !== null) {
-            $fallbackStmt = $pdo->prepare("
-                SELECT
-                  COALESCE(SUM(GREATEST(COALESCE(bs.current_stock, 0) - COALESCE(b.batch_qty, 0), 0)
-                    * p.purchase_price), 0) AS fallback_cost,
-                  COALESCE(SUM(GREATEST(COALESCE(bs.current_stock, 0) - COALESCE(b.batch_qty, 0), 0)
-                    * p.selling_price), 0) AS fallback_retail
-                FROM products p
-                LEFT JOIN branch_stocks bs ON bs.product_id = p.id AND bs.branch_id = :branch_id
-                LEFT JOIN (
-                  SELECT product_id, SUM(remaining_quantity) AS batch_qty
-                  FROM inventory_batches
-                  WHERE branch_id = :branch_id2 AND remaining_quantity > 0
-                  GROUP BY product_id
-                ) b ON b.product_id = p.id
-                WHERE p.status = 'active'
-            ");
-            $fallbackStmt->execute([
-                ':branch_id' => $scopeBranchId, ':branch_id2' => $scopeBranchId,
-            ]);
-        } else {
-            $fallbackStmt = $pdo->prepare("
-                SELECT
-                  COALESCE(SUM(GREATEST(p.current_stock - COALESCE(b.batch_qty, 0), 0)
-                    * p.purchase_price), 0) AS fallback_cost,
-                  COALESCE(SUM(GREATEST(p.current_stock - COALESCE(b.batch_qty, 0), 0)
-                    * p.selling_price), 0) AS fallback_retail
-                FROM products p
-                LEFT JOIN (
-                  SELECT product_id, SUM(remaining_quantity) AS batch_qty
-                  FROM inventory_batches WHERE remaining_quantity > 0
-                  GROUP BY product_id
-                ) b ON b.product_id = p.id
-                WHERE p.status = 'active'
-            ");
-            $fallbackStmt->execute([]);
-        }
-        $fallbackRow = $fallbackStmt->fetch(PDO::FETCH_ASSOC);
-        $inventoryRow['totalInventoryCostValue'] = round(
-            (float)$batchValRow['batch_cost'] + (float)$fallbackRow['fallback_cost'], 2);
-        $inventoryRow['totalInventoryRetailValue'] = round(
-            (float)$batchValRow['batch_retail'] + (float)$fallbackRow['fallback_retail'], 2);
+        // M-24: shared batch valuation (same logic as the
+        // inventory summary, so the totals agree; all-branches is
+        // exactly the sum of the per-branch figures): batches
+        // valued FIFO but capped at branch stock per
+        // product/branch, legacy stock beyond batch cover at
+        // product prices, non-active (inactive/discontinued)
+        // stock included in the total as its own line, and batch
+        // quantity beyond branch stock reported as desync instead
+        // of being counted in the asset value.
+        $valuation = InventoryBatchHelper::valuation($pdo, $scopeBranchId);
+        $inventoryRow['totalInventoryCostValue'] = $valuation['total_cost_value'];
+        $inventoryRow['totalInventoryRetailValue'] = $valuation['total_retail_value'];
 
         // 3. Customers & Suppliers Ledgers
         if ($scopeBranchId !== null) {
@@ -501,8 +456,18 @@ class DashboardController
             'todayExpenses'              => (float)($todayExpenseRow['todayExpenses'] ?? 0),
             'todayOrdersCount'           => (int)($todaySalesRow['todayOrdersCount'] ?? 0),
             'totalProducts'              => (int)($inventoryRow['totalProducts'] ?? 0),
+            // Totals include non-active stock; split below.
+            // Cost figures are ADMIN-only (0 for cashiers).
             'totalInventoryCostValue'    => $isCashier ? 0 : (float)($inventoryRow['totalInventoryCostValue'] ?? 0),
             'totalInventoryRetailValue'  => (float)($inventoryRow['totalInventoryRetailValue'] ?? 0),
+            'activeInventoryCostValue'     => $isCashier ? 0 : $valuation['active_cost_value'],
+            'activeInventoryRetailValue'   => $valuation['active_retail_value'],
+            'nonActiveInventoryCostValue'  => $isCashier ? 0 : $valuation['non_active_cost_value'],
+            'nonActiveInventoryRetailValue' => $valuation['non_active_retail_value'],
+            'inventoryBatchDesyncQuantity'    => $valuation['desync_quantity'],
+            'inventoryBatchDesyncCostValue'   => $isCashier ? 0 : $valuation['desync_cost_value'],
+            'inventoryBatchDesyncRetailValue' => $valuation['desync_retail_value'],
+            'hasInventoryBatchDesync'         => $valuation['has_desync'],
             'lowStockCount'              => (int)($inventoryRow['lowStockCount'] ?? 0),
             'outOfStockCount'            => (int)($inventoryRow['outOfStockCount'] ?? 0),
             'totalCustomers'             => (int)($customerRow['totalCustomers'] ?? 0),

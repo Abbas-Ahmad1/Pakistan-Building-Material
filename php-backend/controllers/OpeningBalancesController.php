@@ -11,10 +11,18 @@ use PDO;
 
 /**
  * Stage F: opening cash/bank balance per branch, recorded once at fresh
- * start from the physical register. One row per branch + account type;
- * ADMIN may correct it (audit logged). Informational only: it is shown
- * in the daily branch report as an opening figure and is never part of
- * net cash movement.
+ * start from the physical register. One row per branch + account type.
+ * Informational only: it is shown in the daily branch report as an
+ * opening figure and is never part of net cash movement.
+ *
+ * M-19 lock: ADMIN may set/correct a branch's opening balances (audit
+ * logged) only while that branch has NO transactions yet. Once any
+ * branch-attributed transaction exists, the upsert (insert or update,
+ * CASH or BANK) is locked with 409: rewriting the fresh-start figure
+ * after the fact would silently move the daily report and the Zakat
+ * bank/cash figures, so a correction must be recorded as a normal
+ * adjustment entry instead. "Transactions exist" is defined precisely
+ * in firstBranchTransaction() below.
  */
 class OpeningBalancesController
 {
@@ -36,11 +44,21 @@ class OpeningBalancesController
         $stmt = $pdo->prepare($sql);
         $stmt->execute($args);
         $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        // M-19: tell the UI whether each branch's opening balances are
+        // already locked, so it can explain before the ADMIN tries.
+        $lockedByBranch = [];
         foreach ($rows as &$r) {
             $r['id'] = (int)$r['id'];
             $r['branch_id'] = (int)$r['branch_id'];
             $r['amount'] = (float)$r['amount'];
+            if (!array_key_exists($r['branch_id'], $lockedByBranch)) {
+                $lockedByBranch[$r['branch_id']] =
+                    self::firstBranchTransaction($pdo, $r['branch_id']) !== null;
+            }
+            $r['locked'] = $lockedByBranch[$r['branch_id']];
+            $r['has_transactions'] = $lockedByBranch[$r['branch_id']];
         }
+        unset($r);
         Response::success($rows);
     }
 
@@ -78,15 +96,41 @@ class OpeningBalancesController
         }
 
         $pdo = Database::getConnection();
-        $branchStmt = $pdo->prepare("SELECT id FROM branches WHERE id = ? AND status = 'ACTIVE'");
-        $branchStmt->execute([$branchId]);
-        if (!$branchStmt->fetchColumn()) {
-            Response::error('Branch must exist and be ACTIVE.', 422);
-            return;
-        }
 
         $pdo->beginTransaction();
         try {
+            // Lock the branch row so two opening-balance saves for the
+            // same branch serialize and the M-19 check below reads a
+            // stable branch. (Transaction-creating endpoints do not
+            // take this lock, so a first transaction committing in the
+            // same instant as this save can still slip past the check;
+            // that narrow setup-time race is accepted rather than
+            // adding a branch lock to every money endpoint.)
+            $branchStmt = $pdo->prepare(
+                "SELECT id FROM branches WHERE id = ? AND status = 'ACTIVE' FOR UPDATE"
+            );
+            $branchStmt->execute([$branchId]);
+            if (!$branchStmt->fetchColumn()) {
+                $pdo->rollBack();
+                Response::error('Branch must exist and be ACTIVE.', 422);
+                return;
+            }
+
+            // M-19: locked once the branch has transacted. This covers
+            // a late first insert as well as correcting an existing
+            // row, for CASH and BANK alike: either would rewrite the
+            // fresh-start figure underneath reports that already ran.
+            $existing = self::firstBranchTransaction($pdo, $branchId);
+            if ($existing !== null) {
+                $pdo->rollBack();
+                Response::error(
+                    "Opening balances for this branch are locked because transactions already exist for this branch ({$existing}). "
+                    . "The opening {$accountType} balance cannot be set or changed now. "
+                    . 'Record any correction as a normal ADMIN adjustment entry (for example an expense, a payment, or a drawer entry, as applicable) so the history stays correct.',
+                    409
+                );
+                return;
+            }
             $pdo->prepare(
                 "INSERT INTO opening_balances
                     (branch_id, account_type, amount, balance_date, notes, created_by)
@@ -124,5 +168,79 @@ class OpeningBalancesController
             'id' => $id, 'branch_id' => $branchId, 'account_type' => $accountType,
             'amount' => $amount, 'balance_date' => $balanceDate, 'notes' => $notes,
         ], 'Opening balance saved.', 201);
+    }
+
+    /**
+     * M-19 definition of "transactions exist" for a branch: any row
+     * attributed to the branch in a money/stock-movement table, in ANY
+     * status (a voided/reversed row is still history the daily and
+     * Zakat figures already signed). Returns a short English label of
+     * the first kind found, or null on a fresh branch.
+     *
+     * Deliberately NOT counted, because they are fresh-start setup
+     * data an ADMIN legitimately enters before/with the opening
+     * balances: opening_balances themselves, customer opening
+     * receivables / supplier opening payables (separate entities with
+     * their own unsettled-only void guard), catalog/stock setup
+     * (products, branch_stocks, inventory_batches,
+     * inventory_transactions opening adjustments), and quotations
+     * (no money or stock has moved). Rows with branch_id NULL are
+     * legacy unattributed history: they lock no specific branch, so a
+     * newly added branch can still be set up while other branches
+     * trade. Checkout customer_payments carry branch_id NULL, but
+     * their sale row carries the branch and is counted here.
+     *
+     * Tables from later migrations are probed in try/catch so a
+     * pre-migration database simply skips that kind.
+     */
+    private static function firstBranchTransaction(PDO $pdo, int $branchId): ?string
+    {
+        // [table, label] with a plain branch_id column. Table names
+        // are fixed internal identifiers, never input.
+        $probes = [
+            ['sales', 'a sale'],
+            ['purchases', 'a purchase'],
+            ['customer_payments', 'a customer payment'],
+            ['supplier_payments', 'a supplier payment'],
+            ['expenses', 'an expense'],
+            ['cash_drawer_shifts', 'a cash drawer shift'],
+            ['drawer_expenses', 'a drawer expense'],
+            ['sales_returns', 'a sales return'],
+            ['purchase_returns', 'a purchase return'],
+            ['paint_card_returns', 'a paint card return'],
+            ['paint_card_claim_settlements', 'a paint card claim settlement'],
+            ['hawala_payments', 'a hawala payment'],
+            ['hawala_client_funds', 'hawala client funds'],
+            ['hawala_orders', 'a hawala order'],
+            ['loading_fee_payments', 'a loading fee payment'],
+            ['general_loans', 'a general udhaar loan'],
+            ['general_loan_repayments', 'a general udhaar repayment'],
+        ];
+        foreach ($probes as [$table, $label]) {
+            try {
+                $stmt = $pdo->prepare(
+                    "SELECT 1 FROM {$table} WHERE branch_id = ? LIMIT 1"
+                );
+                $stmt->execute([$branchId]);
+                if ($stmt->fetchColumn()) {
+                    return $label;
+                }
+            } catch (\Throwable $e) {
+                // Pre-migration database: this kind cannot exist yet.
+            }
+        }
+        try {
+            $stmt = $pdo->prepare(
+                "SELECT 1 FROM stock_transfers
+                 WHERE from_branch_id = ? OR to_branch_id = ? LIMIT 1"
+            );
+            $stmt->execute([$branchId, $branchId]);
+            if ($stmt->fetchColumn()) {
+                return 'a stock transfer';
+            }
+        } catch (\Throwable $e) {
+            // Pre-transfer database: nothing to count.
+        }
+        return null;
     }
 }

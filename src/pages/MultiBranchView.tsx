@@ -9,6 +9,7 @@ import {
   RefreshCw,
   Edit2,
   AlertTriangle,
+  RotateCcw,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useSettings } from '../context/SettingsContext';
@@ -66,6 +67,14 @@ export const MultiBranchView: React.FC = () => {
   const [transfersVisibleCount, setTransfersVisibleCount] = useState(50);
 
   // Modals
+  // M-20 transfer reversal (ADMIN only; backend also enforces 403).
+  const isAdmin = user?.role === 'ADMIN';
+  const [reversingTransfer, setReversingTransfer] = useState<StockTransfer | null>(null);
+  const [reversalReason, setReversalReason] = useState('');
+  const [isReversing, setIsReversing] = useState(false);
+  const [reversalError, setReversalError] = useState<string | null>(null);
+  const [reversalFeedback, setReversalFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
+
   const [showTransferModal, setShowTransferModal] = useState(false);
   const [showBranchModal, setShowBranchModal] = useState(false);
   const [editingBranch, setEditingBranch] = useState<Branch | null>(null);
@@ -210,6 +219,44 @@ export const MultiBranchView: React.FC = () => {
       console.error('Error fetching analytics:', e);
       setAnalytics([]);
       setAnalyticsError('Branch analytics could not be loaded. Please try again.');
+    }
+  };
+
+  // M-20: reverse a completed transfer. The backend restores the
+  // exact batch layers to the source branch, or blocks with a 409
+  // (already reversed / destination stock already sold or moved)
+  // and changes nothing — that message is shown in the dialog.
+  const confirmReverseTransfer = async () => {
+    if (!reversingTransfer || isReversing) return;
+    setIsReversing(true);
+    setReversalError(null);
+    try {
+      const res = await apiRequest(`/api/branches/transfers/${reversingTransfer.id}/reverse`, {
+        method: 'POST',
+        body: JSON.stringify({ reason: reversalReason.trim() }),
+      });
+      if (res.success) {
+        setReversalFeedback({
+          type: 'success',
+          message: res.message || `Transfer ${reversingTransfer.transfer_number} reversed successfully.`,
+        });
+        setReversingTransfer(null);
+        setReversalReason('');
+        await Promise.all([fetchTransfers(), fetchStockMatrix()]);
+      } else {
+        const message = res.message || 'Could not reverse this transfer. Nothing was changed.';
+        setReversalError(message);
+        setReversalFeedback({ type: 'error', message });
+        // Refresh so an already-reversed row shows its real state.
+        fetchTransfers();
+      }
+    } catch (e) {
+      console.error('Error reversing transfer:', e);
+      const message = 'Could not reverse this transfer. Please check the transfer list before retrying.';
+      setReversalError(message);
+      setReversalFeedback({ type: 'error', message });
+    } finally {
+      setIsReversing(false);
     }
   };
 
@@ -583,6 +630,26 @@ export const MultiBranchView: React.FC = () => {
               </button>
             </div>
 
+            {reversalFeedback && (
+              <div
+                role="alert"
+                className={`p-3 rounded-xl text-xs font-semibold border flex items-center justify-between gap-3 ${
+                  reversalFeedback.type === 'success'
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                    : 'bg-rose-50 border-rose-200 text-rose-800'
+                }`}
+              >
+                <span>{reversalFeedback.message}</span>
+                <button
+                  type="button"
+                  onClick={() => setReversalFeedback(null)}
+                  className="shrink-0 font-bold hover:underline"
+                >
+                  Dismiss
+                </button>
+              </div>
+            )}
+
             <div className="bg-white rounded-xl border border-stone-200 shadow-xs overflow-x-auto">
               <table className="w-full text-left text-xs">
                 <thead className="bg-stone-100 text-stone-700 uppercase font-bold text-[11px] border-b border-stone-200">
@@ -595,12 +662,13 @@ export const MultiBranchView: React.FC = () => {
                     <th className="py-3 px-3 text-center">Total Units</th>
                     <th className="py-3 px-3 text-center">Status</th>
                     <th className="py-3 px-4">Created By</th>
+                    {isAdmin && <th className="py-3 px-4 text-center">Action</th>}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-stone-200">
                   {transfers.length === 0 ? (
                     <tr>
-                      <td colSpan={8} className="py-8 text-center text-stone-400">
+                      <td colSpan={isAdmin ? 9 : 8} className="py-8 text-center text-stone-400">
                         No stock transfers recorded yet. Click "New Stock Transfer" to move goods.
                       </td>
                     </tr>
@@ -609,6 +677,17 @@ export const MultiBranchView: React.FC = () => {
                       <tr key={t.id} className="hover:bg-stone-50">
                         <td className="py-3 px-4 font-mono font-bold text-stone-900">
                           {t.transfer_number}
+                          {t.reversal_of_id && (
+                            <div className="font-sans text-[11px] font-semibold text-rose-700">
+                              Reversal of {t.original_transfer_number || `#${t.reversal_of_id}`}
+                            </div>
+                          )}
+                          {t.status === 'REVERSED' && t.reversal_number && (
+                            <div className="font-sans text-[11px] font-semibold text-rose-700">
+                              Reversed by {t.reversal_number}
+                              {t.reversed_by_name ? ` (${t.reversed_by_name})` : ''}
+                            </div>
+                          )}
                         </td>
                         <td className="py-3 px-3 text-stone-600">
                           {new Date(t.transfer_date).toLocaleDateString('en-PK')}
@@ -628,13 +707,43 @@ export const MultiBranchView: React.FC = () => {
                           {Number((t as any).total_units ?? t.total_quantity ?? 0)} units
                         </td>
                         <td className="py-3 px-3 text-center">
-                          <span className="px-2 py-0.5 rounded text-[11px] font-bold uppercase bg-emerald-100 text-emerald-800">
-                            {t.status}
+                          <span
+                            className={`px-2 py-0.5 rounded text-[11px] font-bold uppercase ${
+                              t.status === 'REVERSED'
+                                ? 'bg-rose-100 text-rose-800'
+                                : t.reversal_of_id
+                                ? 'bg-amber-100 text-amber-800'
+                                : 'bg-emerald-100 text-emerald-800'
+                            }`}
+                          >
+                            {t.reversal_of_id && t.status !== 'REVERSED' ? 'REVERSAL' : t.status}
                           </span>
                         </td>
                         <td className="py-3 px-4 text-stone-700">
                           {t.created_by_name || '—'}
                         </td>
+                        {isAdmin && (
+                          <td className="py-3 px-4 text-center">
+                            {t.status === 'COMPLETED' && !t.reversal_of_id && !t.reversed_at ? (
+                              <button
+                                type="button"
+                                disabled={isReversing}
+                                onClick={() => {
+                                  setReversingTransfer(t);
+                                  setReversalReason('');
+                                  setReversalError(null);
+                                }}
+                                className="inline-flex items-center space-x-1 px-2.5 py-1 bg-white hover:bg-rose-700 hover:text-white disabled:opacity-50 text-rose-700 rounded font-bold text-xs transition-colors border border-rose-300 shadow-2xs"
+                                title={`Reverse transfer ${t.transfer_number}`}
+                              >
+                                <RotateCcw className="w-3.5 h-3.5" />
+                                <span>Reverse</span>
+                              </button>
+                            ) : (
+                              <span className="text-stone-400">—</span>
+                            )}
+                          </td>
+                        )}
                       </tr>
                     ))
                   )}
@@ -891,6 +1000,83 @@ export const MultiBranchView: React.FC = () => {
           </div>
         )}
       </div>
+
+      {/* M-20: Reverse Transfer Confirm Modal (ADMIN only) */}
+      {isAdmin && reversingTransfer && (
+        <div className="fixed inset-0 z-[100] bg-stone-950/60 flex items-center justify-center p-4" role="alertdialog" aria-modal="true" aria-label="Reverse stock transfer">
+          <div className="bg-white rounded-2xl shadow-xl w-full max-w-md p-5 space-y-4">
+            <div className="flex items-start space-x-3">
+              <div className="w-9 h-9 rounded-xl bg-rose-100 text-rose-700 flex items-center justify-center shrink-0">
+                <RotateCcw className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-sm font-black text-stone-900">
+                  Reverse transfer {reversingTransfer.transfer_number}?
+                </h3>
+                <p className="text-xs text-stone-500 mt-1">
+                  {Number((reversingTransfer as any).total_units ?? reversingTransfer.total_quantity ?? 0)} units
+                  ({reversingTransfer.items_count || 1} item(s)) will move back from{' '}
+                  <strong>{reversingTransfer.to_branch_name}</strong> to{' '}
+                  <strong>{reversingTransfer.from_branch_name}</strong>, restoring the exact batch
+                  layers and costs. The original transfer will be marked REVERSED and a linked
+                  reversal record will be created. This cannot be undone.
+                </p>
+                <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-2 mt-2">
+                  If any of this stock has already been sold or moved from{' '}
+                  {reversingTransfer.to_branch_name}, the reversal will be blocked and nothing
+                  will change.
+                </p>
+              </div>
+            </div>
+
+            <div>
+              <label htmlFor="reversal-reason" className="block text-xs font-bold text-stone-700 mb-1">
+                Reason (optional)
+              </label>
+              <input
+                id="reversal-reason"
+                type="text"
+                value={reversalReason}
+                onChange={(e) => setReversalReason(e.target.value)}
+                maxLength={500}
+                placeholder="e.g. Sent to the wrong branch"
+                className="w-full px-3 py-2 bg-stone-50 border border-stone-300 rounded-lg text-xs focus:ring-2 focus:ring-rose-500 focus:bg-white focus:outline-none"
+              />
+            </div>
+
+            {reversalError && (
+              <div role="alert" className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-xs font-semibold text-rose-800 flex items-start space-x-2">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>{reversalError}</span>
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={isReversing}
+                onClick={() => {
+                  setReversingTransfer(null);
+                  setReversalReason('');
+                  setReversalError(null);
+                }}
+                className="px-3.5 py-2 bg-stone-100 hover:bg-stone-200 disabled:opacity-50 text-stone-700 rounded-lg text-xs font-bold transition-colors"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={isReversing}
+                onClick={confirmReverseTransfer}
+                className="inline-flex items-center space-x-1.5 px-3.5 py-2 bg-rose-700 hover:bg-rose-800 disabled:opacity-50 text-white rounded-lg text-xs font-bold shadow-xs transition-colors"
+              >
+                <RotateCcw className={`w-3.5 h-3.5 ${isReversing ? 'animate-spin' : ''}`} />
+                <span>{isReversing ? 'Reversing…' : 'Reverse Transfer'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Stock Transfer Modal */}
       {showTransferModal && (

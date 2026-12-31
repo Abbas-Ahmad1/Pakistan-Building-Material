@@ -562,7 +562,17 @@ export interface StockTransfer {
   to_branch_id: number;
   to_branch_name: string;
   to_branch_code: string;
-  status: 'COMPLETED' | 'PENDING' | 'CANCELLED';
+  status: 'COMPLETED' | 'PENDING' | 'CANCELLED' | 'REVERSED';
+  // M-20 transfer reversal (migration 041): a reversal row points
+  // at its original; a reversed original carries reversed_at/by
+  // plus the linked reversal's id/number.
+  reversal_of_id?: number | string | null;
+  reversed_at?: string | null;
+  reversed_by?: number | string | null;
+  reversed_by_name?: string | null;
+  reversal_id?: number | string | null;
+  reversal_number?: string | null;
+  original_transfer_number?: string | null;
   notes?: string;
   created_by_name?: string;
   items_count?: number;
