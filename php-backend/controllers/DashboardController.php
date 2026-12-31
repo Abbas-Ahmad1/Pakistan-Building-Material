@@ -78,6 +78,15 @@ class DashboardController
         $generalUdhaarRepaidToday = 0.0;
         $udhaarGivenByBranch = [];
         $udhaarRepaidByBranch = [];
+        // Hawala dashboard cut/add (owner-approved 2026-12-31,
+        // mirrors General Udhaar Option 2): ADMIN displayed
+        // Today's Sales also subtracts today's Hawala payouts
+        // (shop cash handed to receivers) and adds today's client
+        // funds received from the Saudi client. Display-only.
+        $hawalaPaidToday = 0.0;
+        $hawalaClientFundsToday = 0.0;
+        $hawalaPaidByBranch = [];
+        $hawalaFundsByBranch = [];
         if (!$isCashier) {
             // Pre-038 guard: dashboard must still load before the
             // General Udhaar migration has run. information_schema
@@ -136,11 +145,79 @@ class DashboardController
                 }
             }
         }
+        if (!$isCashier) {
+            $hawalaTableCount = (int)$pdo->query(
+                "SELECT COUNT(*) FROM information_schema.TABLES
+                 WHERE TABLE_SCHEMA = DATABASE()
+                   AND TABLE_NAME IN ('hawala_payments', 'hawala_client_funds',
+                                      'hawala_orders', 'hawala_order_receivers')"
+            )->fetchColumn();
+            if ($hawalaTableCount === 4) {
+                // Payouts today = order receivers PAID today
+                // (paid_at; untick/unpay erases paid_at so a
+                // same-day untick nets to zero) + direct payments
+                // dated today. Direct-payment voids use M-04
+                // reversal dating: voided later still counts on
+                // payment_date, voided today for an earlier
+                // payment is a reversal today (negative payout,
+                // i.e. cash back), same-day pay+void nets zero.
+                $paidStmt = $pdo->query(
+                    "SELECT branch_id, COALESCE(SUM(net), 0) AS total FROM (
+                        SELECT r.branch_id, r.amount AS net
+                        FROM hawala_order_receivers r
+                        JOIN hawala_orders o ON o.id = r.order_id
+                        WHERE r.status = 'PAID' AND o.status = 'ACTIVE'
+                          AND DATE(r.paid_at) = CURDATE()
+                        UNION ALL
+                        SELECT branch_id, amount AS net FROM hawala_payments
+                        WHERE payment_date = CURDATE()
+                          AND (status <> 'VOID' OR voided_at IS NULL
+                               OR DATE(voided_at) > CURDATE())
+                        UNION ALL
+                        SELECT branch_id, -amount AS net FROM hawala_payments
+                        WHERE status = 'VOID' AND voided_at IS NOT NULL
+                          AND DATE(voided_at) = CURDATE()
+                          AND payment_date < CURDATE()
+                     ) p GROUP BY branch_id"
+                );
+                foreach ($paidStmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+                    $hawalaPaidByBranch[(int)$row['branch_id']] = (float)$row['total'];
+                }
+                // Client funds received today = ADVANCE +
+                // SETTLEMENT, Cash and Bank both (money confirmed
+                // received from the Saudi client). Reversals use
+                // the same M-04 dating as above.
+                $fundsStmt = $pdo->query(
+                    "SELECT branch_id, COALESCE(SUM(net), 0) AS total FROM (
+                        SELECT branch_id, amount AS net FROM hawala_client_funds
+                        WHERE fund_date = CURDATE()
+                          AND (status <> 'REVERSED' OR reversed_at IS NULL
+                               OR DATE(reversed_at) > CURDATE())
+                        UNION ALL
+                        SELECT branch_id, -amount AS net FROM hawala_client_funds
+                        WHERE status = 'REVERSED' AND reversed_at IS NOT NULL
+                          AND DATE(reversed_at) = CURDATE()
+                          AND fund_date < CURDATE()
+                     ) f GROUP BY branch_id"
+                );
+                foreach ($fundsStmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+                    $hawalaFundsByBranch[(int)$row['branch_id']] = (float)$row['total'];
+                }
+                if ($scopeBranchId !== null) {
+                    $hawalaPaidToday = $hawalaPaidByBranch[$scopeBranchId] ?? 0.0;
+                    $hawalaClientFundsToday = $hawalaFundsByBranch[$scopeBranchId] ?? 0.0;
+                } else {
+                    $hawalaPaidToday = array_sum($hawalaPaidByBranch);
+                    $hawalaClientFundsToday = array_sum($hawalaFundsByBranch);
+                }
+            }
+        }
         // True figure, never clamped: if udhaar given today exceeds
         // today's sales, this can go negative — that is the point
         // of the cut, and the card subtitle shows the breakdown.
         $todaySalesDisplayed = round(
-            $todaySalesActual - $generalUdhaarGivenToday + $generalUdhaarRepaidToday, 2);
+            $todaySalesActual - $generalUdhaarGivenToday + $generalUdhaarRepaidToday
+            - $hawalaPaidToday + $hawalaClientFundsToday, 2);
 
         // M-17: VOID expenses count on expense_date and reverse on
         // voided_at; today is the signed sum of both legs.
@@ -434,7 +511,9 @@ class DashboardController
                 $branchTodaySales = round(
                     $branchTodaySales
                     - ($udhaarGivenByBranch[(int)$b['branch_id']] ?? 0.0)
-                    + ($udhaarRepaidByBranch[(int)$b['branch_id']] ?? 0.0), 2);
+                    + ($udhaarRepaidByBranch[(int)$b['branch_id']] ?? 0.0)
+                    - ($hawalaPaidByBranch[(int)$b['branch_id']] ?? 0.0)
+                    + ($hawalaFundsByBranch[(int)$b['branch_id']] ?? 0.0), 2);
             }
             $branchBreakdown[] = [
                 'branch_id' => (int)$b['branch_id'],
@@ -452,6 +531,8 @@ class DashboardController
             'todaySalesActual'           => $todaySalesActual,
             'generalUdhaarGivenToday'    => $isCashier ? 0 : round($generalUdhaarGivenToday, 2),
             'generalUdhaarRepaidToday'   => $isCashier ? 0 : round($generalUdhaarRepaidToday, 2),
+            'hawalaPaidToday'            => $isCashier ? 0 : round($hawalaPaidToday, 2),
+            'hawalaClientFundsToday'     => $isCashier ? 0 : round($hawalaClientFundsToday, 2),
             'todayProfit'                => $isCashier ? 0 : (float)($todaySalesRow['todayProfit'] ?? 0),
             'todayExpenses'              => (float)($todayExpenseRow['todayExpenses'] ?? 0),
             'todayOrdersCount'           => (int)($todaySalesRow['todayOrdersCount'] ?? 0),

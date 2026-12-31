@@ -295,6 +295,9 @@ export interface DashboardMetrics {
   todaySalesActual?: number;
   generalUdhaarGivenToday?: number;
   generalUdhaarRepaidToday?: number;
+  // ADMIN only: also - hawalaPaidToday + hawalaClientFundsToday.
+  hawalaPaidToday?: number;
+  hawalaClientFundsToday?: number;
   todayProfit: number;
   todayExpenses: number;
   todayOrdersCount: number;

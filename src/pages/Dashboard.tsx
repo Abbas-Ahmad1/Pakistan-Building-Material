@@ -85,11 +85,24 @@ export const Dashboard: React.FC<DashboardProps> = ({ onNavigate }) => {
   // explainable. Cashiers receive 0s and keep the plain subtitle.
   const udhaarGivenToday = metrics?.generalUdhaarGivenToday || 0;
   const udhaarRepaidToday = metrics?.generalUdhaarRepaidToday || 0;
-  const todaySalesSubtitle = (udhaarGivenToday > 0 || udhaarRepaidToday > 0)
+  const hawalaPaidToday = metrics?.hawalaPaidToday || 0;
+  const hawalaClientFundsToday = metrics?.hawalaClientFundsToday || 0;
+  // Signed terms: a reversal dated today can make a term negative,
+  // which flips its sign in the breakdown (cash back).
+  const cutTerm = (label: string, value: number) => value === 0 ? []
+    : [value > 0 ? `− ${label} ${formatCurrency(value)}`
+                 : `+ ${label} reversal ${formatCurrency(Math.abs(value))}`];
+  const addTerm = (label: string, value: number) => value === 0 ? []
+    : [value > 0 ? `+ ${label} ${formatCurrency(value)}`
+                 : `− ${label} reversal ${formatCurrency(Math.abs(value))}`];
+  const todaySalesSubtitle = (udhaarGivenToday !== 0 || udhaarRepaidToday !== 0
+      || hawalaPaidToday !== 0 || hawalaClientFundsToday !== 0)
     ? [
         `Sales ${formatCurrency(metrics?.todaySalesActual || 0)}`,
-        ...(udhaarGivenToday > 0 ? [`− General Udhaar ${formatCurrency(udhaarGivenToday)}`] : []),
-        ...(udhaarRepaidToday > 0 ? [`+ Repaid ${formatCurrency(udhaarRepaidToday)}`] : []),
+        ...cutTerm('General Udhaar', udhaarGivenToday),
+        ...addTerm('Repaid', udhaarRepaidToday),
+        ...cutTerm('Hawala paid', hawalaPaidToday),
+        ...addTerm('Client funds', hawalaClientFundsToday),
         `${metrics?.todayOrdersCount || 0} invoices`,
       ].join(' · ')
     : `${metrics?.todayOrdersCount || 0} invoices issued today`;
