@@ -37,6 +37,55 @@ class HawalaFormController
         return $row ?: null;
     }
 
+    /** Whether migration 040 has run (probe cached per request,
+     *  same SHOW COLUMNS pattern as HawalaController). Until it
+     *  has, submits still work, just without dedupe. */
+    private static function idempotencyColumnExists(PDO $pdo): bool
+    {
+        static $exists = null;
+        if ($exists === null) {
+            try {
+                $exists = (bool)$pdo->query(
+                    "SHOW COLUMNS FROM hawala_requests LIKE 'idempotency_key'"
+                )->fetchColumn();
+            } catch (\Throwable $e) { $exists = false; }
+        }
+        return $exists;
+    }
+
+    /** Original request for (link, idempotency key), or null.
+     *  $forUpdate makes it a current read inside the submit
+     *  transaction so a just-committed concurrent winner is seen. */
+    private static function findByIdempotencyKey(PDO $pdo, int $linkId, string $key, bool $forUpdate = false): ?array
+    {
+        $sql = "SELECT id, total_amount FROM hawala_requests WHERE link_id = ? AND idempotency_key = ? LIMIT 1";
+        if ($forUpdate) $sql .= " FOR UPDATE";
+        $stmt = $pdo->prepare($sql);
+        $stmt->execute([$linkId, $key]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        return $row ?: null;
+    }
+
+    private static function isUniqueViolation(\Throwable $e): bool
+    {
+        if ((string)$e->getCode() === '23000') return true;
+        return $e instanceof \PDOException
+            && isset($e->errorInfo[1]) && (int)$e->errorInfo[1] === 1062;
+    }
+
+    /** Replay answer for a duplicate submit: original id/total,
+     *  200, duplicate flag, no new pending row. Exits. */
+    private static function duplicateResponse(array $existing): void
+    {
+        Response::success(
+            ['request_id' => (int)$existing['id'],
+             'total_amount' => round((float)$existing['total_amount'], 2),
+             'duplicate' => true],
+            'Request already received. The shop will check and approve it before payment.',
+            200
+        );
+    }
+
     // ---- ADMIN: form links ----
     public function listLinks(Request $request, array $params = []): void
     {
@@ -60,14 +109,31 @@ class HawalaFormController
         $branchId = (int)($request->body('branch_id') ?: $session['branchId']);
         if ($client === '') { Response::error('Enter a label, e.g. Saudi Assistant.', 422); return; }
         if (!preg_match('/^\d{4,6}$/', $pin)) { Response::error('PIN must be 4 to 6 digits.', 422); return; }
+        // Validate the branch BEFORE touching the working link:
+        // a bad/inactive branch must not deactivate the assistant's
+        // current link and then fail the insert (M-06).
+        $bs = $pdo->prepare("SELECT status FROM branches WHERE id = ? LIMIT 1");
+        $bs->execute([$branchId]);
+        $branchStatus = $bs->fetchColumn();
+        if ($branchStatus === false) { Response::error('Selected branch does not exist. Choose a valid branch and try again.', 422); return; }
+        if (strtoupper((string)$branchStatus) !== 'ACTIVE') { Response::error('Selected branch is not active. Choose an active branch and try again.', 422); return; }
         $token = rtrim(strtr(base64_encode(random_bytes(32)), '+/', '-_'), '=');
-        // ONE assistant link only: creating/regenerating deactivates old.
-        $pdo->prepare("UPDATE hawala_form_links SET is_active = 0 WHERE is_active = 1")->execute();
-        $stmt = $pdo->prepare("INSERT INTO hawala_form_links (branch_id, label, token_hash, pin_hash, created_by) VALUES (?, ?, ?, ?, ?)");
-        $stmt->execute([$branchId, $client, hash('sha256', $token), password_hash($pin, PASSWORD_DEFAULT), (int)$session['userId']]);
-        Auth::logAudit((int)$session['userId'], 'CREATE', 'hawala_form_link', (int)$pdo->lastInsertId(), $client, $request->getClientIp());
+        $pinHash = password_hash($pin, PASSWORD_DEFAULT);
+        // ONE assistant link only: creating/regenerating deactivates
+        // old. Deactivate + insert + audit in ONE transaction, so a
+        // failed insert/audit rolls back and the old link keeps
+        // working instead of leaving no active link at all.
+        Database::beginTransaction();
+        try {
+            $pdo->prepare("UPDATE hawala_form_links SET is_active = 0 WHERE is_active = 1")->execute();
+            $stmt = $pdo->prepare("INSERT INTO hawala_form_links (branch_id, label, token_hash, pin_hash, created_by) VALUES (?, ?, ?, ?, ?)");
+            $stmt->execute([$branchId, $client, hash('sha256', $token), $pinHash, (int)$session['userId']]);
+            $linkId = (int)$pdo->lastInsertId();
+            Auth::logAudit((int)$session['userId'], 'CREATE', 'hawala_form_link', $linkId, $client, $request->getClientIp());
+            Database::commit();
+        } catch (\Throwable $e) { if ($pdo->inTransaction()) Database::rollBack(); throw $e; }
         // Raw token + PIN returned ONCE; only hashes are stored.
-        Response::success(['id'=>(int)$pdo->lastInsertId(),'label'=>$client,'token'=>$token,'pin'=>$pin,
+        Response::success(['id'=>$linkId,'label'=>$client,'token'=>$token,'pin'=>$pin,
             'form_path'=>'#/hawala-form/'.$token], 'Form link created. Copy it now, it will not be shown again.', 201);
     }
 
@@ -98,20 +164,55 @@ class HawalaFormController
         $pdo = Database::getConnection(); if (!self::guard($pdo)) return;
         $token = (string)($params['token'] ?? '');
         $ip = $request->getClientIp();
-        // Wrong-PIN / guessing throttle: 10 tries per 15 min per IP+token, fail closed.
-        if (!RateLimiter::hit('hawala-form-pin:' . hash('sha256', $token) . ':' . $ip, 10, 900, true)) {
+        // Idempotency key (M-06): body field or Idempotency-Key
+        // header. Optional so an old cached form without one still
+        // works (absent = proceed without dedupe); when present it
+        // must be 8-64 chars of [A-Za-z0-9_-] (UUIDs fit).
+        $bodyKey = $request->body('idempotency_key');
+        if ($bodyKey !== null && !is_string($bodyKey) && !is_int($bodyKey)) {
+            Response::error('Idempotency key must be text of 8 to 64 characters (letters, digits, - and _).', 422); return;
+        }
+        $bodyKey = $bodyKey === null ? null : trim((string)$bodyKey);
+        $headerKey = $request->header('idempotency-key');
+        $headerKey = $headerKey === null ? null : trim($headerKey);
+        if ($bodyKey !== null && $bodyKey !== '' && $headerKey !== null && $headerKey !== '' && $bodyKey !== $headerKey) {
+            Response::error('Idempotency-Key header and idempotency_key field do not match.', 422); return;
+        }
+        $idempotencyKey = ($headerKey !== null && $headerKey !== '') ? $headerKey
+            : (($bodyKey !== null && $bodyKey !== '') ? $bodyKey : null);
+        if ($idempotencyKey !== null && !preg_match('/^[A-Za-z0-9_-]{8,64}$/', $idempotencyKey)) {
+            Response::error('Idempotency key must be 8 to 64 characters (letters, digits, - and _).', 422); return;
+        }
+        // Failure-only PIN throttle (M-06): peek the failure counts
+        // before checking the PIN and hit() ONLY on failure, so a
+        // correct PIN never consumes budget and busy legitimate use
+        // cannot lock the assistant out. Per IP+token: 10 failures
+        // / 15 min; per link ceiling (all IPs): 30 / 15 min. peek()
+        // fails closed (PHP_INT_MAX) when no counter store works.
+        $ipFailKey = 'hawala-form-pin-fail:' . hash('sha256', $token) . ':' . $ip;
+        if (RateLimiter::peek($ipFailKey, 900) >= 10) {
             Response::error('Too many attempts. Please wait 15 minutes and try again.', 429); return;
         }
         $link = self::linkByToken($pdo, $token);
-        if (!$link || !(int)$link['is_active']) { Response::error('This form link is not active. Please contact the shop.', 404); return; }
+        if (!$link || !(int)$link['is_active']) {
+            // Token guessing / dead-link probing counts as a
+            // failure for this IP+token, as the old hit-before-
+            // lookup throttle did.
+            RateLimiter::hit($ipFailKey, 10, 900, true);
+            Response::error('This form link is not active. Please contact the shop.', 404); return;
+        }
+        $linkFailKey = 'hawala-form-pin-fail-link:' . (int)$link['id'];
+        if (RateLimiter::peek($linkFailKey, 900) >= 30) {
+            Response::error('Too many attempts. Please wait 15 minutes and try again.', 429); return;
+        }
         $pin = trim((string)$request->body('pin', ''));
         if (!password_verify($pin, (string)$link['pin_hash'])) {
+            RateLimiter::hit($ipFailKey, 10, 900, true);
+            RateLimiter::hit($linkFailKey, 30, 900, true);
             Response::error('Wrong PIN. Please check and try again.', 403); return;
         }
-        // Daily entry cap per link: 50/day.
-        if (!RateLimiter::hit('hawala-form-day:' . (int)$link['id'], 50, 86400, true)) {
-            Response::error('Daily limit reached for this form. Please contact the shop.', 429); return;
-        }
+        // Validate ALL fields before the daily cap is counted, so
+        // invalid attempts never burn the 50/day allowance (M-06).
         $sender = trim((string)$request->body('sender_name', ''));
         if ($sender === '') { Response::error('Enter the sender name.', 422); return; }
         $senderMobile = PhoneNumber::normalizePkMobile((string)$request->body('sender_mobile', ''));
@@ -139,16 +240,70 @@ class HawalaFormController
             $receivers[] = [$name, $mobile, $address, $amount]; $total += $amount;
         }
         $total = round($total, 2);
+        // Dedupe only when a key was sent AND migration 040 has run;
+        // without the column the submit still works, just without
+        // dedupe. A duplicate replays the original answer even if
+        // today's cap is now full: it is not a new entry.
+        $hasIdempotencyColumn = self::idempotencyColumnExists($pdo);
+        $dedupe = $idempotencyKey !== null && $hasIdempotencyColumn;
+        if ($dedupe) {
+            $existing = self::findByIdempotencyKey($pdo, (int)$link['id'], $idempotencyKey);
+            if ($existing) { self::duplicateResponse($existing); return; }
+        }
+        $reqId = 0;
         Database::beginTransaction();
         try {
-            $stmt = $pdo->prepare("INSERT INTO hawala_requests (link_id, branch_id, sender_name, sender_mobile, total_amount, note) VALUES (?, ?, ?, ?, ?, ?)");
-            $stmt->execute([(int)$link['id'], (int)$link['branch_id'], $sender, $senderMobile, $total, $note]);
+            // Lock the link row: serializes submits for this link so
+            // dedupe recheck + daily-cap count + insert are atomic
+            // against concurrent double-taps, and rechecks the link
+            // is still active at insert time.
+            $ls = $pdo->prepare("SELECT id, branch_id, is_active FROM hawala_form_links WHERE id = ? FOR UPDATE");
+            $ls->execute([(int)$link['id']]);
+            $locked = $ls->fetch(PDO::FETCH_ASSOC);
+            if (!$locked || !(int)$locked['is_active']) {
+                Database::rollBack();
+                Response::error('This form link is not active. Please contact the shop.', 404); return;
+            }
+            if ($dedupe) {
+                $existing = self::findByIdempotencyKey($pdo, (int)$link['id'], $idempotencyKey, true);
+                if ($existing) {
+                    Database::rollBack();
+                    self::duplicateResponse($existing); return;
+                }
+            }
+            // Daily cap: 50 valid accepted entries per link per day
+            // (database date, matching created_at). Counted from
+            // the requests table itself, not a rate-limit bucket,
+            // so only real entries count.
+            $cs = $pdo->prepare("SELECT COUNT(*) FROM hawala_requests WHERE link_id = ? AND DATE(created_at) = CURDATE()");
+            $cs->execute([(int)$link['id']]);
+            if ((int)$cs->fetchColumn() >= 50) {
+                Database::rollBack();
+                Response::error('Daily limit reached for this form. Please contact the shop.', 429); return;
+            }
+            if ($hasIdempotencyColumn) {
+                $stmt = $pdo->prepare("INSERT INTO hawala_requests (link_id, branch_id, sender_name, sender_mobile, total_amount, note, idempotency_key) VALUES (?, ?, ?, ?, ?, ?, ?)");
+                $stmt->execute([(int)$link['id'], (int)$locked['branch_id'], $sender, $senderMobile, $total, $note, $idempotencyKey]);
+            } else {
+                $stmt = $pdo->prepare("INSERT INTO hawala_requests (link_id, branch_id, sender_name, sender_mobile, total_amount, note) VALUES (?, ?, ?, ?, ?, ?)");
+                $stmt->execute([(int)$link['id'], (int)$locked['branch_id'], $sender, $senderMobile, $total, $note]);
+            }
             $reqId = (int)$pdo->lastInsertId();
             $rs = $pdo->prepare("INSERT INTO hawala_request_receivers (request_id, receiver_name, mobile, address, amount) VALUES (?, ?, ?, ?, ?)");
             foreach ($receivers as $r) $rs->execute(array_merge([$reqId], $r));
             Database::commit();
-        } catch (\Throwable $e) { Database::rollBack(); throw $e; }
-        Response::success(['request_id'=>$reqId,'total_amount'=>$total],
+        } catch (\Throwable $e) {
+            if ($pdo->inTransaction()) Database::rollBack();
+            // Concurrent duplicate race backstop: the unique index
+            // (link_id, idempotency_key) rejected our insert because
+            // the winner committed first; replay the winner.
+            if ($dedupe && self::isUniqueViolation($e)) {
+                $existing = self::findByIdempotencyKey($pdo, (int)$link['id'], $idempotencyKey);
+                if ($existing) { self::duplicateResponse($existing); return; }
+            }
+            throw $e;
+        }
+        Response::success(['request_id'=>$reqId,'total_amount'=>$total,'duplicate'=>false],
             'Request received. The shop will check and approve it before payment.', 201);
     }
 
@@ -159,24 +314,50 @@ class HawalaFormController
         $pdo = Database::getConnection(); if (!self::guard($pdo)) return;
         $status = strtoupper(trim((string)$request->query('status', 'PENDING')));
         if (!in_array($status, ['PENDING','APPROVED','REJECTED','ALL'], true)) $status = 'PENDING';
+        // Pagination (M-06): limit default 100, max 500; offset
+        // default 0. Non-numeric input falls back to the defaults.
+        $limitRaw = $request->query('limit');
+        $limit = is_numeric($limitRaw) ? (int)$limitRaw : 100;
+        $limit = max(1, min(500, $limit));
+        $offsetRaw = $request->query('offset');
+        $offset = is_numeric($offsetRaw) ? (int)$offsetRaw : 0;
+        $offset = max(0, $offset);
+        $where = $status !== 'ALL' ? " WHERE r.status = ? COLLATE utf8mb4_unicode_ci" : "";
+        $countStmt = $pdo->prepare("SELECT COUNT(*) FROM hawala_requests r" . $where);
+        $countStmt->execute($status !== 'ALL' ? [$status] : []);
+        $total = (int)$countStmt->fetchColumn();
         $sql = "SELECT r.*, l.label, b.name AS branch_name FROM hawala_requests r
                 JOIN hawala_form_links l ON l.id = r.link_id
-                LEFT JOIN branches b ON b.id = r.branch_id";
-        if ($status !== 'ALL') $sql .= " WHERE r.status = ? COLLATE utf8mb4_unicode_ci";
-        $sql .= " ORDER BY r.id DESC LIMIT 100";
+                LEFT JOIN branches b ON b.id = r.branch_id"
+                . $where
+                . " ORDER BY r.id DESC LIMIT ? OFFSET ?";
         $stmt = $pdo->prepare($sql);
-        $stmt->execute($status !== 'ALL' ? [$status] : []);
+        $pos = 1;
+        if ($status !== 'ALL') $stmt->bindValue($pos++, $status, PDO::PARAM_STR);
+        $stmt->bindValue($pos++, $limit, PDO::PARAM_INT);
+        $stmt->bindValue($pos, $offset, PDO::PARAM_INT);
+        $stmt->execute();
         $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
         $recv = $pdo->prepare("SELECT * FROM hawala_request_receivers WHERE request_id = ? ORDER BY id");
         foreach ($rows as &$r) {
             $r['id']=(int)$r['id']; $r['total_amount']=(float)$r['total_amount'];
+            // Never echo the client's idempotency key back (Response
+            // also strips it centrally; belt and braces).
+            unset($r['idempotency_key']);
             $recv->execute([(int)$r['id']]);
             $r['receivers'] = array_map(fn($x)=>['id'=>(int)$x['id'],'receiver_name'=>$x['receiver_name'],
                 'mobile'=>$x['mobile'],'address'=>$x['address'],'amount'=>(float)$x['amount']],
                 $recv->fetchAll(PDO::FETCH_ASSOC));
         }
+        unset($r);
         $pending = (int)$pdo->query("SELECT COUNT(*) FROM hawala_requests WHERE status = 'PENDING' COLLATE utf8mb4_unicode_ci")->fetchColumn();
-        Response::success($rows, '', 200, ['pending_count' => $pending]);
+        Response::success($rows, '', 200, [
+            'pending_count' => $pending,
+            'total' => $total,
+            'limit' => $limit,
+            'offset' => $offset,
+            'meta' => ['total' => $total, 'limit' => $limit, 'offset' => $offset, 'pending_count' => $pending],
+        ]);
     }
 
     public function approveRequest(Request $request, array $params = []): void
@@ -202,9 +383,12 @@ class HawalaFormController
             foreach ($receivers as $r) $ins->execute([$orderId, (int)$req['branch_id'], $r['receiver_name'], $r['mobile'], $r['address'], (float)$r['amount'], (int)$session['userId']]);
             $pdo->prepare("UPDATE hawala_requests SET status='APPROVED', reviewed_by=?, reviewed_at=NOW(), approved_order_id=? WHERE id=?")
                 ->execute([(int)$session['userId'], $orderId, $id]);
+            // Audit inside the transaction (M-06): logAudit rethrows
+            // while in a transaction, so a failed audit rolls the
+            // approval back instead of committing it unaudited.
+            Auth::logAudit((int)$session['userId'], 'APPROVE', 'hawala_request', $id, 'order ' . $orderId, $request->getClientIp());
             Database::commit();
         } catch (\Throwable $e) { if ($pdo->inTransaction()) Database::rollBack(); throw $e; }
-        Auth::logAudit((int)$session['userId'], 'APPROVE', 'hawala_request', $id, 'order ' . $orderId, $request->getClientIp());
         Response::success(['request_id'=>$id,'order_id'=>$orderId], 'Request approved. Hawala order created.');
     }
 

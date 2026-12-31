@@ -54,8 +54,9 @@ if ($LASTEXITCODE -ne 0) { Write-Host 'SETUP FAILURE: schema import'; exit 1 }
 docker cp '.\php-backend\seed.sql' pr2b-test-mysql:/tmp/seed-combined.sql | Out-Null
 docker exec pr2b-test-mysql sh -c 'mysql -uroot -p"$MYSQL_ROOT_PASSWORD" pr2b_combined_fresh < /tmp/seed-combined.sql'
 if ($LASTEXITCODE -ne 0) { Write-Host 'SETUP FAILURE: seed import'; exit 1 }
-$mig = Invoke-TestSql "SELECT CONCAT((SELECT COUNT(*) FROM schema_migrations), '-', (SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA='pr2b_combined_fresh' AND TABLE_NAME IN ('paint_card_returns','hawala_orders','rate_limit_buckets')));"
-Check 'Fresh DB migrations 001-035 objects' ($mig -eq '35-3') "objects=$mig"
+$migCount = (Get-ChildItem '.\php-backend\migrations' -Filter '*.sql').Count
+$mig = Invoke-TestSql "SELECT CONCAT((SELECT COUNT(*) FROM schema_migrations), '-', (SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA='pr2b_combined_fresh' AND TABLE_NAME IN ('paint_card_returns','hawala_orders','rate_limit_buckets','loading_fee_payments','hawala_requests','general_loans')));"
+Check "Fresh DB migrations 001-$migCount objects" ($mig -eq "$migCount-6") "objects=$mig expected=$migCount-6"
 $env:APP_ENV = 'local'; $env:DB_HOST = '127.0.0.1'; $env:DB_PORT = '3307'
 $env:DB_NAME = 'pr2b_combined_fresh'; $env:DB_USER = 'root'
 $env:SETUP_TOKEN = 'combined-setup-token-0123456789ab'

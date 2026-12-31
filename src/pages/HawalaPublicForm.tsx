@@ -1,10 +1,23 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { apiRequest } from '../services/api';
 
 // Public hawala form (migration 037): private link + PIN, no login.
 // Entry goes to Pending Requests; shop ADMIN approves before payment.
 const rs = (n: number) => `Rs. ${Number(n || 0).toLocaleString()}`;
 const emptyRow = () => ({ name: '', mobile: '', address: '', amount: '' });
+// Idempotency key (M-06): one per form mount/entry so a double-tap
+// or retry returns the original request instead of a duplicate
+// pending row. crypto.randomUUID needs a secure context, so fall
+// back to a timestamp+random key in the server's accepted format
+// (8-64 chars of [A-Za-z0-9_-]).
+const newIdempotencyKey = (): string => {
+  try {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+      return crypto.randomUUID();
+    }
+  } catch { /* fall through to the manual key */ }
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}-${Math.random().toString(36).slice(2, 12)}`;
+};
 
 export const HawalaPublicForm: React.FC<{ token: string }> = ({ token }) => {
   const [linkLabel, setLinkLabel] = useState('');
@@ -18,6 +31,14 @@ export const HawalaPublicForm: React.FC<{ token: string }> = ({ token }) => {
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [success, setSuccess] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  // Generated once per mount; regenerated only after a successful
+  // submit, so a failed/retried submit reuses the same key (server
+  // dedupes) while a genuinely new entry gets a fresh one.
+  const idempotencyKeyRef = useRef<string>('');
+  if (!idempotencyKeyRef.current) idempotencyKeyRef.current = newIdempotencyKey();
+  // Synchronous double-tap guard: the `saving` state alone can lag
+  // a render behind two rapid submit events.
+  const savingRef = useRef(false);
 
   useEffect(() => {
     apiRequest(`/api/public/hawala-form/${encodeURIComponent(token)}`, { skipAuth: true })
@@ -47,7 +68,9 @@ export const HawalaPublicForm: React.FC<{ token: string }> = ({ token }) => {
   };
 
   const submit = async (e: React.FormEvent) => {
-    e.preventDefault(); setError(null); setSuccess(null); setFieldErrors({});
+    e.preventDefault();
+    if (savingRef.current) return; // double-tap while sending
+    setError(null); setSuccess(null); setFieldErrors({});
     if (!/^\d{4,6}$/.test(pin.trim())) { failField('hf-pin', 'Enter your 4 to 6 digit PIN.'); return; }
     if (!sender.trim()) { failField('hf-sender', 'Enter the sender name.'); return; }
     if (senderMobile.replace(/\D/g, '').length < 7) { failField('hf-sender-mobile', 'Enter a valid sender mobile number.'); return; }
@@ -57,20 +80,24 @@ export const HawalaPublicForm: React.FC<{ token: string }> = ({ token }) => {
       if (r.mobile.replace(/\D/g, '').length < 10) { failField(`hf-receiver-${i}-mobile`, `Enter a valid mobile number for receiver ${i + 1}.`); return; }
       if (!(Number(r.amount) > 0)) { failField(`hf-receiver-${i}-amount`, `Enter the amount for receiver ${i + 1}.`); return; }
     }
-    setSaving(true);
+    savingRef.current = true; setSaving(true);
     try {
       const res = await apiRequest(`/api/public/hawala-form/${encodeURIComponent(token)}`, {
         method: 'POST', skipAuth: true,
         body: JSON.stringify({ pin: pin.trim(), sender_name: sender.trim(), sender_mobile: senderMobile.trim(), note: note.trim(),
+          idempotency_key: idempotencyKeyRef.current,
           receivers: rows.map((r) => ({ receiver_name: r.name.trim(), mobile: r.mobile.trim(),
             address: r.address.trim(), amount: Number(r.amount) })) }),
       });
       if (res.success) {
+        // Entry recorded (or already recorded as a duplicate):
+        // the next entry is a new one and needs a fresh key.
+        idempotencyKeyRef.current = newIdempotencyKey();
         setSuccess(res.message || 'Request received. The shop will check and approve it before payment.');
         setRows([emptyRow()]); setNote(''); setPin(''); setSender(''); setSenderMobile('');
       } else setError(res.message || 'Could not send. Please try again.');
     } catch (err: any) { setError(err?.message || 'Could not send. Please try again.'); }
-    finally { setSaving(false); }
+    finally { savingRef.current = false; setSaving(false); }
   };
 
   const input = 'w-full min-w-0 box-border px-3 py-2.5 bg-white border border-stone-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-amber-600/30';

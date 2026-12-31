@@ -169,6 +169,21 @@ class GeneralUdhaarController
         $repaidStmt->execute(array_merge([$today, $today, $today, $today], $bindings));
         $repaid = $repaidStmt->fetch(PDO::FETCH_ASSOC);
 
+        // M-09: explicit pagination for both lists (defaults keep
+        // the old first page); totals below say when more exist,
+        // so neither list is ever silently truncated.
+        $loansLimit = max(1, min(500, (int)($request->query('loans_limit', 200))));
+        $loansOffset = max(0, (int)($request->query('loans_offset', 0)));
+        $repaymentsLimit = max(1, min(500, (int)($request->query('repayments_limit', 100))));
+        $repaymentsOffset = max(0, (int)($request->query('repayments_offset', 0)));
+
+        $loansCountStmt = $pdo->prepare(
+            "SELECT COUNT(*) FROM general_loans l WHERE 1 = 1"
+            . ($branchScope !== null ? ' AND l.branch_id = ?' : '')
+        );
+        $loansCountStmt->execute($bindings);
+        $loansTotal = (int)$loansCountStmt->fetchColumn();
+
         $loanStmt = $pdo->prepare(
             "SELECT l.*, b.name AS branch_name, u.name AS created_by_name,
                     COALESCE((SELECT SUM(r.amount) FROM general_loan_repayments r
@@ -177,9 +192,15 @@ class GeneralUdhaarController
              LEFT JOIN branches b ON b.id = l.branch_id
              LEFT JOIN users u ON u.id = l.created_by
              WHERE 1 = 1" . ($branchScope !== null ? ' AND l.branch_id = ?' : '') . "
-             ORDER BY (l.status = 'ACTIVE') DESC, l.loan_date DESC, l.id DESC LIMIT 200"
+             ORDER BY (l.status = 'ACTIVE') DESC, l.loan_date DESC, l.id DESC LIMIT ? OFFSET ?"
         );
-        $loanStmt->execute($bindings);
+        $pos = 1;
+        foreach ($bindings as $binding) {
+            $loanStmt->bindValue($pos++, $binding, PDO::PARAM_INT);
+        }
+        $loanStmt->bindValue($pos++, $loansLimit, PDO::PARAM_INT);
+        $loanStmt->bindValue($pos, $loansOffset, PDO::PARAM_INT);
+        $loanStmt->execute();
         $loans = $loanStmt->fetchAll(PDO::FETCH_ASSOC);
         foreach ($loans as &$l) {
             $l['id'] = (int)$l['id'];
@@ -193,15 +214,28 @@ class GeneralUdhaarController
         }
         unset($l);
 
+        $repaymentsCountStmt = $pdo->prepare(
+            "SELECT COUNT(*) FROM general_loan_repayments r WHERE 1 = 1"
+            . ($branchScope !== null ? ' AND r.branch_id = ?' : '')
+        );
+        $repaymentsCountStmt->execute($bindings);
+        $repaymentsTotal = (int)$repaymentsCountStmt->fetchColumn();
+
         $repayStmt = $pdo->prepare(
             "SELECT r.*, l.borrower_name, u.name AS received_by_name
              FROM general_loan_repayments r
              LEFT JOIN general_loans l ON l.id = r.loan_id
              LEFT JOIN users u ON u.id = r.received_by
              WHERE 1 = 1" . ($branchScope !== null ? ' AND r.branch_id = ?' : '') . "
-             ORDER BY r.repay_date DESC, r.id DESC LIMIT 100"
+             ORDER BY r.repay_date DESC, r.id DESC LIMIT ? OFFSET ?"
         );
-        $repayStmt->execute($bindings);
+        $pos = 1;
+        foreach ($bindings as $binding) {
+            $repayStmt->bindValue($pos++, $binding, PDO::PARAM_INT);
+        }
+        $repayStmt->bindValue($pos++, $repaymentsLimit, PDO::PARAM_INT);
+        $repayStmt->bindValue($pos, $repaymentsOffset, PDO::PARAM_INT);
+        $repayStmt->execute();
         $repayments = $repayStmt->fetchAll(PDO::FETCH_ASSOC);
         foreach ($repayments as &$r) {
             $r['id'] = (int)$r['id'];
@@ -221,7 +255,13 @@ class GeneralUdhaarController
                 'repaid_today' => round((float)$repaid['today'], 2),
             ],
             'loans' => $loans,
+            'loans_total' => $loansTotal,
+            'loans_limit' => $loansLimit,
+            'loans_offset' => $loansOffset,
             'repayments' => $repayments,
+            'repayments_total' => $repaymentsTotal,
+            'repayments_limit' => $repaymentsLimit,
+            'repayments_offset' => $repaymentsOffset,
         ]);
     }
 

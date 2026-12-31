@@ -146,7 +146,7 @@ Then open **phpMyAdmin**, select the new database, *Import* tab, and
 import from your computer, in this order:
 
 1. `php-backend/database.sql` — all tables. A fresh install already
-   includes and records **migrations 001-035** in `schema_migrations`;
+   includes and records **migrations 001-040** in `schema_migrations`;
    do **not** import the individual files in `php-backend/migrations/`
    on a fresh install.
 2. `php-backend/seed.sql` — clean fresh-start seed: roles, one main
@@ -410,7 +410,7 @@ if you see the POS login/storefront instead, the URL prefix or an
 ## 8. Migrations and updates (CLI preferred; ADMIN API route exists)
 
 - **Fresh install:** nothing to run; `database.sql` already records
-  migrations **001-035**. If you have shell access, confirm:
+  migrations **001-040**. If you have shell access, confirm:
   `cd ~/public_html/php-backend && php migrate_schema.php --status`
   → `Pending Migrations: 0`.
 - **Migration 023 pre-flight (existing databases):** it adds foreign
@@ -642,6 +642,20 @@ screen shows a one-time **Create Administrator Account** form.
       the CNIC masked. Void/untick the test entries as ADMIN
 - [ ] Daily branch report figures look right (including paint/hawala
       cash for the day)
+- [ ] Loading/Unloading (migration 036): bill with a loading fee shows
+      the fee outside sale/profit; mazdoor payment drops drawer cash;
+      Balance Payable is billed-fee basis
+- [ ] Hawala assistant form (migrations 037/040): create link + PIN,
+      submit one test entry, it lands in Pending Requests, ADMIN
+      approve creates the order; duplicate submit creates one request
+- [ ] General Udhaar (migration 038): ADMIN gives/repays test udhaar,
+      dashboard Today's Sales cut and add-back are correct, cashier
+      sees actual sales only
+- [ ] Paint Card cashier cap: cashier claims stop at Rs. 5,000/day,
+      ADMIN uncapped; card number optional, duplicate numbered card
+      blocked
+- [ ] Expense reversal (migration 039): voiding an expense dates the
+      reversal on the void day, history is not restated
 - [ ] Product image upload works (`uploads/` writable) and the image
       opens at `/php-backend/uploads/<file>`
 - [ ] Public storefront logged-out: items show, no prices/stock
@@ -649,7 +663,7 @@ screen shows a one-time **Create Administrator Account** form.
       number (not a built-in fallback); test inquiry submitted
       successfully
 - [ ] Page refresh on an inner route (e.g. `/sales`) does not 404
-- [ ] `php migrate_schema.php --status` → 0 pending (001-035 applied)
+- [ ] `php migrate_schema.php --status` → 0 pending (001-040 applied)
       and `Schema Shape Check: OK` (DB-02; any `[SCHEMA]` line means
       stop and fix the named table/column manually, backup first)
 - [ ] CNIC encryption (SEC-03/M-05b): `CNIC_ENCRYPTION_KEY`

@@ -48,6 +48,116 @@ class RateLimiter
     }
 
     /**
+     * Current hit count for $key in its live window, WITHOUT
+     * recording a hit. For failure-only throttles (e.g. wrong PIN):
+     * peek() before the check, hit() only when the attempt fails,
+     * so successes never consume the budget and cannot lock a
+     * legitimate user out.
+     *
+     * Fail-closed like hit(..., true): when no counter store is
+     * available at all this returns PHP_INT_MAX, so any
+     * `peek(...) >= $limit` gate blocks instead of waving
+     * unlimited guesses through. An expired window counts as 0,
+     * mirroring the reset rule in hitDatabase()/hitPrivateFile().
+     */
+    public static function peek(string $key, int $windowSeconds = 60): int
+    {
+        $dbCount = self::peekDatabase($key, $windowSeconds);
+        if ($dbCount !== null) {
+            return $dbCount;
+        }
+        $fileCount = self::peekPrivateFile($key, $windowSeconds);
+        if ($fileCount !== null) {
+            return $fileCount;
+        }
+        error_log('RateLimiter: no counter store available; peek failing closed.');
+        return PHP_INT_MAX;
+    }
+
+    /**
+     * Read-only DB bucket lookup. Returns null when the
+     * table/database is unavailable so the caller can fall back;
+     * never throws, never writes.
+     */
+    private static function peekDatabase(string $key, int $windowSeconds): ?int
+    {
+        try {
+            $pdo = Database::getConnection();
+            $stmt = $pdo->prepare(
+                "SELECT window_start, hit_count FROM rate_limit_buckets WHERE bucket_key = ? LIMIT 1"
+            );
+            $stmt->execute([hash('sha256', $key)]);
+            $row = $stmt->fetch(\PDO::FETCH_ASSOC);
+            if (!$row) {
+                return 0;
+            }
+            // Same expiry rule as the hitDatabase() upsert: a window
+            // that started at or before now - window is stale.
+            if ((int)$row['window_start'] <= time() - $windowSeconds) {
+                return 0;
+            }
+            return max(0, (int)$row['hit_count']);
+        } catch (\Throwable $e) {
+            if (!str_contains($e->getMessage(), 'rate_limit_buckets')) {
+                error_log('RateLimiter database counter unavailable: ' . $e->getMessage());
+            }
+            return null;
+        }
+    }
+
+    /**
+     * Read-only private-file bucket lookup. Returns null when the
+     * store is unavailable; a missing bucket file is a live store
+     * with zero hits, not an unavailable one.
+     */
+    private static function peekPrivateFile(string $key, int $windowSeconds): ?int
+    {
+        $dir = dirname(__DIR__) . '/storage/rate_limits';
+        if (!is_dir($dir) && !@mkdir($dir, 0700, true) && !is_dir($dir)) {
+            return null;
+        }
+        $file = $dir . '/' . hash('sha256', $key) . '.json';
+        if (!is_file($file)) {
+            // Zero hits only if hit() could actually create the
+            // bucket here; an unwritable store is unavailable and
+            // must fail closed, not report a permanent 0.
+            return is_writable($dir) ? 0 : null;
+        }
+        if (!is_writable($file)) {
+            return null;
+        }
+        $handle = @fopen($file, 'r');
+        if ($handle === false) {
+            return null;
+        }
+        try {
+            // Shared lock: waits out a concurrent hit() writer
+            // (LOCK_EX) so we never read a half-written state.
+            if (!flock($handle, LOCK_SH)) {
+                return null;
+            }
+            $raw = stream_get_contents($handle);
+            flock($handle, LOCK_UN);
+            $state = is_string($raw) && $raw !== '' ? json_decode($raw, true) : null;
+            if (!is_array($state)) {
+                // Corrupt/empty file: hitPrivateFile() would reset
+                // it on the next hit, so the live count is 0.
+                return 0;
+            }
+            $start = (int)($state['start'] ?? 0);
+            if ($start <= 0 || time() - $start >= $windowSeconds) {
+                return 0;
+            }
+            return max(0, (int)($state['count'] ?? 0));
+        } catch (\Throwable $e) {
+            error_log('RateLimiter file counter error: ' . $e->getMessage());
+            return null;
+        } finally {
+            fclose($handle);
+        }
+    }
+
+    /**
      * Atomic fixed-window increment in rate_limit_buckets.
      * Returns null when the table/database is unavailable so the
      * caller can fall back; never throws.

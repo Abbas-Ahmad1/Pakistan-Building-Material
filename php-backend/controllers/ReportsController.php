@@ -699,16 +699,43 @@ class ReportsController
         $stmt->execute([':cutoff' => $cutoffDate]);
         $deadStock = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
-        $totalTiedCapital = 0.00;
         foreach ($deadStock as &$ds) {
             $ds['tied_capital'] = (float)$ds['tied_capital'];
-            $totalTiedCapital += $ds['tied_capital'];
         }
+        unset($ds);
+
+        // M-18: totals cover the FULL dead-stock set, not just
+        // the top-100 page above. Same WHERE/HAVING definition,
+        // aggregated in a derived table so the count/capital can
+        // never disagree with the list's membership rule.
+        $aggStmt = $pdo->prepare("
+            SELECT COUNT(*) AS total_items_count,
+                   COALESCE(SUM(tied_capital), 0) AS total_tied_capital
+            FROM (
+                SELECT
+                    p.id,
+                    (p.current_stock * CASE WHEN p.weighted_avg_cost > 0
+                         THEN p.weighted_avg_cost ELSE p.purchase_price END) as tied_capital,
+                    MAX(s.sale_date) as last_sold_date
+                FROM products p
+                LEFT JOIN sale_items si ON p.id = si.product_id
+                LEFT JOIN sales s ON si.sale_id = s.id AND s.status = 'COMPLETED'
+                WHERE p.status = 'active' AND p.current_stock > 0
+                GROUP BY p.id, p.current_stock, p.weighted_avg_cost, p.purchase_price
+                HAVING last_sold_date IS NULL OR last_sold_date < :cutoff_agg
+            ) dead
+        ");
+        $aggStmt->execute([':cutoff_agg' => $cutoffDate]);
+        $agg = $aggStmt->fetch(PDO::FETCH_ASSOC);
 
         Response::success([
             'days_threshold'     => $days,
-            'total_items_count'  => count($deadStock),
-            'total_tied_capital' => $totalTiedCapital,
+            // Full-set totals (all dead items, not only the page).
+            'total_items_count'  => (int)$agg['total_items_count'],
+            'total_tied_capital' => round((float)$agg['total_tied_capital'], 2),
+            // The items list itself is the top 100 by tied capital.
+            'items_returned'     => count($deadStock),
+            'items_limit'        => 100,
             'items'              => $deadStock,
         ]);
     }
@@ -756,12 +783,26 @@ class ReportsController
             FROM products p
             LEFT JOIN categories c ON p.category_id = c.id
             WHERE p.status = 'active'
-              AND (ABS(p.cost_change_percent) >= :threshold OR (p.previous_cost > 0 AND p.purchase_price != p.previous_cost))
+              AND ABS(p.cost_change_percent) >= :threshold
             ORDER BY ABS(p.cost_change_percent) DESC, p.last_cost_update DESC
             LIMIT 500
         ");
         $stmt->execute([':threshold' => $threshold]);
         $alerts = $stmt->fetchAll(PDO::FETCH_ASSOC);
+
+        // M-18: the old OR clause (any cost != previous_cost)
+        // bypassed the threshold entirely; the filter is now
+        // only ABS(cost_change_percent) >= threshold, so
+        // threshold=0 matches every active product (>=, not >).
+        // Total uses the identical WHERE, so a capped 500-row
+        // page is never mistaken for the whole alert set.
+        $countStmt = $pdo->prepare("
+            SELECT COUNT(*) FROM products p
+            WHERE p.status = 'active'
+              AND ABS(p.cost_change_percent) >= :threshold_count
+        ");
+        $countStmt->execute([':threshold_count' => $threshold]);
+        $alertsTotal = (int)$countStmt->fetchColumn();
 
         foreach ($alerts as &$a) {
             $a['id'] = (int)$a['id'];
@@ -773,8 +814,14 @@ class ReportsController
             $a['auto_price_update'] = (bool)$a['auto_price_update'];
             $a['current_stock'] = (float)$a['current_stock'];
         }
+        unset($a);
 
-        Response::success($alerts);
+        Response::success($alerts, '', 200, [
+            'total' => $alertsTotal,
+            'returned' => count($alerts),
+            'limit' => 500,
+            'threshold' => $threshold,
+        ]);
     }
 
     /**

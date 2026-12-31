@@ -147,16 +147,36 @@ export const MultiBranchView: React.FC = () => {
     }
   };
 
-  // Fetch Transfers
+  // Fetch Transfers: page through limit/offset until the server total
+  // (meta.total) so older transfers never silently fall off a page cap,
+  // same pattern as the stock matrix fetch above.
   const fetchTransfers = async () => {
     try {
-      const res = await apiRequest<StockTransfer[]>('/api/branches/transfers');
-      if (res.success && res.data) {
-        setTransfers(res.data);
-        setSourceError('transfers', null);
-      } else {
-        setSourceError('transfers', res.message || 'Failed to load stock transfers.');
+      const PAGE = 100;
+      let offset = 0;
+      let allTransfers: StockTransfer[] = [];
+      for (;;) {
+        const res = await apiRequest<StockTransfer[]>(
+          `/api/branches/transfers?limit=${PAGE}&offset=${offset}`
+        );
+        if (!res.success || !Array.isArray(res.data)) {
+          setSourceError('transfers', res.message || 'Failed to load stock transfers.');
+          return;
+        }
+        const rows = res.data;
+        const fresh = rows.filter((r) => !allTransfers.some((x) => x.id === r.id));
+        allTransfers = [...allTransfers, ...fresh];
+        offset += rows.length;
+        const rawTotal = (res as any).meta?.total ?? res.total;
+        const total =
+          rawTotal !== undefined && rawTotal !== null && Number.isFinite(Number(rawTotal))
+            ? Number(rawTotal)
+            : null;
+        if (rows.length === 0 || fresh.length === 0) break;
+        if (total !== null ? offset >= total : rows.length < PAGE) break;
       }
+      setTransfers(allTransfers);
+      setSourceError('transfers', null);
     } catch (e) {
       console.error('Error fetching transfers:', e);
       setSourceError('transfers', 'Failed to load stock transfers. Please try again.');

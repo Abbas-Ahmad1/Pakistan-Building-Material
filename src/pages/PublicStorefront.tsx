@@ -302,15 +302,27 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // One page of the public catalog. Search and a single category pill
-  // go to the server (search/category_id/limit/offset); department
-  // cards span several categories, so they filter client-side over
-  // the loaded pages (Load More keeps fetching further pages).
+  // One page of the public catalog. Every filter goes to the server
+  // (M-10): search, a single category pill (category_id), a department
+  // card (category_ids = the department's real category ids), and the
+  // in-stock toggle (in_stock=1). The returned `total` therefore
+  // reflects the active filters, and no client-side department/stock
+  // filtering is applied over the loaded pages.
+  const departmentCategoryIds = (category: string): string[] => {
+    if (!category.startsWith('dept:')) return [];
+    const dept = departments.find((d) => `dept:${d.id}` === category);
+    const names = (dept?.categories || []).map((n) => n.toLowerCase());
+    return categories
+      .filter((c) => names.includes(c.name.toLowerCase()))
+      .map((c) => c.id.toString());
+  };
+
   const fetchProductsPage = async (
     append: boolean,
     query: string,
     category: string,
-    currentCount: number
+    currentCount: number,
+    inStockOnly: boolean
   ): Promise<boolean> => {
     const seq = ++catalogSeqRef.current;
     if (append) setIsLoadingMore(true);
@@ -319,7 +331,13 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
       offset: String(append ? currentCount : 0),
     });
     if (query.trim()) params.set('search', query.trim());
-    if (/^\d+$/.test(category)) params.set('category_id', category);
+    if (/^\d+$/.test(category)) {
+      params.set('category_id', category);
+    } else if (category.startsWith('dept:')) {
+      const ids = departmentCategoryIds(category);
+      if (ids.length > 0) params.set('category_ids', ids.join(','));
+    }
+    if (inStockOnly) params.set('in_stock', '1');
     try {
       const res = await apiRequest<PublicProduct[]>(`/api/products?${params.toString()}`, {
         skipAuth: true,
@@ -361,7 +379,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
       // skipAuth: public payloads only, even if a staff token exists —
       // a stale token must not turn the public page into a 401.
       const [productsOk, catRes, settingsRes] = await Promise.all([
-        fetchProductsPage(false, searchQuery, selectedCategory, 0),
+        fetchProductsPage(false, searchQuery, selectedCategory, 0, onlyInStock),
         apiRequest<Category[]>('/api/categories', { skipAuth: true }),
         apiRequest<Record<string, string>>('/api/settings', { skipAuth: true }),
       ]);
@@ -407,48 +425,34 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
       return;
     }
     const timer = setTimeout(() => {
-      fetchProductsPage(false, searchQuery, selectedCategory, 0);
+      fetchProductsPage(false, searchQuery, selectedCategory, 0, onlyInStock);
     }, 350);
     return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [searchQuery, selectedCategory]);
+  }, [searchQuery, selectedCategory, onlyInStock]);
 
-  // Filtered products
-  const filteredProducts = useMemo(() => {
-    return products.filter((p) => {
-      // Search
-      const query = searchQuery.toLowerCase().trim();
-      const matchesSearch =
-        !query ||
-        p.name.toLowerCase().includes(query) ||
-        (p.brand && p.brand.toLowerCase().includes(query)) ||
-        (p.sku && p.sku.toLowerCase().includes(query)) ||
-        (p.category_name && p.category_name.toLowerCase().includes(query));
+  // If a department was selected before the category list arrived
+  // (e.g. categories failed, then Retry succeeded), its category_ids
+  // could not be resolved for that fetch — refetch once they can.
+  useEffect(() => {
+    if (categories.length > 0 && selectedCategory.startsWith('dept:')) {
+      fetchProductsPage(false, searchQuery, selectedCategory, 0, onlyInStock);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [categories]);
 
-      // Category: 'all', a category id (pills), or 'dept:<id>'
-      // (department cards, mapped to real category names above).
-      let matchesCat = selectedCategory === 'all';
-      if (!matchesCat && selectedCategory.startsWith('dept:')) {
-        const dept = departments.find((d) => `dept:${d.id}` === selectedCategory);
-        const names = (dept?.categories || []).map((n) => n.toLowerCase());
-        const deptCategoryIds = categories
-          .filter((c) => names.includes(c.name.toLowerCase()))
-          .map((c) => c.id.toString());
-        matchesCat =
-          (!!p.category_name && names.includes(p.category_name.toLowerCase())) ||
-          (!!p.category_id && deptCategoryIds.includes(p.category_id.toString()));
-      } else if (!matchesCat) {
-        matchesCat =
-          p.category_id?.toString() === selectedCategory ||
-          p.category_name?.toLowerCase() === selectedCategory.toLowerCase();
-      }
+  // Server-filtered catalog rows (search / category / department /
+  // in-stock are all applied by the API, and `totalCount` is the
+  // matching total) — render them as returned.
+  const filteredProducts = products;
 
-      // Stock
-      const matchesStock = !onlyInStock || p.in_stock === true || p.in_stock === 1;
-
-      return matchesSearch && matchesCat && matchesStock;
-    });
-  }, [products, categories, departments, searchQuery, selectedCategory, onlyInStock]);
+  // Unfiltered catalog total, for the "All Items" counts: totalCount is
+  // the FILTERED total, so it is only shown as an all-items count when
+  // no filter is active.
+  const allItemsCountSuffix =
+    selectedCategory === 'all' && !searchQuery && !onlyInStock && totalCount !== null
+      ? ` (${totalCount})`
+      : '';
 
   // Cart operations
   const addToCart = (product: PublicProduct) => {
@@ -1044,7 +1048,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
             }}
             className="text-xs text-amber-800 hover:text-amber-900 font-bold"
           >
-            Show All Items ({products.length})
+            Show All Items{allItemsCountSuffix}
           </button>
         </div>
 
@@ -1099,7 +1103,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                     : 'bg-stone-100 text-stone-700 hover:bg-stone-200'
                 }`}
               >
-                All Products ({products.length})
+                All Products{allItemsCountSuffix}
               </button>
               {categories.map((c) => {
                 // Pill stays highlighted when its category is part of the
@@ -1145,10 +1149,11 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
           {(searchQuery || selectedCategory !== 'all' || onlyInStock) && (
             <div className="flex items-center justify-between pt-2 border-t border-stone-100 text-xs text-stone-600">
               <span>
-                Showing <strong>{filteredProducts.length}</strong> matching products
+                Showing <strong>{filteredProducts.length}</strong>
                 {totalCount !== null && (
-                  <> of <strong>{totalCount}</strong> in catalog</>
-                )}
+                  <> of <strong>{totalCount}</strong></>
+                )}{' '}
+                matching products
               </span>
               <button
                 type="button"
@@ -1200,6 +1205,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
               onClick={() => {
                 setSearchQuery('');
                 setSelectedCategory('all');
+                setOnlyInStock(false);
               }}
               className="px-4 py-2 bg-stone-900 text-white rounded-lg text-xs font-bold"
             >
@@ -1281,7 +1287,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                 type="button"
                 disabled={isLoadingMore}
                 onClick={() =>
-                  fetchProductsPage(true, searchQuery, selectedCategory, products.length)
+                  fetchProductsPage(true, searchQuery, selectedCategory, products.length, onlyInStock)
                 }
                 className="inline-flex items-center space-x-1.5 px-6 py-2.5 bg-stone-900 hover:bg-amber-800 disabled:opacity-50 text-white rounded-xl text-xs font-bold shadow-sm transition-colors"
               >

@@ -148,6 +148,21 @@ class LoadingFeesController
         $branchSql = $branchScope !== null ? ' AND s.branch_id = ?' : '';
         $bindings = $branchScope !== null ? [$branchScope] : [];
 
+        // M-09: explicit pagination for both lists (defaults keep
+        // the old first page); totals below say when more exist,
+        // so neither list is ever silently truncated.
+        $entriesLimit = max(1, min(500, (int)($request->query('entries_limit', 100))));
+        $entriesOffset = max(0, (int)($request->query('entries_offset', 0)));
+        $paymentsLimit = max(1, min(500, (int)($request->query('payments_limit', 100))));
+        $paymentsOffset = max(0, (int)($request->query('payments_offset', 0)));
+
+        $entriesCountStmt = $pdo->prepare(
+            "SELECT COUNT(*) FROM sales s
+             WHERE s.status <> 'VOID' AND COALESCE(s.loading_fee, 0) > 0" . $branchSql
+        );
+        $entriesCountStmt->execute($bindings);
+        $entriesTotal = (int)$entriesCountStmt->fetchColumn();
+
         $entriesStmt = $pdo->prepare(
             "SELECT s.id, s.invoice_number, s.sale_date, s.loading_fee,
                     s.branch_id, b.name AS branch_name,
@@ -156,9 +171,15 @@ class LoadingFeesController
              LEFT JOIN branches b ON b.id = s.branch_id
              LEFT JOIN customers c ON c.id = s.customer_id
              WHERE s.status <> 'VOID' AND COALESCE(s.loading_fee, 0) > 0" . $branchSql . "
-             ORDER BY s.sale_date DESC, s.id DESC LIMIT 100"
+             ORDER BY s.sale_date DESC, s.id DESC LIMIT ? OFFSET ?"
         );
-        $entriesStmt->execute($bindings);
+        $pos = 1;
+        foreach ($bindings as $binding) {
+            $entriesStmt->bindValue($pos++, $binding, PDO::PARAM_INT);
+        }
+        $entriesStmt->bindValue($pos++, $entriesLimit, PDO::PARAM_INT);
+        $entriesStmt->bindValue($pos, $entriesOffset, PDO::PARAM_INT);
+        $entriesStmt->execute();
         $entries = $entriesStmt->fetchAll(PDO::FETCH_ASSOC);
         foreach ($entries as &$e) {
             $e['id'] = (int)$e['id'];
@@ -168,20 +189,32 @@ class LoadingFeesController
         unset($e);
 
         $payments = [];
+        $paymentsTotal = 0;
         $tableExists = (bool)$pdo->query(
             "SHOW TABLES LIKE 'loading_fee_payments'"
         )->fetchColumn();
         if ($tableExists) {
             $payBranchSql = $branchScope !== null ? ' AND p.branch_id = ?' : '';
+            $payCountStmt = $pdo->prepare(
+                "SELECT COUNT(*) FROM loading_fee_payments p WHERE 1 = 1" . $payBranchSql
+            );
+            $payCountStmt->execute($bindings);
+            $paymentsTotal = (int)$payCountStmt->fetchColumn();
             $payStmt = $pdo->prepare(
                 "SELECT p.*, b.name AS branch_name, u.name AS paid_by_name
                  FROM loading_fee_payments p
                  LEFT JOIN branches b ON b.id = p.branch_id
                  LEFT JOIN users u ON u.id = p.paid_by
                  WHERE 1 = 1" . $payBranchSql . "
-                 ORDER BY p.payment_date DESC, p.id DESC LIMIT 100"
+                 ORDER BY p.payment_date DESC, p.id DESC LIMIT ? OFFSET ?"
             );
-            $payStmt->execute($bindings);
+            $pos = 1;
+            foreach ($bindings as $binding) {
+                $payStmt->bindValue($pos++, $binding, PDO::PARAM_INT);
+            }
+            $payStmt->bindValue($pos++, $paymentsLimit, PDO::PARAM_INT);
+            $payStmt->bindValue($pos, $paymentsOffset, PDO::PARAM_INT);
+            $payStmt->execute();
             $payments = $payStmt->fetchAll(PDO::FETCH_ASSOC);
             foreach ($payments as &$p) {
                 $p['id'] = (int)$p['id'];
@@ -196,7 +229,13 @@ class LoadingFeesController
         Response::success([
             'summary' => self::totals($pdo, $branchScope),
             'fee_entries' => $entries,
+            'entries_total' => $entriesTotal,
+            'entries_limit' => $entriesLimit,
+            'entries_offset' => $entriesOffset,
             'payments' => $payments,
+            'payments_total' => $paymentsTotal,
+            'payments_limit' => $paymentsLimit,
+            'payments_offset' => $paymentsOffset,
         ]);
     }
 

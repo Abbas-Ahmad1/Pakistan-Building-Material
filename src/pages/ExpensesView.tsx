@@ -25,10 +25,11 @@ export const ExpensesView: React.FC = () => {
 
   const [expenses, setExpenses] = useState<Expense[]>([]);
   // GET /api/expenses summary is { total_expenses, count }, scoped to the
-  // selected branch for ADMIN or the cashier's own branch. Each row carries
-  // branch_id (nullable for legacy rows) + branch_name. Today/month/category
-  // figures are not provided by the backend, so the other KPIs are derived
-  // from the listed rows and labelled as such.
+  // selected branch for ADMIN or the cashier's own branch and reflecting
+  // the payment_method filter (M-10). Each row carries branch_id
+  // (nullable for legacy rows) + branch_name. Category figures are not
+  // provided by the backend, so the category breakdown and the loaded
+  // total below are derived from the loaded rows only and labelled so.
   const [summary, setSummary] = useState<any>({ total_expenses: 0, count: 0 });
   const [pageError, setPageError] = useState<string | null>(null);
   const [categories, setCategories] = useState<string[]>([]);
@@ -72,12 +73,14 @@ export const ExpensesView: React.FC = () => {
     const seq = ++expensesSeqRef.current;
     if (append) setIsLoadingMore(true); else setIsLoading(true);
     try {
-      // Backend supports search/category/date_from/date_to plus branch_id
-      // (ADMIN filter; cashiers are forced to their own branch server-side).
-      // The payment method filter is applied to the listed rows below.
+      // Backend supports search/category/date_from/date_to/payment_method
+      // plus branch_id (ADMIN filter; cashiers are forced to their own
+      // branch server-side). Changing any filter refetches page 1 (the
+      // effect below), and total + summary reflect the filters.
       let url = `/api/expenses?search=${encodeURIComponent(search)}&limit=${PAGE_SIZE}&offset=${append ? expenses.length : 0}`;
       if (isAdmin && selectedBranch !== 'all') url += `&branch_id=${encodeURIComponent(selectedBranch)}`;
       if (selectedCategory !== 'all') url += `&category=${encodeURIComponent(selectedCategory)}`;
+      if (selectedMethod !== 'all') url += `&payment_method=${encodeURIComponent(selectedMethod)}`;
       if (dateFrom) url += `&date_from=${dateFrom}`;
       if (dateTo) url += `&date_to=${dateTo}`;
 
@@ -249,10 +252,9 @@ export const ExpensesView: React.FC = () => {
     }
   };
 
-  const displayedExpenses =
-    selectedMethod === 'all'
-      ? expenses
-      : expenses.filter((e) => e.payment_method === selectedMethod);
+  // Rows are server-filtered (including payment_method); render as
+  // returned. Totals derived from them cover loaded rows only.
+  const displayedExpenses = expenses;
   const listedTotal = displayedExpenses.reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
   const categoryBreakdown = Object.values(
     displayedExpenses.reduce((acc: Record<string, any>, e) => {
@@ -313,6 +315,7 @@ export const ExpensesView: React.FC = () => {
                 ? 'All branches, cumulative expense log'
                 : `Cumulative for ${branches.find((b) => String(b.id) === selectedBranch)?.name || 'the selected branch'}`
               : 'Cumulative for your branch'}
+            {selectedMethod !== 'all' ? ` · ${selectedMethod} payments only` : ''}
           </span>
         </div>
 
@@ -324,19 +327,25 @@ export const ExpensesView: React.FC = () => {
           <div className="mt-2 text-2xl font-black text-rose-700">
             {Number(summary.count) || 0}
           </div>
-          <span className="text-[11px] text-stone-500">Expense records in the same branch scope</span>
+          <span className="text-[11px] text-stone-500">
+            Expense records in the same scope
+            {selectedMethod !== 'all' ? ` (${selectedMethod} payments only)` : ''}
+          </span>
         </div>
 
         <div className="p-4 bg-white rounded-xl border border-stone-200 shadow-xs">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-bold text-stone-500 uppercase tracking-wider">Listed Total (Filtered)</span>
+            <span className="text-xs font-bold text-stone-500 uppercase tracking-wider">Loaded Rows Total</span>
             <TrendingDown className="w-4 h-4 text-stone-600" />
           </div>
           <div className="mt-2 text-2xl font-black text-stone-900">
             Rs. {listedTotal.toLocaleString()}
           </div>
           <span className="text-[11px] text-stone-500">
-            Sum of the {displayedExpenses.length} expense(s) listed below
+            Sum of the {displayedExpenses.length} loaded row(s) below only
+            {totalCount !== null && totalCount > displayedExpenses.length
+              ? ` — ${totalCount} match the filters in total`
+              : ''}
           </span>
         </div>
       </div>
@@ -347,7 +356,7 @@ export const ExpensesView: React.FC = () => {
           <div className="flex items-center space-x-2 mb-3">
             <PieChart className="w-4 h-4 text-stone-500" />
             <h3 className="text-xs font-bold text-stone-700 uppercase tracking-wider">
-              Expense Distribution by Category (listed expenses)
+              Expense Distribution by Category (loaded rows only)
             </h3>
           </div>
           <div className="flex flex-wrap gap-2">

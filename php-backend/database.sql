@@ -1462,6 +1462,8 @@ CREATE TABLE `hawala_requests` (
   `sender_mobile` VARCHAR(20) NOT NULL,
   `total_amount` DECIMAL(12,2) NOT NULL,
   `note` VARCHAR(255) DEFAULT NULL,
+  -- Migration 040: public-form submit idempotency (per link).
+  `idempotency_key` VARCHAR(64) DEFAULT NULL,
   `status` ENUM('PENDING','APPROVED','REJECTED') NOT NULL DEFAULT 'PENDING',
   `reviewed_by` INT DEFAULT NULL,
   `reviewed_at` DATETIME DEFAULT NULL,
@@ -1471,6 +1473,7 @@ CREATE TABLE `hawala_requests` (
   `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   INDEX `idx_hawala_req_branch_status` (`branch_id`, `status`),
   INDEX `idx_hawala_req_link_date` (`link_id`, `created_at`),
+  UNIQUE INDEX `uq_hawala_req_link_idempotency` (`link_id`, `idempotency_key`),
   CONSTRAINT `fk_hawala_req_link` FOREIGN KEY (`link_id`) REFERENCES `hawala_form_links` (`id`),
   CONSTRAINT `fk_hawala_req_branch` FOREIGN KEY (`branch_id`) REFERENCES `branches` (`id`),
   CONSTRAINT `fk_hawala_req_reviewer` FOREIGN KEY (`reviewed_by`) REFERENCES `users` (`id`) ON DELETE SET NULL,
@@ -1627,7 +1630,8 @@ INSERT INTO `schema_migrations` (`migration`) VALUES
   ('036_loading_fee_payments.sql'),
   ('037_hawala_public_form.sql'),
   ('038_general_udhaar.sql'),
-  ('039_expense_reversal.sql')
+  ('039_expense_reversal.sql'),
+  ('040_hawala_request_idempotency.sql')
 ON DUPLICATE KEY UPDATE `migration` = `migration`;
 
 SET FOREIGN_KEY_CHECKS = 1;

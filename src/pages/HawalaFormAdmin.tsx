@@ -21,25 +21,87 @@ export const HawalaFormAdmin: React.FC<{ onChanged: () => void }> = ({ onChanged
   const [pin, setPin] = useState('');
   const [created, setCreated] = useState<{ link: string; pin: string } | null>(null);
   const [busyId, setBusyId] = useState<number | null>(null);
+  const [isInitialLoading, setIsInitialLoading] = useState(true);
+  const [linksError, setLinksError] = useState<string | null>(null);
+  const [isCreatingLink, setIsCreatingLink] = useState(false);
+  // Pending-requests pagination (M-07): first page on load/refresh,
+  // Load More appends further pages until the server total.
+  const PAGE_SIZE = 20;
+  const [requestsTotal, setRequestsTotal] = useState<number | null>(null);
+  const [requestsHasMore, setRequestsHasMore] = useState(false);
+  const [isLoadingMore, setIsLoadingMore] = useState(false);
+  const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
+
+  const readTotal = (res: any, loaded: number): number | null => {
+    const raw = res?.meta?.total ?? res?.total ?? res?.meta?.pending_count ?? res?.pending_count;
+    return raw !== undefined && raw !== null && Number.isFinite(Number(raw))
+      ? Number(raw)
+      : loaded >= PAGE_SIZE
+        ? null
+        : loaded;
+  };
 
   const load = useCallback(async () => {
     try {
       const [r, l] = await Promise.all([
-        apiRequest('/api/hawala/requests?status=PENDING'),
+        apiRequest(`/api/hawala/requests?status=PENDING&limit=${PAGE_SIZE}&offset=0`),
         apiRequest('/api/hawala/form-links'),
       ]);
-      if (r.success) setRequests(Array.isArray(r.data) ? r.data : []);
-      else setError(r.message || 'Could not load pending requests.');
-      if (l.success) setLinks(Array.isArray(l.data) ? l.data : []);
+      if (r.success) {
+        const rows = Array.isArray(r.data) ? r.data : [];
+        setRequests(rows);
+        const total = readTotal(r, rows.length);
+        setRequestsTotal(total);
+        setRequestsHasMore(total !== null ? rows.length < total : rows.length >= PAGE_SIZE);
+        setLoadMoreError(null);
+      } else setError(r.message || 'Could not load pending requests.');
+      if (l.success) {
+        setLinks(Array.isArray(l.data) ? l.data : []);
+        setLinksError(null);
+      } else {
+        // A failed link load must be visible, not an empty list that
+        // looks like "no form link exists".
+        setLinksError(l.message || 'Could not load form links. Please try again.');
+      }
     } catch (e: any) { setError(e?.message || 'Could not load pending requests.'); }
+    finally { setIsInitialLoading(false); }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   useEffect(() => { load(); }, [load]);
+
+  const loadMoreRequests = async () => {
+    if (isLoadingMore) return;
+    setIsLoadingMore(true);
+    setLoadMoreError(null);
+    try {
+      const res = await apiRequest(
+        `/api/hawala/requests?status=PENDING&limit=${PAGE_SIZE}&offset=${requests.length}`
+      );
+      if (res.success) {
+        const rows = Array.isArray(res.data) ? res.data : [];
+        const merged = [...requests, ...rows.filter((x: HawalaRequest) => !requests.some((y) => y.id === x.id))];
+        setRequests(merged);
+        const total = readTotal(res, merged.length);
+        setRequestsTotal(total);
+        setRequestsHasMore(
+          total !== null ? merged.length < total : rows.length >= PAGE_SIZE && merged.length > requests.length
+        );
+      } else {
+        setLoadMoreError(res.message || 'Could not load more pending requests. Loaded requests are unchanged.');
+      }
+    } catch (e: any) {
+      setLoadMoreError(e?.message || 'Could not load more pending requests. Loaded requests are unchanged.');
+    } finally { setIsLoadingMore(false); }
+  };
 
   const act = async (id: number, kind: 'approve' | 'reject') => {
     let reason = '';
     if (kind === 'reject') {
-      reason = window.prompt('Reason for rejecting this request (optional):') ?? '';
-      if (reason === null) return;
+      // Cancel on the prompt returns null and must NOT reject; only an
+      // explicitly confirmed prompt (even left empty) proceeds.
+      const answer = window.prompt('Reason for rejecting this request (optional):');
+      if (answer === null) return;
+      reason = answer;
     } else if (!window.confirm('Approve this request? A hawala order will be created.')) return;
     setBusyId(id); setError(null);
     try {
@@ -53,9 +115,12 @@ export const HawalaFormAdmin: React.FC<{ onChanged: () => void }> = ({ onChanged
   };
 
   const createLink = async (e: React.FormEvent) => {
-    e.preventDefault(); setError(null); setCreated(null);
+    e.preventDefault();
+    if (isCreatingLink) return; // double-submit would deactivate the just-created link
+    setError(null); setCreated(null);
     if (!linkLabel.trim()) { setError('Enter a label, e.g. Saudi Assistant.'); return; }
     if (!/^\d{4,6}$/.test(pin.trim())) { setError('PIN must be 4 to 6 digits.'); return; }
+    setIsCreatingLink(true);
     try {
       const res = await apiRequest('/api/hawala/form-links', {
         method: 'POST', body: JSON.stringify({ label: linkLabel.trim(), pin: pin.trim() }),
@@ -65,6 +130,7 @@ export const HawalaFormAdmin: React.FC<{ onChanged: () => void }> = ({ onChanged
         setLinkLabel(''); setPin(''); await load();
       } else setError(res.message || 'Could not create link.');
     } catch (e: any) { setError(e?.message || 'Could not create link.'); }
+    finally { setIsCreatingLink(false); }
   };
 
   const deactivate = async (id: number) => {
@@ -80,13 +146,14 @@ export const HawalaFormAdmin: React.FC<{ onChanged: () => void }> = ({ onChanged
     <div className="space-y-4">
       <div className="bg-white rounded-xl border border-stone-200 shadow-xs overflow-hidden">
         <div className="p-4 bg-[#ead9bd] border-b border-amber-300/70 border-l-4 border-l-amber-700">
-          <h2 className="font-bold text-sm">Pending Requests (Online Form) — {requests.length}</h2>
+          <h2 className="font-bold text-sm">Pending Requests (Online Form) — {requestsTotal ?? requests.length}</h2>
           <p className="text-[11px] text-stone-600">Approve creates the normal hawala order with receiver checklist. Only ADMIN can approve or reject.</p>
         </div>
         <div className="p-4 space-y-3">
           {error && <div role="alert" className="p-3 rounded-lg bg-red-50 border border-red-200 text-red-800 text-xs font-semibold">{error}</div>}
           {message && <div role="status" className="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-semibold">{message}</div>}
-          {requests.length === 0 && <p className="text-xs text-stone-500">No pending requests.</p>}
+          {isInitialLoading && <p className="text-xs text-stone-500" role="status">Loading pending requests...</p>}
+          {!isInitialLoading && requests.length === 0 && !error && <p className="text-xs text-stone-500">No pending requests.</p>}
           {requests.map((r) => (
             <div key={r.id} className="border border-stone-200 rounded-xl p-3 space-y-2 min-w-0">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -118,6 +185,25 @@ export const HawalaFormAdmin: React.FC<{ onChanged: () => void }> = ({ onChanged
               </div>
             </div>
           ))}
+          {!isInitialLoading && requests.length > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+              <span className="text-xs text-stone-500">
+                Showing <strong className="text-stone-800">{requests.length}</strong> of{' '}
+                <strong className="text-stone-800">
+                  {requestsTotal !== null ? requestsTotal : requestsHasMore ? `${requests.length}+` : requests.length}
+                </strong> pending requests
+              </span>
+              {requestsHasMore && (
+                <button type="button" onClick={loadMoreRequests} disabled={isLoadingMore}
+                  className="px-4 py-2 bg-amber-700 hover:bg-amber-800 disabled:opacity-50 text-white rounded-lg text-xs font-bold">
+                  {isLoadingMore ? 'Loading...' : 'Load More'}
+                </button>
+              )}
+            </div>
+          )}
+          {loadMoreError && (
+            <div role="alert" className="p-3 rounded-lg bg-red-50 border border-red-200 text-red-800 text-xs font-semibold">{loadMoreError}</div>
+          )}
         </div>
       </div>
 
@@ -127,6 +213,13 @@ export const HawalaFormAdmin: React.FC<{ onChanged: () => void }> = ({ onChanged
           <p className="text-[11px] text-stone-600">One private link + PIN for the Saudi assistant. Creating a new link deactivates the old one. Link is shown only once.</p>
         </div>
         <div className="p-4 space-y-3">
+          {linksError && (
+            <div role="alert" className="p-3 rounded-lg bg-red-50 border border-red-200 text-red-800 text-xs font-semibold flex flex-wrap items-center justify-between gap-2">
+              <span>Form links could not be loaded: {linksError} The list below may be empty or out of date.</span>
+              <button type="button" onClick={load} className="px-3 py-1.5 bg-red-700 hover:bg-red-800 text-white rounded-lg font-bold shrink-0">Retry</button>
+            </div>
+          )}
+          {isInitialLoading && <p className="text-xs text-stone-500" role="status">Loading form links...</p>}
           <form onSubmit={createLink} className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <div>
               <label className={label}>Label (e.g. Saudi Assistant) <span className="text-rose-600">*</span></label>
@@ -138,7 +231,7 @@ export const HawalaFormAdmin: React.FC<{ onChanged: () => void }> = ({ onChanged
                 onChange={(e) => setPin(e.target.value.replace(/\D/g, '').slice(0, 6))} />
             </div>
             <div className="flex items-end">
-              <button type="submit" className="w-full sm:w-auto px-5 py-2.5 bg-amber-700 hover:bg-amber-800 text-white rounded-lg text-sm font-bold">Create Link</button>
+              <button type="submit" disabled={isCreatingLink} className="w-full sm:w-auto px-5 py-2.5 bg-amber-700 hover:bg-amber-800 disabled:opacity-50 text-white rounded-lg text-sm font-bold">{isCreatingLink ? 'Creating...' : 'Create Link'}</button>
             </div>
           </form>
           {created && (

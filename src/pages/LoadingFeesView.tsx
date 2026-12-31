@@ -63,6 +63,16 @@ export const LoadingFeesView: React.FC = () => {
   });
   const [entries, setEntries] = useState<FeeEntry[]>([]);
   const [payments, setPayments] = useState<MazdoorPayment[]>([]);
+  // M-09 pagination: each list pages separately against its server
+  // total; fetchData (refresh / after a mutation) resets both to the
+  // first page.
+  const PAGE_SIZE = 50;
+  const [entriesTotal, setEntriesTotal] = useState<number | null>(null);
+  const [paymentsTotal, setPaymentsTotal] = useState<number | null>(null);
+  const [entriesHasMore, setEntriesHasMore] = useState(false);
+  const [paymentsHasMore, setPaymentsHasMore] = useState(false);
+  const [loadingMore, setLoadingMore] = useState<'entries' | 'payments' | null>(null);
+  const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [pageError, setPageError] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
@@ -76,18 +86,61 @@ export const LoadingFeesView: React.FC = () => {
   const [voidError, setVoidError] = useState<string | null>(null);
   const [isVoiding, setIsVoiding] = useState(false);
 
+  type LoadingFeesData = {
+    summary: Summary;
+    fee_entries: FeeEntry[];
+    payments: MazdoorPayment[];
+    entries_total?: number;
+    payments_total?: number;
+  };
+
+  const applyTotals = (
+    data: LoadingFeesData,
+    entriesLoaded: number,
+    paymentsLoaded: number,
+    entriesPageRows: number,
+    paymentsPageRows: number,
+    // On a single-list Load More the other list's hasMore is left as-is
+    // when the server sent no total for it (its page here is limit=1).
+    updateEntries = true,
+    updatePayments = true
+  ) => {
+    const eTotal =
+      data.entries_total !== undefined && data.entries_total !== null
+        ? Number(data.entries_total)
+        : entriesPageRows >= PAGE_SIZE
+          ? null
+          : entriesLoaded;
+    const pTotal =
+      data.payments_total !== undefined && data.payments_total !== null
+        ? Number(data.payments_total)
+        : paymentsPageRows >= PAGE_SIZE
+          ? null
+          : paymentsLoaded;
+    if (updateEntries || data.entries_total !== undefined) {
+      setEntriesTotal(eTotal);
+      setEntriesHasMore(eTotal !== null ? entriesLoaded < eTotal : entriesPageRows >= PAGE_SIZE);
+    }
+    if (updatePayments || data.payments_total !== undefined) {
+      setPaymentsTotal(pTotal);
+      setPaymentsHasMore(pTotal !== null ? paymentsLoaded < pTotal : paymentsPageRows >= PAGE_SIZE);
+    }
+  };
+
   const fetchData = useCallback(async () => {
     setIsLoading(true);
     try {
-      const res = await apiRequest<{
-        summary: Summary;
-        fee_entries: FeeEntry[];
-        payments: MazdoorPayment[];
-      }>('/api/loading-fees');
+      const res = await apiRequest<LoadingFeesData>(
+        `/api/loading-fees?entries_limit=${PAGE_SIZE}&entries_offset=0&payments_limit=${PAGE_SIZE}&payments_offset=0`
+      );
       if (res.success && res.data) {
         if (res.data.summary) setSummary(res.data.summary);
-        setEntries(Array.isArray(res.data.fee_entries) ? res.data.fee_entries : []);
-        setPayments(Array.isArray(res.data.payments) ? res.data.payments : []);
+        const nextEntries = Array.isArray(res.data.fee_entries) ? res.data.fee_entries : [];
+        const nextPayments = Array.isArray(res.data.payments) ? res.data.payments : [];
+        setEntries(nextEntries);
+        setPayments(nextPayments);
+        applyTotals(res.data, nextEntries.length, nextPayments.length, nextEntries.length, nextPayments.length);
+        setLoadMoreError(null);
         setPageError(null);
       } else {
         setPageError(res.message || 'Could not load loading fees. Please try again.');
@@ -97,7 +150,75 @@ export const LoadingFeesView: React.FC = () => {
     } finally {
       setIsLoading(false);
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Load the next page of ONE list. The other list is requested with
+  // limit=1 (totals/summary stay current) and its rows are ignored, so
+  // already-loaded pages of that list are not disturbed.
+  const loadMore = async (kind: 'entries' | 'payments') => {
+    if (loadingMore) return;
+    setLoadingMore(kind);
+    setLoadMoreError(null);
+    try {
+      const url =
+        kind === 'entries'
+          ? `/api/loading-fees?entries_limit=${PAGE_SIZE}&entries_offset=${entries.length}&payments_limit=1&payments_offset=0`
+          : `/api/loading-fees?entries_limit=1&entries_offset=0&payments_limit=${PAGE_SIZE}&payments_offset=${payments.length}`;
+      const res = await apiRequest<LoadingFeesData>(url);
+      if (res.success && res.data) {
+        if (res.data.summary) setSummary(res.data.summary);
+        if (kind === 'entries') {
+          const rows = Array.isArray(res.data.fee_entries) ? res.data.fee_entries : [];
+          const merged = [...entries, ...rows.filter((r) => !entries.some((x) => x.id === r.id))];
+          setEntries(merged);
+          applyTotals(res.data, merged.length, payments.length, rows.length, 0, true, false);
+          if (rows.length === 0 || merged.length === entries.length) setEntriesHasMore(false);
+        } else {
+          const rows = Array.isArray(res.data.payments) ? res.data.payments : [];
+          const merged = [...payments, ...rows.filter((r) => !payments.some((x) => x.id === r.id))];
+          setPayments(merged);
+          applyTotals(res.data, entries.length, merged.length, 0, rows.length, false, true);
+          if (rows.length === 0 || merged.length === payments.length) setPaymentsHasMore(false);
+        }
+      } else {
+        setLoadMoreError(res.message || 'Could not load more rows. Loaded rows are unchanged.');
+      }
+    } catch (err: any) {
+      setLoadMoreError(err?.message || 'Could not load more rows. Loaded rows are unchanged.');
+    } finally {
+      setLoadingMore(null);
+    }
+  };
+
+  const loadMoreFooter = (
+    kind: 'entries' | 'payments',
+    loaded: number,
+    total: number | null,
+    hasMore: boolean,
+    noun: string
+  ) =>
+    loaded > 0 ? (
+      <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-t border-stone-100 min-w-0">
+        <span className="text-xs text-stone-500">
+          Showing <strong className="text-stone-800">{loaded}</strong> of{' '}
+          <strong className="text-stone-800">
+            {total !== null ? total : hasMore ? `${loaded}+` : loaded}
+          </strong>{' '}
+          {noun}
+        </span>
+        {hasMore && (
+          <button
+            type="button"
+            onClick={() => loadMore(kind)}
+            disabled={loadingMore !== null}
+            className="px-4 py-2 bg-amber-700 hover:bg-amber-800 disabled:opacity-50 text-white rounded-lg text-xs font-bold"
+          >
+            {loadingMore === kind ? 'Loading...' : 'Load More'}
+          </button>
+        )}
+      </div>
+    ) : null;
 
   useEffect(() => {
     fetchData();
@@ -353,7 +474,15 @@ export const LoadingFeesView: React.FC = () => {
             </table>
           </div>
         )}
+        {!isLoading && loadMoreFooter('entries', entries.length, entriesTotal, entriesHasMore, 'billed fee entries')}
       </div>
+
+      {loadMoreError && (
+        <div role="alert" className="p-3.5 rounded-lg bg-red-50 border border-red-200 text-red-800 text-xs font-semibold flex items-start gap-2">
+          <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+          <span>{loadMoreError}</span>
+        </div>
+      )}
 
       {/* Mazdoor payments */}
       <div className="bg-white rounded-xl border border-stone-200 shadow-xs overflow-hidden">
@@ -403,6 +532,7 @@ export const LoadingFeesView: React.FC = () => {
             ))}
           </div>
         )}
+        {!isLoading && loadMoreFooter('payments', payments.length, paymentsTotal, paymentsHasMore, 'mazdoor payments')}
       </div>
 
       {/* Void confirm */}

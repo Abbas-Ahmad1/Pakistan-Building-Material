@@ -85,8 +85,18 @@ export const Inventory: React.FC<InventoryProps> = ({ onNavigate }) => {
       const searchParam = searchTerm.trim()
         ? `&search=${encodeURIComponent(searchTerm.trim())}`
         : '';
+      // M-10: stock status is filtered by the server over the whole
+      // catalog (stock_status), so `total` reflects the filter.
+      const stockStatusParam =
+        stockStatusFilter === 'out'
+          ? '&stock_status=out_of_stock'
+          : stockStatusFilter === 'low'
+            ? '&stock_status=low_stock'
+            : stockStatusFilter === 'in_stock'
+              ? '&stock_status=in_stock'
+              : '';
       const res = await apiRequest<Product[]>(
-        `/api/products?limit=${PAGE_SIZE}&offset=${append ? products.length : 0}${searchParam}`
+        `/api/products?limit=${PAGE_SIZE}&offset=${append ? products.length : 0}${searchParam}${stockStatusParam}`
       );
       if (seq !== productsSeqRef.current) return;
       if (res.success && res.data) {
@@ -173,15 +183,19 @@ export const Inventory: React.FC<InventoryProps> = ({ onNavigate }) => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [searchTerm]);
 
-  // Filtered products list for valuation table
-  const filteredProducts = products.filter((p) => {
+  const stockFilterReadyRef = useRef(false);
+  useEffect(() => {
+    if (!stockFilterReadyRef.current) {
+      stockFilterReadyRef.current = true;
+      return;
+    }
+    fetchProducts(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [stockStatusFilter]);
 
-    if (stockStatusFilter === 'out') return p.current_stock <= 0;
-    if (stockStatusFilter === 'low') return p.current_stock > 0 && p.current_stock <= p.minimum_stock;
-    if (stockStatusFilter === 'in_stock') return p.current_stock > p.minimum_stock;
-
-    return true;
-  });
+  // Server-filtered rows (search + stock_status applied by the API);
+  // render as returned, prodTotal is the matching total.
+  const filteredProducts = products;
 
   return (
     <div className="flex-1 p-3 sm:p-6 lg:p-8 bg-stone-50 overflow-y-auto space-y-6">
@@ -398,7 +412,7 @@ export const Inventory: React.FC<InventoryProps> = ({ onNavigate }) => {
               : 'border-transparent text-stone-500 hover:text-stone-800'
           }`}
         >
-          Stock Valuation & Thresholds ({filteredProducts.length})
+          Stock Valuation & Thresholds ({prodTotal ?? filteredProducts.length})
         </button>
 
         <button
@@ -494,7 +508,7 @@ export const Inventory: React.FC<InventoryProps> = ({ onNavigate }) => {
                       <td colSpan={isAdmin ? 8 : 7} className="py-12 text-center text-stone-400">
                         {loadErrors.products
                           ? 'Products failed to load — use Retry above. This does not mean there is no stock.'
-                          : products.length === 0
+                          : products.length === 0 && !searchTerm.trim() && stockStatusFilter === 'all'
                           ? 'No products yet. Add products to see stock valuation here.'
                           : 'No products match your search/filter.'}
                       </td>

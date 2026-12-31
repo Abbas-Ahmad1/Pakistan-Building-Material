@@ -259,6 +259,43 @@ class ProductsController
             $where .= " AND p.category_id = :cat_id";
             $bindings[':cat_id'] = (int)$categoryId;
         }
+        // M-10: multi-category storefront filter, server-side so
+        // paging/total reflect it. Comma list of category ids
+        // (category_ids=3,5,7); ANDs with category_id/search.
+        // A list with no valid id matches nothing rather than
+        // silently ignoring the filter. Capped at 100 ids.
+        $categoryIdsRaw = $request->query('category_ids');
+        if (is_scalar($categoryIdsRaw) && trim((string)$categoryIdsRaw) !== ''
+            && trim((string)$categoryIdsRaw) !== 'all') {
+            $categoryIds = [];
+            foreach (explode(',', (string)$categoryIdsRaw) as $part) {
+                $part = trim($part);
+                if (preg_match('/^\d+$/', $part) && (int)$part > 0) {
+                    $categoryIds[(int)$part] = (int)$part;
+                }
+            }
+            $categoryIds = array_slice(array_values($categoryIds), 0, 100);
+            if ($categoryIds === []) {
+                $where .= " AND 1 = 0";
+            } else {
+                $placeholders = [];
+                foreach ($categoryIds as $i => $cid) {
+                    $placeholders[] = ':cat_ids_' . $i;
+                    $bindings[':cat_ids_' . $i] = $cid;
+                }
+                $where .= ' AND p.category_id IN (' . implode(', ', $placeholders) . ')';
+            }
+        }
+        // M-10: in_stock=1 (or true) keeps only products with
+        // stock on hand. Any other value = no stock filter, so
+        // an unchecked checkbox sending in_stock=0 cannot flip
+        // the catalog to out-of-stock only. The payload still
+        // carries only the in_stock boolean, never exact stock.
+        $inStockRaw = $request->query('in_stock');
+        if (is_scalar($inStockRaw)
+            && in_array(strtolower(trim((string)$inStockRaw)), ['1', 'true'], true)) {
+            $where .= " AND p.current_stock > 0";
+        }
 
         $query .= $where . " ORDER BY p.name ASC LIMIT :limit OFFSET :offset";
 

@@ -146,6 +146,21 @@ class ExpensesController
             $bindings[':category'] = $category;
         }
 
+        // M-10: payment_method filter in the one shared WHERE,
+        // so list, summary KPI and the VOID reversal leg (which
+        // reuses $where with voided_at dates) all agree. Known
+        // aliases canonicalize like store() ('bank' -> 'Bank
+        // Transfer'); an unknown value matches literally
+        // (case-insensitive) so legacy stored methods stay
+        // filterable instead of erroring or matching everything.
+        $paymentMethodRaw = $request->query('payment_method');
+        if (is_scalar($paymentMethodRaw) && trim((string)$paymentMethodRaw) !== ''
+            && trim((string)$paymentMethodRaw) !== 'all') {
+            $where .= " AND e.payment_method = :payment_method COLLATE utf8mb4_unicode_ci";
+            $bindings[':payment_method'] = self::canonicalMethod(trim((string)$paymentMethodRaw))
+                ?? trim((string)$paymentMethodRaw);
+        }
+
         if ($dateFrom) {
             $where .= " AND DATE(e.expense_date) >= :d_from";
             $bindings[':d_from'] = $dateFrom;

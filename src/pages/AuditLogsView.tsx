@@ -7,6 +7,60 @@ import {
 } from 'lucide-react';
 import { apiRequest } from '../services/api';
 
+// M-09b: module filter options come from GET /api/audit-logs
+// meta.modules (canonical + actually-present DB modules) so new
+// modules are filterable without a frontend change. Values stay the
+// exact `module` strings the backend writes (the API filters with
+// al.module = :module); only the labels are humanized. This fallback
+// list is used until/unless the API sends meta.modules.
+const FALLBACK_MODULES = [
+  'Sales',
+  'Customers',
+  'Purchases',
+  'Suppliers',
+  'Products',
+  'Inventory',
+  'Categories',
+  'Expenses',
+  'CashDrawer',
+  'Branches',
+  'Quotations',
+  'OpeningBalances',
+  'Zakat',
+  'Users',
+  'Auth',
+  'Settings',
+  'System',
+];
+
+const MODULE_LABELS: Record<string, string> = {
+  Sales: 'Sales & Invoicing',
+  Customers: 'Customer Khata',
+  Inventory: 'Inventory / Stock Adjustment',
+  CashDrawer: 'Cash Drawer / Shifts',
+  Branches: 'Branches & Transfers',
+  OpeningBalances: 'Opening Balances',
+  Zakat: 'Zakat Assessments',
+  Auth: 'Login & Security',
+  System: 'System & Migrations',
+};
+
+// hawala_form_link -> "Hawala Form Link", CashDrawer -> "Cash Drawer".
+const humanizeModule = (value: string): string =>
+  MODULE_LABELS[value] ||
+  value
+    .replace(/[_-]+/g, ' ')
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((word) =>
+      word.length > 1 && word === word.toUpperCase()
+        ? word
+        : word.charAt(0).toUpperCase() + word.slice(1)
+    )
+    .join(' ');
+
 export const AuditLogsView: React.FC = () => {
   const [logs, setLogs] = useState<any[]>([]);
   // Item 16 pagination (tolerant total/hasMore, dedupe on append).
@@ -18,6 +72,7 @@ export const AuditLogsView: React.FC = () => {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [search, setSearch] = useState('');
   const [selectedModule, setSelectedModule] = useState('all');
+  const [apiModules, setApiModules] = useState<string[] | null>(null);
 
   const logsSeqRef = useRef(0);
   const fetchLogs = async (append = false) => {
@@ -28,6 +83,15 @@ export const AuditLogsView: React.FC = () => {
       if (selectedModule !== 'all') url += `&module=${encodeURIComponent(selectedModule)}`;
       const res = await apiRequest<any[]>(url);
       if (seq !== logsSeqRef.current) return;
+      // Backend sends modules top-level (Response extra fields are
+      // flattened); accept meta.modules too for tolerance.
+      const metaModules = (res as any).modules ?? (res as any).meta?.modules;
+      if (Array.isArray(metaModules)) {
+        const cleaned = metaModules.filter(
+          (m: any): m is string => typeof m === 'string' && m.trim() !== ''
+        );
+        if (cleaned.length > 0) setApiModules([...new Set(cleaned)]);
+      }
       if (res.success && res.data) {
         const merged = append
           ? [...logs, ...res.data.filter((r: any) => !logs.some((x: any) => x.id === r.id))]
@@ -59,6 +123,15 @@ export const AuditLogsView: React.FC = () => {
     e.preventDefault();
     fetchLogs();
   };
+
+  const moduleOptions = (() => {
+    const base = apiModules && apiModules.length > 0 ? apiModules : FALLBACK_MODULES;
+    // Keep the current selection renderable even if a later meta list
+    // no longer contains it.
+    return selectedModule !== 'all' && !base.includes(selectedModule)
+      ? [...base, selectedModule]
+      : base;
+  })();
 
   return (
     <div className="flex-1 p-3 sm:p-6 lg:p-8 bg-stone-50 overflow-y-auto space-y-6">
@@ -98,34 +171,18 @@ export const AuditLogsView: React.FC = () => {
           />
         </form>
 
-        <div className="flex items-center space-x-2">
+        <div className="flex items-center space-x-2 min-w-0">
           <select aria-label="Filter by module"
             value={selectedModule}
             onChange={(e) => setSelectedModule(e.target.value)}
-            className="px-3 py-2 bg-stone-50 border border-stone-200 rounded-lg text-xs font-semibold focus:outline-none focus:ring-1 focus:ring-amber-500"
+            className="px-3 py-2 bg-stone-50 border border-stone-200 rounded-lg text-xs font-semibold focus:outline-none focus:ring-1 focus:ring-amber-500 min-w-0 max-w-full"
           >
-            {/* Values are the exact `module` strings the backend writes
-                (Auth::logAudit / direct audit_logs inserts); the API
-                filters with al.module = :module, so any other value
-                (e.g. the old "Database") can never match a row. */}
             <option value="all">All Modules</option>
-            <option value="Sales">Sales & Invoicing</option>
-            <option value="Customers">Customer Khata</option>
-            <option value="Purchases">Purchases</option>
-            <option value="Suppliers">Suppliers</option>
-            <option value="Products">Products</option>
-            <option value="Inventory">Inventory / Stock Adjustment</option>
-            <option value="Categories">Categories</option>
-            <option value="Expenses">Expenses</option>
-            <option value="CashDrawer">Cash Drawer / Shifts</option>
-            <option value="Branches">Branches & Transfers</option>
-            <option value="Quotations">Quotations</option>
-            <option value="OpeningBalances">Opening Balances</option>
-            <option value="Zakat">Zakat Assessments</option>
-            <option value="Users">Users</option>
-            <option value="Auth">Login & Security</option>
-            <option value="Settings">Settings</option>
-            <option value="System">System & Migrations</option>
+            {moduleOptions.map((value) => (
+              <option key={value} value={value}>
+                {humanizeModule(value)}
+              </option>
+            ))}
           </select>
         </div>
       </div>

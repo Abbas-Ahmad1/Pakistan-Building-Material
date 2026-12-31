@@ -60,6 +60,16 @@ export const GeneralUdhaarView: React.FC = () => {
   });
   const [loans, setLoans] = useState<Loan[]>([]);
   const [repayments, setRepayments] = useState<Repayment[]>([]);
+  // M-09 pagination: each list pages separately against its server
+  // total; fetchData (refresh / after a mutation) resets both to the
+  // first page.
+  const PAGE_SIZE = 50;
+  const [loansTotal, setLoansTotal] = useState<number | null>(null);
+  const [repaymentsTotal, setRepaymentsTotal] = useState<number | null>(null);
+  const [loansHasMore, setLoansHasMore] = useState(false);
+  const [repaymentsHasMore, setRepaymentsHasMore] = useState(false);
+  const [loadingMore, setLoadingMore] = useState<'loans' | 'repayments' | null>(null);
+  const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [pageError, setPageError] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
@@ -80,18 +90,61 @@ export const GeneralUdhaarView: React.FC = () => {
   const [voidError, setVoidError] = useState<string | null>(null);
   const [isVoiding, setIsVoiding] = useState(false);
 
+  type UdhaarData = {
+    summary: Summary;
+    loans: Loan[];
+    repayments: Repayment[];
+    loans_total?: number;
+    repayments_total?: number;
+  };
+
+  const applyTotals = (
+    data: UdhaarData,
+    loansLoaded: number,
+    repaymentsLoaded: number,
+    loansPageRows: number,
+    repaymentsPageRows: number,
+    // On a single-list Load More the other list's hasMore is left as-is
+    // when the server sent no total for it (its page here is limit=1).
+    updateLoans = true,
+    updateRepayments = true
+  ) => {
+    const lTotal =
+      data.loans_total !== undefined && data.loans_total !== null
+        ? Number(data.loans_total)
+        : loansPageRows >= PAGE_SIZE
+          ? null
+          : loansLoaded;
+    const rTotal =
+      data.repayments_total !== undefined && data.repayments_total !== null
+        ? Number(data.repayments_total)
+        : repaymentsPageRows >= PAGE_SIZE
+          ? null
+          : repaymentsLoaded;
+    if (updateLoans || data.loans_total !== undefined) {
+      setLoansTotal(lTotal);
+      setLoansHasMore(lTotal !== null ? loansLoaded < lTotal : loansPageRows >= PAGE_SIZE);
+    }
+    if (updateRepayments || data.repayments_total !== undefined) {
+      setRepaymentsTotal(rTotal);
+      setRepaymentsHasMore(rTotal !== null ? repaymentsLoaded < rTotal : repaymentsPageRows >= PAGE_SIZE);
+    }
+  };
+
   const fetchData = useCallback(async () => {
     setIsLoading(true);
     try {
-      const res = await apiRequest<{
-        summary: Summary;
-        loans: Loan[];
-        repayments: Repayment[];
-      }>('/api/general-udhaar');
+      const res = await apiRequest<UdhaarData>(
+        `/api/general-udhaar?loans_limit=${PAGE_SIZE}&loans_offset=0&repayments_limit=${PAGE_SIZE}&repayments_offset=0`
+      );
       if (res.success && res.data) {
         if (res.data.summary) setSummary(res.data.summary);
-        setLoans(Array.isArray(res.data.loans) ? res.data.loans : []);
-        setRepayments(Array.isArray(res.data.repayments) ? res.data.repayments : []);
+        const nextLoans = Array.isArray(res.data.loans) ? res.data.loans : [];
+        const nextRepayments = Array.isArray(res.data.repayments) ? res.data.repayments : [];
+        setLoans(nextLoans);
+        setRepayments(nextRepayments);
+        applyTotals(res.data, nextLoans.length, nextRepayments.length, nextLoans.length, nextRepayments.length);
+        setLoadMoreError(null);
         setPageError(null);
       } else {
         setPageError(res.message || 'Could not load general udhaar. Please try again.');
@@ -101,7 +154,75 @@ export const GeneralUdhaarView: React.FC = () => {
     } finally {
       setIsLoading(false);
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Load the next page of ONE list. The other list is requested with
+  // limit=1 (totals/summary stay current) and its rows are ignored, so
+  // already-loaded pages of that list are not disturbed.
+  const loadMore = async (kind: 'loans' | 'repayments') => {
+    if (loadingMore) return;
+    setLoadingMore(kind);
+    setLoadMoreError(null);
+    try {
+      const url =
+        kind === 'loans'
+          ? `/api/general-udhaar?loans_limit=${PAGE_SIZE}&loans_offset=${loans.length}&repayments_limit=1&repayments_offset=0`
+          : `/api/general-udhaar?loans_limit=1&loans_offset=0&repayments_limit=${PAGE_SIZE}&repayments_offset=${repayments.length}`;
+      const res = await apiRequest<UdhaarData>(url);
+      if (res.success && res.data) {
+        if (res.data.summary) setSummary(res.data.summary);
+        if (kind === 'loans') {
+          const rows = Array.isArray(res.data.loans) ? res.data.loans : [];
+          const merged = [...loans, ...rows.filter((r) => !loans.some((x) => x.id === r.id))];
+          setLoans(merged);
+          applyTotals(res.data, merged.length, repayments.length, rows.length, 0, true, false);
+          if (rows.length === 0 || merged.length === loans.length) setLoansHasMore(false);
+        } else {
+          const rows = Array.isArray(res.data.repayments) ? res.data.repayments : [];
+          const merged = [...repayments, ...rows.filter((r) => !repayments.some((x) => x.id === r.id))];
+          setRepayments(merged);
+          applyTotals(res.data, loans.length, merged.length, 0, rows.length, false, true);
+          if (rows.length === 0 || merged.length === repayments.length) setRepaymentsHasMore(false);
+        }
+      } else {
+        setLoadMoreError(res.message || 'Could not load more rows. Loaded rows are unchanged.');
+      }
+    } catch (err: any) {
+      setLoadMoreError(err?.message || 'Could not load more rows. Loaded rows are unchanged.');
+    } finally {
+      setLoadingMore(null);
+    }
+  };
+
+  const loadMoreFooter = (
+    kind: 'loans' | 'repayments',
+    loaded: number,
+    total: number | null,
+    hasMore: boolean,
+    noun: string
+  ) =>
+    loaded > 0 ? (
+      <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-t border-stone-100 min-w-0">
+        <span className="text-xs text-stone-500">
+          Showing <strong className="text-stone-800">{loaded}</strong> of{' '}
+          <strong className="text-stone-800">
+            {total !== null ? total : hasMore ? `${loaded}+` : loaded}
+          </strong>{' '}
+          {noun}
+        </span>
+        {hasMore && (
+          <button
+            type="button"
+            onClick={() => loadMore(kind)}
+            disabled={loadingMore !== null}
+            className="px-4 py-2 bg-amber-700 hover:bg-amber-800 disabled:opacity-50 text-white rounded-lg text-xs font-bold"
+          >
+            {loadingMore === kind ? 'Loading...' : 'Load More'}
+          </button>
+        )}
+      </div>
+    ) : null;
 
   useEffect(() => {
     fetchData();
@@ -471,7 +592,15 @@ export const GeneralUdhaarView: React.FC = () => {
             ))}
           </div>
         )}
+        {!isLoading && loadMoreFooter('loans', loans.length, loansTotal, loansHasMore, 'udhaar entries')}
       </div>
+
+      {loadMoreError && (
+        <div role="alert" className="p-3.5 rounded-lg bg-red-50 border border-red-200 text-red-800 text-xs font-semibold flex items-start gap-2">
+          <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+          <span>{loadMoreError}</span>
+        </div>
+      )}
 
       {/* Repayments list */}
       <div className="bg-white rounded-xl border border-stone-200 shadow-xs overflow-hidden">
@@ -521,6 +650,7 @@ export const GeneralUdhaarView: React.FC = () => {
             ))}
           </div>
         )}
+        {!isLoading && loadMoreFooter('repayments', repayments.length, repaymentsTotal, repaymentsHasMore, 'repayments')}
       </div>
 
       {/* Repayment modal */}

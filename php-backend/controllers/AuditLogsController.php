@@ -20,11 +20,13 @@ class AuditLogsController
      * the legacy frontend value Database (= System + the admin/
      * config modules) so no filter silently returns nothing. A
      * single real module always matches exactly that module.
-     * The list is also returned as top-level `modules` for the UI.
+     * Returned as top-level `modules` for the UI, merged with the
+     * DISTINCT module values present in audit_logs (M-09b).
      */
     public const MODULES = [
         'Auth', 'Branches', 'CashDrawer', 'Categories', 'Customers',
-        'Expenses', 'Hawala', 'Inventory', 'OpeningBalances',
+        'Expenses', 'GeneralUdhaar', 'Hawala', 'hawala_form_link',
+        'hawala_request', 'Inventory', 'LoadingFees', 'OpeningBalances',
         'PaintCards', 'Products', 'Purchases', 'Quotations', 'Sales',
         'Settings', 'Suppliers', 'System', 'Uploads', 'Users', 'Zakat',
     ];
@@ -117,11 +119,34 @@ class AuditLogsController
         $countStmt->execute($bindings);
         $total = (int)$countStmt->fetchColumn();
 
+        // M-09b: canonical list merged with every module value
+        // actually present in audit_logs, so a future module
+        // appears in the filter automatically instead of being
+        // unfilterable until this constant is updated. Dedupe is
+        // case-insensitive (canonical spelling wins); sorted
+        // case-insensitively for the UI.
+        $modulesByKey = [];
+        foreach (self::MODULES as $canonical) {
+            $modulesByKey[strtolower($canonical)] = $canonical;
+        }
+        $dbModules = $pdo->query(
+            "SELECT DISTINCT module FROM audit_logs
+             WHERE module IS NOT NULL AND TRIM(module) <> ''"
+        )->fetchAll(PDO::FETCH_COLUMN);
+        foreach ($dbModules as $dbModule) {
+            $dbModule = trim((string)$dbModule);
+            if ($dbModule !== '' && !isset($modulesByKey[strtolower($dbModule)])) {
+                $modulesByKey[strtolower($dbModule)] = $dbModule;
+            }
+        }
+        $modules = array_values($modulesByKey);
+        sort($modules, SORT_STRING | SORT_FLAG_CASE);
+
         Response::success($logs, '', 200, [
             'total' => $total,
             'limit' => $limit,
             'offset' => $offset,
-            'modules' => self::MODULES,
+            'modules' => $modules,
         ]);
     }
 }
