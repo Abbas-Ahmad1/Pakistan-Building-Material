@@ -28,6 +28,7 @@ import {
   Pin,
   PanelLeftClose,
   Building2,
+  HandCoins,
 } from 'lucide-react';
 
 interface SidebarProps {
@@ -86,6 +87,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
     { id: 'expenses', label: 'Expenses', icon: Wallet, role: 'ALL' },
     { id: 'paint-cards', label: 'Paint Card Claims', icon: Ticket, role: 'ALL' },
     { id: 'hawala-hundi', label: 'Hawala Hundi', icon: ArrowLeftRight, role: 'ALL' },
+    { id: 'loading-fees', label: 'Loading / Unloading', icon: Truck, role: 'ALL' },
+    { id: 'general-udhaar', label: 'General Udhaar', icon: HandCoins, role: 'ADMIN' },
     { id: 'profit-loss', label: 'Profit & Loss', icon: TrendingUp, role: 'ADMIN' },
     { id: 'reports', label: 'Business Reports', icon: FileText, role: 'ADMIN' },
     { id: 'bestsellers', label: 'Best Sellers', icon: Flame, role: 'ADMIN' },

@@ -350,6 +350,64 @@ class DrawerCashHelper
             $hawalaOut += (float)$hawalaOrderOutStmt->fetchColumn();
         }
 
+        // Loading / Unloading (migration 036): cash paid to the
+        // mazdoor leaves this drawer. The fee itself entered via
+        // the bill's paid_amount, so only the payout is a term
+        // here. VOID payments excluded (void only while OPEN).
+        // Guarded until migration 036 runs, like paint/hawala.
+        $loadingFeeOut = 0.0;
+        static $loadingTableExists = null;
+        if ($loadingTableExists === null) {
+            try {
+                $loadingTableExists = (bool)$pdo->query(
+                    "SHOW TABLES LIKE 'loading_fee_payments'"
+                )->fetchColumn();
+            } catch (\Throwable $e) {
+                $loadingTableExists = false;
+            }
+        }
+        if ($loadingTableExists) {
+            $loadingOutStmt = $pdo->prepare(
+                "SELECT COALESCE(SUM(amount), 0) FROM loading_fee_payments
+                 WHERE shift_id = ? AND status = 'ACTIVE'"
+            );
+            $loadingOutStmt->execute([$shiftId]);
+            $loadingFeeOut = (float)$loadingOutStmt->fetchColumn();
+        }
+
+        // General Udhaar (migration 038): cash loan given leaves
+        // this drawer, repayment cash returns to the shift that
+        // received it. Neither is sale/expense/profit. VOID rows
+        // excluded (void only while OPEN, so closed reports never
+        // change). Guarded until migration 038 runs.
+        $udhaarOut = 0.0;
+        $udhaarIn = 0.0;
+        static $udhaarTablesExist = null;
+        if ($udhaarTablesExist === null) {
+            try {
+                $udhaarTablesExist = (bool)$pdo->query(
+                    "SHOW TABLES LIKE 'general_loans'"
+                )->fetchColumn();
+            } catch (\Throwable $e) {
+                $udhaarTablesExist = false;
+            }
+        }
+        if ($udhaarTablesExist) {
+            $udhaarOutStmt = $pdo->prepare(
+                "SELECT COALESCE(SUM(amount), 0) FROM general_loans
+                 WHERE shift_id = ? AND status <> 'VOID'"
+            );
+            $udhaarOutStmt->execute([$shiftId]);
+            $udhaarOut = (float)$udhaarOutStmt->fetchColumn();
+
+            $udhaarInStmt = $pdo->prepare(
+                "SELECT COALESCE(SUM(amount), 0) FROM general_loan_repayments
+                 WHERE shift_id = ? AND status = 'ACTIVE'"
+            );
+            $udhaarInStmt->execute([$shiftId]);
+            $udhaarIn = (float)$udhaarInStmt->fetchColumn();
+        }
+
         // Cash refunds out of THIS shift: sales-return refunds keyed to
         // the refund shift that paid them (sales_returns.shift_id,
         // migration 016; legacy NULL rows keep the original sale shift)
@@ -379,6 +437,9 @@ class DrawerCashHelper
             'hawala_client_cash_in_amount' => $hawalaIn,
             'paint_card_reversal_cash_out_amount' => $paintCardReversalOut,
             'hawala_reversal_cash_out_amount' => $hawalaReversalOut,
+            'loading_fee_cash_out_amount' => $loadingFeeOut,
+            'general_udhaar_cash_out_amount' => $udhaarOut,
+            'general_udhaar_cash_in_amount' => $udhaarIn,
             'cash_refunds_amount' => self::decimalToCents((string)$refStmt->fetchColumn()) / 100,
         ];
     }
@@ -399,7 +460,10 @@ class DrawerCashHelper
             - (int)round(($metrics['hawala_cash_out_amount'] ?? 0) * 100)
             + (int)round(($metrics['hawala_client_cash_in_amount'] ?? 0) * 100)
             - (int)round(($metrics['paint_card_reversal_cash_out_amount'] ?? 0) * 100)
-            - (int)round(($metrics['hawala_reversal_cash_out_amount'] ?? 0) * 100);
+            - (int)round(($metrics['hawala_reversal_cash_out_amount'] ?? 0) * 100)
+            - (int)round(($metrics['loading_fee_cash_out_amount'] ?? 0) * 100)
+            - (int)round(($metrics['general_udhaar_cash_out_amount'] ?? 0) * 100)
+            + (int)round(($metrics['general_udhaar_cash_in_amount'] ?? 0) * 100);
         return $cents / 100;
     }
 

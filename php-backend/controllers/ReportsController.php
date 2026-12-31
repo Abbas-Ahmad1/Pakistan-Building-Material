@@ -113,13 +113,13 @@ class ReportsController
         $salesQuery = "
             SELECT
                 COUNT(*) as total_sales_count,
-                COALESCE(SUM(COALESCE(original_grand_total, grand_total)), 0) as total_revenue,
+                COALESCE(SUM(COALESCE(original_grand_total, grand_total) - COALESCE(loading_fee, 0)), 0) as total_revenue,
                 COALESCE(SUM(subtotal), 0) as gross_sales,
                 COALESCE(SUM(discount_amount), 0) as total_order_discounts,
                 COALESCE(SUM(COALESCE(ld.line_discounts, 0)), 0) as total_line_discounts,
                 COALESCE(SUM(COALESCE(loading_fee, 0)), 0) as total_loading_fees,
                 COALESCE(SUM(cogs_total + COALESCE(ret.cogs_reversed, 0)), 0) as total_cogs,
-                COALESCE(SUM(gross_profit + COALESCE(ret.profit_reversed, 0)), 0) as gross_profit
+                COALESCE(SUM(gross_profit - COALESCE(loading_fee, 0) + COALESCE(ret.profit_reversed, 0)), 0) as gross_profit
             FROM sales s
             LEFT JOIN (
                 SELECT sale_id,
@@ -181,9 +181,9 @@ class ReportsController
         $voidQuery = "
             SELECT
                 COUNT(*) as void_count,
-                COALESCE(SUM(COALESCE(original_grand_total, grand_total)), 0) as void_revenue,
+                COALESCE(SUM(COALESCE(original_grand_total, grand_total) - COALESCE(loading_fee, 0)), 0) as void_revenue,
                 COALESCE(SUM(cogs_total), 0) as void_cogs,
-                COALESCE(SUM(gross_profit), 0) as void_profit
+                COALESCE(SUM(gross_profit - COALESCE(loading_fee, 0)), 0) as void_profit
             FROM sales s
             WHERE s.status = 'VOID' AND s.voided_at IS NOT NULL
               AND s.voided_at >= :d_from AND s.voided_at < :d_to
@@ -211,7 +211,8 @@ class ReportsController
         // period it was recorded in: in-period sales are shown at
         // their period-end fee (later diffs removed) and diffs
         // recorded in this period on earlier sales are added here.
-        // Revenue and gross profit move by the same diff (no COGS).
+        // Revenue moves by the diff; gross profit does NOT — the
+        // loading fee is mazdoor amanat, never shop profit.
         $loadingAdjustment = 0.00;
         try {
             $adjQuery = "
@@ -242,10 +243,9 @@ class ReportsController
         } catch (\Throwable $e) {
             $loadingAdjustment = 0.00; // Table not migrated yet.
         }
-        $salesData['total_revenue'] = round(
-            (float)$salesData['total_revenue'] + $loadingAdjustment, 2);
-        $salesData['gross_profit'] = round(
-            (float)$salesData['gross_profit'] + $loadingAdjustment, 2);
+        // Loading fee is mazdoor amanat: excluded from revenue and
+        // profit alike, so fee adjustments move neither.
+        $loadingAdjustment = 0.00;
 
         // Inventory adjustments (F-14): shrinkage (OUT) is a loss and
         // found stock (IN) a gain in the period recorded, at the
@@ -484,10 +484,10 @@ class ReportsController
 
             $stmt = $pdo->prepare("
                 SELECT COUNT(*) as count,
-                    COALESCE(SUM(COALESCE(s.original_grand_total, s.grand_total)), 0) as revenue,
+                    COALESCE(SUM(COALESCE(s.original_grand_total, s.grand_total) - COALESCE(s.loading_fee, 0)), 0) as revenue,
                     COALESCE(SUM(CASE WHEN s.status = 'COMPLETED' THEN s.paid_amount ELSE 0 END), 0) as paid,
                     " . ($isAdmin
-                        ? "COALESCE(SUM(s.gross_profit + COALESCE(ret.profit_reversed, 0)), 0) as profit"
+                        ? "COALESCE(SUM(s.gross_profit - COALESCE(s.loading_fee, 0) + COALESCE(ret.profit_reversed, 0)), 0) as profit"
                         : "0 as profit") . "
                 FROM sales s
                 LEFT JOIN (
@@ -512,8 +512,8 @@ class ReportsController
             $ret = $retStmt->fetch(PDO::FETCH_ASSOC);
 
             $voidStmt = $pdo->prepare("
-                SELECT COALESCE(SUM(COALESCE(original_grand_total, grand_total)), 0) as void_revenue,
-                       COALESCE(SUM(gross_profit), 0) as void_profit
+                SELECT COALESCE(SUM(COALESCE(original_grand_total, grand_total) - COALESCE(loading_fee, 0)), 0) as void_revenue,
+                       COALESCE(SUM(gross_profit - COALESCE(loading_fee, 0)), 0) as void_profit
                 FROM sales
                 WHERE status = 'VOID' AND voided_at IS NOT NULL
                   AND voided_at >= ? AND voided_at < ?{$branchVoid}
@@ -830,7 +830,8 @@ class ReportsController
             'paint_card_cash_out', 'paint_card_claim_cash_received',
             'paint_card_claim_bank_received',
             'hawala_cash_out', 'hawala_client_cash_received',
-            'hawala_client_bank_received',
+            'hawala_client_bank_received', 'loading_fee_cash_out',
+            'general_udhaar_cash_out', 'general_udhaar_cash_in',
             'opening_cash', 'opening_bank', 'net_cash_movement'];
         $rows = [];
         $ensure = function ($branchId) use (&$rows, $fields) {
@@ -868,7 +869,7 @@ class ReportsController
             return $stmt->fetchAll(PDO::FETCH_ASSOC);
         };
 
-        foreach ($run("SELECT branch_id, COUNT(*) AS c, COALESCE(SUM(COALESCE(original_grand_total, grand_total)),0) AS t
+        foreach ($run("SELECT branch_id, COUNT(*) AS c, COALESCE(SUM(COALESCE(original_grand_total, grand_total) - COALESCE(loading_fee, 0)),0) AS t
                         FROM sales WHERE sale_date >= ? AND sale_date < ?
                           AND (status = 'COMPLETED'
                                OR (status = 'VOID' AND voided_at IS NOT NULL))
@@ -916,7 +917,7 @@ class ReportsController
             $add($r['branch_id'], 'sales_return_cash_refund', $cents($r['t']));
         }
         foreach ($run("SELECT branch_id, COUNT(*) AS c,
-                              COALESCE(SUM(COALESCE(original_grand_total, grand_total)),0) AS amt,
+                              COALESCE(SUM(COALESCE(original_grand_total, grand_total) - COALESCE(loading_fee, 0)),0) AS amt,
                               COALESCE(SUM(void_cash_refund),0) AS t
                         FROM sales
                         WHERE status = 'VOID' AND voided_at IS NOT NULL
@@ -1047,6 +1048,39 @@ class ReportsController
             // Pre-028 database: order-receiver term simply absent.
         }
 
+        // Loading / Unloading (migration 036): ACTIVE mazdoor
+        // payments are cash out on payment_date, same drawer term.
+        try {
+            foreach ($run("SELECT branch_id, COALESCE(SUM(amount),0) AS t
+                            FROM loading_fee_payments
+                            WHERE status = 'ACTIVE' AND payment_date = ?
+                            GROUP BY branch_id", [$date]) as $r) {
+                $add($r['branch_id'], 'loading_fee_cash_out', $cents($r['t']));
+            }
+        } catch (\Throwable $e) {
+            // Pre-036 database: loading term simply absent.
+        }
+
+        // General Udhaar (migration 038): loan cash out on
+        // loan_date, repayment cash in on repay_date, same drawer
+        // terms. Neither is sale/expense/profit.
+        try {
+            foreach ($run("SELECT branch_id, COALESCE(SUM(amount),0) AS t
+                            FROM general_loans
+                            WHERE status <> 'VOID' AND loan_date = ?
+                            GROUP BY branch_id", [$date]) as $r) {
+                $add($r['branch_id'], 'general_udhaar_cash_out', $cents($r['t']));
+            }
+            foreach ($run("SELECT branch_id, COALESCE(SUM(amount),0) AS t
+                            FROM general_loan_repayments
+                            WHERE status = 'ACTIVE' AND repay_date = ?
+                            GROUP BY branch_id", [$date]) as $r) {
+                $add($r['branch_id'], 'general_udhaar_cash_in', $cents($r['t']));
+            }
+        } catch (\Throwable $e) {
+            // Pre-038 database: udhaar terms simply absent.
+        }
+
         // Opening cash/bank (Stage F): informational opening figure per
         // branch, shown only on its own balance_date; never part of net
         // movement and never repeated on later days.
@@ -1076,7 +1110,10 @@ class ReportsController
                 - $row['cash_expenses'] - $row['paint_card_cash_out']
                 + $row['paint_card_claim_cash_received']
                 - $row['hawala_cash_out']
-                + $row['hawala_client_cash_received'];
+                + $row['hawala_client_cash_received']
+                - $row['loading_fee_cash_out']
+                - $row['general_udhaar_cash_out']
+                + $row['general_udhaar_cash_in'];
             $isUnknown = $row['branch_id'] === null;
             $hasActivity = false;
             foreach ($fields as $f) {

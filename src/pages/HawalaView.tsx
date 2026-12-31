@@ -17,6 +17,7 @@ import { useAuth } from '../context/AuthContext';
 import { useSettings } from '../context/SettingsContext';
 import { idempotencyKeyFor, IdempotencyRef } from '../utils/idempotency';
 import { amountInWords } from '../utils/format';
+import { HawalaFormAdmin } from './HawalaFormAdmin';
 
 // Hawala Hundi: a person in Saudi Arabia sends money through the
 // client (hawala operator); the shop pays the receiver here from
@@ -823,6 +824,8 @@ export const HawalaView: React.FC = () => {
           <span className="text-lg font-black text-amber-700">{rs(summary.pending_receivers_amount)}</span>
         </div>
       </div>
+
+      {isAdmin && <HawalaFormAdmin onChanged={() => fetchData(true)} />}
 
       {/* Filters */}
       <div className="flex flex-wrap gap-2">

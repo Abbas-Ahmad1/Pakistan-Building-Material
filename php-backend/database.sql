@@ -49,7 +49,7 @@ SELECT GROUP_CONCAT(CONCAT('(SELECT 1 FROM `', TABLE_NAME, '` LIMIT 1)') SEPARAT
      'purchase_returns', 'purchase_return_items', 'supplier_payment_allocations', 'login_attempts',
      'opening_balances', 'idempotency_records', 'sale_loading_fee_adjustments', 'paint_card_returns',
      'paint_card_claim_settlements', 'hawala_payments', 'hawala_client_funds', 'hawala_orders',
-     'hawala_order_receivers', 'rate_limit_buckets'
+     'hawala_order_receivers', 'hawala_form_links', 'hawala_requests', 'hawala_request_receivers', 'loading_fee_payments', 'general_loans', 'general_loan_repayments', 'rate_limit_buckets'
    );
 
 -- Guard step 2: count how many guarded tables hold at least one row.
@@ -1345,6 +1345,7 @@ CREATE TABLE `hawala_orders` (
   `id` INT AUTO_INCREMENT PRIMARY KEY,
   `branch_id` INT NOT NULL,
   `sender_name` VARCHAR(150) NOT NULL,
+  `sender_mobile` VARCHAR(20) DEFAULT NULL,
   `total_amount` DECIMAL(14,2) NOT NULL,
   `order_date` DATE NOT NULL,
   `note` VARCHAR(255) DEFAULT NULL,
@@ -1396,6 +1397,155 @@ CREATE TABLE `hawala_order_receivers` (
   CONSTRAINT `chk_hawala_receivers_amount` CHECK (`amount` > 0)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+
+-- 32e. LOADING / UNLOADING MAZDOOR FEE PAYMENTS (migration 036)
+DROP TABLE IF EXISTS `loading_fee_payments`;
+CREATE TABLE `loading_fee_payments` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `branch_id` INT NOT NULL,
+  `mazdoor_name` VARCHAR(150) NOT NULL,
+  `amount` DECIMAL(14,2) NOT NULL,
+  `payment_date` DATE NOT NULL,
+  `shift_id` INT DEFAULT NULL,
+  `paid_by` INT NOT NULL,
+  `notes` VARCHAR(255) DEFAULT NULL,
+  `status` ENUM('ACTIVE', 'VOID') NOT NULL DEFAULT 'ACTIVE',
+  `void_reason` VARCHAR(255) DEFAULT NULL,
+  `voided_by` INT DEFAULT NULL,
+  `voided_at` DATETIME DEFAULT NULL,
+  `idempotency_key` VARCHAR(128) DEFAULT NULL,
+  `idempotency_request_hash` CHAR(64) DEFAULT NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  INDEX `idx_loading_payments_branch_date` (`branch_id`, `payment_date`),
+  INDEX `idx_loading_payments_branch_status` (`branch_id`, `status`),
+  INDEX `idx_loading_payments_shift` (`shift_id`),
+  UNIQUE INDEX `uq_loading_payments_idempotency` (`idempotency_key`),
+  CONSTRAINT `fk_loading_payments_branch` FOREIGN KEY (`branch_id`) REFERENCES `branches` (`id`),
+  CONSTRAINT `fk_loading_payments_shift` FOREIGN KEY (`shift_id`) REFERENCES `cash_drawer_shifts` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `fk_loading_payments_payer` FOREIGN KEY (`paid_by`) REFERENCES `users` (`id`),
+  CONSTRAINT `fk_loading_payments_voider` FOREIGN KEY (`voided_by`) REFERENCES `users` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `chk_loading_payments_amount` CHECK (`amount` > 0)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+
+-- 32e2. HAWALA PUBLIC FORM (migration 037)
+DROP TABLE IF EXISTS `hawala_request_receivers`;
+DROP TABLE IF EXISTS `hawala_requests`;
+DROP TABLE IF EXISTS `hawala_form_links`;
+CREATE TABLE `hawala_form_links` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `branch_id` INT NOT NULL,
+  `label` VARCHAR(150) NOT NULL,
+  `token_hash` CHAR(64) NOT NULL,
+  `pin_hash` VARCHAR(255) NOT NULL,
+  `is_active` TINYINT(1) NOT NULL DEFAULT 1,
+  `created_by` INT NOT NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  UNIQUE INDEX `uq_hawala_form_token` (`token_hash`),
+  INDEX `idx_hawala_form_branch` (`branch_id`, `is_active`),
+  CONSTRAINT `fk_hawala_form_branch` FOREIGN KEY (`branch_id`) REFERENCES `branches` (`id`),
+  CONSTRAINT `fk_hawala_form_creator` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE `hawala_requests` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `link_id` INT NOT NULL,
+  `branch_id` INT NOT NULL,
+  `sender_name` VARCHAR(150) NOT NULL,
+  `sender_mobile` VARCHAR(20) NOT NULL,
+  `total_amount` DECIMAL(12,2) NOT NULL,
+  `note` VARCHAR(255) DEFAULT NULL,
+  `status` ENUM('PENDING','APPROVED','REJECTED') NOT NULL DEFAULT 'PENDING',
+  `reviewed_by` INT DEFAULT NULL,
+  `reviewed_at` DATETIME DEFAULT NULL,
+  `reject_reason` VARCHAR(255) DEFAULT NULL,
+  `approved_order_id` INT DEFAULT NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  INDEX `idx_hawala_req_branch_status` (`branch_id`, `status`),
+  INDEX `idx_hawala_req_link_date` (`link_id`, `created_at`),
+  CONSTRAINT `fk_hawala_req_link` FOREIGN KEY (`link_id`) REFERENCES `hawala_form_links` (`id`),
+  CONSTRAINT `fk_hawala_req_branch` FOREIGN KEY (`branch_id`) REFERENCES `branches` (`id`),
+  CONSTRAINT `fk_hawala_req_reviewer` FOREIGN KEY (`reviewed_by`) REFERENCES `users` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `fk_hawala_req_order` FOREIGN KEY (`approved_order_id`) REFERENCES `hawala_orders` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `chk_hawala_req_total` CHECK (`total_amount` > 0)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE `hawala_request_receivers` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `request_id` INT NOT NULL,
+  `receiver_name` VARCHAR(150) NOT NULL,
+  `mobile` VARCHAR(20) NOT NULL,
+  `address` VARCHAR(255) DEFAULT NULL,
+  `amount` DECIMAL(12,2) NOT NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  INDEX `idx_hawala_req_recv` (`request_id`),
+  CONSTRAINT `fk_hawala_req_recv_req` FOREIGN KEY (`request_id`) REFERENCES `hawala_requests` (`id`) ON DELETE CASCADE,
+  CONSTRAINT `chk_hawala_req_recv_amount` CHECK (`amount` > 0)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- 32e3. GENERAL UDHAAR (migration 038)
+DROP TABLE IF EXISTS `general_loan_repayments`;
+DROP TABLE IF EXISTS `general_loans`;
+CREATE TABLE `general_loans` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `branch_id` INT NOT NULL,
+  `borrower_name` VARCHAR(150) NOT NULL,
+  `mobile` VARCHAR(20) DEFAULT NULL,
+  `amount` DECIMAL(14,2) NOT NULL,
+  `loan_date` DATE NOT NULL,
+  `note` VARCHAR(255) DEFAULT NULL,
+  `status` ENUM('ACTIVE', 'CLEARED', 'VOID') NOT NULL DEFAULT 'ACTIVE',
+  `shift_id` INT DEFAULT NULL,
+  `created_by` INT NOT NULL,
+  `void_reason` VARCHAR(255) DEFAULT NULL,
+  `voided_by` INT DEFAULT NULL,
+  `voided_at` DATETIME DEFAULT NULL,
+  `idempotency_key` VARCHAR(128) DEFAULT NULL,
+  `idempotency_request_hash` CHAR(64) DEFAULT NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  INDEX `idx_general_loans_branch_date` (`branch_id`, `loan_date`),
+  INDEX `idx_general_loans_branch_status` (`branch_id`, `status`),
+  INDEX `idx_general_loans_shift` (`shift_id`),
+  UNIQUE INDEX `uq_general_loans_idempotency` (`idempotency_key`),
+  CONSTRAINT `fk_general_loans_branch` FOREIGN KEY (`branch_id`) REFERENCES `branches` (`id`),
+  CONSTRAINT `fk_general_loans_shift` FOREIGN KEY (`shift_id`) REFERENCES `cash_drawer_shifts` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `fk_general_loans_creator` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`),
+  CONSTRAINT `fk_general_loans_voider` FOREIGN KEY (`voided_by`) REFERENCES `users` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `chk_general_loans_amount` CHECK (`amount` > 0)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE `general_loan_repayments` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `loan_id` INT NOT NULL,
+  `branch_id` INT NOT NULL,
+  `amount` DECIMAL(14,2) NOT NULL,
+  `repay_date` DATE NOT NULL,
+  `shift_id` INT DEFAULT NULL,
+  `received_by` INT NOT NULL,
+  `note` VARCHAR(255) DEFAULT NULL,
+  `status` ENUM('ACTIVE', 'VOID') NOT NULL DEFAULT 'ACTIVE',
+  `void_reason` VARCHAR(255) DEFAULT NULL,
+  `voided_by` INT DEFAULT NULL,
+  `voided_at` DATETIME DEFAULT NULL,
+  `idempotency_key` VARCHAR(128) DEFAULT NULL,
+  `idempotency_request_hash` CHAR(64) DEFAULT NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  INDEX `idx_general_repayments_loan` (`loan_id`, `status`),
+  INDEX `idx_general_repayments_branch_date` (`branch_id`, `repay_date`),
+  INDEX `idx_general_repayments_shift` (`shift_id`),
+  UNIQUE INDEX `uq_general_repayments_idempotency` (`idempotency_key`),
+  CONSTRAINT `fk_general_repayments_loan` FOREIGN KEY (`loan_id`) REFERENCES `general_loans` (`id`),
+  CONSTRAINT `fk_general_repayments_branch` FOREIGN KEY (`branch_id`) REFERENCES `branches` (`id`),
+  CONSTRAINT `fk_general_repayments_shift` FOREIGN KEY (`shift_id`) REFERENCES `cash_drawer_shifts` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `fk_general_repayments_receiver` FOREIGN KEY (`received_by`) REFERENCES `users` (`id`),
+  CONSTRAINT `fk_general_repayments_voider` FOREIGN KEY (`voided_by`) REFERENCES `users` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `chk_general_repayments_amount` CHECK (`amount` > 0)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- 32f. RATE LIMIT BUCKETS (migration 034, SEC-10)
 -- DB-backed fixed-window throttle counters; bucket_key is a SHA-256
@@ -1468,7 +1618,10 @@ INSERT INTO `schema_migrations` (`migration`) VALUES
   ('032_medium_business_money_fixes.sql'),
   ('033_low_backend.sql'),
   ('034_low_security.sql'),
-  ('035_low_business.sql')
+  ('035_low_business.sql'),
+  ('036_loading_fee_payments.sql'),
+  ('037_hawala_public_form.sql'),
+  ('038_general_udhaar.sql')
 ON DUPLICATE KEY UPDATE `migration` = `migration`;
 
 SET FOREIGN_KEY_CHECKS = 1;

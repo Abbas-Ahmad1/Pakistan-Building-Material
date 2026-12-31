@@ -79,6 +79,21 @@ export const Dashboard: React.FC<DashboardProps> = ({ onNavigate }) => {
     setRange(newRange);
   };
 
+  // General Udhaar cut (ADMIN only, server-side): when udhaar was
+  // given or repaid today, Today's Sales shows the adjusted figure
+  // and the subtitle spells out the breakdown so the number is
+  // explainable. Cashiers receive 0s and keep the plain subtitle.
+  const udhaarGivenToday = metrics?.generalUdhaarGivenToday || 0;
+  const udhaarRepaidToday = metrics?.generalUdhaarRepaidToday || 0;
+  const todaySalesSubtitle = (udhaarGivenToday > 0 || udhaarRepaidToday > 0)
+    ? [
+        `Sales ${formatCurrency(metrics?.todaySalesActual || 0)}`,
+        ...(udhaarGivenToday > 0 ? [`− General Udhaar ${formatCurrency(udhaarGivenToday)}`] : []),
+        ...(udhaarRepaidToday > 0 ? [`+ Repaid ${formatCurrency(udhaarRepaidToday)}`] : []),
+        `${metrics?.todayOrdersCount || 0} invoices`,
+      ].join(' · ')
+    : `${metrics?.todayOrdersCount || 0} invoices issued today`;
+
   if (isLoading && !metrics) {
     return (
       <div className="flex-1 flex items-center justify-center p-12">
@@ -182,7 +197,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ onNavigate }) => {
         <StatCard
           title="Today's Sales"
           value={formatCurrency(metrics?.todaySales || 0)}
-          subtitle={`${metrics?.todayOrdersCount || 0} invoices issued today`}
+          subtitle={todaySalesSubtitle}
           icon={DollarSign}
           variant="success"
         />

@@ -7,6 +7,7 @@ import { SettingsProvider, useSettings } from './context/SettingsContext';
 // staff visit via lazyWithRetry below, like every other screen.
 import { Login } from './pages/Login';
 import { PublicStorefront } from './pages/PublicStorefront';
+import { HawalaPublicForm } from './pages/HawalaPublicForm';
 
 // Task 5 (speed): every other screen loads on first visit only, so a
 // public storefront visitor no longer downloads the whole POS/admin.
@@ -67,6 +68,10 @@ const PaintCardsView = lazyWithRetry(() =>
   import('./pages/PaintCardsView').then((m) => ({ default: m.PaintCardsView })));
 const HawalaView = lazyWithRetry(() =>
   import('./pages/HawalaView').then((m) => ({ default: m.HawalaView })));
+const LoadingFeesView = lazyWithRetry(() =>
+  import('./pages/LoadingFeesView').then((m) => ({ default: m.LoadingFeesView })));
+const GeneralUdhaarView = lazyWithRetry(() =>
+  import('./pages/GeneralUdhaarView').then((m) => ({ default: m.GeneralUdhaarView })));
 const ProfitLossView = lazyWithRetry(() =>
   import('./pages/ProfitLossView').then((m) => ({ default: m.ProfitLossView })));
 const BusinessReportsView = lazyWithRetry(() =>
@@ -96,10 +101,10 @@ import { RefreshCw } from 'lucide-react';
 const KNOWN_VIEWS = [
   'dashboard', 'pos', 'products', 'categories', 'inventory', 'branches',
   'barcodes', 'purchases', 'suppliers', 'customers', 'quotations', 'sales',
-  'expenses', 'paint-cards', 'hawala-hundi', 'profit-loss', 'reports', 'bestsellers', 'zakat',
+  'expenses', 'paint-cards', 'hawala-hundi', 'loading-fees', 'general-udhaar', 'profit-loss', 'reports', 'bestsellers', 'zakat',
   'audit-logs', 'users', 'settings',
 ];
-const CASHIER_VIEWS = ['dashboard', 'pos', 'products', 'sales', 'customers', 'quotations', 'expenses', 'paint-cards', 'hawala-hundi'];
+const CASHIER_VIEWS = ['dashboard', 'pos', 'products', 'sales', 'customers', 'quotations', 'expenses', 'paint-cards', 'hawala-hundi', 'loading-fees'];
 
 // Returns a view id, 'login', 'store', or null (empty/unknown hash).
 const parseHash = (): string | null => {
@@ -357,6 +362,10 @@ const MainLayout: React.FC = () => {
         return <PaintCardsView />;
       case 'hawala-hundi':
         return <HawalaView />;
+      case 'loading-fees':
+        return <LoadingFeesView />;
+      case 'general-udhaar':
+        return <GeneralUdhaarView />;
       case 'profit-loss':
         return <ProfitLossView />;
       case 'reports':
@@ -459,6 +468,10 @@ const MainLayout: React.FC = () => {
 };
 
 export default function App() {
+  // Public hawala form: #/hawala-form/<token> opens without login,
+  // before any auth/settings loading.
+  const formMatch = window.location.hash.match(/^#\/hawala-form\/([A-Za-z0-9_-]+)/);
+  if (formMatch) return <HawalaPublicForm token={formMatch[1]} />;
   return (
     <AuthProvider>
       <SettingsProvider>

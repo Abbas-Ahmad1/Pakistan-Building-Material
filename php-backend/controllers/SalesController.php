@@ -143,7 +143,7 @@ class SalesController
                 s.void_advance_restored,
                 s.void_due_cancelled,
                 s.void_refund_reference,
-                " . ($isAdmin ? "s.cogs_total, s.gross_profit," : "0.00 as cogs_total, 0.00 as gross_profit,") . "
+                " . ($isAdmin ? "s.cogs_total, (s.gross_profit - COALESCE(s.loading_fee, 0)) as gross_profit," : "0.00 as cogs_total, 0.00 as gross_profit,") . "
                 s.created_at,
                 (SELECT COUNT(*) FROM sale_items WHERE sale_id = s.id) as items_count
             FROM sales s
@@ -250,11 +250,11 @@ class SalesController
         $summaryStmt = $pdo->prepare("
             SELECT
                 COUNT(*) as total_invoices,
-                COALESCE(SUM(COALESCE(s.net_total, s.grand_total)), 0) as total_sales,
+                COALESCE(SUM(COALESCE(s.net_total, s.grand_total) - COALESCE(s.loading_fee, 0)), 0) as total_sales,
                 COALESCE(SUM(s.paid_amount), 0) as total_paid,
                 COALESCE(SUM(s.due_amount), 0) as total_due,
                 COALESCE(SUM(s.returned_amount), 0) as total_returned,
-                " . ($isAdmin ? "COALESCE(SUM(s.gross_profit), 0) as total_profit" : "0 as total_profit") . "
+                " . ($isAdmin ? "COALESCE(SUM(s.gross_profit - COALESCE(s.loading_fee, 0)), 0) as total_profit" : "0 as total_profit") . "
             FROM sales s
             LEFT JOIN customers c ON s.customer_id = c.id
             " . $where . (($saleStatus && $saleStatus !== 'all') ? "" : " AND s.status <> 'VOID'") . "
@@ -405,11 +405,17 @@ class SalesController
             $item['delivered_quantity'] = $item['delivered_quantity'] !== null ? (float)$item['delivered_quantity'] : 0.00;
         }
         $sale['items'] = $items;
-        // BIZ-18 reconciliation (ADMIN): header gross_profit =
-        // SUM(line_profit) + loading_fee_income. Legacy lines carry
-        // order_discount_allocated = 0, so their line_profit sum is
-        // before the order discount — flagged, not hidden.
+        // Loading fee is mazdoor amanat, not shop profit: stored
+        // gross_profit includes it (grand_total - cogs), so the
+        // presented gross_profit subtracts it and equals
+        // SUM(line_profit) on current sales. loading_fee_income is
+        // kept as a field name for compatibility; it is the fee
+        // held for the mazdoor, not income.
         $sale['loading_fee_income'] = (float)($sale['loading_fee'] ?? 0);
+        if ($isAdmin) {
+            $sale['gross_profit'] = round(
+                (float)($sale['gross_profit'] ?? 0) - $sale['loading_fee_income'], 2);
+        }
         $sale['line_profit_total'] = $isAdmin
             ? round(array_sum(array_column($items, 'line_profit')), 2) : 0.00;
         $sale['line_profit_includes_order_discount'] = array_sum(
@@ -1307,9 +1313,10 @@ class SalesController
                 'advance_applied' => $advanceApplied,
                 'advance_remaining' => $advanceRemaining,
                 'cogs_total'     => (($session['role'] ?? '') === 'ADMIN') ? round($cogsTotal, 2) : 0.0,
-                'gross_profit'   => (($session['role'] ?? '') === 'ADMIN') ? $grossProfit : 0.0,
-                // BIZ-18 reconciliation: gross_profit =
-                // line_profit_total + loading_fee_income.
+                // Presented gross_profit excludes the loading fee
+                // (mazdoor amanat): it equals line_profit_total.
+                'gross_profit'   => (($session['role'] ?? '') === 'ADMIN')
+                    ? round($grossProfit - $loadingFee, 2) : 0.0,
                 'line_profit_total' => (($session['role'] ?? '') === 'ADMIN')
                     ? round($grossProfit - $loadingFee, 2) : 0.0,
                 'loading_fee_income' => $loadingFee,
@@ -1550,7 +1557,7 @@ class SalesController
             'advance_applied' => 0.0,
             'advance_remaining' => 0.0,
             'cogs_total' => $isAdmin ? (float)($sale['cogs_total'] ?? 0) : 0.0,
-            'gross_profit' => $isAdmin ? (float)($sale['gross_profit'] ?? 0) : 0.0,
+            'gross_profit' => $isAdmin ? round((float)($sale['gross_profit'] ?? 0) - (float)($sale['loading_fee'] ?? 0), 2) : 0.0,
             'items' => $items,
             'idempotent_replay' => true,
         ], "Invoice #{$sale['invoice_number']} already recorded. Returning the original invoice.", 200);
@@ -3418,7 +3425,9 @@ class SalesController
      *   creates), and paid_amount drops by the excess so
      *   paid + due = net_total always holds;
      * - an increase adds to due / outstanding as before;
-     * - gross_profit moves with the fee (it is revenue) and the
+     * - stored gross_profit moves with the fee (grand_total - cogs
+     *   reconciliation); profit reads subtract the fee, so the
+     *   mazdoor amanat never counts as shop profit, and the
      *   included-tax portion is rescaled like a sales return does.
      */
     public function updateLoadingFee(Request $request, array $params = []): void

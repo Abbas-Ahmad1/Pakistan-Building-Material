@@ -76,6 +76,9 @@ use App\Controllers\InventoryController;
 use App\Controllers\ExpensesController;
 use App\Controllers\PaintCardsController;
 use App\Controllers\HawalaController;
+use App\Controllers\HawalaFormController;
+use App\Controllers\LoadingFeesController;
+use App\Controllers\GeneralUdhaarController;
 use App\Controllers\ReportsController;
 use App\Controllers\ZakatController;
 use App\Controllers\AuditLogsController;
@@ -286,6 +289,27 @@ $router->post('/api/hawala/orders', [HawalaController::class, 'storeOrder']);
 $router->post('/api/hawala/orders/{id}/void', [HawalaController::class, 'voidOrder']);
 $router->post('/api/hawala/receivers/{id}/pay', [HawalaController::class, 'payReceiver']);
 $router->post('/api/hawala/receivers/{id}/unpay', [HawalaController::class, 'unpayReceiver']);
+// Hawala public form (migration 037): private link + PIN, ADMIN approve
+$router->get('/api/hawala/form-links', [HawalaFormController::class, 'listLinks']);
+$router->post('/api/hawala/form-links', [HawalaFormController::class, 'createLink']);
+$router->post('/api/hawala/form-links/{id}/deactivate', [HawalaFormController::class, 'deactivateLink']);
+$router->get('/api/hawala/requests', [HawalaFormController::class, 'listRequests']);
+$router->post('/api/hawala/requests/{id}/approve', [HawalaFormController::class, 'approveRequest']);
+$router->post('/api/hawala/requests/{id}/reject', [HawalaFormController::class, 'rejectRequest']);
+$router->get('/api/public/hawala-form/{token}', [HawalaFormController::class, 'publicInfo']);
+$router->post('/api/public/hawala-form/{token}', [HawalaFormController::class, 'publicSubmit']);
+
+// Loading / Unloading Routes (mazdoor fee = customer-paid amanat, not income)
+$router->get('/api/loading-fees', [LoadingFeesController::class, 'index']);
+$router->post('/api/loading-fees/payments', [LoadingFeesController::class, 'storePayment']);
+$router->post('/api/loading-fees/payments/{id}/void', [LoadingFeesController::class, 'voidPayment']);
+
+// General Udhaar Routes (general cash loans, ADMIN only, receivable not expense)
+$router->get('/api/general-udhaar', [GeneralUdhaarController::class, 'index']);
+$router->post('/api/general-udhaar/loans', [GeneralUdhaarController::class, 'storeLoan']);
+$router->post('/api/general-udhaar/loans/{id}/repayments', [GeneralUdhaarController::class, 'storeRepayment']);
+$router->post('/api/general-udhaar/loans/{id}/void', [GeneralUdhaarController::class, 'voidLoan']);
+$router->post('/api/general-udhaar/repayments/{id}/void', [GeneralUdhaarController::class, 'voidRepayment']);
 
 // Reports & Financial Analytics Routes
 $router->get('/api/reports/profit-loss', [ReportsController::class, 'profitLoss']);

@@ -1,0 +1,394 @@
+<?php
+declare(strict_types=1);
+
+namespace App\Controllers;
+
+use App\Core\Auth;
+use App\Core\Database;
+use App\Core\Idempotency;
+use App\Core\Request;
+use App\Core\Response;
+use PDO;
+
+/**
+ * Loading / Unloading mazdoor fee (migration 036).
+ *
+ * The customer pays the loading fee on the bill (sales.loading_fee,
+ * inside grand_total), but the money belongs to the mazdoor: it is
+ * an amanat, not shop income, and profit reads exclude it. This
+ * controller tracks the other side: cash paid out to the mazdoor
+ * from the signed-in user's OPEN drawer shift (DrawerCashHelper
+ * counts ACTIVE rows as drawer cash-out). Balance payable =
+ * collected fees (non-void sales) - ACTIVE mazdoor payments.
+ * Voiding a payment is ADMIN-only and refused once its shift is
+ * closed, mirroring Paint Cards / Hawala.
+ */
+class LoadingFeesController
+{
+    /** Own OPEN shift in the branch, locked; null when none. */
+    private static function lockOpenShift(PDO $pdo, int $userId, int $branchId): ?int
+    {
+        $stmt = $pdo->prepare(
+            "SELECT id FROM cash_drawer_shifts
+             WHERE status = 'OPEN' AND cashier_id = ? AND branch_id = ?
+             ORDER BY id DESC LIMIT 1 FOR UPDATE"
+        );
+        $stmt->execute([$userId, $branchId]);
+        $id = $stmt->fetchColumn();
+        return $id ? (int)$id : null;
+    }
+
+    private static function findByIdempotencyKey(PDO $pdo, string $key): ?array
+    {
+        $stmt = $pdo->prepare(
+            "SELECT * FROM loading_fee_payments
+             WHERE idempotency_key = ? COLLATE utf8mb4_unicode_ci LIMIT 1"
+        );
+        $stmt->execute([$key]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        return $row ?: null;
+    }
+
+    private static function paymentPayload(array $row, bool $replay = false): array
+    {
+        return [
+            'id' => (int)$row['id'],
+            'branch_id' => (int)$row['branch_id'],
+            'mazdoor_name' => $row['mazdoor_name'],
+            'amount' => (float)$row['amount'],
+            'payment_date' => $row['payment_date'],
+            'shift_id' => $row['shift_id'] !== null ? (int)$row['shift_id'] : null,
+            'paid_by' => (int)$row['paid_by'],
+            'notes' => $row['notes'],
+            'status' => $row['status'],
+            'idempotent_replay' => $replay,
+        ];
+    }
+
+    /** Collected fees / paid totals for a branch scope (null = all). */
+    private static function totals(PDO $pdo, ?int $branchScope): array
+    {
+        $today = date('Y-m-d');
+        $monthStart = date('Y-m-01');
+        $branchSql = $branchScope !== null ? ' AND branch_id = ?' : '';
+        $bindings = $branchScope !== null ? [$branchScope] : [];
+
+        $collected = $pdo->prepare(
+            "SELECT
+                COALESCE(SUM(CASE WHEN DATE(sale_date) = ? THEN loading_fee ELSE 0 END), 0) AS today,
+                COALESCE(SUM(CASE WHEN DATE(sale_date) >= ? THEN loading_fee ELSE 0 END), 0) AS month,
+                COALESCE(SUM(loading_fee), 0) AS total
+             FROM sales
+             WHERE status <> 'VOID' AND COALESCE(loading_fee, 0) > 0" . $branchSql
+        );
+        $collected->execute(array_merge([$today, $monthStart], $bindings));
+        $c = $collected->fetch(PDO::FETCH_ASSOC);
+
+        $paid = ['today' => 0.0, 'month' => 0.0, 'total' => 0.0];
+        $tableExists = (bool)$pdo->query(
+            "SHOW TABLES LIKE 'loading_fee_payments'"
+        )->fetchColumn();
+        if ($tableExists) {
+            $paidStmt = $pdo->prepare(
+                "SELECT
+                    COALESCE(SUM(CASE WHEN payment_date = ? THEN amount ELSE 0 END), 0) AS today,
+                    COALESCE(SUM(CASE WHEN payment_date >= ? THEN amount ELSE 0 END), 0) AS month,
+                    COALESCE(SUM(amount), 0) AS total
+                 FROM loading_fee_payments
+                 WHERE status = 'ACTIVE'" . $branchSql
+            );
+            $paidStmt->execute(array_merge([$today, $monthStart], $bindings));
+            $p = $paidStmt->fetch(PDO::FETCH_ASSOC);
+            $paid = [
+                'today' => (float)$p['today'],
+                'month' => (float)$p['month'],
+                'total' => (float)$p['total'],
+            ];
+        }
+
+        return [
+            'collected_today' => round((float)$c['today'], 2),
+            'collected_month' => round((float)$c['month'], 2),
+            'collected_total' => round((float)$c['total'], 2),
+            'paid_today' => round($paid['today'], 2),
+            'paid_month' => round($paid['month'], 2),
+            'paid_total' => round($paid['total'], 2),
+            'balance_payable' => round((float)$c['total'] - $paid['total'], 2),
+        ];
+    }
+
+    /**
+     * GET /api/loading-fees
+     * Cashier pinned to session branch; ADMIN all branches unless
+     * branch_id given. Returns summary + recent fee entries (from
+     * sales) + recent mazdoor payments.
+     */
+    public function index(Request $request, array $params = []): void
+    {
+        $session = Auth::requireAuth($request);
+        $isAdmin = ($session['role'] ?? '') === 'ADMIN';
+        $pdo = Database::getConnection();
+
+        $branchScope = null;
+        if (!$isAdmin) {
+            $branchScope = (int)$session['branchId'];
+        } elseif ($request->query('branch_id') !== null && $request->query('branch_id') !== ''
+            && $request->query('branch_id') !== 'all') {
+            $branchScope = (int)$request->query('branch_id');
+        }
+        $branchSql = $branchScope !== null ? ' AND s.branch_id = ?' : '';
+        $bindings = $branchScope !== null ? [$branchScope] : [];
+
+        $entriesStmt = $pdo->prepare(
+            "SELECT s.id, s.invoice_number, s.sale_date, s.loading_fee,
+                    s.branch_id, b.name AS branch_name,
+                    c.name AS customer_name
+             FROM sales s
+             LEFT JOIN branches b ON b.id = s.branch_id
+             LEFT JOIN customers c ON c.id = s.customer_id
+             WHERE s.status <> 'VOID' AND COALESCE(s.loading_fee, 0) > 0" . $branchSql . "
+             ORDER BY s.sale_date DESC, s.id DESC LIMIT 100"
+        );
+        $entriesStmt->execute($bindings);
+        $entries = $entriesStmt->fetchAll(PDO::FETCH_ASSOC);
+        foreach ($entries as &$e) {
+            $e['id'] = (int)$e['id'];
+            $e['loading_fee'] = (float)$e['loading_fee'];
+            $e['branch_id'] = $e['branch_id'] !== null ? (int)$e['branch_id'] : null;
+        }
+        unset($e);
+
+        $payments = [];
+        $tableExists = (bool)$pdo->query(
+            "SHOW TABLES LIKE 'loading_fee_payments'"
+        )->fetchColumn();
+        if ($tableExists) {
+            $payBranchSql = $branchScope !== null ? ' AND p.branch_id = ?' : '';
+            $payStmt = $pdo->prepare(
+                "SELECT p.*, b.name AS branch_name, u.name AS paid_by_name
+                 FROM loading_fee_payments p
+                 LEFT JOIN branches b ON b.id = p.branch_id
+                 LEFT JOIN users u ON u.id = p.paid_by
+                 WHERE 1 = 1" . $payBranchSql . "
+                 ORDER BY p.payment_date DESC, p.id DESC LIMIT 100"
+            );
+            $payStmt->execute($bindings);
+            $payments = $payStmt->fetchAll(PDO::FETCH_ASSOC);
+            foreach ($payments as &$p) {
+                $p['id'] = (int)$p['id'];
+                $p['branch_id'] = (int)$p['branch_id'];
+                $p['amount'] = (float)$p['amount'];
+                $p['paid_by'] = (int)$p['paid_by'];
+                unset($p['idempotency_key'], $p['idempotency_request_hash']);
+            }
+            unset($p);
+        }
+
+        Response::success([
+            'summary' => self::totals($pdo, $branchScope),
+            'fee_entries' => $entries,
+            'payments' => $payments,
+        ]);
+    }
+
+    /**
+     * POST /api/loading-fees/payments — pay the mazdoor cash from
+     * the signed-in user's OPEN shift today. Amount cannot exceed
+     * the branch balance payable (collected - already paid); the
+     * branch row lock serializes concurrent payments.
+     */
+    public function storePayment(Request $request, array $params = []): void
+    {
+        $session = Auth::requireAuth($request);
+        $isAdmin = ($session['role'] ?? '') === 'ADMIN';
+        $idempotencyKey = Idempotency::requireKey($request, 'pay the mazdoor loading fee');
+        $idempotencyHash = Idempotency::requestHash(
+            ['scope' => 'loading_fee_payment', 'user_id' => (int)$session['userId']],
+            $request->body()
+        );
+        $pdo = Database::getConnection();
+
+        $existing = self::findByIdempotencyKey($pdo, $idempotencyKey);
+        if ($existing) {
+            Idempotency::assertHashMatches($existing['idempotency_request_hash'] ?? null, $idempotencyHash);
+            Response::success(self::paymentPayload($existing, true), 'Mazdoor payment already recorded. Returning the original entry.', 200);
+            return;
+        }
+
+        $mazdoorName = trim((string)$request->body('mazdoor_name', ''));
+        $amount = round((float)$request->body('amount', 0), 2);
+        $notes = trim((string)$request->body('notes', '')) ?: null;
+        $today = date('Y-m-d');
+        $paymentDate = trim((string)$request->body('payment_date', $today));
+
+        $branchId = (int)$session['branchId'];
+        $requestedBranch = $request->body('branch_id');
+        if ($requestedBranch !== null && $requestedBranch !== '' && (int)$requestedBranch !== $branchId) {
+            if (!$isAdmin) {
+                Response::error('Mazdoor payment branch must be your session branch. Switch branch first.', 422);
+                return;
+            }
+            $branchId = (int)$requestedBranch;
+        }
+
+        if ($mazdoorName === '') {
+            Response::error('Enter the mazdoor name.', 422);
+            return;
+        }
+        if ($amount <= 0) {
+            Response::error('Enter an amount greater than zero.', 422);
+            return;
+        }
+        if ($paymentDate !== $today) {
+            Response::error('Mazdoor payment is cash from today\'s drawer, so the date must be today.', 422);
+            return;
+        }
+
+        Database::beginTransaction();
+        try {
+            // Serialize payments per branch so the balance check
+            // below cannot be raced by a second payment.
+            $branchStmt = $pdo->prepare("SELECT id FROM branches WHERE id = ? FOR UPDATE");
+            $branchStmt->execute([$branchId]);
+            if (!$branchStmt->fetchColumn()) {
+                Database::rollBack();
+                Response::error('Branch not found.', 422);
+                return;
+            }
+
+            $shiftId = self::lockOpenShift($pdo, (int)$session['userId'], $branchId);
+            if ($shiftId === null) {
+                Database::rollBack();
+                Response::error('No open cash drawer shift found for your branch. Please open a shift before paying the mazdoor.', 409);
+                return;
+            }
+
+            $balance = self::totals($pdo, $branchId)['balance_payable'];
+            if ($amount > $balance + 0.005) {
+                Database::rollBack();
+                Response::error(
+                    'Amount is more than the loading fee balance payable (Rs. '
+                    . number_format(max(0, $balance), 2)
+                    . '). Collect more loading fee first or pay a smaller amount.',
+                    422
+                );
+                return;
+            }
+
+            $stmt = $pdo->prepare(
+                "INSERT INTO loading_fee_payments
+                    (branch_id, mazdoor_name, amount, payment_date, shift_id,
+                     paid_by, notes, idempotency_key, idempotency_request_hash)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            );
+            $stmt->execute([
+                $branchId, $mazdoorName, $amount, $paymentDate, $shiftId,
+                (int)$session['userId'], $notes, $idempotencyKey, $idempotencyHash,
+            ]);
+            $id = (int)$pdo->lastInsertId();
+
+            Auth::logAudit(
+                (int)$session['userId'],
+                'CREATE_LOADING_FEE_PAYMENT',
+                'LoadingFees',
+                $id,
+                "Paid mazdoor {$mazdoorName} Rs. " . number_format($amount, 2)
+                    . " loading fee, drawer shift #{$shiftId}",
+                $request->getClientIp()
+            );
+
+            Database::commit();
+        } catch (\PDOException $e) {
+            Database::rollBack();
+            if ((string)$e->getCode() === '23000' || str_contains($e->getMessage(), '1062')) {
+                $existing = self::findByIdempotencyKey($pdo, $idempotencyKey);
+                if ($existing) {
+                    Idempotency::assertHashMatches($existing['idempotency_request_hash'] ?? null, $idempotencyHash);
+                    Response::success(self::paymentPayload($existing, true), 'Mazdoor payment already recorded. Returning the original entry.', 200);
+                    return;
+                }
+            }
+            throw $e;
+        } catch (\Throwable $e) {
+            Database::rollBack();
+            throw $e;
+        }
+
+        Response::success([
+            'id' => $id,
+            'branch_id' => $branchId,
+            'mazdoor_name' => $mazdoorName,
+            'amount' => $amount,
+            'payment_date' => $paymentDate,
+            'shift_id' => $shiftId,
+            'paid_by' => (int)$session['userId'],
+            'notes' => $notes,
+            'status' => 'ACTIVE',
+            'balance_payable' => round($balance - $amount, 2),
+        ], 'Mazdoor payment recorded. Drawer cash is reduced by this amount.', 201);
+    }
+
+    /**
+     * POST /api/loading-fees/payments/{id}/void (ADMIN only).
+     * Refused once the payment shift is closed.
+     */
+    public function voidPayment(Request $request, array $params = []): void
+    {
+        $session = Auth::requireAuth($request);
+        Auth::requireAdmin($session);
+        $id = (int)($params['id'] ?? 0);
+        $reason = trim((string)$request->body('reason', '')) ?: null;
+        $pdo = Database::getConnection();
+
+        Database::beginTransaction();
+        try {
+            $stmt = $pdo->prepare("SELECT * FROM loading_fee_payments WHERE id = ? FOR UPDATE");
+            $stmt->execute([$id]);
+            $row = $stmt->fetch(PDO::FETCH_ASSOC);
+            if (!$row) {
+                Database::rollBack();
+                Response::error('Mazdoor payment entry not found.', 404);
+                return;
+            }
+            if ($row['status'] === 'VOID') {
+                Database::rollBack();
+                Response::error('This mazdoor payment is already void.', 409);
+                return;
+            }
+            if (!empty($row['shift_id'])) {
+                $shiftStmt = $pdo->prepare(
+                    "SELECT status FROM cash_drawer_shifts WHERE id = ? FOR UPDATE"
+                );
+                $shiftStmt->execute([(int)$row['shift_id']]);
+                if ($shiftStmt->fetchColumn() !== 'OPEN') {
+                    Database::rollBack();
+                    Response::error('This mazdoor payment was paid from a closed drawer shift; its Z-report cannot be rewritten. Record a correcting entry instead of voiding.', 409);
+                    return;
+                }
+            }
+
+            $pdo->prepare(
+                "UPDATE loading_fee_payments
+                 SET status = 'VOID', void_reason = ?, voided_by = ?, voided_at = NOW()
+                 WHERE id = ?"
+            )->execute([$reason, (int)$session['userId'], $id]);
+
+            Auth::logAudit(
+                (int)$session['userId'],
+                'VOID_LOADING_FEE_PAYMENT',
+                'LoadingFees',
+                $id,
+                "Voided mazdoor payment #{$id} (Rs. " . number_format((float)$row['amount'], 2) . ")"
+                    . ($reason !== null ? ": {$reason}" : ''),
+                $request->getClientIp()
+            );
+
+            Database::commit();
+        } catch (\Throwable $e) {
+            Database::rollBack();
+            throw $e;
+        }
+
+        Response::success(['id' => $id, 'status' => 'VOID'], 'Mazdoor payment voided. Drawer cash and balance payable are restored.');
+    }
+}

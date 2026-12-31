@@ -244,6 +244,9 @@ export interface DailyBranchReportRow {
   hawala_cash_out?: number;
   hawala_client_cash_received?: number;
   hawala_client_bank_received?: number;
+  loading_fee_cash_out?: number;
+  general_udhaar_cash_out?: number;
+  general_udhaar_cash_in?: number;
   // Stage F opening balances: informational, excluded from net movement.
   opening_cash: number;
   opening_bank: number;
@@ -281,6 +284,11 @@ export interface DashboardBranchBreakdown {
 
 export interface DashboardMetrics {
   todaySales: number;
+  // ADMIN only: todaySales = todaySalesActual - generalUdhaarGivenToday
+  // + generalUdhaarRepaidToday. Cashiers get actual sales and 0s.
+  todaySalesActual?: number;
+  generalUdhaarGivenToday?: number;
+  generalUdhaarRepaidToday?: number;
   todayProfit: number;
   todayExpenses: number;
   todayOrdersCount: number;

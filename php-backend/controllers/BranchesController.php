@@ -607,9 +607,9 @@ class BranchesController
                 COUNT(s.id) as total_invoices,
                 COALESCE(SUM(s.grand_total), 0) as gross_revenue,
                 COALESCE(SUM(s.returned_amount), 0) as total_returns,
-                COALESCE(SUM(COALESCE(s.net_total, s.grand_total)), 0) as total_revenue,
-                COALESCE(SUM(COALESCE(s.net_total, s.grand_total)), 0) as net_revenue,
-                COALESCE(SUM(s.gross_profit), 0) as total_gross_profit,
+                COALESCE(SUM(COALESCE(s.net_total, s.grand_total) - COALESCE(s.loading_fee, 0)), 0) as total_revenue,
+                COALESCE(SUM(COALESCE(s.net_total, s.grand_total) - COALESCE(s.loading_fee, 0)), 0) as net_revenue,
+                COALESCE(SUM(s.gross_profit - COALESCE(s.loading_fee, 0)), 0) as total_gross_profit,
                 COALESCE(SUM(s.paid_amount), 0) as total_cash_collected,
                 COALESCE(SUM(s.due_amount), 0) as total_credit_due
             FROM branches b

@@ -1631,7 +1631,7 @@ class QuotationsController
                 'branch_id'      => $branchId,
                 'invoice_number' => $invoiceNumber,
                 'cogs_total'     => self::isAdmin($session) ? round($totalCogs, 2) : 0.0,
-                'gross_profit'   => self::isAdmin($session) ? $grossProfit : 0.0,
+                'gross_profit'   => self::isAdmin($session) ? round($grossProfit - $loadingFee, 2) : 0.0,
                 'subtotal'       => $linesTotal,
                 'discount_amount' => $discountAmount,
                 'loading_fee'    => $loadingFee,

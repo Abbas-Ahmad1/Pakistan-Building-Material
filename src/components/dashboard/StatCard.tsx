@@ -49,7 +49,7 @@ export const StatCard: React.FC<StatCardProps> = ({
   const style = variantStyles[variant];
 
   return (
-    <div className={`bg-white rounded-xl border ${style.border} p-5 shadow-xs transition-shadow hover:shadow-sm`}>
+    <div className={`bg-white rounded-xl border ${style.border} p-5 shadow-xs transition-shadow hover:shadow-sm min-w-0`}>
       <div className="flex items-center justify-between">
         <span className="text-xs font-medium text-stone-500 uppercase tracking-wider">{title}</span>
         <div className={`w-8 h-8 rounded-lg flex items-center justify-center ${style.iconBg}`}>
@@ -66,7 +66,7 @@ export const StatCard: React.FC<StatCardProps> = ({
         )}
       </div>
 
-      {subtitle && <p className="mt-1 text-xs text-stone-500">{subtitle}</p>}
+      {subtitle && <p className="mt-1 text-xs text-stone-500 min-w-0 break-words">{subtitle}</p>}
     </div>
   );
 };

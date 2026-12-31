@@ -46,8 +46,8 @@ class DashboardController
         // trend chart and in the per-branch breakdown below.
         $todaySalesQuery = "
             SELECT 
-                COALESCE(SUM(COALESCE(net_total, grand_total)), 0) as todaySales,
-                COALESCE(SUM(gross_profit), 0) as todayProfit,
+                COALESCE(SUM(COALESCE(net_total, grand_total) - COALESCE(loading_fee, 0)), 0) as todaySales,
+                COALESCE(SUM(gross_profit - COALESCE(loading_fee, 0)), 0) as todayProfit,
                 COUNT(*) as todayOrdersCount
             FROM sales
             WHERE sale_date >= CURDATE() AND sale_date < CURDATE() + INTERVAL 1 DAY AND status = 'COMPLETED'
@@ -60,6 +60,63 @@ class DashboardController
         $todayStmt = $pdo->prepare($todaySalesQuery);
         $todayStmt->execute($salesBindings);
         $todaySalesRow = $todayStmt->fetch(PDO::FETCH_ASSOC);
+
+        // General Udhaar dashboard cut (owner-approved 2026-12-31):
+        // for ADMIN only, the displayed Today's Sales figure is
+        // actual sales - udhaar given today + repayments received
+        // today, so shop money given out is visible on the main
+        // dashboard. This is display-only: sale records, profit,
+        // chart, P&L and reports keep actual figures. Cashiers see
+        // actual sales and never receive udhaar amounts. VOID loans
+        // and repayments are excluded, so voiding reverses the cut.
+        $todaySalesActual = (float)($todaySalesRow['todaySales'] ?? 0);
+        $generalUdhaarGivenToday = 0.0;
+        $generalUdhaarRepaidToday = 0.0;
+        $udhaarGivenByBranch = [];
+        $udhaarRepaidByBranch = [];
+        if (!$isCashier) {
+            // Pre-038 guard: dashboard must still load before the
+            // General Udhaar migration has run. information_schema
+            // lookup only (MariaDB rejects SHOW TABLES LIKE ? with
+            // a COLLATE clause — proven on the demo).
+            $udhaarTableCount = (int)$pdo->query(
+                "SELECT COUNT(*) FROM information_schema.TABLES
+                 WHERE TABLE_SCHEMA = DATABASE()
+                   AND TABLE_NAME IN ('general_loans', 'general_loan_repayments')"
+            )->fetchColumn();
+            if ($udhaarTableCount === 2) {
+                $givenStmt = $pdo->query(
+                    "SELECT branch_id, COALESCE(SUM(amount), 0) AS total
+                     FROM general_loans
+                     WHERE loan_date = CURDATE() AND status <> 'VOID'
+                     GROUP BY branch_id"
+                );
+                foreach ($givenStmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+                    $udhaarGivenByBranch[(int)$row['branch_id']] = (float)$row['total'];
+                }
+                $repaidStmt = $pdo->query(
+                    "SELECT branch_id, COALESCE(SUM(amount), 0) AS total
+                     FROM general_loan_repayments
+                     WHERE repay_date = CURDATE() AND status = 'ACTIVE'
+                     GROUP BY branch_id"
+                );
+                foreach ($repaidStmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+                    $udhaarRepaidByBranch[(int)$row['branch_id']] = (float)$row['total'];
+                }
+                if ($scopeBranchId !== null) {
+                    $generalUdhaarGivenToday = $udhaarGivenByBranch[$scopeBranchId] ?? 0.0;
+                    $generalUdhaarRepaidToday = $udhaarRepaidByBranch[$scopeBranchId] ?? 0.0;
+                } else {
+                    $generalUdhaarGivenToday = array_sum($udhaarGivenByBranch);
+                    $generalUdhaarRepaidToday = array_sum($udhaarRepaidByBranch);
+                }
+            }
+        }
+        // True figure, never clamped: if udhaar given today exceeds
+        // today's sales, this can go negative — that is the point
+        // of the cut, and the card subtitle shows the breakdown.
+        $todaySalesDisplayed = round(
+            $todaySalesActual - $generalUdhaarGivenToday + $generalUdhaarRepaidToday, 2);
 
         $todayExpQuery = "
             SELECT COALESCE(SUM(amount), 0) as todayExpenses
@@ -202,8 +259,8 @@ class DashboardController
         $rawSalesQuery = "
             SELECT 
                 DATE(sale_date) as day,
-                COALESCE(SUM(COALESCE(net_total, grand_total)), 0) as sales,
-                COALESCE(SUM(gross_profit), 0) as profit
+                COALESCE(SUM(COALESCE(net_total, grand_total) - COALESCE(loading_fee, 0)), 0) as sales,
+                COALESCE(SUM(gross_profit - COALESCE(loading_fee, 0)), 0) as profit
             FROM sales
             WHERE sale_date >= DATE_SUB(NOW(), INTERVAL :days DAY) AND status = 'COMPLETED'
         ";
@@ -329,11 +386,11 @@ class DashboardController
         // via daily report); cashier only own branch.
         $breakdownStmt = $pdo->prepare("
             SELECT b.id AS branch_id, b.name AS branch_name, b.code AS branch_code,
-                COALESCE((SELECT SUM(COALESCE(net_total, grand_total)) FROM sales
+                COALESCE((SELECT SUM(COALESCE(net_total, grand_total) - COALESCE(loading_fee, 0)) FROM sales
                           WHERE branch_id = b.id AND sale_date >= CURDATE() AND sale_date < CURDATE() + INTERVAL 1 DAY AND status = 'COMPLETED'), 0) AS today_sales,
                 COALESCE((SELECT SUM(amount) FROM expenses
                           WHERE branch_id = b.id AND expense_date >= CURDATE() AND expense_date < CURDATE() + INTERVAL 1 DAY), 0) AS today_expenses,
-                COALESCE((SELECT SUM(COALESCE(net_total, grand_total)) FROM sales
+                COALESCE((SELECT SUM(COALESCE(net_total, grand_total) - COALESCE(loading_fee, 0)) FROM sales
                           WHERE branch_id = b.id AND sale_date >= DATE_FORMAT(CURDATE(), '%Y-%m-01') AND status = 'COMPLETED'), 0) AS month_sales,
                 COALESCE((SELECT SUM(amount) FROM expenses
                           WHERE branch_id = b.id AND expense_date >= DATE_FORMAT(CURDATE(), '%Y-%m-01')), 0) AS month_expenses
@@ -344,11 +401,21 @@ class DashboardController
         $breakdownStmt->execute($isCashier ? [':own_branch' => $scopeBranchId] : []);
         $branchBreakdown = [];
         foreach ($breakdownStmt->fetchAll(PDO::FETCH_ASSOC) as $b) {
+            // Same General Udhaar cut per branch (ADMIN only) so
+            // the branch table agrees with the Today's Sales card
+            // on the same page. Month sales stay actual.
+            $branchTodaySales = (float)$b['today_sales'];
+            if (!$isCashier) {
+                $branchTodaySales = round(
+                    $branchTodaySales
+                    - ($udhaarGivenByBranch[(int)$b['branch_id']] ?? 0.0)
+                    + ($udhaarRepaidByBranch[(int)$b['branch_id']] ?? 0.0), 2);
+            }
             $branchBreakdown[] = [
                 'branch_id' => (int)$b['branch_id'],
                 'branch_name' => $b['branch_name'],
                 'branch_code' => $b['branch_code'],
-                'today_sales' => (float)$b['today_sales'],
+                'today_sales' => $branchTodaySales,
                 'today_expenses' => (float)$b['today_expenses'],
                 'month_sales' => (float)$b['month_sales'],
                 'month_expenses' => (float)$b['month_expenses'],
@@ -356,7 +423,10 @@ class DashboardController
         }
 
         $metrics = [
-            'todaySales'                 => (float)($todaySalesRow['todaySales'] ?? 0),
+            'todaySales'                 => $todaySalesDisplayed,
+            'todaySalesActual'           => $todaySalesActual,
+            'generalUdhaarGivenToday'    => $isCashier ? 0 : round($generalUdhaarGivenToday, 2),
+            'generalUdhaarRepaidToday'   => $isCashier ? 0 : round($generalUdhaarRepaidToday, 2),
             'todayProfit'                => $isCashier ? 0 : (float)($todaySalesRow['todayProfit'] ?? 0),
             'todayExpenses'              => (float)($todayExpenseRow['todayExpenses'] ?? 0),
             'todayOrdersCount'           => (int)($todaySalesRow['todayOrdersCount'] ?? 0),
