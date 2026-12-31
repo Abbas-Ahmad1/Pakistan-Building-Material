@@ -20,6 +20,9 @@ interface RiyalTxn {
   profit: number | null;
   txn_date: string;
   note: string | null;
+  source_request_id?: number | null;
+  source_order_id?: number | null;
+  is_auto?: boolean;
   status: 'ACTIVE' | 'VOID';
   branch_name?: string | null;
   created_by_name?: string | null;
@@ -189,7 +192,7 @@ export const RiyalSection: React.FC<{ dateFrom: string; dateTo: string }> = ({ d
           <Coins className="w-4 h-4" /> Riyal Received / Sold — Profit
         </h2>
         <p className="text-[11px] text-stone-600">
-          Record Riyal received and Riyal sold with the rate. Profit is worked out at the average cost of received Riyal. Cards are all-time; the list follows the date filter above.
+          Approved form requests add Riyal Received automatically at the entered rate. Record Riyal sold here when you sell it. Profit is worked out at the average cost of received Riyal. Cards are all-time; the list follows the date filter above.
         </p>
       </div>
 
@@ -351,6 +354,11 @@ export const RiyalSection: React.FC<{ dateFrom: string; dateTo: string }> = ({ d
                       <span className={`px-2 py-0.5 rounded text-[11px] font-bold ${r.type === 'RECEIVED' ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'}`}>
                         {r.type === 'RECEIVED' ? 'Received' : 'Sold'}
                       </span>
+                      {r.is_auto && (
+                        <span className="ml-1 px-2 py-0.5 rounded text-[11px] font-bold bg-sky-100 text-sky-800">
+                          Auto{r.source_request_id ? ` · Form #${r.source_request_id}` : ''}
+                        </span>
+                      )}
                       {r.status === 'VOID' && (
                         <span className="ml-1 px-2 py-0.5 rounded text-[11px] font-bold bg-stone-200 text-stone-600">VOID</span>
                       )}

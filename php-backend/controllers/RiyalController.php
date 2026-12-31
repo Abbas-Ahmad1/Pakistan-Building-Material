@@ -116,6 +116,15 @@ class RiyalController
                 : null,
             'txn_date' => $row['txn_date'],
             'note' => $row['note'],
+            // Auto rows (migration 045) link back to the approved
+            // form request/order; pre-045 auto rows are recognised
+            // by their deterministic idempotency key prefix.
+            'source_request_id' => isset($row['source_request_id']) && $row['source_request_id'] !== null
+                ? (int)$row['source_request_id'] : null,
+            'source_order_id' => isset($row['source_order_id']) && $row['source_order_id'] !== null
+                ? (int)$row['source_order_id'] : null,
+            'is_auto' => (isset($row['source_request_id']) && $row['source_request_id'] !== null)
+                || str_starts_with((string)($row['idempotency_key'] ?? ''), 'hawala-form-request-'),
             'status' => $row['status'],
             'created_by_name' => $row['created_by_name'] ?? null,
             'idempotent_replay' => $replay,

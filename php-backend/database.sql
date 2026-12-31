@@ -1610,7 +1610,7 @@ CREATE TABLE `general_loan_repayments` (
   CONSTRAINT `chk_general_repayments_amount` CHECK (`amount` > 0)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
--- 32g. RIYAL TRANSACTIONS (migration 043)
+-- 32g. RIYAL TRANSACTIONS (migrations 043 + 045 auto form-request link)
 DROP TABLE IF EXISTS `riyal_transactions`;
 CREATE TABLE `riyal_transactions` (
   `id` INT AUTO_INCREMENT PRIMARY KEY,
@@ -1621,6 +1621,8 @@ CREATE TABLE `riyal_transactions` (
   `rs_amount` DECIMAL(14,2) NOT NULL,
   `txn_date` DATE NOT NULL,
   `note` VARCHAR(255) DEFAULT NULL,
+  `source_request_id` INT DEFAULT NULL,
+  `source_order_id` INT DEFAULT NULL,
   `status` ENUM('ACTIVE', 'VOID') NOT NULL DEFAULT 'ACTIVE',
   `created_by` INT NOT NULL,
   `void_reason` VARCHAR(255) DEFAULT NULL,
@@ -1633,9 +1635,13 @@ CREATE TABLE `riyal_transactions` (
   INDEX `idx_riyal_branch_date` (`branch_id`, `txn_date`),
   INDEX `idx_riyal_branch_type_status` (`branch_id`, `type`, `status`),
   UNIQUE INDEX `uq_riyal_idempotency` (`idempotency_key`),
+  UNIQUE INDEX `uq_riyal_source_request` (`source_request_id`),
+  INDEX `idx_riyal_source_order` (`source_order_id`),
   CONSTRAINT `fk_riyal_branch` FOREIGN KEY (`branch_id`) REFERENCES `branches` (`id`),
   CONSTRAINT `fk_riyal_creator` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`),
   CONSTRAINT `fk_riyal_voider` FOREIGN KEY (`voided_by`) REFERENCES `users` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `fk_riyal_source_request` FOREIGN KEY (`source_request_id`) REFERENCES `hawala_requests` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `fk_riyal_source_order` FOREIGN KEY (`source_order_id`) REFERENCES `hawala_orders` (`id`) ON DELETE SET NULL,
   CONSTRAINT `chk_riyal_amount` CHECK (`riyal_amount` > 0),
   CONSTRAINT `chk_riyal_rate` CHECK (`rate` > 0 AND `rate` <= 1000),
   CONSTRAINT `chk_riyal_rs` CHECK (`rs_amount` > 0)
@@ -1655,7 +1661,7 @@ CREATE TABLE `rate_limit_buckets` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- 33. SCHEMA MIGRATIONS (Migration tracking)
--- NOTE: Migrations 001-043 are pre-applied in fresh installs: their schema changes
+-- NOTE: Migrations 001-045 are pre-applied in fresh installs: their schema changes
 -- are already reflected in the table definitions above and their data changes in
 -- seed.sql, so they are recorded here as applied to keep the migrator in sync.
 -- DB-03 parity: migration 003's opening-batch INSERT only converts stock that
@@ -1722,7 +1728,8 @@ INSERT INTO `schema_migrations` (`migration`) VALUES
   ('041_transfer_reversal.sql'),
   ('042_hawala_riyal_rate.sql'),
   ('043_riyal_transactions.sql'),
-  ('044_hawala_form_riyal_amount.sql')
+  ('044_hawala_form_riyal_amount.sql'),
+  ('045_riyal_auto_form_request.sql')
 ON DUPLICATE KEY UPDATE `migration` = `migration`;
 
 SET FOREIGN_KEY_CHECKS = 1;

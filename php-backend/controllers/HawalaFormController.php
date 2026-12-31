@@ -90,6 +90,30 @@ class HawalaFormController
         return $exists;
     }
 
+    /** Whether migration 045 has run (auto Riyal link columns).
+     *  Until it has, approval still auto-records Riyal Received
+     *  via the deterministic idempotency key; only the explicit
+     *  source link columns are skipped. */
+    private static function riyalAutoColumnsExist(PDO $pdo): bool
+    {
+        static $exists = null;
+        if ($exists === null) {
+            try {
+                $exists = (bool)$pdo->query(
+                    "SHOW COLUMNS FROM riyal_transactions LIKE 'source_request_id'"
+                )->fetchColumn();
+            } catch (\Throwable $e) { $exists = false; }
+        }
+        return $exists;
+    }
+
+    private static function riyalTableExists(PDO $pdo): bool
+    {
+        try {
+            return (bool)$pdo->query("SHOW TABLES LIKE 'riyal_transactions'")->fetchColumn();
+        } catch (\Throwable $e) { return false; }
+    }
+
     /** Original request for (link, idempotency key), or null.
      *  $forUpdate makes it a current read inside the submit
      *  transaction so a just-committed concurrent winner is seen. */
@@ -492,6 +516,8 @@ class HawalaFormController
         $session = Auth::requireAuth($request); Auth::requireAdmin($session);
         $pdo = Database::getConnection(); if (!self::guard($pdo)) return;
         $id = (int)($params['id'] ?? 0);
+        $orderId = 0;
+        $riyalAuto = null;
         Database::beginTransaction();
         try {
             $stmt = $pdo->prepare("SELECT * FROM hawala_requests WHERE id = ? FOR UPDATE");
@@ -525,13 +551,84 @@ class HawalaFormController
             $ins->execute($insValues);
             $pdo->prepare("UPDATE hawala_requests SET status='APPROVED', reviewed_by=?, reviewed_at=NOW(), approved_order_id=? WHERE id=?")
                 ->execute([(int)$session['userId'], $orderId, $id]);
+            // Auto Riyal Received (Abbas/client, 2026-12-31): the
+            // assistant collected this Riyal in Saudi, so approval
+            // records it as received at the entered rate; selling
+            // stays manual. Same transaction as the approval, so
+            // order + Riyal row commit or roll back together.
+            // Idempotent twice over: deterministic idempotency_key
+            // (unique) and, post-045, UNIQUE source_request_id.
+            // Requests without Riyal proof (pre-042/044) skip.
+            $riyalRate = isset($req['riyal_rate']) && $req['riyal_rate'] !== null ? (float)$req['riyal_rate'] : 0.0;
+            $riyalTotal = isset($req['riyal_total']) && $req['riyal_total'] !== null ? (float)$req['riyal_total'] : 0.0;
+            if ($riyalTotal <= 0 && $riyalRate > 0) {
+                $riyalTotal = round($total / $riyalRate, 2);
+            }
+            if ($riyalTotal > 0 && $riyalRate > 0 && self::riyalTableExists($pdo)) {
+                $autoKey = 'hawala-form-request-' . $id;
+                $autoNote = 'Auto — form request #' . $id . ' (order #' . $orderId . ')';
+                $autoHash = hash('sha256', $id . '|' . $orderId . '|' . $riyalTotal . '|' . $riyalRate . '|' . $total);
+                if (self::riyalAutoColumnsExist($pdo)) {
+                    $autoStmt = $pdo->prepare(
+                        "INSERT IGNORE INTO riyal_transactions
+                            (branch_id, type, riyal_amount, rate, rs_amount, txn_date, note,
+                             source_request_id, source_order_id, created_by,
+                             idempotency_key, idempotency_request_hash)
+                         VALUES (?, 'RECEIVED', ?, ?, ?, CURDATE(), ?, ?, ?, ?, ?, ?)"
+                    );
+                    $autoStmt->execute([
+                        (int)$req['branch_id'], $riyalTotal, $riyalRate, $total, $autoNote,
+                        $id, $orderId, (int)$session['userId'], $autoKey, $autoHash,
+                    ]);
+                } else {
+                    $autoStmt = $pdo->prepare(
+                        "INSERT IGNORE INTO riyal_transactions
+                            (branch_id, type, riyal_amount, rate, rs_amount, txn_date, note,
+                             created_by, idempotency_key, idempotency_request_hash)
+                         VALUES (?, 'RECEIVED', ?, ?, ?, CURDATE(), ?, ?, ?, ?)"
+                    );
+                    $autoStmt->execute([
+                        (int)$req['branch_id'], $riyalTotal, $riyalRate, $total, $autoNote,
+                        (int)$session['userId'], $autoKey, $autoHash,
+                    ]);
+                }
+                $autoRowStmt = $pdo->prepare(
+                    "SELECT id, riyal_amount, rate, rs_amount, status FROM riyal_transactions
+                     WHERE idempotency_key = ? COLLATE utf8mb4_unicode_ci LIMIT 1"
+                );
+                $autoRowStmt->execute([$autoKey]);
+                $autoRow = $autoRowStmt->fetch(PDO::FETCH_ASSOC);
+                if ($autoRow) {
+                    $riyalAuto = [
+                        'id' => (int)$autoRow['id'],
+                        'riyal_amount' => (float)$autoRow['riyal_amount'],
+                        'rate' => (float)$autoRow['rate'],
+                        'rs_amount' => (float)$autoRow['rs_amount'],
+                        'status' => $autoRow['status'],
+                        'source_request_id' => $id,
+                        'source_order_id' => $orderId,
+                    ];
+                    if ($autoStmt->rowCount() > 0) {
+                        Auth::logAudit((int)$session['userId'], 'CREATE_RIYAL_RECEIVED', 'Hawala', (int)$autoRow['id'],
+                            'Auto received ' . number_format($riyalTotal, 2) . ' Riyal at Rs. '
+                            . number_format($riyalRate, 4) . ' per Riyal = Rs. ' . number_format($total, 2)
+                            . ' (form request #' . $id . ', order #' . $orderId . ')',
+                            $request->getClientIp());
+                    }
+                }
+            }
             // Audit inside the transaction (M-06): logAudit rethrows
             // while in a transaction, so a failed audit rolls the
             // approval back instead of committing it unaudited.
             Auth::logAudit((int)$session['userId'], 'APPROVE', 'hawala_request', $id, 'order ' . $orderId, $request->getClientIp());
             Database::commit();
         } catch (\Throwable $e) { if ($pdo->inTransaction()) Database::rollBack(); throw $e; }
-        Response::success(['request_id'=>$id,'order_id'=>$orderId], 'Request approved. Hawala order created.');
+        Response::success(
+            ['request_id'=>$id,'order_id'=>$orderId,'riyal_auto'=>$riyalAuto],
+            $riyalAuto
+                ? 'Request approved. Hawala order created and ' . number_format($riyalAuto['riyal_amount'], 2) . ' Riyal recorded as received.'
+                : 'Request approved. Hawala order created.'
+        );
     }
 
     public function rejectRequest(Request $request, array $params = []): void

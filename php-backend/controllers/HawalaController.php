@@ -327,6 +327,55 @@ class HawalaController
         if (preg_match('/^\d{4}-\d{2}$/', $month) !== 1) {
             $month = date('Y-m');
         }
+        // Date-range filter (Abbas 2026-12-31): optional
+        // date_from/date_to (Y-m-d, inclusive). Lists and activity
+        // summary cards respect it; the global client balance /
+        // receivable always stays all-time and labelled global.
+        $dateFromRaw = trim((string)$request->query('date_from', ''));
+        $dateToRaw = trim((string)$request->query('date_to', ''));
+        $dateFrom = $dateFromRaw === '' ? null : self::parseDate($dateFromRaw);
+        $dateTo = $dateToRaw === '' ? null : self::parseDate($dateToRaw);
+        if (($dateFromRaw !== '' && $dateFrom === null)
+            || ($dateToRaw !== '' && $dateTo === null)) {
+            Response::error('Date filter must use valid dates (YYYY-MM-DD).', 422);
+            return;
+        }
+        if ($dateFrom !== null && $dateTo !== null && $dateFrom > $dateTo) {
+            Response::error('Date filter start date must be on or before the end date.', 422);
+            return;
+        }
+        $hasRange = $dateFrom !== null || $dateTo !== null;
+        // SQL fragments per date column; bindings added per query.
+        $rangeSql = static function (string $column, string $suffix = '') use ($dateFrom, $dateTo): string {
+            $sql = '';
+            if ($dateFrom !== null) {
+                $sql .= " AND {$column} >= :date_from{$suffix}";
+            }
+            if ($dateTo !== null) {
+                // paid_at is DATETIME: compare by calendar date.
+                $sql .= str_contains($column, 'paid_at')
+                    ? " AND DATE({$column}) <= :date_to{$suffix}"
+                    : " AND {$column} <= :date_to{$suffix}";
+            }
+            return $sql;
+        };
+        $rangeBindingsFor = static function (string $suffix) use ($dateFrom, $dateTo): array {
+            $b = [];
+            if ($dateFrom !== null) {
+                $b[":date_from{$suffix}"] = $dateFrom;
+            }
+            if ($dateTo !== null) {
+                $b[":date_to{$suffix}"] = $dateTo;
+            }
+            return $b;
+        };
+        $rangeBindings = [];
+        if ($dateFrom !== null) {
+            $rangeBindings[':date_from'] = $dateFrom;
+        }
+        if ($dateTo !== null) {
+            $rangeBindings[':date_to'] = $dateTo;
+        }
         // FE-01 pagination: limit/offset page the direct payments,
         // orders_limit/orders_offset page the orders (so a pending
         // order older than the newest page stays reachable), and
@@ -354,6 +403,8 @@ class HawalaController
             $where .= ' AND p.status = :status COLLATE utf8mb4_unicode_ci';
             $bindings[':status'] = $status;
         }
+        $where .= $rangeSql('p.payment_date');
+        $bindings = array_merge($bindings, $rangeBindings);
         if ($search !== '') {
             $where .= ' AND (' . SearchHelper::clause('p.sender_name', ':search_1')
                 . ' OR ' . SearchHelper::clause('p.receiver_name', ':search_2')
@@ -399,9 +450,9 @@ class HawalaController
 
         $paidStmt = $pdo->prepare(
             "SELECT COUNT(*) AS payments_count, COALESCE(SUM(amount), 0) AS total_paid_out
-             FROM hawala_payments WHERE status = 'ACTIVE'" . $scopeSql
+             FROM hawala_payments WHERE status = 'ACTIVE'" . $scopeSql . $rangeSql('payment_date')
         );
-        $paidStmt->execute($scopeBindings);
+        $paidStmt->execute(array_merge($scopeBindings, $rangeBindings));
         $paid = $paidStmt->fetch(PDO::FETCH_ASSOC);
         $directPaidOut = (float)$paid['total_paid_out'];
 
@@ -418,14 +469,24 @@ class HawalaController
         $totalOrdersCount = 0;
         if ($ordersExist) {
             $recvScopeSql = $branchScope !== null ? ' AND r.branch_id = :branch_scope' : '';
+            // PAID receivers count in the range they were paid;
+            // PENDING receivers count with their order's date.
+            $recvRangeSql = $hasRange
+                ? " AND ((r.status = 'PAID'" . $rangeSql('r.paid_at', '_paid') . ")"
+                    . " OR (r.status = 'PENDING'" . $rangeSql('o.order_date', '_ord') . "))"
+                : '';
             $recvStmt = $pdo->prepare(
                 "SELECT r.status, COUNT(*) AS cnt, COALESCE(SUM(r.amount), 0) AS total
                  FROM hawala_order_receivers r
                  INNER JOIN hawala_orders o ON o.id = r.order_id AND o.status = 'ACTIVE'
-                 WHERE r.status IN ('PAID', 'PENDING')" . $recvScopeSql . "
+                 WHERE r.status IN ('PAID', 'PENDING')" . $recvScopeSql . $recvRangeSql . "
                  GROUP BY r.status"
             );
-            $recvStmt->execute($scopeBindings);
+            $recvStmt->execute(array_merge(
+                $scopeBindings,
+                $rangeBindingsFor('_paid'),
+                $rangeBindingsFor('_ord')
+            ));
             foreach ($recvStmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
                 if ($row['status'] === 'PAID') {
                     $orderPaidOut = (float)$row['total'];
@@ -439,9 +500,9 @@ class HawalaController
             $orderedStmt = $pdo->prepare(
                 "SELECT COUNT(*) AS orders_count, COALESCE(SUM(total_amount), 0) AS orders_amount
                  FROM hawala_orders
-                 WHERE status = 'ACTIVE'" . $scopeSql
+                 WHERE status = 'ACTIVE'" . $scopeSql . $rangeSql('order_date')
             );
-            $orderedStmt->execute($scopeBindings);
+            $orderedStmt->execute(array_merge($scopeBindings, $rangeBindings));
             $ordered = $orderedStmt->fetch(PDO::FETCH_ASSOC);
             $totalOrdersCount = (int)$ordered['orders_count'];
             $totalOrdered = (float)$ordered['orders_amount'];
@@ -451,9 +512,9 @@ class HawalaController
         // BIZ-16: reversed client funds no longer count.
         $fundStmt = $pdo->prepare(
             "SELECT type, COALESCE(SUM(amount), 0) AS total
-             FROM hawala_client_funds WHERE status = 'ACTIVE'" . $scopeSql . " GROUP BY type"
+             FROM hawala_client_funds WHERE status = 'ACTIVE'" . $scopeSql . $rangeSql('fund_date') . " GROUP BY type"
         );
-        $fundStmt->execute($scopeBindings);
+        $fundStmt->execute(array_merge($scopeBindings, $rangeBindings));
         $totalAdvance = 0.0;
         $totalSettlement = 0.0;
         foreach ($fundStmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
@@ -484,7 +545,38 @@ class HawalaController
             $monthPaid += (float)$recvMonthStmt->fetchColumn();
         }
 
-        $clientBalance = round($totalAdvance + $totalSettlement - $totalPaidOut, 2);
+        // Branch activity balance is all-time even when a date
+        // range filters the cards, so it never reads as a range net.
+        if ($hasRange) {
+            $allPaidStmt = $pdo->prepare(
+                "SELECT COALESCE(SUM(amount), 0) FROM hawala_payments
+                 WHERE status = 'ACTIVE'" . $scopeSql
+            );
+            $allPaidStmt->execute($scopeBindings);
+            $allPaidOut = (float)$allPaidStmt->fetchColumn();
+            if ($ordersExist) {
+                $allRecvStmt = $pdo->prepare(
+                    "SELECT COALESCE(SUM(r.amount), 0)
+                     FROM hawala_order_receivers r
+                     INNER JOIN hawala_orders o ON o.id = r.order_id AND o.status = 'ACTIVE'
+                     WHERE r.status = 'PAID'"
+                    . ($branchScope !== null ? ' AND r.branch_id = :branch_scope' : '')
+                );
+                $allRecvStmt->execute($scopeBindings);
+                $allPaidOut += (float)$allRecvStmt->fetchColumn();
+            }
+            $allFundStmt = $pdo->prepare(
+                "SELECT COALESCE(SUM(amount), 0) FROM hawala_client_funds
+                 WHERE status = 'ACTIVE'" . $scopeSql
+            );
+            $allFundStmt->execute($scopeBindings);
+            $allAdvanceSettlement = (float)$allFundStmt->fetchColumn();
+            $clientBalance = round($allAdvanceSettlement - $allPaidOut, 2);
+        } else {
+            $clientBalance = round($totalAdvance + $totalSettlement - $totalPaidOut, 2);
+            $allPaidOut = $totalPaidOut;
+            $allAdvanceSettlement = $totalAdvance + $totalSettlement;
+        }
 
         // Recent client funds, same branch scope.
         $fundWhere = ' WHERE 1=1';
@@ -493,6 +585,8 @@ class HawalaController
             $fundWhere .= ' AND f.branch_id = :branch_scope';
             $fundBindings[':branch_scope'] = $branchScope;
         }
+        $fundWhere .= $rangeSql('f.fund_date');
+        $fundBindings = array_merge($fundBindings, $rangeBindings);
         $fundsStmt = $pdo->prepare(
             "SELECT f.*, b.name AS branch_name, u.name AS created_by_name
              FROM hawala_client_funds f
@@ -536,6 +630,8 @@ class HawalaController
                 $orderWhere .= ' AND o.status = :status COLLATE utf8mb4_unicode_ci';
                 $orderBindings[':status'] = $status;
             }
+            $orderWhere .= $rangeSql('o.order_date');
+            $orderBindings = array_merge($orderBindings, $rangeBindings);
             if ($search !== '') {
                 $orderWhere .= ' AND (' . SearchHelper::clause('o.sender_name', ':osearch_1')
                     . ' OR EXISTS (SELECT 1 FROM hawala_order_receivers sr'
@@ -630,6 +726,9 @@ class HawalaController
                 : null,
             'summary' => [
                 'month' => $month,
+                'date_from' => $dateFrom,
+                'date_to' => $dateTo,
+                'range_paid_out' => round($totalPaidOut, 2),
                 'total_paid_out' => round($totalPaidOut, 2),
                 'direct_paid_out' => round($directPaidOut, 2),
                 'order_paid_out' => round($orderPaidOut, 2),
@@ -652,7 +751,7 @@ class HawalaController
                 'client_balance_note' => $isAdmin
                     ? 'One hawala client for the whole shop: the client balance is global across all branches. Branch figures show that branch activity only.'
                     : 'Available to pay is the client balance you may pay out from. Above it, an ADMIN must pay.',
-                'pending_receivable' => round(max(0, $totalPaidOut - $totalAdvance - $totalSettlement), 2),
+                'pending_receivable' => round(max(0, $allPaidOut - $allAdvanceSettlement), 2),
                 'payments_count' => (int)$paid['payments_count'],
                 'order_receivers_paid_count' => $orderPaidCount,
                 'total_orders_count' => $totalOrdersCount,
@@ -1599,6 +1698,72 @@ class HawalaController
                 return;
             }
 
+            // Auto Riyal Received reversal (migration 045): if
+            // this order came from an approved form request, its
+            // auto RECEIVED row is voided with the order — unless
+            // that Riyal has already been sold, in which case the
+            // whole void is blocked with a clear message and
+            // nothing changes. Same GET_LOCK as Riyal writes so a
+            // concurrent sale cannot race the balance check.
+            $autoRiyal = null;
+            $riyalTable = false;
+            try {
+                $riyalTable = (bool)$pdo->query("SHOW TABLES LIKE 'riyal_transactions'")->fetchColumn();
+            } catch (\Throwable $e) { $riyalTable = false; }
+            if ($riyalTable) {
+                $hasSourceCols = false;
+                try {
+                    $hasSourceCols = (bool)$pdo->query(
+                        "SHOW COLUMNS FROM riyal_transactions LIKE 'source_order_id'"
+                    )->fetchColumn();
+                } catch (\Throwable $e) { $hasSourceCols = false; }
+                if ($hasSourceCols) {
+                    $autoStmt = $pdo->prepare(
+                        "SELECT * FROM riyal_transactions
+                         WHERE source_order_id = ? AND type = 'RECEIVED' AND status = 'ACTIVE'
+                         FOR UPDATE"
+                    );
+                    $autoStmt->execute([$id]);
+                } else {
+                    // Pre-045: find via the approved request's
+                    // deterministic idempotency key.
+                    $autoStmt = $pdo->prepare(
+                        "SELECT t.* FROM riyal_transactions t
+                         JOIN hawala_requests r
+                           ON t.idempotency_key = CONCAT('hawala-form-request-', r.id) COLLATE utf8mb4_unicode_ci
+                         WHERE r.approved_order_id = ? AND t.type = 'RECEIVED' AND t.status = 'ACTIVE'
+                         FOR UPDATE"
+                    );
+                    $autoStmt->execute([$id]);
+                }
+                $autoRiyal = $autoStmt->fetch(PDO::FETCH_ASSOC) ?: null;
+                if ($autoRiyal) {
+                    $lockStmt = $pdo->prepare('SELECT GET_LOCK(?, 10)');
+                    $lockStmt->execute(['riyal_transactions']);
+                    if ((int)$lockStmt->fetchColumn() !== 1) {
+                        throw new \RuntimeException('Riyal record is busy with another entry. Please retry.');
+                    }
+                    $balStmt = $pdo->prepare(
+                        "SELECT COALESCE(SUM(CASE WHEN type = 'RECEIVED' THEN riyal_amount ELSE -riyal_amount END), 0)
+                         FROM riyal_transactions WHERE branch_id = ? AND status = 'ACTIVE'"
+                    );
+                    $balStmt->execute([(int)$autoRiyal['branch_id']]);
+                    $riyalBalance = (float)$balStmt->fetchColumn();
+                    if ((float)$autoRiyal['riyal_amount'] > $riyalBalance + 0.004) {
+                        Database::rollBack();
+                        Response::error(
+                            'Cannot void this order: its auto Riyal receipt of '
+                            . number_format((float)$autoRiyal['riyal_amount'], 2)
+                            . ' Riyal has already been sold (balance '
+                            . number_format(max(0, $riyalBalance), 2)
+                            . ' Riyal). Void the Riyal sale first, then void the order. Nothing was changed.',
+                            409
+                        );
+                        return;
+                    }
+                }
+            }
+
             $pdo->prepare(
                 "UPDATE hawala_order_receivers SET status = 'VOID'
                  WHERE order_id = ? AND status = 'PENDING'"
@@ -1608,6 +1773,27 @@ class HawalaController
                  SET status = 'VOID', void_reason = ?, voided_by = ?, voided_at = NOW()
                  WHERE id = ?"
             )->execute([$reason, (int)$session['userId'], $id]);
+
+            if ($autoRiyal) {
+                $pdo->prepare(
+                    "UPDATE riyal_transactions
+                     SET status = 'VOID', void_reason = ?, voided_by = ?, voided_at = NOW()
+                     WHERE id = ? AND status = 'ACTIVE'"
+                )->execute([
+                    'Hawala order #' . $id . ' voided' . ($reason !== null ? ": {$reason}" : ''),
+                    (int)$session['userId'],
+                    (int)$autoRiyal['id'],
+                ]);
+                Auth::logAudit(
+                    (int)$session['userId'],
+                    'VOID_RIYAL_TRANSACTION',
+                    'Hawala',
+                    (int)$autoRiyal['id'],
+                    'Auto Riyal receipt of ' . number_format((float)$autoRiyal['riyal_amount'], 2)
+                        . ' Riyal voided with hawala order #' . $id,
+                    $request->getClientIp()
+                );
+            }
 
             Auth::logAudit(
                 (int)$session['userId'],
