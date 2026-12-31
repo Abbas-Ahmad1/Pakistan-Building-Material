@@ -9,8 +9,9 @@ namespace App\Core;
  *   the goods subtotal (line discounts + order discount combined);
  * - the wholesale price tier and custom quotation unit prices are
  *   ADMIN-only (a cashier sells/quotes at the retail/selling price);
- * - a cashier cash expense (expenses screen or drawer petty cash) is
- *   at most Rs. 5,000 per expense and Rs. 10,000 in total per day
+ * - a cashier expense (expenses screen or drawer petty cash, ANY
+ *   payment method since M-17 2026-12-31) is at most Rs. 5,000 per
+ *   expense and Rs. 10,000 in total per day across all methods
  *   (Abbas, 2026-12-22; Claude prompt Task 1).
  * ADMIN is uncapped. These constants are the single source of truth;
  * login/me responses expose them as `limits` so the frontend can hint
@@ -74,7 +75,27 @@ class Policy
         return round(max(0.0, $subtotal) * self::CASHIER_DISCOUNT_MAX_PERCENT / 100, 2);
     }
 
-    /** Reject (403, exits) a non-admin cash expense above Rs. 5,000. */
+    /** Whether migration 039 (expenses.status/voided_at) has run. */
+    public static function expensesHaveStatus(\PDO $pdo): bool
+    {
+        static $exists = null;
+        if ($exists === null) {
+            try {
+                $exists = (bool)$pdo->query(
+                    "SHOW COLUMNS FROM expenses LIKE 'status'"
+                )->fetchColumn();
+            } catch (\Throwable $e) {
+                $exists = false;
+            }
+        }
+        return $exists;
+    }
+
+    /**
+     * Reject (403, exits) a non-admin expense above Rs. 5,000.
+     * M-17: applies to every payment method, not only Cash — a
+     * cashier non-cash expense hits P&L exactly like a cash one.
+     */
     public static function assertCashierCashExpense(array $session, float $amount): void
     {
         if (self::isAdmin($session)) {
@@ -82,17 +103,19 @@ class Policy
         }
         if ($amount > self::CASHIER_CASH_EXPENSE_MAX + 0.005) {
             Response::error(
-                'Cashier cash expense zyada se zyada Rs. 5,000 ho sakta hai. '
-                . 'Is se bara cash expense ADMIN record karega. '
-                . '(Cashier cash expenses are capped at Rs. 5,000; ask an ADMIN to record a larger one.)',
+                'Cashier expense zyada se zyada Rs. 5,000 ho sakta hai. '
+                . 'Is se bara expense ADMIN record karega. '
+                . '(Cashier expenses are capped at Rs. 5,000 per entry, any payment method; ask an ADMIN to record a larger one.)',
                 403
             );
         }
     }
 
     /**
-     * Reject (403, exits) when a non-admin's cash expenses for today
-     * plus $amount would exceed Rs. 10,000.
+     * Reject (403, exits) when a non-admin's expenses for today
+     * (all payment methods combined, M-17) plus $amount would
+     * exceed Rs. 10,000. VOID expenses (migration 039) free the
+     * allowance, like the old hard delete did.
      *
      * MUST be called inside a transaction: the cashier's user row is
      * locked FOR UPDATE so simultaneous requests (expenses screen and
@@ -133,10 +156,10 @@ class Policy
 
         $todayStart = (new \DateTimeImmutable('today'))->format('Y-m-d H:i:s');
         $tomorrowStart = (new \DateTimeImmutable('tomorrow'))->format('Y-m-d H:i:s');
+        $statusSql = self::expensesHaveStatus($pdo) ? " AND status = 'ACTIVE'" : '';
         $stmt = $pdo->prepare(
             "SELECT COALESCE(SUM(amount), 0) FROM expenses
-             WHERE recorded_by = ?
-               AND LOWER(payment_method) = 'cash'
+             WHERE recorded_by = ?{$statusSql}
                AND expense_date >= ? AND expense_date < ?"
         );
         $stmt->execute([$userId, $todayStart, $tomorrowStart]);
@@ -145,11 +168,11 @@ class Policy
         if ($amount > $remaining + 0.005) {
             Database::rollBack();
             Response::error(
-                'Cashier cash expense ki roz ki had Rs. 10,000 hai. '
+                'Cashier expense ki roz ki had Rs. 10,000 hai (sab payment methods mila kar). '
                 . 'Aaj Rs. ' . number_format($usedToday, 2) . ' ho chuka hai, '
                 . 'sirf Rs. ' . number_format(max(0.0, $remaining), 2) . ' baqi hai. '
                 . 'Is se zyada ke liye ADMIN se kahein. '
-                . '(Cashier cash expenses are capped at Rs. 10,000 per day; Rs. '
+                . '(Cashier expenses are capped at Rs. 10,000 per day across all payment methods; Rs. '
                 . number_format(max(0.0, $remaining), 2) . ' remains today. Ask an ADMIN.)',
                 403
             );

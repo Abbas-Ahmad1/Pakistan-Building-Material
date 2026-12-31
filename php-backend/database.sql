@@ -795,6 +795,9 @@ CREATE TABLE `expenses` (
   `branch_id` INT NULL,
   `drawer_expense_id` INT DEFAULT NULL,
   `drawer_bypass_reason` VARCHAR(255) DEFAULT NULL,
+  `status` ENUM('ACTIVE', 'VOID') NOT NULL DEFAULT 'ACTIVE',
+  `voided_at` DATETIME DEFAULT NULL,
+  `voided_by` INT DEFAULT NULL,
   `idempotency_key` VARCHAR(128) NULL,
   `idempotency_request_hash` CHAR(64) NULL,
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -803,9 +806,11 @@ CREATE TABLE `expenses` (
   INDEX `idx_expenses_category` (`category`),
   INDEX `idx_expenses_date` (`expense_date`),
   INDEX `idx_expenses_branch_date` (`branch_id`, `expense_date`),
+  INDEX `idx_expenses_status_voided` (`status`, `voided_at`),
   CONSTRAINT `fk_expenses_user` FOREIGN KEY (`recorded_by`) REFERENCES `users` (`id`) ON DELETE SET NULL,
   CONSTRAINT `fk_expenses_branch` FOREIGN KEY (`branch_id`) REFERENCES `branches` (`id`) ON DELETE SET NULL,
   CONSTRAINT `fk_expenses_drawer_expense` FOREIGN KEY (`drawer_expense_id`) REFERENCES `drawer_expenses` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `fk_expenses_voided_by` FOREIGN KEY (`voided_by`) REFERENCES `users` (`id`) ON DELETE SET NULL,
   CONSTRAINT `chk_expenses_amount` CHECK (`amount` > 0)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
@@ -1621,7 +1626,8 @@ INSERT INTO `schema_migrations` (`migration`) VALUES
   ('035_low_business.sql'),
   ('036_loading_fee_payments.sql'),
   ('037_hawala_public_form.sql'),
-  ('038_general_udhaar.sql')
+  ('038_general_udhaar.sql'),
+  ('039_expense_reversal.sql')
 ON DUPLICATE KEY UPDATE `migration` = `migration`;
 
 SET FOREIGN_KEY_CHECKS = 1;

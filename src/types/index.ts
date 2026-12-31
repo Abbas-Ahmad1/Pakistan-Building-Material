@@ -220,6 +220,9 @@ export interface Expense {
   // Null for legacy rows recorded before branch scoping.
   branch_id?: number | null;
   branch_name?: string | null;
+  // M-17 reversal (migration 039).
+  status?: 'ACTIVE' | 'VOID';
+  voided_at?: string | null;
 }
 
 export interface DailyBranchReportRow {

@@ -5,6 +5,7 @@ namespace App\Controllers;
 
 use App\Core\Auth;
 use App\Core\Database;
+use App\Core\Policy;
 use App\Core\Request;
 use App\Core\Response;
 use PDO;
@@ -140,7 +141,18 @@ class DashboardController
         $todaySalesDisplayed = round(
             $todaySalesActual - $generalUdhaarGivenToday + $generalUdhaarRepaidToday, 2);
 
-        $todayExpQuery = "
+        // M-17: VOID expenses count on expense_date and reverse on
+        // voided_at; today is the signed sum of both legs.
+        $expHasStatus = Policy::expensesHaveStatus($pdo);
+        $todayExpQuery = $expHasStatus ? "
+            SELECT COALESCE(SUM(
+                CASE WHEN expense_date >= CURDATE() AND expense_date < CURDATE() + INTERVAL 1 DAY THEN amount ELSE 0 END
+                - CASE WHEN status = 'VOID' AND voided_at >= CURDATE() AND voided_at < CURDATE() + INTERVAL 1 DAY THEN amount ELSE 0 END
+            ), 0) as todayExpenses
+            FROM expenses
+            WHERE (expense_date >= CURDATE() AND expense_date < CURDATE() + INTERVAL 1 DAY)
+               OR (status = 'VOID' AND voided_at >= CURDATE() AND voided_at < CURDATE() + INTERVAL 1 DAY)
+        " : "
             SELECT COALESCE(SUM(amount), 0) as todayExpenses
             FROM expenses
             WHERE expense_date >= CURDATE() AND expense_date < CURDATE() + INTERVAL 1 DAY
@@ -305,19 +317,38 @@ class DashboardController
         $salesTrendStmt->execute($trendBindings);
         $rawSales = $salesTrendStmt->fetchAll(PDO::FETCH_ASSOC);
 
-        $rawExpQuery = "
-            SELECT 
-                DATE(expense_date) as day,
-                COALESCE(SUM(amount), 0) as expenses
-            FROM expenses
-            WHERE expense_date >= DATE_SUB(NOW(), INTERVAL :days DAY)
-        ";
-        $rawExpBindings = [':days' => $daysCount];
-        if ($scopeBranchId !== null) {
-            $rawExpQuery .= " AND branch_id = :branch_id";
-            $rawExpBindings[':branch_id'] = $scopeBranchId;
+        // M-17 signed trend: original leg on expense_date, VOID
+        // reversal leg negative on voided_at.
+        $expBranchSql = $scopeBranchId !== null ? ' AND branch_id = :branch_id' : '';
+        $expBranchSql2 = $scopeBranchId !== null ? ' AND branch_id = :branch_id2' : '';
+        if (Policy::expensesHaveStatus($pdo)) {
+            $rawExpQuery = "
+                SELECT day, COALESCE(SUM(expenses), 0) as expenses FROM (
+                    SELECT DATE(expense_date) as day, amount as expenses
+                    FROM expenses
+                    WHERE expense_date >= DATE_SUB(NOW(), INTERVAL :days DAY){$expBranchSql}
+                    UNION ALL
+                    SELECT DATE(voided_at) as day, -amount as expenses
+                    FROM expenses
+                    WHERE status = 'VOID' AND voided_at >= DATE_SUB(NOW(), INTERVAL :days2 DAY){$expBranchSql2}
+                ) signed_expenses GROUP BY day";
+            $rawExpBindings = [':days' => $daysCount, ':days2' => $daysCount];
+            if ($scopeBranchId !== null) {
+                $rawExpBindings[':branch_id'] = $scopeBranchId;
+                $rawExpBindings[':branch_id2'] = $scopeBranchId;
+            }
+        } else {
+            $rawExpQuery = "
+                SELECT DATE(expense_date) as day,
+                       COALESCE(SUM(amount), 0) as expenses
+                FROM expenses
+                WHERE expense_date >= DATE_SUB(NOW(), INTERVAL :days DAY){$expBranchSql}
+                GROUP BY DATE(expense_date)";
+            $rawExpBindings = [':days' => $daysCount];
+            if ($scopeBranchId !== null) {
+                $rawExpBindings[':branch_id'] = $scopeBranchId;
+            }
         }
-        $rawExpQuery .= " GROUP BY DATE(expense_date)";
         $rawExpensesStmt = $pdo->prepare($rawExpQuery);
         $rawExpensesStmt->execute($rawExpBindings);
         $rawExpenses = $rawExpensesStmt->fetchAll(PDO::FETCH_ASSOC);
@@ -418,12 +449,18 @@ class DashboardController
             SELECT b.id AS branch_id, b.name AS branch_name, b.code AS branch_code,
                 COALESCE((SELECT SUM(COALESCE(net_total, grand_total) - COALESCE(loading_fee, 0)) FROM sales
                           WHERE branch_id = b.id AND sale_date >= CURDATE() AND sale_date < CURDATE() + INTERVAL 1 DAY AND status = 'COMPLETED'), 0) AS today_sales,
-                COALESCE((SELECT SUM(amount) FROM expenses
-                          WHERE branch_id = b.id AND expense_date >= CURDATE() AND expense_date < CURDATE() + INTERVAL 1 DAY), 0) AS today_expenses,
+                COALESCE((SELECT SUM(CASE WHEN expense_date >= CURDATE() AND expense_date < CURDATE() + INTERVAL 1 DAY THEN amount ELSE 0 END
+                                     - CASE WHEN status = 'VOID' AND voided_at >= CURDATE() AND voided_at < CURDATE() + INTERVAL 1 DAY THEN amount ELSE 0 END)
+                          FROM expenses WHERE branch_id = b.id
+                            AND ((expense_date >= CURDATE() AND expense_date < CURDATE() + INTERVAL 1 DAY)
+                              OR (status = 'VOID' AND voided_at >= CURDATE() AND voided_at < CURDATE() + INTERVAL 1 DAY))), 0) AS today_expenses,
                 COALESCE((SELECT SUM(COALESCE(net_total, grand_total) - COALESCE(loading_fee, 0)) FROM sales
                           WHERE branch_id = b.id AND sale_date >= DATE_FORMAT(CURDATE(), '%Y-%m-01') AND status = 'COMPLETED'), 0) AS month_sales,
-                COALESCE((SELECT SUM(amount) FROM expenses
-                          WHERE branch_id = b.id AND expense_date >= DATE_FORMAT(CURDATE(), '%Y-%m-01')), 0) AS month_expenses
+                COALESCE((SELECT SUM(CASE WHEN expense_date >= DATE_FORMAT(CURDATE(), '%Y-%m-01') THEN amount ELSE 0 END
+                                     - CASE WHEN status = 'VOID' AND voided_at >= DATE_FORMAT(CURDATE(), '%Y-%m-01') THEN amount ELSE 0 END)
+                          FROM expenses WHERE branch_id = b.id
+                            AND (expense_date >= DATE_FORMAT(CURDATE(), '%Y-%m-01')
+                              OR (status = 'VOID' AND voided_at >= DATE_FORMAT(CURDATE(), '%Y-%m-01')))), 0) AS month_expenses
             FROM branches b
             " . ($scopeBranchId !== null ? "WHERE b.id = :scope_branch" : "") . "
             ORDER BY b.id ASC

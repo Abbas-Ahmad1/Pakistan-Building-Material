@@ -497,6 +497,231 @@ class SupplierPaymentService
         }
     }
 
+    /**
+     * M-15: paint-card claim settled by adjustment against purchase
+     * bills. The claim receivable falls in PaintCardsController;
+     * here the supplier payable falls by the same money: a
+     * supplier_payments row (method 'Paint Card Adjustment', never
+     * cash/bank, so drawer and bank-flow reports ignore it) is
+     * allocated FIFO to the branch's open opening payables/purchase
+     * bills, excess becoming advance exactly like a payment.
+     * Caller is INSIDE a transaction with the supplier row locked;
+     * this method never begins/commits. Returns payment id +
+     * allocated/advance split. Idempotency key is derived from the
+     * settlement id so reverse can find the row.
+     */
+    public static function recordPaintAdjustment(
+        PDO $pdo, int $supplierId, int $branchId, ?int $purchaseId,
+        int $amountCents, int $settlementId, ?string $billReference,
+        int $userId, string $ip
+    ): array {
+        $supplier = self::lockSupplier($pdo, $supplierId);
+        $payment = [
+            'amount_cents' => $amountCents,
+            'method' => 'Paint Card Adjustment',
+            'reference_no' => $billReference !== null && $billReference !== ''
+                ? substr($billReference, 0, 100) : null,
+            'notes' => 'Paint card claim adjusted in purchase bill'
+                . ($billReference ? ' ' . $billReference : '')
+                . ' (settlement #' . $settlementId . ')',
+            'idempotency_key' => 'paint-adj-' . $settlementId,
+        ];
+        $paymentId = self::insertPayment(
+            $pdo, $supplierId, $branchId, null, $purchaseId, $payment, $userId, null
+        );
+        $remainingCents = $amountCents;
+        $allocations = [];
+        foreach (self::lockGeneralTargets($pdo, $supplierId, $branchId) as $target) {
+            if ($remainingCents <= 0) {
+                break;
+            }
+            $allocateCents = min($remainingCents, $target['remaining_cents']);
+            if ($allocateCents <= 0) {
+                continue;
+            }
+            $allocations[] = self::applyAllocation(
+                $pdo, $paymentId, null, $supplierId, $branchId, $userId, $target, $allocateCents
+            );
+            $remainingCents -= $allocateCents;
+        }
+        $allocatedCents = $amountCents - $remainingCents;
+        $newBalanceCents = self::updateSupplierTotals($pdo, $supplier, $amountCents, $allocatedCents);
+        self::insertAudit($pdo, $userId, 'PAINT_CARD_ADJUSTMENT', 'Suppliers', $supplierId, sprintf(
+            'Paint card claim Rs. %s adjusted against supplier #%d (%s) bills at branch #%d. Payment #%d, payable reduced Rs. %s, advance Rs. %s, new payable Rs. %s.',
+            self::formatCents($amountCents), $supplierId, (string)$supplier['company'], $branchId,
+            $paymentId, self::formatCents($allocatedCents), self::formatCents($remainingCents),
+            self::formatCents($newBalanceCents)
+        ), $ip);
+        return [
+            'payment_id' => $paymentId,
+            'allocated_amount' => $allocatedCents / 100,
+            'advance_amount' => $remainingCents / 100,
+            'new_balance' => $newBalanceCents / 100,
+            'allocations' => $allocations,
+        ];
+    }
+
+    /**
+     * M-15: reverse the supplier side of an Adjusted paint
+     * settlement, inside the caller's transaction (supplier row
+     * locked by caller or here). Reopens every allocated target,
+     * restores payable_balance/paid_amount, marks the adjustment
+     * payment REVERSED. No drawer movement (never cash). Returns
+     * false when no adjustment payment exists (legacy settlement
+     * recorded before this fix: nothing to reopen).
+     */
+    public static function reversePaintAdjustment(
+        PDO $pdo, int $supplierId, int $settlementId, string $reason,
+        int $userId, string $ip
+    ): bool {
+        $stmt = $pdo->prepare(
+            "SELECT id, branch_id, amount, status FROM supplier_payments
+             WHERE idempotency_key = ? AND supplier_id = ?
+               AND payment_method = 'Paint Card Adjustment' FOR UPDATE"
+        );
+        $stmt->execute(['paint-adj-' . $settlementId, $supplierId]);
+        $payment = $stmt->fetch(PDO::FETCH_ASSOC);
+        if (!$payment) {
+            return false;
+        }
+        if (($payment['status'] ?? '') === 'REVERSED') {
+            return true;
+        }
+        $paymentId = (int)$payment['id'];
+        $branchId = (int)$payment['branch_id'];
+        $amountCents = self::decimalToCents((string)$payment['amount']);
+        $supplier = self::lockSupplier($pdo, $supplierId);
+
+        $allocStmt = $pdo->prepare(
+            "SELECT a.id, a.purchase_id, a.opening_payable_id,
+                    a.amount - COALESCE(r.reversed_amount, 0) AS net_amount
+             FROM supplier_payment_allocations a
+             LEFT JOIN (
+                 SELECT reversal_of_allocation_id, SUM(amount) AS reversed_amount
+                 FROM supplier_payment_allocations
+                 WHERE entry_type = 'REVERSAL'
+                 GROUP BY reversal_of_allocation_id
+             ) r ON r.reversal_of_allocation_id = a.id
+             WHERE a.payment_id = ? AND a.entry_type = 'ALLOCATION'
+             ORDER BY a.id ASC"
+        );
+        $allocStmt->execute([$paymentId]);
+        $allocations = [];
+        foreach ($allocStmt->fetchAll(PDO::FETCH_ASSOC) as $allocation) {
+            $netCents = self::decimalToCents((string)$allocation['net_amount']);
+            if ($netCents < 0) {
+                throw new SupplierPaymentException(
+                    'Allocations of this paint adjustment have been reversed by more than their amount, so the ledger is inconsistent. Please review the supplier ledger manually.', 409
+                );
+            }
+            if ($netCents === 0) {
+                continue;
+            }
+            $allocation['amount'] = self::centsToDecimal($netCents);
+            $allocations[] = $allocation;
+        }
+        $openingIds = [];
+        $purchaseIds = [];
+        foreach ($allocations as $allocation) {
+            if ($allocation['opening_payable_id'] !== null) {
+                $openingIds[(int)$allocation['opening_payable_id']] = true;
+            }
+            if ($allocation['purchase_id'] !== null) {
+                $purchaseIds[(int)$allocation['purchase_id']] = true;
+            }
+        }
+        $openingRows = self::lockRowsByIds($pdo,
+            'SELECT id, amount, settled_amount, status FROM supplier_opening_payables WHERE id IN (%s) ORDER BY id ASC FOR UPDATE',
+            array_keys($openingIds));
+        $purchaseRows = self::lockRowsByIds($pdo,
+            'SELECT id, purchase_number, grand_total, returned_amount, paid_amount, due_amount, payment_status FROM purchases WHERE id IN (%s) ORDER BY id ASC FOR UPDATE',
+            array_keys($purchaseIds));
+        $allocatedCents = 0;
+        foreach ($allocations as $allocation) {
+            $cents = self::decimalToCents((string)$allocation['amount']);
+            $allocatedCents += $cents;
+            if ($allocation['opening_payable_id'] !== null) {
+                $row = $openingRows[(int)$allocation['opening_payable_id']] ?? null;
+                if (!$row || ($row['status'] ?? '') === 'VOID'
+                    || self::decimalToCents((string)$row['settled_amount']) < $cents) {
+                    throw new SupplierPaymentException(
+                        'An opening payable settled by this paint adjustment cannot be reopened safely. Please review the supplier ledger manually.', 409
+                    );
+                }
+                $openingRows[(int)$row['id']]['settled_amount'] =
+                    self::centsToDecimal(self::decimalToCents((string)$row['settled_amount']) - $cents);
+            } else {
+                $row = $purchaseRows[(int)$allocation['purchase_id']] ?? null;
+                $maxDueCents = self::decimalToCents((string)($row['grand_total'] ?? '0'))
+                    - self::decimalToCents((string)($row['returned_amount'] ?? '0'));
+                if (!$row
+                    || self::decimalToCents((string)$row['paid_amount']) < $cents
+                    || self::decimalToCents((string)$row['due_amount']) + $cents > $maxDueCents) {
+                    throw new SupplierPaymentException(
+                        'A purchase bill settled by this paint adjustment cannot be reopened safely. Please review the supplier ledger manually.', 409
+                    );
+                }
+                $purchaseRows[(int)$row['id']]['paid_amount'] =
+                    self::decimalToCents((string)$row['paid_amount']) - $cents;
+                $purchaseRows[(int)$row['id']]['due_amount'] =
+                    self::decimalToCents((string)$row['due_amount']) + $cents;
+            }
+        }
+        if ($allocatedCents > $amountCents) {
+            throw new SupplierPaymentException(
+                'Allocations exceed the paint adjustment amount, so the ledger is inconsistent. Please review manually.', 409
+            );
+        }
+        foreach ($allocations as $allocation) {
+            $cents = self::decimalToCents((string)$allocation['amount']);
+            $isPurchase = $allocation['purchase_id'] !== null;
+            $pdo->prepare(
+                'INSERT INTO supplier_payment_allocations (
+                    payment_id, purchase_return_id, supplier_id, branch_id, purchase_id, opening_payable_id,
+                    entry_type, amount, reversal_of_allocation_id, reversal_reason, created_by
+                 ) VALUES (?, NULL, ?, ?, ?, ?, \'REVERSAL\', ?, ?, ?, ?)'
+            )->execute([
+                $paymentId, $supplierId, $branchId,
+                $isPurchase ? (int)$allocation['purchase_id'] : null,
+                $isPurchase ? null : (int)$allocation['opening_payable_id'],
+                self::centsToDecimal($cents), (int)$allocation['id'], $reason, $userId,
+            ]);
+            if ($isPurchase) {
+                $row = $purchaseRows[(int)$allocation['purchase_id']];
+                $paidAfter = (int)$row['paid_amount'];
+                $dueAfter = (int)$row['due_amount'];
+                $statusAfter = $dueAfter === 0 ? 'PAID' : ($paidAfter > 0 ? 'PARTIAL' : 'DUE');
+                $pdo->prepare('UPDATE purchases SET paid_amount = ?, due_amount = ?, payment_status = ? WHERE id = ?')
+                    ->execute([self::centsToDecimal($paidAfter), self::centsToDecimal($dueAfter), $statusAfter, (int)$allocation['purchase_id']]);
+            } else {
+                $row = $openingRows[(int)$allocation['opening_payable_id']];
+                $settledAfter = self::decimalToCents((string)$row['settled_amount']);
+                $statusAfter = $settledAfter === 0 ? 'OPEN' : 'PARTIAL';
+                $pdo->prepare('UPDATE supplier_opening_payables SET settled_amount = ?, status = ? WHERE id = ?')
+                    ->execute([self::centsToDecimal($settledAfter), $statusAfter, (int)$allocation['opening_payable_id']]);
+            }
+        }
+        $paidTotalCents = self::decimalToCents((string)$supplier['paid_amount']);
+        if ($paidTotalCents < $amountCents) {
+            throw new SupplierPaymentException(
+                'Supplier total paid is less than this paint adjustment amount, so the ledger is inconsistent. Please review manually before reversing.', 409
+            );
+        }
+        $newPaidCents = $paidTotalCents - $amountCents;
+        $newBalanceCents = self::decimalToCents((string)$supplier['payable_balance']) + $allocatedCents;
+        $pdo->prepare('UPDATE suppliers SET paid_amount = ?, payable_balance = ? WHERE id = ?')
+            ->execute([self::centsToDecimal($newPaidCents), self::centsToDecimal($newBalanceCents), $supplierId]);
+        $pdo->prepare(
+            "UPDATE supplier_payments SET status = 'REVERSED', reversed_at = NOW(), reversal_reason = ?, reversed_by = ? WHERE id = ?"
+        )->execute([$reason, $userId, $paymentId]);
+        self::insertAudit($pdo, $userId, 'REVERSE_PAINT_CARD_ADJUSTMENT', 'Suppliers', $supplierId, sprintf(
+            'Reversed paint card adjustment payment #%d of Rs. %s for supplier #%d (%s). Payable reopened Rs. %s. Reason: %s',
+            $paymentId, self::formatCents($amountCents), $supplierId, (string)$supplier['company'],
+            self::formatCents($allocatedCents), $reason
+        ), $ip);
+        return true;
+    }
+
     private static function lockRowsByIds(PDO $pdo, string $sqlTemplate, array $ids): array
     {
         if ($ids === []) {

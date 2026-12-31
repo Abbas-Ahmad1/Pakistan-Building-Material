@@ -29,6 +29,7 @@ interface HawalaPayment {
   branch_id: number;
   branch_name?: string;
   sender_name: string;
+  sender_mobile?: string | null;
   receiver_name: string;
   receiver_mobile: string;
   receiver_cnic?: string | null;
@@ -71,6 +72,7 @@ interface HawalaOrder {
   id: number;
   branch_id: number;
   sender_name: string;
+  sender_mobile?: string | null;
   total_amount: number;
   order_date: string;
   note: string | null;
@@ -91,7 +93,8 @@ interface HawalaSummary {
   total_settlement: number;
   total_received_from_client: number;
   client_balance: number;
-  global_client_balance?: number;
+  global_client_balance?: number | null;
+  available_to_pay?: number;
   client_balance_note?: string;
   pending_receivable: number;
   payments_count: number;
@@ -129,6 +132,7 @@ interface HawalaReceipt {
   status: string;
   title: string;
   sender_name: string;
+  sender_mobile?: string | null;
   receiver_name: string;
   receiver_mobile: string;
   receiver_cnic?: string | null;
@@ -714,8 +718,11 @@ export const HawalaView: React.FC = () => {
   const labelClass = 'block text-xs font-bold text-stone-700 mb-1';
   // BIZ-17: one client for the whole shop — the balance that
   // matters is GLOBAL across branches; branch figures are activity.
-  const globalBalance = summary.global_client_balance ?? summary.client_balance;
-  const receivable = globalBalance < 0;
+  // M-16: global figures are ADMIN-only; a cashier only receives
+  // available_to_pay (the payout ceiling), never the global position.
+  const globalBalance = summary.global_client_balance ?? null;
+  const availableToPay = summary.available_to_pay ?? Math.max(0, globalBalance ?? 0);
+  const receivable = (globalBalance ?? 0) < 0;
 
   return (
     <div className="flex-1 p-3 sm:p-6 lg:p-8 bg-stone-50 overflow-y-auto space-y-4">
@@ -787,13 +794,17 @@ export const HawalaView: React.FC = () => {
         </div>
         <div className="bg-white border border-stone-200 rounded-xl p-3">
           <span className="block text-[11px] uppercase font-bold text-stone-500">
-            {receivable ? 'Receivable from Client (Global)' : 'Advance Balance — Client Money with Shop (Global)'}
+            {isAdmin
+              ? (receivable ? 'Receivable from Client (Global)' : 'Advance Balance — Client Money with Shop (Global)')
+              : 'Client Balance Available to Pay'}
           </span>
-          <span className={`text-lg font-black ${receivable ? 'text-rose-700' : 'text-emerald-700'}`}>
-            {rs(Math.abs(globalBalance))}
+          <span className={`text-lg font-black ${isAdmin && receivable ? 'text-rose-700' : 'text-emerald-700'}`}>
+            {rs(isAdmin ? Math.abs(globalBalance ?? 0) : availableToPay)}
           </span>
           <span className="block text-[11px] text-stone-500">
-            One client for all branches — this balance is global. Branch figures show branch activity only.
+            {isAdmin
+              ? 'One client for all branches — this balance is global. Branch figures show branch activity only.'
+              : 'You may pay out up to this balance. Above it, an ADMIN must pay.'}
           </span>
         </div>
         <div className="bg-white border border-stone-200 rounded-xl p-3">
@@ -885,6 +896,9 @@ export const HawalaView: React.FC = () => {
                   <div className="min-w-0">
                     <p className="text-sm font-black text-stone-900">
                       {order.sender_name}
+                      {order.sender_mobile && (
+                        <span className="ml-2 text-xs font-bold text-stone-500">{order.sender_mobile}</span>
+                      )}
                       <span className="ml-2 text-xs font-bold text-stone-500">{order.order_date}</span>
                       {order.status === 'VOID' && (
                         <span className="ml-2 px-2 py-0.5 rounded text-[11px] font-bold bg-stone-200 text-stone-600">VOID</span>
@@ -959,6 +973,7 @@ export const HawalaView: React.FC = () => {
                                 status: r.status,
                                 title: 'Hawala Payment Receipt',
                                 sender_name: order.sender_name,
+                                sender_mobile: order.sender_mobile,
                                 receiver_name: r.receiver_name,
                                 receiver_mobile: r.receiver_mobile,
                                 receiver_cnic: r.receiver_cnic,
@@ -1498,6 +1513,9 @@ export const HawalaView: React.FC = () => {
               </div>
               <dl className="text-xs space-y-1.5 py-3">
                 <div className="flex justify-between gap-3"><dt className="text-stone-500">Sender</dt><dd className="font-semibold text-right">{receipt.sender_name}</dd></div>
+                {receipt.sender_mobile && (
+                  <div className="flex justify-between gap-3"><dt className="text-stone-500">Sender Mobile</dt><dd className="font-semibold text-right">{receipt.sender_mobile}</dd></div>
+                )}
                 <div className="flex justify-between gap-3"><dt className="text-stone-500">Receiver</dt><dd className="font-semibold text-right">{receipt.receiver_name}</dd></div>
                 <div className="flex justify-between gap-3"><dt className="text-stone-500">Mobile</dt><dd className="font-semibold text-right">{receipt.receiver_mobile}</dd></div>
                 <div className="flex justify-between gap-3"><dt className="text-stone-500">CNIC</dt><dd className="font-semibold text-right">{maskCnic(receipt.receiver_cnic)}</dd></div>
@@ -1648,7 +1666,7 @@ export const HawalaView: React.FC = () => {
                 />
                 {!isAdmin && (
                   <p className="text-[11px] text-stone-500 mt-1">
-                    Client balance available: <span className="font-bold text-stone-700">{rs(Math.max(0, globalBalance))}</span>.
+                    Client balance available: <span className="font-bold text-stone-700">{rs(availableToPay)}</span>.
                     A cashier can pay only up to this balance; above it an ADMIN must pay.
                   </p>
                 )}

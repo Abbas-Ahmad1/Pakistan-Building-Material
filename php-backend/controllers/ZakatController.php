@@ -7,6 +7,7 @@ use App\Core\Auth;
 use App\Core\Database;
 use App\Core\DrawerCashHelper;
 use App\Core\Idempotency;
+use App\Core\Policy;
 use App\Core\Request;
 use App\Core\Response;
 use PDO;
@@ -310,6 +311,7 @@ class ZakatController
         $outStmt->execute($params);
         $moneyOut = (float)$outStmt->fetchColumn();
 
+        // M-17 signed: VOID bank expenses reverse on voided_at.
         $expDateClause = $fromDate !== null ? " AND DATE(expense_date) >= ?" : "";
         $expStmt = $pdo->prepare(
             "SELECT COALESCE(SUM(amount), 0) FROM expenses
@@ -317,6 +319,15 @@ class ZakatController
         );
         $expStmt->execute($params);
         $moneyOut += (float)$expStmt->fetchColumn();
+        if (Policy::expensesHaveStatus($pdo)) {
+            $voidClause = $fromDate !== null ? " AND DATE(voided_at) >= ?" : "";
+            $voidStmt = $pdo->prepare(
+                "SELECT COALESCE(SUM(amount), 0) FROM expenses
+                 WHERE status = 'VOID' AND payment_method IN {$methods}{$voidClause}"
+            );
+            $voidStmt->execute($params);
+            $moneyOut -= (float)$voidStmt->fetchColumn();
+        }
 
         // Non-cash refunds leave the bank (major 15): external
         // sales-return refunds (bank/card bills, migration 020) and

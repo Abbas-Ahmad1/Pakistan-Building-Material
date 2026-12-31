@@ -1496,6 +1496,9 @@ export const PosTerminal: React.FC = () => {
           product_id: item.product.id,
           quantity: item.quantity,
           unit_price: item.unitPrice,
+          // M-23: server prices tier lines from FIFO batches, so a
+          // batch-priced cart estimates at the checkout total.
+          price_tier: item.priceTier,
           discount: item.discount,
         })),
       };

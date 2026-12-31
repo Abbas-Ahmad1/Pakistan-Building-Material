@@ -5,6 +5,7 @@ namespace App\Controllers;
 
 use App\Core\Auth;
 use App\Core\Database;
+use App\Core\Policy;
 use App\Core\Request;
 use App\Core\Response;
 use PDO;
@@ -300,19 +301,39 @@ class ReportsController
 
         // 2. Expenses (same branch filter as sales; legacy NULL-branch
         // expenses count only in the all-branches view)
-        $expQuery = "
-            SELECT 
-                category,
-                COALESCE(SUM(amount), 0) as category_total
-            FROM expenses
-            WHERE expense_date >= :d_from AND expense_date < :d_to
-        ";
-        $expBindings = [':d_from' => $dateFrom, ':d_to' => self::dayAfter($dateTo)];
-        if ($branchId !== null) {
-            $expQuery .= " AND branch_id = :b_id";
-            $expBindings[':b_id'] = $branchId;
+        // M-17 signed: VOID expenses count on expense_date and
+        // reverse (negative, same category) on voided_at, so a
+        // later void never restates this period.
+        $expBranch = $branchId !== null ? ' AND branch_id = :b_id' : '';
+        $expBranch2 = $branchId !== null ? ' AND branch_id = :b_id2' : '';
+        if (Policy::expensesHaveStatus($pdo)) {
+            $expQuery = "
+                SELECT category, COALESCE(SUM(signed_amount), 0) as category_total FROM (
+                    SELECT category, amount as signed_amount FROM expenses
+                    WHERE expense_date >= :d_from AND expense_date < :d_to{$expBranch}
+                    UNION ALL
+                    SELECT category, -amount as signed_amount FROM expenses
+                    WHERE status = 'VOID' AND voided_at >= :d_from2 AND voided_at < :d_to2{$expBranch2}
+                ) signed_expenses
+                GROUP BY category ORDER BY category_total DESC";
+            $expBindings = [':d_from' => $dateFrom, ':d_to' => self::dayAfter($dateTo),
+                            ':d_from2' => $dateFrom, ':d_to2' => self::dayAfter($dateTo)];
+            if ($branchId !== null) {
+                $expBindings[':b_id'] = $branchId;
+                $expBindings[':b_id2'] = $branchId;
+            }
+        } else {
+            $expQuery = "
+                SELECT category,
+                       COALESCE(SUM(amount), 0) as category_total
+                FROM expenses
+                WHERE expense_date >= :d_from AND expense_date < :d_to{$expBranch}
+                GROUP BY category ORDER BY category_total DESC";
+            $expBindings = [':d_from' => $dateFrom, ':d_to' => self::dayAfter($dateTo)];
+            if ($branchId !== null) {
+                $expBindings[':b_id'] = $branchId;
+            }
         }
-        $expQuery .= " GROUP BY category ORDER BY category_total DESC";
         $expStmt = $pdo->prepare($expQuery);
         $expStmt->execute($expBindings);
         $expenseCategories = $expStmt->fetchAll(PDO::FETCH_ASSOC);
@@ -998,6 +1019,18 @@ class ReportsController
             $add($r['branch_id'], 'expenses_total', $cents($r['t']));
             $add($r['branch_id'], 'cash_expenses', $cents($r['cash_t']));
         }
+        // M-17: VOID expense reversal dated on voided_at (negative
+        // leg); the original day above is never restated.
+        if (Policy::expensesHaveStatus($pdo)) {
+            foreach ($run("SELECT branch_id, COALESCE(SUM(amount),0) AS t,
+                                  COALESCE(SUM(CASE WHEN payment_method = 'Cash' THEN amount ELSE 0 END),0) AS cash_t
+                            FROM expenses
+                            WHERE status = 'VOID' AND voided_at >= ? AND voided_at < ?
+                            GROUP BY branch_id") as $r) {
+                $add($r['branch_id'], 'expenses_total', -$cents($r['t']));
+                $add($r['branch_id'], 'cash_expenses', -$cents($r['cash_t']));
+            }
+        }
         // M-04: ADMIN drawer-bypass cash expenses (backdated /
         // no-shift, reason recorded) never left a drawer that
         // day, so they are their own line and stay OUT of
@@ -1012,6 +1045,18 @@ class ReportsController
                               AND expense_date >= ? AND expense_date < ?
                             GROUP BY branch_id") as $r) {
                 $add($r['branch_id'], 'bypass_cash_expenses', $cents($r['t']));
+            }
+            if (Policy::expensesHaveStatus($pdo)) {
+                foreach ($run("SELECT branch_id, COALESCE(SUM(amount),0) AS t
+                                FROM expenses
+                                WHERE payment_method = 'Cash'
+                                  AND drawer_bypass_reason IS NOT NULL
+                                  AND drawer_bypass_reason <> ''
+                                  AND status = 'VOID'
+                                  AND voided_at >= ? AND voided_at < ?
+                                GROUP BY branch_id") as $r) {
+                    $add($r['branch_id'], 'bypass_cash_expenses', -$cents($r['t']));
+                }
             }
         } catch (\Throwable $e) {
             // Pre-035 database: no bypass column, term absent.

@@ -27,10 +27,11 @@ use RuntimeException;
  *     php -r "echo base64_encode(random_bytes(32)), PHP_EOL;"
  * or: openssl rand -base64 32
  *
- * Deliberate fallbacks, so existing installs and the demo keep
- * working (Abbas decision still open -- see DEPLOYMENT_CPANEL.md):
- *  - Key UNSET: behaviour is exactly as before (plaintext storage,
- *    no hash). Migration status warns about this in production.
+ * Fail-closed (M-05b, Abbas decision 2026-12-31):
+ *  - Key UNSET: CNIC writes are REFUSED with a clear error, unless
+ *    the operator explicitly sets ALLOW_PLAINTEXT_CNIC=1 in
+ *    php-backend/.env (local/demo opt-out only, never production).
+ *    Plaintext storage is no longer the silent default.
  *  - Legacy plaintext rows are always readable, key or no key, so
  *    turning encryption on never locks out history. Run
  *    scripts/encrypt-cnic.php to encrypt those rows in place.
@@ -99,12 +100,25 @@ class CnicCrypto
     }
 
     /**
+     * Explicit plaintext opt-out for local/demo installs only.
+     * ALLOW_PLAINTEXT_CNIC=1 (or true/yes) in php-backend/.env.
+     * Never set this in production: CNICs then sit readable in the
+     * database and every backup dump.
+     */
+    public static function plaintextAllowed(): bool
+    {
+        $raw = getenv('ALLOW_PLAINTEXT_CNIC');
+        if ($raw === false) {
+            return false;
+        }
+        return in_array(strtolower(trim($raw)), ['1', 'true', 'yes'], true);
+    }
+
+    /**
      * Operator-facing problem with the key configuration, or null
-     * when encryption is on, or off in an explicit local/dev
-     * environment. Production (including unset APP_ENV, the same
-     * convention as config/) without a key is a warning, not an
-     * error: the demo and pre-031 installs must keep working, but
-     * nobody should run production CNICs in plaintext unknowingly.
+     * when encryption is on. Without a key, CNIC writes are refused
+     * (fail-closed, M-05b) unless ALLOW_PLAINTEXT_CNIC=1 was set
+     * explicitly for a local/demo install.
      */
     public static function configurationWarning(): ?string
     {
@@ -114,13 +128,18 @@ class CnicCrypto
                 . 'until it is fixed; see DEPLOYMENT_CPANEL.md (SEC-03).';
         }
         if (!self::keyConfigured()) {
-            $appEnv = strtolower(trim((string)(getenv('APP_ENV') ?: 'production')));
-            if (!in_array($appEnv, ['local', 'development', 'dev'], true)) {
-                return 'CNIC_ENCRYPTION_KEY is not set: hawala receiver CNICs '
-                    . 'are stored in plaintext (SEC-03). Set a 32-byte key in '
-                    . 'php-backend/.env and back it up separately -- losing it '
-                    . 'makes encrypted CNICs unrecoverable. See DEPLOYMENT_CPANEL.md.';
+            if (self::plaintextAllowed()) {
+                return 'ALLOW_PLAINTEXT_CNIC=1 is set: hawala receiver CNICs '
+                    . 'are stored in PLAINTEXT (local/demo opt-out only, never '
+                    . 'production). Set CNIC_ENCRYPTION_KEY and remove the '
+                    . 'opt-out before real use. See DEPLOYMENT_CPANEL.md.';
             }
+            return 'CNIC_ENCRYPTION_KEY is not set: CNIC writes are refused '
+                . '(fail-closed, M-05b) so identity numbers never sit in '
+                . 'plaintext. Set a 32-byte key in php-backend/.env and back '
+                . 'it up separately -- losing it makes encrypted CNICs '
+                . 'unrecoverable. Local/demo only: ALLOW_PLAINTEXT_CNIC=1 '
+                . 'explicitly opts out. See DEPLOYMENT_CPANEL.md.';
         }
         return null;
     }
@@ -133,8 +152,9 @@ class CnicCrypto
 
     /**
      * Value to store for a normalized plaintext CNIC
-     * (#####-#######-#), or null for no CNIC. Plaintext when no key
-     * is configured (legacy/demo behaviour); throws when a key is
+     * (#####-#######-#), or null for no CNIC. Throws when no key is
+     * configured (fail-closed, M-05b) unless ALLOW_PLAINTEXT_CNIC=1
+     * was set explicitly for local/demo; also throws when a key is
      * configured but unusable, so a typo'd key can never silently
      * downgrade storage to plaintext.
      */
@@ -144,7 +164,15 @@ class CnicCrypto
             return null;
         }
         if (!self::keyConfigured()) {
-            return $plainCnic;
+            if (self::plaintextAllowed()) {
+                return $plainCnic;
+            }
+            throw new RuntimeException(
+                'CNIC_ENCRYPTION_KEY is not set on this server, so the CNIC '
+                . 'cannot be stored safely and was not recorded. Set the key '
+                . 'in php-backend/.env first (local/demo only: '
+                . 'ALLOW_PLAINTEXT_CNIC=1 explicitly opts out).'
+            );
         }
         $key = self::keyBytes();
         if ($key === null) {

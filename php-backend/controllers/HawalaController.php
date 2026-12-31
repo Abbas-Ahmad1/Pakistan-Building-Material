@@ -256,7 +256,8 @@ class HawalaController
     /**
      * Why a CNIC write must be refused right now, as
      * [message, HTTP status], or null when it may proceed.
-     * No key configured = legacy plaintext behaviour, allowed.
+     * No key configured = refused (fail-closed, M-05b) unless the
+     * operator explicitly set ALLOW_PLAINTEXT_CNIC=1 (local/demo).
      * Key configured but invalid, or valid but migration 031 has
      * not widened the column/added the hash: refuse, rather than
      * silently storing plaintext (or truncating ciphertext into
@@ -267,7 +268,16 @@ class HawalaController
     private static function cnicWriteBlocker(bool $hashColumnExists): ?array
     {
         if (!CnicCrypto::keyConfigured()) {
-            return null;
+            if (CnicCrypto::plaintextAllowed()) {
+                return null;
+            }
+            return [
+                'CNIC_ENCRYPTION_KEY is not set on this server, so this CNIC '
+                . 'cannot be stored safely and nothing was recorded. Ask the '
+                . 'ADMIN to set the key in php-backend/.env first '
+                . '(local/demo only: ALLOW_PLAINTEXT_CNIC=1 explicitly opts out).',
+                503,
+            ];
         }
         if (!CnicCrypto::encryptionEnabled()) {
             return [
@@ -629,12 +639,19 @@ class HawalaController
                 // Branch-scoped activity balance (kept for the
                 // existing UI) + the true single-client GLOBAL
                 // balance, which is the figure that matters (BIZ-17).
+                // M-16: the global figures are ADMIN-only. A cashier
+                // gets only available_to_pay (the H-02 payout ceiling
+                // they need for the pay decision), never other
+                // branches' breakdown or the receivable position.
                 'client_balance' => $clientBalance,
                 'branch_activity_balance' => $clientBalance,
-                'global_client_balance' => $globalClientBalance,
-                'global_pending_receivable' => round(max(0, -$globalClientBalance), 2),
-                'client_balance_scope' => 'GLOBAL_SINGLE_CLIENT',
-                'client_balance_note' => 'One hawala client for the whole shop: the client balance is global across all branches. Branch figures show that branch activity only.',
+                'global_client_balance' => $isAdmin ? $globalClientBalance : null,
+                'global_pending_receivable' => $isAdmin ? round(max(0, -$globalClientBalance), 2) : null,
+                'available_to_pay' => round(max(0.0, $globalClientBalance), 2),
+                'client_balance_scope' => $isAdmin ? 'GLOBAL_SINGLE_CLIENT' : 'AVAILABLE_TO_PAY_ONLY',
+                'client_balance_note' => $isAdmin
+                    ? 'One hawala client for the whole shop: the client balance is global across all branches. Branch figures show that branch activity only.'
+                    : 'Available to pay is the client balance you may pay out from. Above it, an ADMIN must pay.',
                 'pending_receivable' => round(max(0, $totalPaidOut - $totalAdvance - $totalSettlement), 2),
                 'payments_count' => (int)$paid['payments_count'],
                 'order_receivers_paid_count' => $orderPaidCount,
@@ -1682,6 +1699,10 @@ class HawalaController
             'branch_id' => (int)$row['branch_id'],
             'branch_name' => $row['branch_name'] ?? null,
             'sender_name' => $row['sender_name'],
+            // M-16: approved assistant-form orders carry the sender
+            // mobile (migration 037); surface it in payload/UI/receipt.
+            // A phone number, shown like receiver/customer mobiles.
+            'sender_mobile' => $row['sender_mobile'] ?? null,
             'total_amount' => (float)$row['total_amount'],
             'order_date' => $row['order_date'],
             'note' => $row['note'] ?? null,

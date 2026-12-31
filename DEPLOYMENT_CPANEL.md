@@ -305,13 +305,14 @@ Notes:
     with `php php-backend/scripts/encrypt-cnic.php` (dry run
     first; `--apply` after a backup). New writes encrypt
     automatically; old plaintext rows stay readable until then.
-  - **If the key is left unset, nothing breaks** — CNICs are
-    stored in plaintext exactly as before (the demo runs this
-    way), and migration status (`php migrate_schema.php --status`,
-    ADMIN-only API) warns about it in production. Whether
-    production may run without the key is **Abbas's/client's
-    decision to confirm before go-live**; the recommended default
-    is key set from day one on the client server.
+  - **If the key is left unset, CNIC writes are refused**
+    (fail-closed, M-05b, Abbas decision 2026-12-31): recording a
+    hawala receiver/direct CNIC returns a clear 503 and nothing is
+    stored, instead of silently saving plaintext. Existing
+    plaintext rows stay readable. Local/demo installs may
+    explicitly opt out with `ALLOW_PLAINTEXT_CNIC=1` in `.env`
+    (never production; migration status warns loudly while it is
+    set). Production must have the key set from day one.
   - A key that is set but invalid (not 32 bytes) refuses CNIC
     writes with a clear error instead of silently storing
     plaintext. Fix the value; do not work around it by unsetting
@@ -651,12 +652,13 @@ screen shows a one-time **Create Administrator Account** form.
 - [ ] `php migrate_schema.php --status` → 0 pending (001-035 applied)
       and `Schema Shape Check: OK` (DB-02; any `[SCHEMA]` line means
       stop and fix the named table/column manually, backup first)
-- [ ] CNIC encryption decision made (SEC-03): `CNIC_ENCRYPTION_KEY`
+- [ ] CNIC encryption (SEC-03/M-05b): `CNIC_ENCRYPTION_KEY`
       set in `.env` **and backed up separately from database
-      backups** (losing it makes encrypted CNICs unrecoverable), or
-      plaintext CNIC storage explicitly accepted knowing status
-      will warn; if a key was set on an existing database,
-      `scripts/encrypt-cnic.php --apply` has been run after a backup
+      backups** (losing it makes encrypted CNICs unrecoverable);
+      `ALLOW_PLAINTEXT_CNIC` NOT set in production (without the
+      key, CNIC writes are refused); if a key was set on an
+      existing database, `scripts/encrypt-cnic.php --apply` has
+      been run after a backup
 - [ ] Pre-flight (step 1) re-checked on the live account: `gd`/`exif`
       extensions enabled, `exec()` allowed, `mysqldump` and `openssl`
       CLI callable

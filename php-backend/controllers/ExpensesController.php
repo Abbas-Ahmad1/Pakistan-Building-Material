@@ -174,13 +174,33 @@ class ExpensesController
         }
 
         // Summary KPI for the SAME filtered set as the list (major 14):
-        // search/category/date/branch filters all apply.
+        // search/category/date/branch filters all apply. M-17: a
+        // VOID expense counts on its expense_date and reverses on
+        // its voided_at date, so the KPI is the signed sum: listed
+        // rows in full, minus voids dated inside the same filter
+        // window (date filters apply to voided_at for the reversal
+        // leg; other filters identical).
         $sumStmt = $pdo->prepare(
             "SELECT COALESCE(SUM(e.amount), 0) as total_expenses, COUNT(*) as count
              FROM expenses e" . $where
         );
         $sumStmt->execute($bindings);
         $summary = $sumStmt->fetch(PDO::FETCH_ASSOC);
+        if (Policy::expensesHaveStatus($pdo)) {
+            $voidWhere = str_replace(
+                ['DATE(e.expense_date) >= :d_from', 'DATE(e.expense_date) <= :d_to'],
+                ['DATE(e.voided_at) >= :d_from', 'DATE(e.voided_at) <= :d_to'],
+                $where
+            );
+            $voidStmt = $pdo->prepare(
+                "SELECT COALESCE(SUM(e.amount), 0) FROM expenses e"
+                . $voidWhere . " AND e.status = 'VOID'"
+            );
+            $voidStmt->execute($bindings);
+            $summary['total_expenses'] = round(
+                (float)$summary['total_expenses'] - (float)$voidStmt->fetchColumn(), 2
+            );
+        }
         $summary['total_expenses'] = (float)$summary['total_expenses'];
         $summary['count'] = (int)$summary['count'];
 
@@ -357,10 +377,9 @@ class ExpensesController
             Response::error('Payment method must be Cash, Card, Bank Transfer, EasyPaisa/JazzCash, or Cheque.', 422);
             return;
         }
-        // Cashier cash expense cap Rs. 5,000 (owner decision, major 1).
-        if ($paymentMethod === 'Cash') {
-            Policy::assertCashierCashExpense($session, $amount);
-        }
+        // Cashier expense cap Rs. 5,000/entry, every payment method
+        // (owner decision major 1; M-17 extended it beyond Cash).
+        Policy::assertCashierCashExpense($session, $amount);
 
         // Expense date: today by default; must be a real date, never
         // in the future, and a cashier may only record today's.
@@ -432,10 +451,11 @@ class ExpensesController
         $usedBypassReason = null;
         Database::beginTransaction();
         try {
-            // Daily cashier cash cap Rs. 10,000 (Task 1): locks the
-            // user row first, before the shift lock, so both expense
-            // screens serialize on the same lock order.
-            if ($isCash && !$isAdmin) {
+            // Daily cashier expense cap Rs. 10,000 across all payment
+            // methods (Task 1 + M-17): locks the user row first,
+            // before the shift lock, so both expense screens
+            // serialize on the same lock order.
+            if (!$isAdmin) {
                 Policy::lockCashierUserRow($pdo, $session);
                 // Concurrent retry: the original may have committed
                 // while we waited for the lock and filled the daily
@@ -549,27 +569,32 @@ class ExpensesController
     }
 
     /**
-     * DELETE /api/expenses/{id} (ADMIN only)
+     * DELETE /api/expenses/{id} (ADMIN only) — M-17 reversal.
      *
-     * Batch 2 (audit item 24): deleting a cash expense that was
-     * mirrored into a drawer removes the drawer entry and restores
-     * the shift total in the same transaction, so expected cash
-     * stays consistent. There is no link column between the two
-     * tables, so the mirror is matched on branch + cashier + amount
-     * + category + note/title, created within a few seconds of the
-     * expense (both directions of the mirror: expenses-first stores
-     * note = title; petty-cash-first stores title = "Petty Cash:
-     * {note}"). If that shift is already CLOSED, the delete is
-     * refused (409): a closed Z-report is never rewritten — record
-     * a correcting entry instead.
+     * The expense is VOIDED, never hard-deleted (migration 039:
+     * status/voided_at/voided_by): it counts on its expense_date
+     * and reverses on the void date in daily/P&L/dashboard, so
+     * history is never restated. A cash expense mirrored into an
+     * OPEN drawer shift removes the drawer entry and restores the
+     * shift total in the same transaction (cash is back today);
+     * a closed shift refuses (409), a closed Z-report is never
+     * rewritten. The mirror is found by the exact
+     * drawer_expense_id link (migration 024); the old heuristic
+     * match runs ONLY for rows created before migration 024 was
+     * applied, so a post-024 bypass expense (no link by design)
+     * can never delete an unrelated identical drawer entry.
+     * Pre-039 databases keep the legacy hard delete (deploy order:
+     * run migration 039 with this code).
      */
     public function destroy(Request $request, array $params = []): void
     {
         $session = Auth::requireAuth($request);
         Auth::requireAdmin($session);
         $id = (int)($params['id'] ?? 0);
+        $reason = trim((string)$request->body('reason', '')) ?: null;
 
         $pdo = Database::getConnection();
+        $hasStatus = Policy::expensesHaveStatus($pdo);
         Database::beginTransaction();
         try {
             $stmt = $pdo->prepare("SELECT * FROM expenses WHERE id = ? FOR UPDATE");
@@ -580,11 +605,17 @@ class ExpensesController
                 Response::error('Expense not found.', 404);
                 return;
             }
+            if ($hasStatus && ($expense['status'] ?? 'ACTIVE') === 'VOID') {
+                Database::rollBack();
+                Response::error('This expense is already void.', 409);
+                return;
+            }
 
             $drawerExpenseId = null;
             $shiftId = null;
-            if (strcasecmp((string)$expense['payment_method'], 'Cash') === 0
-                && self::hasDrawerLinkColumn($pdo)
+            $isCash = strcasecmp((string)$expense['payment_method'], 'Cash') === 0;
+            $mirror = null;
+            if ($isCash && self::hasDrawerLinkColumn($pdo)
                 && !empty($expense['drawer_expense_id'])) {
                 // Exact link (F-21): no heuristic guessing.
                 $linkStmt = $pdo->prepare(
@@ -595,24 +626,9 @@ class ExpensesController
                      FOR UPDATE"
                 );
                 $linkStmt->execute([(int)$expense['drawer_expense_id']]);
-                $mirror = $linkStmt->fetch(PDO::FETCH_ASSOC);
-                if ($mirror) {
-                    if ($mirror['shift_status'] !== 'OPEN') {
-                        Database::rollBack();
-                        Response::error('This cash expense belongs to a closed drawer shift; its Z-report cannot be rewritten. Record a correcting entry instead of deleting.', 409);
-                        return;
-                    }
-                    $drawerExpenseId = (int)$mirror['id'];
-                    $shiftId = (int)$mirror['shift_id'];
-                    $pdo->prepare("DELETE FROM drawer_expenses WHERE id = ?")
-                        ->execute([$drawerExpenseId]);
-                    $pdo->prepare(
-                        "UPDATE cash_drawer_shifts
-                         SET drawer_expenses_amount = GREATEST(0, drawer_expenses_amount - ?)
-                         WHERE id = ?"
-                    )->execute([$expense['amount'], $shiftId]);
-                }
-            } elseif (strcasecmp((string)$expense['payment_method'], 'Cash') === 0) {
+                $mirror = $linkStmt->fetch(PDO::FETCH_ASSOC) ?: null;
+            } elseif ($isCash && self::createdBeforeDrawerLink($pdo, (string)$expense['created_at'])) {
+                // Pre-024 legacy mirror only (M-17).
                 $title = (string)$expense['title'];
                 $pettyNote = str_starts_with($title, 'Petty Cash: ')
                     ? substr($title, strlen('Petty Cash: ')) : null;
@@ -641,51 +657,82 @@ class ExpensesController
                     $expense['created_at'],
                 ]);
                 $mirrors = $match->fetchAll(PDO::FETCH_ASSOC);
-                // F-21 ambiguity guard: two identical drawer rows
-                // match this expense (e.g. same amount/title seconds
-                // apart, possibly on different shifts). Deleting a
-                // guessed mirror could rewrite the wrong shift, so
-                // refuse and let an ADMIN reconcile manually.
                 if (count($mirrors) > 1) {
                     Database::rollBack();
-                    Response::error('Multiple identical drawer entries match this expense; delete refused to avoid removing the wrong drawer entry. Reconcile the drawer entries manually first.', 409);
+                    Response::error('Multiple identical drawer entries match this expense; void refused to avoid removing the wrong drawer entry. Reconcile the drawer entries manually first.', 409);
                     return;
                 }
                 $mirror = $mirrors[0] ?? null;
-                if ($mirror) {
-                    if ($mirror['shift_status'] !== 'OPEN') {
-                        Database::rollBack();
-                        Response::error('This cash expense belongs to a closed drawer shift; its Z-report cannot be rewritten. Record a correcting entry instead of deleting.', 409);
-                        return;
-                    }
-                    $drawerExpenseId = (int)$mirror['id'];
-                    $shiftId = (int)$mirror['shift_id'];
-                    $pdo->prepare("DELETE FROM drawer_expenses WHERE id = ?")
-                        ->execute([$drawerExpenseId]);
-                    $pdo->prepare(
-                        "UPDATE cash_drawer_shifts
-                         SET drawer_expenses_amount = GREATEST(0, drawer_expenses_amount - ?)
-                         WHERE id = ?"
-                    )->execute([$expense['amount'], $shiftId]);
+            }
+            if ($mirror) {
+                if ($mirror['shift_status'] !== 'OPEN') {
+                    Database::rollBack();
+                    Response::error('This cash expense belongs to a closed drawer shift; its Z-report cannot be rewritten. Record a correcting entry instead of voiding.', 409);
+                    return;
                 }
+                $drawerExpenseId = (int)$mirror['id'];
+                $shiftId = (int)$mirror['shift_id'];
+                $pdo->prepare("DELETE FROM drawer_expenses WHERE id = ?")
+                    ->execute([$drawerExpenseId]);
+                $pdo->prepare(
+                    "UPDATE cash_drawer_shifts
+                     SET drawer_expenses_amount = GREATEST(0, drawer_expenses_amount - ?)
+                     WHERE id = ?"
+                )->execute([$expense['amount'], $shiftId]);
             }
 
-            $pdo->prepare("DELETE FROM expenses WHERE id = ?")->execute([$id]);
+            if ($hasStatus) {
+                $pdo->prepare(
+                    "UPDATE expenses
+                     SET status = 'VOID', voided_at = NOW(), voided_by = ?
+                     WHERE id = ?"
+                )->execute([(int)$session['userId'], $id]);
+            } else {
+                // Pre-039 fallback only; migration 039 ships with
+                // this code and must run on deploy.
+                $pdo->prepare("DELETE FROM expenses WHERE id = ?")->execute([$id]);
+            }
 
-            Auth::logAudit($session['userId'], 'DELETE_EXPENSE', 'Expenses', $id, "Deleted expense ID: {$id} ({$expense['title']}, Rs. " . number_format((float)$expense['amount'], 2) . ")" . ($drawerExpenseId !== null ? "; drawer entry #{$drawerExpenseId} on shift #{$shiftId} removed" : ''), $request->getClientIp());
+            Auth::logAudit($session['userId'], 'VOID_EXPENSE', 'Expenses', $id, "Voided expense ID: {$id} ({$expense['title']}, Rs. " . number_format((float)$expense['amount'], 2) . ")" . ($reason !== null ? ": {$reason}" : '') . ($drawerExpenseId !== null ? "; drawer entry #{$drawerExpenseId} on shift #{$shiftId} removed" : ''), $request->getClientIp());
 
             Database::commit();
         } catch (\Throwable $e) {
             Database::rollBack();
-            error_log('Failed to delete expense: ' . $e->getMessage());
-            Response::error('Unable to delete expense. Please try again.', 500);
+            error_log('Failed to void expense: ' . $e->getMessage());
+            Response::error('Unable to void expense. Please try again.', 500);
             return;
         }
 
         Response::success([
             'id' => $id,
+            'status' => 'VOID',
             'drawer_expense_id' => $drawerExpenseId,
             'shift_id' => $shiftId,
-        ], 'Expense deleted successfully');
+        ], 'Expense voided. It reverses on today in reports; the original day is unchanged.');
+    }
+
+    /**
+     * M-17: true only when the expense row predates migration 024
+     * (the drawer_expense_id link). Post-024 rows always carry the
+     * exact link when mirrored, so the heuristic must never run
+     * for them. Unknown applied_at (fresh install seeded with all
+     * migrations) = not pre-024.
+     */
+    private static function createdBeforeDrawerLink(PDO $pdo, string $createdAt): bool
+    {
+        try {
+            $stmt = $pdo->prepare(
+                "SELECT applied_at FROM schema_migrations
+                 WHERE migration LIKE '024\_%' ORDER BY id ASC LIMIT 1"
+            );
+            $stmt->execute();
+            $appliedAt = $stmt->fetchColumn();
+            if (!$appliedAt) {
+                return false;
+            }
+            return strtotime($createdAt) < strtotime((string)$appliedAt);
+        } catch (\Throwable $e) {
+            return false;
+        }
     }
 }

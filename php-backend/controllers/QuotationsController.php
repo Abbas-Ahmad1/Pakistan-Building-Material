@@ -599,6 +599,7 @@ class QuotationsController
             "SELECT id, selling_price, wholesale_price, status FROM products WHERE id = ?"
         );
         $lines = [];
+        $reservedByProduct = [];
         $linesTotal = 0.0;
         $itemDiscountTotal = 0.0;
         foreach ($items as $it) {
@@ -629,6 +630,31 @@ class QuotationsController
             if (!$isPublic && $tier === 'wholesale' && !Policy::isAdmin($session)) {
                 Response::error('Wholesale price sirf ADMIN de sakta hai. (Wholesale pricing is ADMIN-only.)', 403);
                 return;
+            }
+            // M-23: a staff line that names its price_tier (POS
+            // Estimate beside Confirm Payment) is priced by the
+            // SERVER from the FIFO batches that would be consumed,
+            // exactly like checkout/quote-price. The client unit_price
+            // is ignored for tier lines, so a batch price that differs
+            // from catalog no longer 403s the cashier estimate, and
+            // the estimate total matches the checkout total.
+            if (!$isPublic && in_array($tier, ['retail', 'wholesale'], true)) {
+                $reservedQty = $reservedByProduct[$pId] ?? 0.0;
+                $quote = InventoryBatchHelper::quoteBatchPricing(
+                    $pdo, $pId, $branchId, $qty, $tier,
+                    round((float)$product['selling_price'], 2),
+                    round((float)($product['wholesale_price'] ?? 0), 2),
+                    $reservedQty, false
+                );
+                $reservedByProduct[$pId] = round($reservedQty + $qty, 2);
+                $price = round((float)$quote['weighted_unit_price'], 2);
+                $lineTotal = round((float)$quote['revenue'], 2);
+                $linesTotal = round($linesTotal + $lineTotal, 2);
+                $itemDiscountTotal = round($itemDiscountTotal
+                    + max(0.0, round((float)($it['discount'] ?? 0), 2)), 2);
+                $lines[] = ['product_id' => $pId, 'quantity' => $qty,
+                            'unit_price' => $price, 'line_total' => $lineTotal];
+                continue;
             }
             if ($isPublic || !isset($it['unit_price']) || $it['unit_price'] === ''
                 || (float)$it['unit_price'] <= 0) {
@@ -1221,14 +1247,32 @@ class QuotationsController
                         . '(Cashier discount is capped at 5% of the subtotal; ask an ADMIN to convert this quotation.)'
                     );
                 }
+                $reservedByProduct = [];
                 foreach ($items as $policyItem) {
                     // Wholesale/custom prices are ADMIN-only: any line
                     // not at the current catalog selling price (the
                     // wholesale tier price, a custom price, or a price
                     // from before a catalog change) needs an ADMIN.
-                    if (abs(round((float)$policyItem['unit_price'], 2)
+                    // M-23: a retail BATCH price (server-priced estimate)
+                    // is not a custom price: allow it when it still
+                    // equals the current FIFO batch retail price for
+                    // this branch/quantity, exactly what checkout
+                    // would charge now.
+                    $linePrice = round((float)$policyItem['unit_price'], 2);
+                    if (abs($linePrice
                             - round((float)$policyItem['selling_price'], 2)) > 0.01) {
-                        throw new \Exception('CASHIER_POLICY: Wholesale/custom price wali quotation cashier convert nahi kar sakta; ADMIN se convert karwayein. (Wholesale/custom quotation prices are ADMIN-only; ask an ADMIN to convert this quotation.)');
+                        $pId = (int)$policyItem['product_id'];
+                        $reservedQty = $reservedByProduct[$pId] ?? 0.0;
+                        $batchQuote = InventoryBatchHelper::quoteBatchPricing(
+                            $pdo, $pId, $branchId, (float)$policyItem['quantity'], 'retail',
+                            round((float)$policyItem['selling_price'], 2),
+                            round((float)($policyItem['wholesale_price'] ?? 0), 2),
+                            $reservedQty, false
+                        );
+                        $reservedByProduct[$pId] = round($reservedQty + (float)$policyItem['quantity'], 2);
+                        if (abs($linePrice - round((float)$batchQuote['weighted_unit_price'], 2)) > 0.01) {
+                            throw new \Exception('CASHIER_POLICY: Wholesale/custom price wali quotation cashier convert nahi kar sakta; ADMIN se convert karwayein. (Wholesale/custom quotation prices are ADMIN-only; ask an ADMIN to convert this quotation.)');
+                        }
                     }
                 }
             }
@@ -1258,18 +1302,40 @@ class QuotationsController
                 if ($dueAmount > 0.005 && $canonicalPhone === null) {
                     throw new \Exception('MOBILE_REQUIRED: Udhaar (credit) conversion ke liye customer ka mobile number lazmi hai. Quotation par mobile likhein ya poori payment lein. (Customer mobile number is required for a credit conversion.)');
                 }
-                // B2-03: auto-created khata gets credit_limit 0, the
-                // same default as POS auto-create / the customers
-                // table — conversion no longer silently grants a
-                // Rs. 50,000 limit nobody approved. (In this system
-                // 0 means "no limit set", as in POS; an ADMIN sets a
-                // real limit in Customers when one is wanted.)
-                $insCust = $pdo->prepare("
-                    INSERT INTO customers (name, phone, address, credit_limit, is_walk_in)
-                    VALUES (?, ?, 'From Quotation', 0, 0)
-                ");
-                $insCust->execute([$quote['customer_name'], $canonicalPhone ?? ($quote['customer_phone'] ?: '')]);
-                $custId = (int)$pdo->lastInsertId();
+                if ($canonicalPhone === null) {
+                    // M-03: fully-paid mobile-less conversion resolves
+                    // to the shared walk-in customer. Never insert a
+                    // blank-phone non-walk-in row (repeat conversions
+                    // used to pile them up, bypassing khata identity).
+                    $walkStmt = $pdo->prepare(
+                        'SELECT id FROM customers WHERE is_walk_in = 1 ORDER BY id ASC LIMIT 1 FOR UPDATE'
+                    );
+                    $walkStmt->execute();
+                    $walkId = $walkStmt->fetchColumn();
+                    if ($walkId) {
+                        $custId = (int)$walkId;
+                    } else {
+                        $insWalk = $pdo->prepare("
+                            INSERT INTO customers (name, phone, address, credit_limit, is_walk_in)
+                            VALUES ('Walk-in Customer', NULL, 'From Quotation', 0, 1)
+                        ");
+                        $insWalk->execute();
+                        $custId = (int)$pdo->lastInsertId();
+                    }
+                } else {
+                    // B2-03: auto-created khata gets credit_limit 0, the
+                    // same default as POS auto-create / the customers
+                    // table — conversion no longer silently grants a
+                    // Rs. 50,000 limit nobody approved. (In this system
+                    // 0 means "no limit set", as in POS; an ADMIN sets a
+                    // real limit in Customers when one is wanted.)
+                    $insCust = $pdo->prepare("
+                        INSERT INTO customers (name, phone, address, credit_limit, is_walk_in)
+                        VALUES (?, ?, 'From Quotation', 0, 0)
+                    ");
+                    $insCust->execute([$quote['customer_name'], $canonicalPhone]);
+                    $custId = (int)$pdo->lastInsertId();
+                }
             }
 
             // Lock the customer row (POS lock order: customer before

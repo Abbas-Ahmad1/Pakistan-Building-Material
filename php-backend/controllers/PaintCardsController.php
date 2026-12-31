@@ -7,6 +7,9 @@ use App\Core\Auth;
 use App\Core\Database;
 use App\Core\Idempotency;
 use App\Core\PhoneNumber;
+use App\Core\Policy;
+use App\Core\SupplierPaymentException;
+use App\Core\SupplierPaymentService;
 use App\Core\Request;
 use App\Core\Response;
 use App\Core\SearchHelper;
@@ -464,6 +467,45 @@ class PaintCardsController
                 }
             }
 
+            // M-15 (Abbas decision 2026-12-31): card number stays
+            // optional, so a cashier's paint card payouts are capped
+            // at Rs. 5,000 per day total (shop-local day, ACTIVE
+            // claims only; voided claims free the allowance). The
+            // user row lock serializes concurrent claims. ADMIN
+            // uncapped. Over-cap: clear error, nothing written.
+            if (!$isAdmin) {
+                Policy::lockCashierUserRow($pdo, $session);
+                if ($idempotencyKey !== null) {
+                    $replay = self::findByIdempotencyKey($pdo, 'paint_card_returns', $idempotencyKey);
+                    if ($replay) {
+                        Database::rollBack();
+                        Idempotency::assertHashMatches($replay['idempotency_request_hash'] ?? null, $idempotencyHash);
+                        Response::success(self::returnPayload($replay, true), 'Card return already recorded. Returning the original entry.', 200);
+                        return;
+                    }
+                }
+                $usedStmt = $pdo->prepare(
+                    "SELECT COALESCE(SUM(card_amount), 0) FROM paint_card_returns
+                     WHERE created_by = ? AND status = 'ACTIVE' AND return_date = ?"
+                );
+                $usedStmt->execute([(int)$session['userId'], $today]);
+                $usedToday = round((float)$usedStmt->fetchColumn(), 2);
+                $remaining = round(5000.0 - $usedToday, 2);
+                if ($amount > $remaining + 0.005) {
+                    Database::rollBack();
+                    Response::error(
+                        'Cashier paint card ki roz ki had Rs. 5,000 hai. '
+                        . 'Aaj Rs. ' . number_format($usedToday, 2) . ' diya ja chuka hai, '
+                        . 'sirf Rs. ' . number_format(max(0.0, $remaining), 2) . ' baqi hai. '
+                        . 'Is se zyada ke liye ADMIN se kahein. Nothing was paid. '
+                        . '(Cashier paint card payouts are capped at Rs. 5,000 per day; Rs. '
+                        . number_format(max(0.0, $remaining), 2) . ' remains today. Ask an ADMIN.)',
+                        403
+                    );
+                    return;
+                }
+            }
+
             $shiftId = self::lockOpenShift($pdo, (int)$session['userId'], $branchId);
             if ($shiftId === null) {
                 Database::rollBack();
@@ -768,6 +810,21 @@ class PaintCardsController
             ]);
             $id = (int)$pdo->lastInsertId();
 
+            // M-15: 'Adjusted in Purchase Bill' must reduce the
+            // supplier payable, not only the claim receivable.
+            // Post the supplier allocation in the same transaction
+            // (FIFO to open bills/opening payables, excess advance).
+            $adjustment = null;
+            if ($method === 'Adjusted in Purchase Bill') {
+                $adjustment = SupplierPaymentService::recordPaintAdjustment(
+                    $pdo, $supplierId, $branchId,
+                    $billPurchaseId > 0 ? $billPurchaseId : null,
+                    (int)round($amount * 100), $id,
+                    $billReference !== '' ? $billReference : null,
+                    (int)$session['userId'], $request->getClientIp()
+                );
+            }
+
             Auth::logAudit(
                 (int)$session['userId'],
                 'CREATE_PAINT_CARD_SETTLEMENT',
@@ -791,6 +848,10 @@ class PaintCardsController
                 }
             }
             throw $e;
+        } catch (SupplierPaymentException $e) {
+            Database::rollBack();
+            Response::error($e->getMessage(), $e->status());
+            return;
         } catch (\Throwable $e) {
             Database::rollBack();
             throw $e;
@@ -805,6 +866,9 @@ class PaintCardsController
             'method' => $method,
             'settlement_date' => $settlementDate,
             'claim_outstanding' => round($outstanding - $amount, 2),
+            'supplier_payable_reduced' => $adjustment['allocated_amount'] ?? null,
+            'supplier_advance' => $adjustment['advance_amount'] ?? null,
+            'supplier_payable_balance' => $adjustment['new_balance'] ?? null,
         ], 'Claim receipt recorded.', 201);
     }
 
@@ -862,6 +926,15 @@ class PaintCardsController
                     }
                 }
             }
+            // M-15: reversing an Adjusted settlement also reopens
+            // the supplier payable it reduced (same transaction).
+            if ($row['method'] === 'Adjusted in Purchase Bill') {
+                SupplierPaymentService::reversePaintAdjustment(
+                    $pdo, (int)$row['supplier_id'], $id,
+                    substr($reason, 0, 255), (int)$session['userId'],
+                    $request->getClientIp()
+                );
+            }
             $pdo->prepare(
                 "UPDATE paint_card_claim_settlements
                  SET status = 'REVERSED', reversal_reason = ?,
@@ -885,6 +958,10 @@ class PaintCardsController
                 $request->getClientIp()
             );
             Database::commit();
+        } catch (SupplierPaymentException $e) {
+            Database::rollBack();
+            Response::error($e->getMessage(), $e->status());
+            return;
         } catch (\Throwable $e) {
             Database::rollBack();
             throw $e;

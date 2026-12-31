@@ -234,18 +234,18 @@ export const ExpensesView: React.FC = () => {
   };
 
   const handleDelete = async (id: number) => {
-    if (!window.confirm('Are you sure you want to delete this expense record?')) return;
+    if (!window.confirm('Void this expense? It stays in history and reverses on today in reports.')) return;
     try {
       const res = await apiRequest(`/api/expenses/${id}`, { method: 'DELETE' });
       if (res.success) {
         setPageError(null);
         fetchExpenses();
       } else {
-        setPageError(res.message || 'Failed to delete expense.');
+        setPageError(res.message || 'Failed to void expense.');
       }
     } catch (err) {
-      console.error('Error deleting expense:', err);
-      setPageError('Failed to delete expense.');
+      console.error('Error voiding expense:', err);
+      setPageError('Failed to void expense.');
     }
   };
 
@@ -502,7 +502,12 @@ export const ExpensesView: React.FC = () => {
                     </td>
 
                     <td className="py-3 px-4">
-                      <div className="font-bold text-stone-900">{exp.title}</div>
+                      <div className="font-bold text-stone-900">
+                        {exp.title}
+                        {exp.status === 'VOID' && (
+                          <span className="ml-2 px-2 py-0.5 rounded text-[11px] font-bold bg-stone-200 text-stone-600">VOID</span>
+                        )}
+                      </div>
                       {exp.description && (
                         <div className="text-[11px] text-stone-500 mt-0.5">{exp.description}</div>
                       )}
@@ -535,14 +540,16 @@ export const ExpensesView: React.FC = () => {
 
                     {isAdmin && (
                       <td className="py-3 px-4 text-center">
+                        {exp.status !== 'VOID' && (
                         <button
                           type="button"
                           onClick={() => handleDelete(exp.id)}
                           className="p-2 text-stone-400 hover:text-rose-600 hover:bg-rose-50 rounded transition-colors"
-                          title="Delete Expense"
+                          title="Void Expense"
                         >
                           <Trash2 className="w-4 h-4" />
                         </button>
+                        )}
                       </td>
                     )}
                   </tr>
