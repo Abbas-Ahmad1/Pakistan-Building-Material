@@ -67,8 +67,10 @@ class DashboardController
         // today, so shop money given out is visible on the main
         // dashboard. This is display-only: sale records, profit,
         // chart, P&L and reports keep actual figures. Cashiers see
-        // actual sales and never receive udhaar amounts. VOID loans
-        // and repayments are excluded, so voiding reverses the cut.
+        // actual sales and never receive udhaar amounts. M-04:
+        // voids are dated on voided_at (see queries below), so
+        // voiding reverses the cut on the void day without
+        // restating the original day.
         $todaySalesActual = (float)($todaySalesRow['todaySales'] ?? 0);
         $generalUdhaarGivenToday = 0.0;
         $generalUdhaarRepaidToday = 0.0;
@@ -85,20 +87,40 @@ class DashboardController
                    AND TABLE_NAME IN ('general_loans', 'general_loan_repayments')"
             )->fetchColumn();
             if ($udhaarTableCount === 2) {
+                // M-04 reversal dating: a loan counts as given on
+                // its loan_date even if voided LATER (yesterday's
+                // card never restates); voiding it today is a
+                // reversal TODAY (cash back, like a repayment), so
+                // it subtracts from today's given. Same-day
+                // give+void nets to zero. Repayments mirror this.
                 $givenStmt = $pdo->query(
-                    "SELECT branch_id, COALESCE(SUM(amount), 0) AS total
-                     FROM general_loans
-                     WHERE loan_date = CURDATE() AND status <> 'VOID'
-                     GROUP BY branch_id"
+                    "SELECT branch_id, COALESCE(SUM(net), 0) AS total FROM (
+                        SELECT branch_id, amount AS net FROM general_loans
+                        WHERE loan_date = CURDATE()
+                          AND (status <> 'VOID' OR voided_at IS NULL
+                               OR DATE(voided_at) > CURDATE())
+                        UNION ALL
+                        SELECT branch_id, -amount AS net FROM general_loans
+                        WHERE status = 'VOID' AND voided_at IS NOT NULL
+                          AND DATE(voided_at) = CURDATE()
+                          AND loan_date < CURDATE()
+                     ) g GROUP BY branch_id"
                 );
                 foreach ($givenStmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
                     $udhaarGivenByBranch[(int)$row['branch_id']] = (float)$row['total'];
                 }
                 $repaidStmt = $pdo->query(
-                    "SELECT branch_id, COALESCE(SUM(amount), 0) AS total
-                     FROM general_loan_repayments
-                     WHERE repay_date = CURDATE() AND status = 'ACTIVE'
-                     GROUP BY branch_id"
+                    "SELECT branch_id, COALESCE(SUM(net), 0) AS total FROM (
+                        SELECT branch_id, amount AS net FROM general_loan_repayments
+                        WHERE repay_date = CURDATE()
+                          AND (status = 'ACTIVE' OR voided_at IS NULL
+                               OR DATE(voided_at) > CURDATE())
+                        UNION ALL
+                        SELECT branch_id, -amount AS net FROM general_loan_repayments
+                        WHERE status = 'VOID' AND voided_at IS NOT NULL
+                          AND DATE(voided_at) = CURDATE()
+                          AND repay_date < CURDATE()
+                     ) r GROUP BY branch_id"
                 );
                 foreach ($repaidStmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
                     $udhaarRepaidByBranch[(int)$row['branch_id']] = (float)$row['total'];
@@ -221,20 +243,28 @@ class DashboardController
         if ($scopeBranchId !== null) {
             $custStmt = $pdo->prepare("
                 SELECT
-                    (SELECT COUNT(*) FROM customers) as totalCustomers,
+                    (SELECT COUNT(DISTINCT customer_id) FROM (
+                        SELECT customer_id FROM sales WHERE branch_id = ?
+                        UNION
+                        SELECT customer_id FROM customer_opening_receivables WHERE branch_id = ?
+                     ) branch_customers) as totalCustomers,
                     COALESCE((SELECT SUM(due_amount) FROM sales WHERE branch_id = ? AND status = 'COMPLETED'), 0)
                     + COALESCE((SELECT SUM(remaining_amount) FROM customer_opening_receivables WHERE branch_id = ?), 0)
                     as customerOutstandingBalance
             ");
-            $custStmt->execute([$scopeBranchId, $scopeBranchId]);
+            $custStmt->execute([$scopeBranchId, $scopeBranchId, $scopeBranchId, $scopeBranchId]);
             $supStmt = $pdo->prepare("
                 SELECT
-                    (SELECT COUNT(*) FROM suppliers) as totalSuppliers,
+                    (SELECT COUNT(DISTINCT supplier_id) FROM (
+                        SELECT supplier_id FROM purchases WHERE branch_id = ?
+                        UNION
+                        SELECT supplier_id FROM supplier_opening_payables WHERE branch_id = ?
+                     ) branch_suppliers) as totalSuppliers,
                     COALESCE((SELECT SUM(due_amount) FROM purchases WHERE branch_id = ?), 0)
                     + COALESCE((SELECT SUM(remaining_amount) FROM supplier_opening_payables WHERE branch_id = ?), 0)
                     as supplierPayableBalance
             ");
-            $supStmt->execute([$scopeBranchId, $scopeBranchId]);
+            $supStmt->execute([$scopeBranchId, $scopeBranchId, $scopeBranchId, $scopeBranchId]);
         } else {
             $custStmt = $pdo->query("
                 SELECT COUNT(*) as totalCustomers,
@@ -395,10 +425,13 @@ class DashboardController
                 COALESCE((SELECT SUM(amount) FROM expenses
                           WHERE branch_id = b.id AND expense_date >= DATE_FORMAT(CURDATE(), '%Y-%m-01')), 0) AS month_expenses
             FROM branches b
-            " . ($isCashier ? "WHERE b.id = :own_branch" : "") . "
+            " . ($scopeBranchId !== null ? "WHERE b.id = :scope_branch" : "") . "
             ORDER BY b.id ASC
         ");
-        $breakdownStmt->execute($isCashier ? [':own_branch' => $scopeBranchId] : []);
+        // M-14: a selected branch scopes the breakdown to that
+        // branch so its rows sum to the cards above; all-branches
+        // keeps every row. (Cashier scope is always own branch.)
+        $breakdownStmt->execute($scopeBranchId !== null ? [':scope_branch' => $scopeBranchId] : []);
         $branchBreakdown = [];
         foreach ($breakdownStmt->fetchAll(PDO::FETCH_ASSOC) as $b) {
             // Same General Udhaar cut per branch (ADMIN only) so

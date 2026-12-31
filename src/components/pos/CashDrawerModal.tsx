@@ -295,6 +295,7 @@ export const CashDrawerModal: React.FC<CashDrawerModalProps> = ({
         setSuccessMsg(res.message || 'Shift closed successfully.');
         setPrintedShift({
           ...activeShift,
+          ...(res.data as any),
           id: res.data.shift_id,
           shift_code: res.data.shift_code,
           status: 'CLOSED',

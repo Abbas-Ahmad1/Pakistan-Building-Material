@@ -16,9 +16,9 @@ import { idempotencyKeyFor, IdempotencyRef } from '../utils/idempotency';
 // amanat and pays it out from the drawer; it is not shop income.
 
 interface Summary {
-  collected_today: number;
-  collected_month: number;
-  collected_total: number;
+  billed_today: number;
+  billed_month: number;
+  billed_total: number;
   paid_today: number;
   paid_month: number;
   paid_total: number;
@@ -53,9 +53,9 @@ export const LoadingFeesView: React.FC = () => {
   const isAdmin = user?.role === 'ADMIN';
 
   const [summary, setSummary] = useState<Summary>({
-    collected_today: 0,
-    collected_month: 0,
-    collected_total: 0,
+    billed_today: 0,
+    billed_month: 0,
+    billed_total: 0,
     paid_today: 0,
     paid_month: 0,
     paid_total: 0,
@@ -186,10 +186,10 @@ export const LoadingFeesView: React.FC = () => {
   };
 
   const cards = [
-    { label: 'Collected Today', value: summary.collected_today },
+    { label: 'Billed Today', value: summary.billed_today },
     { label: 'Paid to Mazdoor Today', value: summary.paid_today },
     { label: 'Balance Payable', value: summary.balance_payable },
-    { label: 'This Month Collected', value: summary.collected_month },
+    { label: 'This Month Billed', value: summary.billed_month },
   ];
 
   return (
@@ -237,7 +237,7 @@ export const LoadingFeesView: React.FC = () => {
         ))}
       </div>
       <p className="text-[11px] text-stone-500">
-        Total collected {rs(summary.collected_total)} · Total paid to mazdoor {rs(summary.paid_total)} ·
+        Total billed {rs(summary.billed_total)} · Total paid to mazdoor {rs(summary.paid_total)} ·
         This month paid {rs(summary.paid_month)}
       </p>
 
@@ -316,14 +316,14 @@ export const LoadingFeesView: React.FC = () => {
       {/* Fee entries from bills */}
       <div className="bg-white rounded-xl border border-stone-200 shadow-xs overflow-hidden">
         <div className="p-4 bg-[#ead9bd] border-b border-amber-300/70 border-l-4 border-l-amber-700 text-stone-900">
-          <h2 className="font-bold text-sm">Loading Fee Collected on Bills</h2>
-          <p className="text-[11px] text-stone-600">Recent bills where the customer paid a loading fee.</p>
+          <h2 className="font-bold text-sm">Loading Fee Billed on Bills</h2>
+          <p className="text-[11px] text-stone-600">Recent bills with a loading fee (billed basis: counts even if the customer has not paid yet).</p>
         </div>
         {isLoading ? (
           <div className="py-10 text-center text-stone-400 text-xs">Loading...</div>
         ) : entries.length === 0 ? (
           <div className="py-10 text-center text-stone-400 text-xs px-4">
-            No loading fee collected yet. When a bill includes a loading fee, it will appear here.
+            No loading fee billed yet. When a bill includes a loading fee, it will appear here.
           </div>
         ) : (
           <div className="overflow-x-auto max-w-full">

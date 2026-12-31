@@ -274,7 +274,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ onNavigate }) => {
           <StatCard
             title="Customer Credit Due"
             value={formatCurrency(metrics?.customerOutstandingBalance || 0)}
-            subtitle={`${metrics?.totalCustomers || 0} registered customers (all branches)`}
+            subtitle={`${metrics?.totalCustomers || 0} customers${isAdmin && selectedBranch === 'all' ? ' (all branches)' : ' (selected branch)'}`}
             icon={Users}
             variant="warning"
           />
@@ -282,7 +282,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ onNavigate }) => {
           <StatCard
             title="Supplier Payables"
             value={formatCurrency(metrics?.supplierPayableBalance || 0)}
-            subtitle={`${metrics?.totalSuppliers || 0} suppliers (all branches)`}
+            subtitle={`${metrics?.totalSuppliers || 0} suppliers${isAdmin && selectedBranch === 'all' ? ' (all branches)' : ' (selected branch)'}`}
             icon={Truck}
             variant="danger"
           />

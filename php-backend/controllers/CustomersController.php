@@ -1041,6 +1041,19 @@ class CustomersController
             $isVoidCheckout = $row['branch_id'] === null
                 && ($row['sale_status'] ?? '') === 'VOID';
             $amountCents = self::decimalToCents((string)$row['amount']);
+            // M-01: a loading-fee-reduction Store Credit is advance
+            // money, but the invoice debit above already uses the
+            // REDUCED grand_total and the original checkout payment
+            // still credits in full — crediting this row too would
+            // count the reduction twice and break reconciliation by
+            // exactly the credit. It still counts as branch advance
+            // below; only the ledger credit is zero. (Sales-return
+            // Store Credit keeps its credit: that invoice debit
+            // stays gross.)
+            $isLoadingFeeStoreCredit =
+                strcasecmp(trim((string)$row['payment_method']), 'Store Credit') === 0
+                && str_starts_with((string)($row['notes'] ?? ''),
+                    'Khata credit from loading fee reduction on invoice #');
             // Advance is branch settlement money only: NULL-branch checkout
             // payments paid their own invoice and are never advance.
             if (!$isReversed && $row['branch_id'] !== null) {
@@ -1053,7 +1066,8 @@ class CustomersController
                 'date' => substr((string)$row['payment_date'], 0, 10),
                 'original_date_unknown' => false,
                 'debit_cents' => 0,
-                'credit_cents' => ($isReversed || $isVoidCheckout) ? 0 : $amountCents,
+                'credit_cents' => ($isReversed || $isVoidCheckout || $isLoadingFeeStoreCredit)
+                    ? 0 : $amountCents,
                 'due_amount' => null,
                 'payment_status' => (string)($row['status'] ?? 'COMPLETED'),
                 'status' => $isVoidCheckout ? 'VOID' : (string)($row['status'] ?? 'COMPLETED'),
@@ -1061,7 +1075,10 @@ class CustomersController
                 'notes' => trim(($isReversed
                         ? 'Reversed payment' . ($row['reversal_reason'] ? ': ' . $row['reversal_reason'] : '') . '. '
                         : ($isVoidCheckout ? 'Refunded: sale voided. ' : ''))
-                    . (string)($row['notes'] ?? '')),
+                    . (string)($row['notes'] ?? '')
+                    . ($isLoadingFeeStoreCredit
+                        ? ' Advance from the fee reduction; the reduced invoice total already reflects it, so no separate ledger credit.'
+                        : '')),
                 'type' => 'PAYMENT',
                 'payment_id' => (int)$row['id'],
                 'reversal_reason' => $row['reversal_reason'] ?? null,

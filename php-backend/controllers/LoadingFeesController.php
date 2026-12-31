@@ -73,15 +73,20 @@ class LoadingFeesController
         $branchSql = $branchScope !== null ? ' AND branch_id = ?' : '';
         $bindings = $branchScope !== null ? [$branchScope] : [];
 
+        // M-02: these are BILLED fees (non-void bills, billed
+        // basis per owner decision), not cash collected — a bill
+        // the customer has not paid yet still counts. The month
+        // figure is capped at today so future-dated bills never
+        // inflate it.
         $collected = $pdo->prepare(
             "SELECT
                 COALESCE(SUM(CASE WHEN DATE(sale_date) = ? THEN loading_fee ELSE 0 END), 0) AS today,
-                COALESCE(SUM(CASE WHEN DATE(sale_date) >= ? THEN loading_fee ELSE 0 END), 0) AS month,
+                COALESCE(SUM(CASE WHEN DATE(sale_date) >= ? AND DATE(sale_date) <= ? THEN loading_fee ELSE 0 END), 0) AS month,
                 COALESCE(SUM(loading_fee), 0) AS total
              FROM sales
              WHERE status <> 'VOID' AND COALESCE(loading_fee, 0) > 0" . $branchSql
         );
-        $collected->execute(array_merge([$today, $monthStart], $bindings));
+        $collected->execute(array_merge([$today, $monthStart, $today], $bindings));
         $c = $collected->fetch(PDO::FETCH_ASSOC);
 
         $paid = ['today' => 0.0, 'month' => 0.0, 'total' => 0.0];
@@ -92,12 +97,12 @@ class LoadingFeesController
             $paidStmt = $pdo->prepare(
                 "SELECT
                     COALESCE(SUM(CASE WHEN payment_date = ? THEN amount ELSE 0 END), 0) AS today,
-                    COALESCE(SUM(CASE WHEN payment_date >= ? THEN amount ELSE 0 END), 0) AS month,
+                    COALESCE(SUM(CASE WHEN payment_date >= ? AND payment_date <= ? THEN amount ELSE 0 END), 0) AS month,
                     COALESCE(SUM(amount), 0) AS total
                  FROM loading_fee_payments
                  WHERE status = 'ACTIVE'" . $branchSql
             );
-            $paidStmt->execute(array_merge([$today, $monthStart], $bindings));
+            $paidStmt->execute(array_merge([$today, $monthStart, $today], $bindings));
             $p = $paidStmt->fetch(PDO::FETCH_ASSOC);
             $paid = [
                 'today' => (float)$p['today'],
@@ -107,6 +112,10 @@ class LoadingFeesController
         }
 
         return [
+            'billed_today' => round((float)$c['today'], 2),
+            'billed_month' => round((float)$c['month'], 2),
+            'billed_total' => round((float)$c['total'], 2),
+            // Legacy aliases (same billed figures).
             'collected_today' => round((float)$c['today'], 2),
             'collected_month' => round((float)$c['month'], 2),
             'collected_total' => round((float)$c['total'], 2),

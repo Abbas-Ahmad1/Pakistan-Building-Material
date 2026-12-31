@@ -51,6 +51,26 @@ export const ShiftThermalSlip: React.FC<ShiftThermalSlipProps> = ({ shift, setti
   const expenses = shift.expenses || [];
   const totalExpenses = Number(shift.drawer_expenses_amount || shift.runningMetrics?.total_expenses || expenses.reduce((s, e) => s + Number(e.amount || 0), 0));
   
+  // M-12: every expected-cash term the backend used, printed
+  // when non-zero so the slip arithmetic foots to EXPECTED
+  // DRAWER CASH exactly (DrawerCashHelper formula).
+  const termLines: { label: string; amount: number }[] = [
+    { label: '(-) Settlement Allocations on Cash Sales', amount: -Number(shift.settlement_allocations_on_cash_sales_amount || 0) },
+    { label: '(+) Khata Cash Received', amount: Number(shift.customer_cash_payments_amount || 0) },
+    { label: '(-) Khata Payment Reversals Paid Back', amount: -Number(shift.reversal_cash_out_amount || 0) },
+    { label: '(-) Supplier Cash Payments', amount: -Number(shift.supplier_cash_payments_amount || 0) },
+    { label: '(+) Supplier Payment Reversals Received', amount: Number(shift.supplier_reversal_cash_in_amount || 0) },
+    { label: '(-) Paint Card Cash Paid', amount: -Number(shift.paint_card_cash_out_amount || 0) },
+    { label: '(+) Paint Claim Cash Received', amount: Number(shift.paint_card_claim_cash_in_amount || 0) },
+    { label: '(-) Paint Claim Reversals Paid Back', amount: -Number(shift.paint_card_reversal_cash_out_amount || 0) },
+    { label: '(-) Hawala Cash Paid', amount: -Number(shift.hawala_cash_out_amount || 0) },
+    { label: '(+) Hawala Client Cash Received', amount: Number(shift.hawala_client_cash_in_amount || 0) },
+    { label: '(-) Hawala Fund Reversals Paid Back', amount: -Number(shift.hawala_reversal_cash_out_amount || 0) },
+    { label: '(-) Mazdoor Loading Fee Paid', amount: -Number(shift.loading_fee_cash_out_amount || 0) },
+    { label: '(-) General Udhaar Given', amount: -Number(shift.general_udhaar_cash_out_amount || 0) },
+    { label: '(+) General Udhaar Repaid', amount: Number(shift.general_udhaar_cash_in_amount || 0) },
+  ].filter((line) => Math.abs(line.amount) > 0.004);
+
   const expectedCash = Number(shift.expected_closing_cash ?? (openingBalance + cashSales - cashRefunds - totalExpenses));
   const actualCash = Number(shift.actual_closing_cash ?? expectedCash);
   const difference = Number(shift.cash_difference ?? (actualCash - expectedCash));
@@ -163,6 +183,13 @@ export const ShiftThermalSlip: React.FC<ShiftThermalSlipProps> = ({ shift, setti
                 <span>(+) Cash Sales Collected:</span>
                 <span>{currency} {cashSales.toLocaleString()}</span>
               </div>
+
+              {termLines.map((line) => (
+                <div key={line.label} className={`flex justify-between font-medium ${line.amount < 0 ? 'text-rose-700' : 'text-emerald-800'}`}>
+                  <span>{line.label}:</span>
+                  <span>{line.amount < 0 ? '-' : ''}{currency} {Math.abs(line.amount).toLocaleString()}</span>
+                </div>
+              ))}
 
               {cashRefunds > 0 && (
                 <div className="flex justify-between font-medium text-rose-700">

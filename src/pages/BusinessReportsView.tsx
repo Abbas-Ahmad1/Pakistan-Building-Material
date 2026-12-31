@@ -58,7 +58,8 @@ export const BusinessReportsView: React.FC = () => {
   // refund fields below can be read defensively with ?? 0 even if an
   // older backend omits them. Net Cash Movement reconciles as:
   // checkout_cash_received - void_cash_refund - sales_return_cash_refund
-  // + khata_cash_received - supplier_cash_paid - cash_expenses
+  // + khata_cash_received - supplier_cash_paid
+  // - (cash_expenses - bypass_cash_expenses)
   // - paint_card_cash_out + paint_card_claim_cash_received
   // - hawala_cash_out + hawala_client_cash_received
   // (ReportsController::daily), so every cash term must be shown.
@@ -75,6 +76,7 @@ export const BusinessReportsView: React.FC = () => {
     { label: 'Supplier Cash Paid', key: 'supplier_cash_paid', money: true },
     { label: 'Expenses Total', key: 'expenses_total', money: true },
     { label: 'Cash Expenses', key: 'cash_expenses', money: true },
+    { label: 'Bypass Cash Expenses (not in net)', key: 'bypass_cash_expenses', money: true },
     { label: 'Paint Card Cash Paid (−)', key: 'paint_card_cash_out', money: true },
     { label: 'Paint Claim Cash Received', key: 'paint_card_claim_cash_received', money: true },
     { label: 'Paint Claim Bank Received', key: 'paint_card_claim_bank_received', money: true },

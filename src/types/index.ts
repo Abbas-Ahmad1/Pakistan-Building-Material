@@ -236,6 +236,9 @@ export interface DailyBranchReportRow {
   supplier_cash_paid: number;
   expenses_total: number;
   cash_expenses: number;
+  // M-04: ADMIN drawer-bypass cash expenses, own line, excluded
+  // from net_cash_movement.
+  bypass_cash_expenses?: number;
   // Paint/hawala cash terms enter net_cash_movement; bank columns
   // are separate and never do. Optional for older backends.
   paint_card_cash_out?: number;
@@ -990,6 +993,21 @@ export interface CashDrawerShift {
   total_sales_amount: number;
   cash_refunds_amount: number;
   drawer_expenses_amount: number;
+  // M-12: every expected-cash term, so the Z-report slip foots.
+  customer_cash_payments_amount?: number;
+  reversal_cash_out_amount?: number;
+  supplier_cash_payments_amount?: number;
+  supplier_reversal_cash_in_amount?: number;
+  settlement_allocations_on_cash_sales_amount?: number;
+  paint_card_cash_out_amount?: number;
+  paint_card_claim_cash_in_amount?: number;
+  paint_card_reversal_cash_out_amount?: number;
+  hawala_cash_out_amount?: number;
+  hawala_client_cash_in_amount?: number;
+  hawala_reversal_cash_out_amount?: number;
+  loading_fee_cash_out_amount?: number;
+  general_udhaar_cash_out_amount?: number;
+  general_udhaar_cash_in_amount?: number;
   expected_closing_cash: number;
   actual_closing_cash?: number | null;
   cash_difference?: number | null;

@@ -215,13 +215,26 @@ class ReportsController
             $memoBranchSql = ' AND branch_id = :b_id';
             $memoBindings[':b_id'] = $branchId;
         }
+        // M-04: billed/paid memo figures are event-dated like the
+        // rest of P&L — a later void reverses in the void period,
+        // never restating the original period.
         $billedStmt = $pdo->prepare(
             "SELECT COALESCE(SUM(COALESCE(loading_fee, 0)), 0) FROM sales
-             WHERE status <> 'VOID' AND sale_date >= :d_from AND sale_date < :d_to"
+             WHERE sale_date >= :d_from AND sale_date < :d_to
+               AND (status <> 'VOID' OR voided_at IS NULL OR voided_at >= :d_to2)"
             . $memoBranchSql
         );
-        $billedStmt->execute($memoBindings);
+        $billedStmt->execute(array_merge($memoBindings, [':d_to2' => self::dayAfter($dateTo)]));
         $loadingBilled = round((float)$billedStmt->fetchColumn(), 2);
+        $billedVoidStmt = $pdo->prepare(
+            "SELECT COALESCE(SUM(COALESCE(loading_fee, 0)), 0) FROM sales
+             WHERE status = 'VOID' AND voided_at IS NOT NULL
+               AND voided_at >= :d_from AND voided_at < :d_to
+               AND sale_date < :d_from2"
+            . $memoBranchSql
+        );
+        $billedVoidStmt->execute(array_merge($memoBindings, [':d_from2' => $dateFrom]));
+        $loadingBilled = round($loadingBilled - (float)$billedVoidStmt->fetchColumn(), 2);
 
         $loadingPaid = 0.00;
         $loadingAllPaid = 0.00;
@@ -231,11 +244,21 @@ class ReportsController
         if ($loadingTableExists) {
             $paidStmt = $pdo->prepare(
                 "SELECT COALESCE(SUM(amount), 0) FROM loading_fee_payments
-                 WHERE status = 'ACTIVE' AND payment_date >= :d_from AND payment_date < :d_to"
+                 WHERE payment_date >= :d_from AND payment_date < :d_to
+                   AND (status = 'ACTIVE' OR voided_at IS NULL OR voided_at >= :d_to2)"
                 . $memoBranchSql
             );
-            $paidStmt->execute($memoBindings);
+            $paidStmt->execute(array_merge($memoBindings, [':d_to2' => self::dayAfter($dateTo)]));
             $loadingPaid = round((float)$paidStmt->fetchColumn(), 2);
+            $paidVoidStmt = $pdo->prepare(
+                "SELECT COALESCE(SUM(amount), 0) FROM loading_fee_payments
+                 WHERE status = 'VOID' AND voided_at IS NOT NULL
+                   AND voided_at >= :d_from AND voided_at < :d_to
+                   AND payment_date < :d_from2"
+                . $memoBranchSql
+            );
+            $paidVoidStmt->execute(array_merge($memoBindings, [':d_from2' => $dateFrom]));
+            $loadingPaid = round($loadingPaid - (float)$paidVoidStmt->fetchColumn(), 2);
 
             $allPaidStmt = $pdo->prepare(
                 "SELECT COALESCE(SUM(amount), 0) FROM loading_fee_payments
@@ -836,6 +859,7 @@ class ReportsController
             'sales_return_cash_refund',
             'khata_received', 'khata_cash_received', 'supplier_payments_paid',
             'supplier_cash_paid', 'expenses_total', 'cash_expenses',
+            'bypass_cash_expenses',
             'paint_card_cash_out', 'paint_card_claim_cash_received',
             'paint_card_claim_bank_received',
             'hawala_cash_out', 'hawala_client_cash_received',
@@ -974,6 +998,24 @@ class ReportsController
             $add($r['branch_id'], 'expenses_total', $cents($r['t']));
             $add($r['branch_id'], 'cash_expenses', $cents($r['cash_t']));
         }
+        // M-04: ADMIN drawer-bypass cash expenses (backdated /
+        // no-shift, reason recorded) never left a drawer that
+        // day, so they are their own line and stay OUT of
+        // net_cash_movement below instead of distorting it.
+        // Guarded: column arrives with migration 035.
+        try {
+            foreach ($run("SELECT branch_id, COALESCE(SUM(amount),0) AS t
+                            FROM expenses
+                            WHERE payment_method = 'Cash'
+                              AND drawer_bypass_reason IS NOT NULL
+                              AND drawer_bypass_reason <> ''
+                              AND expense_date >= ? AND expense_date < ?
+                            GROUP BY branch_id") as $r) {
+                $add($r['branch_id'], 'bypass_cash_expenses', $cents($r['t']));
+            }
+        } catch (\Throwable $e) {
+            // Pre-035 database: no bypass column, term absent.
+        }
 
         // Paint card claims (migration 025, BIZ-04): dated, branch-
         // scoped versions of the drawer terms — ACTIVE payouts are
@@ -981,11 +1023,24 @@ class ReportsController
         // on settlement_date. Guarded like opening balances below so a
         // pre-025 database still gets its daily report.
         try {
+            // M-04: payout counts on return_date even if voided
+            // later; the void reverses on voided_at. Same-day
+            // payout+void nets zero.
             foreach ($run("SELECT branch_id, COALESCE(SUM(card_amount),0) AS t
                             FROM paint_card_returns
-                            WHERE status = 'ACTIVE' AND return_date = ?
-                            GROUP BY branch_id", [$date]) as $r) {
+                            WHERE return_date = ?
+                              AND (status = 'ACTIVE' OR voided_at IS NULL
+                                   OR DATE(voided_at) > ?)
+                            GROUP BY branch_id", [$date, $date]) as $r) {
                 $add($r['branch_id'], 'paint_card_cash_out', $cents($r['t']));
+            }
+            foreach ($run("SELECT branch_id, COALESCE(SUM(card_amount),0) AS t
+                            FROM paint_card_returns
+                            WHERE status = 'VOID' AND voided_at IS NOT NULL
+                              AND voided_at >= ? AND voided_at < ?
+                              AND return_date < ?
+                            GROUP BY branch_id", [$date, $dateNext, $date]) as $r) {
+                $add($r['branch_id'], 'paint_card_cash_out', -$cents($r['t']));
             }
             // Receipts count on settlement_date whatever their
             // current status; BIZ-16 reversals subtract on
@@ -1019,9 +1074,19 @@ class ReportsController
         try {
             foreach ($run("SELECT branch_id, COALESCE(SUM(amount),0) AS t
                             FROM hawala_payments
-                            WHERE status = 'ACTIVE' AND payment_date = ?
-                            GROUP BY branch_id", [$date]) as $r) {
+                            WHERE payment_date = ?
+                              AND (status = 'ACTIVE' OR voided_at IS NULL
+                                   OR DATE(voided_at) > ?)
+                            GROUP BY branch_id", [$date, $date]) as $r) {
                 $add($r['branch_id'], 'hawala_cash_out', $cents($r['t']));
+            }
+            foreach ($run("SELECT branch_id, COALESCE(SUM(amount),0) AS t
+                            FROM hawala_payments
+                            WHERE status = 'VOID' AND voided_at IS NOT NULL
+                              AND voided_at >= ? AND voided_at < ?
+                              AND payment_date < ?
+                            GROUP BY branch_id", [$date, $dateNext, $date]) as $r) {
+                $add($r['branch_id'], 'hawala_cash_out', -$cents($r['t']));
             }
             foreach ($run("SELECT branch_id,
                                   COALESCE(SUM(CASE WHEN method = 'Cash' THEN amount ELSE 0 END),0) AS cash_t,
@@ -1062,9 +1127,19 @@ class ReportsController
         try {
             foreach ($run("SELECT branch_id, COALESCE(SUM(amount),0) AS t
                             FROM loading_fee_payments
-                            WHERE status = 'ACTIVE' AND payment_date = ?
-                            GROUP BY branch_id", [$date]) as $r) {
+                            WHERE payment_date = ?
+                              AND (status = 'ACTIVE' OR voided_at IS NULL
+                                   OR DATE(voided_at) > ?)
+                            GROUP BY branch_id", [$date, $date]) as $r) {
                 $add($r['branch_id'], 'loading_fee_cash_out', $cents($r['t']));
+            }
+            foreach ($run("SELECT branch_id, COALESCE(SUM(amount),0) AS t
+                            FROM loading_fee_payments
+                            WHERE status = 'VOID' AND voided_at IS NOT NULL
+                              AND voided_at >= ? AND voided_at < ?
+                              AND payment_date < ?
+                            GROUP BY branch_id", [$date, $dateNext, $date]) as $r) {
+                $add($r['branch_id'], 'loading_fee_cash_out', -$cents($r['t']));
             }
         } catch (\Throwable $e) {
             // Pre-036 database: loading term simply absent.
@@ -1074,17 +1149,39 @@ class ReportsController
         // loan_date, repayment cash in on repay_date, same drawer
         // terms. Neither is sale/expense/profit.
         try {
+            // M-04: given/repaid count on their own date even if
+            // voided later; the void reverses on voided_at.
             foreach ($run("SELECT branch_id, COALESCE(SUM(amount),0) AS t
                             FROM general_loans
-                            WHERE status <> 'VOID' AND loan_date = ?
-                            GROUP BY branch_id", [$date]) as $r) {
+                            WHERE loan_date = ?
+                              AND (status <> 'VOID' OR voided_at IS NULL
+                                   OR DATE(voided_at) > ?)
+                            GROUP BY branch_id", [$date, $date]) as $r) {
                 $add($r['branch_id'], 'general_udhaar_cash_out', $cents($r['t']));
             }
             foreach ($run("SELECT branch_id, COALESCE(SUM(amount),0) AS t
+                            FROM general_loans
+                            WHERE status = 'VOID' AND voided_at IS NOT NULL
+                              AND voided_at >= ? AND voided_at < ?
+                              AND loan_date < ?
+                            GROUP BY branch_id", [$date, $dateNext, $date]) as $r) {
+                $add($r['branch_id'], 'general_udhaar_cash_out', -$cents($r['t']));
+            }
+            foreach ($run("SELECT branch_id, COALESCE(SUM(amount),0) AS t
                             FROM general_loan_repayments
-                            WHERE status = 'ACTIVE' AND repay_date = ?
-                            GROUP BY branch_id", [$date]) as $r) {
+                            WHERE repay_date = ?
+                              AND (status = 'ACTIVE' OR voided_at IS NULL
+                                   OR DATE(voided_at) > ?)
+                            GROUP BY branch_id", [$date, $date]) as $r) {
                 $add($r['branch_id'], 'general_udhaar_cash_in', $cents($r['t']));
+            }
+            foreach ($run("SELECT branch_id, COALESCE(SUM(amount),0) AS t
+                            FROM general_loan_repayments
+                            WHERE status = 'VOID' AND voided_at IS NOT NULL
+                              AND voided_at >= ? AND voided_at < ?
+                              AND repay_date < ?
+                            GROUP BY branch_id", [$date, $dateNext, $date]) as $r) {
+                $add($r['branch_id'], 'general_udhaar_cash_in', -$cents($r['t']));
             }
         } catch (\Throwable $e) {
             // Pre-038 database: udhaar terms simply absent.
@@ -1116,7 +1213,8 @@ class ReportsController
             $row['net_cash_movement'] = $row['checkout_cash_received']
                 - $row['void_cash_refund'] - $row['sales_return_cash_refund']
                 + $row['khata_cash_received'] - $row['supplier_cash_paid']
-                - $row['cash_expenses'] - $row['paint_card_cash_out']
+                - ($row['cash_expenses'] - $row['bypass_cash_expenses'])
+                - $row['paint_card_cash_out']
                 + $row['paint_card_claim_cash_received']
                 - $row['hawala_cash_out']
                 + $row['hawala_client_cash_received']

@@ -847,6 +847,15 @@ class SalesController
                     throw new \Exception("Invalid discount for '{$prod['name']}'.");
                 }
                 $lineTotal = round($lineRevenue - $discount, 2);
+                // M-26: a zero-revenue line bills stock at Rs. 0 and
+                // bypasses the discount cap. Cashiers are refused;
+                // ADMIN may still bill a free/zero-price line.
+                if ($lineTotal <= 0.005 && !Policy::isAdmin($session)) {
+                    throw new \Exception(
+                        "ZERO_PRICE: '{$prod['name']}' ki price Rs. 0 hai. Cashier zero-price sale nahi kar sakta; ADMIN se kahein. "
+                        . '(Zero-price lines are ADMIN-only.)'
+                    );
+                }
                 $subtotal = round(($subtotal ?? 0) + $lineRevenue, 2);
 
                 // Client-sent unit_cost is ignored; exact COGS is set
@@ -962,7 +971,10 @@ class SalesController
             }
             $taxRateStmt = $pdo->query("SELECT `value` FROM settings WHERE `key` = 'tax_rate' LIMIT 1");
             $taxRate = max(0.00, (float)($taxRateStmt ? $taxRateStmt->fetchColumn() : 0));
-            $taxAmount = $taxRate > 0 ? round($grandTotal * $taxRate / (100 + $taxRate), 2) : 0.00;
+            // M-22: the loading fee is mazdoor amanat, never taxed.
+            // Included-tax portion is on goods value only.
+            $taxBase = max(0.00, round($grandTotal - $loadingFee, 2));
+            $taxAmount = $taxRate > 0 ? round($taxBase * $taxRate / (100 + $taxRate), 2) : 0.00;
             if ($paidAmount > $grandTotal + 0.01) {
                 throw new \Exception('Paid amount cannot exceed the sale total.');
             }
@@ -1126,8 +1138,13 @@ class SalesController
                     throw new \Exception("Price mismatch for '{$pi['product_name']}': batch prices changed during checkout. Please retry.");
                 }
 
-                $actualUnitCost = $consumption['effective_unit_cost'] > 0 ? $consumption['effective_unit_cost'] : $pi['unit_cost'];
-                $actualLineCost = $consumption['cogs'] > 0 ? $consumption['cogs'] : round($pi['quantity'] * $actualUnitCost, 2);
+                // M-27: COGS comes from the actual consumed layers
+                // only. A zero-cost/unknown-cost batch has COGS 0;
+                // never invent cost at the catalog purchase price
+                // (that understated profit and disagreed with the
+                // batch quote).
+                $actualUnitCost = (float)$consumption['effective_unit_cost'];
+                $actualLineCost = round((float)$consumption['cogs'], 2);
                 // BIZ-18: net of the allocated order discount.
                 $actualLineProfit = round(
                     $pi['line_total'] - ($pi['order_discount_allocated'] ?? 0.00) - $actualLineCost, 2);
@@ -1364,7 +1381,7 @@ class SalesController
                 }
             }
             $msg = $e->getMessage();
-            foreach (['MOBILE_REQUIRED:', 'CUSTOMER_NAME_REQUIRED:'] as $prefix) {
+            foreach (['MOBILE_REQUIRED:', 'CUSTOMER_NAME_REQUIRED:', 'ZERO_PRICE:'] as $prefix) {
                 if (str_contains($msg, $prefix)) {
                     Response::error(trim(str_replace($prefix, '', $msg)), 422);
                     return;
@@ -1889,6 +1906,60 @@ class SalesController
         ];
     }
 
+    /**
+     * M-02: Balance Payable (billed fees on non-void bills minus
+     * ACTIVE mazdoor payments, billed basis per owner decision)
+     * must never go negative silently. Returns a clear error
+     * message when removing $reduction of billed fee from the
+     * branch would drive it below zero — i.e. the mazdoor has
+     * already been paid against fees that would disappear — or
+     * null when the change is safe. Locks the branch row so a
+     * concurrent mazdoor payment cannot race the check (the
+     * payment endpoint locks the same row).
+     */
+    private static function loadingPayableBlocker(
+        PDO $pdo, ?int $branchId, float $reduction, string $action
+    ): ?string {
+        if ($branchId === null || $reduction <= 0.005) {
+            return null;
+        }
+        $branchStmt = $pdo->prepare('SELECT id FROM branches WHERE id = ? FOR UPDATE');
+        $branchStmt->execute([$branchId]);
+        if (!$branchStmt->fetchColumn()) {
+            return null;
+        }
+        $billedStmt = $pdo->prepare(
+            "SELECT COALESCE(SUM(COALESCE(loading_fee, 0)), 0) FROM sales
+             WHERE branch_id = ? AND status <> 'VOID'"
+        );
+        $billedStmt->execute([$branchId]);
+        $billed = round((float)$billedStmt->fetchColumn(), 2);
+        $paid = 0.00;
+        $tableExists = (bool)$pdo->query(
+            "SHOW TABLES LIKE 'loading_fee_payments'"
+        )->fetchColumn();
+        if ($tableExists) {
+            $paidStmt = $pdo->prepare(
+                "SELECT COALESCE(SUM(amount), 0) FROM loading_fee_payments
+                 WHERE branch_id = ? AND status = 'ACTIVE'"
+            );
+            $paidStmt->execute([$branchId]);
+            $paid = round((float)$paidStmt->fetchColumn(), 2);
+        }
+        $payableAfter = round($billed - $paid - $reduction, 2);
+        if ($payableAfter >= -0.005) {
+            return null;
+        }
+        return 'Cannot ' . $action . ': mazdoor ko pehle hi Rs. '
+            . number_format($paid, 2)
+            . ' loading fee di ja chuki hai, aur is change ke baad Balance Payable Rs. '
+            . number_format($payableAfter, 2)
+            . ' (negative) ho jayega. Pehle Loading/Unloading section mein mazdoor payment void karein (ADMIN, shift open ho to), ya fee utni hi rakhein jitni mazdoor ko di ja chuki hai. '
+            . '(The mazdoor has already been paid Rs. ' . number_format($paid, 2)
+            . ' against billed loading fees of Rs. ' . number_format($billed, 2)
+            . '; this change would make Balance Payable negative. Void the mazdoor payment first, or keep the fee.)';
+    }
+
     /** Shift blockers for a cash void refund, shared by preview/void. */
     private static function saleVoidShiftBlockers(PDO $pdo, array $session, array $sale, int $cashCents): array
     {
@@ -1939,6 +2010,18 @@ class SalesController
             $b['blockers'],
             self::saleVoidShiftBlockers($pdo, $session, $sale, $b['cash_cents'])
         );
+        // M-02: surface the mazdoor-paid blocker in preview too.
+        if (($sale['status'] ?? 'COMPLETED') !== 'VOID') {
+            $loadingBlocker = self::loadingPayableBlocker(
+                $pdo,
+                ($sale['branch_id'] ?? null) !== null ? (int)$sale['branch_id'] : null,
+                round((float)($sale['loading_fee'] ?? 0), 2),
+                'void this sale'
+            );
+            if ($loadingBlocker !== null) {
+                $blockers[] = ['code' => 'loading_fee_paid', 'message' => $loadingBlocker];
+            }
+        }
         Response::success([
             'sale_id' => $saleId,
             'invoice_number' => (string)$sale['invoice_number'],
@@ -2072,6 +2155,18 @@ class SalesController
             $b = self::saleVoidBreakdown($pdo, $sale, true);
             if ($b['blockers'] !== []) {
                 throw new CustomerPaymentException($b['blockers'][0]['message'], 409);
+            }
+            // M-02: voiding removes this bill's loading fee from
+            // billed fees; refuse if the mazdoor was already paid
+            // against it (Balance Payable would go negative).
+            $loadingBlocker = self::loadingPayableBlocker(
+                $pdo,
+                ($sale['branch_id'] ?? null) !== null ? (int)$sale['branch_id'] : null,
+                round((float)($sale['loading_fee'] ?? 0), 2),
+                'void this sale'
+            );
+            if ($loadingBlocker !== null) {
+                throw new CustomerPaymentException($loadingBlocker, 409);
             }
             if ($b['external_cents'] > 0 && $refundReference === '') {
                 throw new CustomerPaymentException(
@@ -3528,14 +3623,33 @@ class SalesController
                 );
                 return;
             }
+            // M-02: a fee reduction must not drive Balance Payable
+            // negative when the mazdoor was already paid.
+            if ($diff < 0) {
+                $loadingBlocker = self::loadingPayableBlocker(
+                    $pdo,
+                    ($sale['branch_id'] ?? null) !== null ? (int)$sale['branch_id'] : null,
+                    round(-$diff, 2),
+                    'reduce the loading fee'
+                );
+                if ($loadingBlocker !== null) {
+                    Database::rollBack();
+                    Response::error($loadingBlocker, 409);
+                    return;
+                }
+            }
             $newPaid = round($paidBefore - $storeCredit, 2);
             $newDue = round(max(0.0, $newNetTotal - $newPaid), 2);
             $newPaymentStatus = $newDue > 0.005
                 ? ($newPaid > 0.005 ? 'PARTIAL' : 'DUE')
                 : 'PAID';
             $taxBefore = round((float)($sale['tax_amount'] ?? 0), 2);
-            $taxAfter = $netBefore > 0.005
-                ? round($taxBefore * $newNetTotal / $netBefore, 2) : 0.00;
+            // M-22: tax base is goods value (net minus loading
+            // fee); a fee change alone never changes the tax.
+            $goodsBefore = max(0.00, round($netBefore - $currentFee, 2));
+            $goodsAfter = max(0.00, round($newNetTotal - $newFee, 2));
+            $taxAfter = $goodsBefore > 0.005
+                ? round($taxBefore * $goodsAfter / $goodsBefore, 2) : 0.00;
 
             $pdo->prepare("
                 UPDATE sales

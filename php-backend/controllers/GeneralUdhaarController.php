@@ -96,7 +96,11 @@ class GeneralUdhaarController
             'mobile' => $row['mobile'],
             'amount' => (float)$row['amount'],
             'repaid_amount' => $repaid,
-            'balance' => round((float)$row['amount'] - $repaid, 2),
+            // M-04: a VOID loan owes nothing; balance is 0, never
+            // the full amount.
+            'balance' => $row['status'] === 'VOID'
+                ? 0.0
+                : round((float)$row['amount'] - $repaid, 2),
             'loan_date' => $row['loan_date'],
             'note' => $row['note'],
             'status' => $row['status'],
@@ -130,26 +134,39 @@ class GeneralUdhaarController
         $bindings = $branchScope !== null ? [$branchScope] : [];
         $today = date('Y-m-d');
 
+        // M-04: given_today is event-dated like the dashboard cut
+        // (void dated on voided_at); total stays current-state.
         $givenStmt = $pdo->prepare(
             "SELECT
-                COALESCE(SUM(CASE WHEN loan_date = ? THEN amount ELSE 0 END), 0) AS today,
-                COALESCE(SUM(amount), 0) AS total
+                COALESCE(SUM(CASE WHEN loan_date = ?
+                    AND (status <> 'VOID' OR voided_at IS NULL OR DATE(voided_at) > ?)
+                    THEN amount ELSE 0 END), 0)
+                - COALESCE(SUM(CASE WHEN status = 'VOID' AND voided_at IS NOT NULL
+                    AND DATE(voided_at) = ? AND loan_date < ?
+                    THEN amount ELSE 0 END), 0) AS today,
+                COALESCE(SUM(CASE WHEN status <> 'VOID' THEN amount ELSE 0 END), 0) AS total
              FROM general_loans
-             WHERE status <> 'VOID'" . ($branchScope !== null ? ' AND branch_id = ?' : '')
+             WHERE 1 = 1" . ($branchScope !== null ? ' AND branch_id = ?' : '')
         );
-        $givenStmt->execute(array_merge([$today], $bindings));
+        $givenStmt->execute(array_merge([$today, $today, $today, $today], $bindings));
         $given = $givenStmt->fetch(PDO::FETCH_ASSOC);
 
         $repaidStmt = $pdo->prepare(
             "SELECT
-                COALESCE(SUM(CASE WHEN r.repay_date = ? THEN r.amount ELSE 0 END), 0) AS today,
-                COALESCE(SUM(r.amount), 0) AS total
+                COALESCE(SUM(CASE WHEN r.repay_date = ?
+                    AND (r.status = 'ACTIVE' OR r.voided_at IS NULL OR DATE(r.voided_at) > ?)
+                    THEN r.amount ELSE 0 END), 0)
+                - COALESCE(SUM(CASE WHEN r.status = 'VOID' AND r.voided_at IS NOT NULL
+                    AND DATE(r.voided_at) = ? AND r.repay_date < ?
+                    THEN r.amount ELSE 0 END), 0) AS today,
+                COALESCE(SUM(CASE WHEN r.status = 'ACTIVE' AND l.status <> 'VOID'
+                    THEN r.amount ELSE 0 END), 0) AS total
              FROM general_loan_repayments r
              INNER JOIN general_loans l ON l.id = r.loan_id
-             WHERE r.status = 'ACTIVE' AND l.status <> 'VOID'"
+             WHERE 1 = 1"
             . ($branchScope !== null ? ' AND r.branch_id = ?' : '')
         );
-        $repaidStmt->execute(array_merge([$today], $bindings));
+        $repaidStmt->execute(array_merge([$today, $today, $today, $today], $bindings));
         $repaid = $repaidStmt->fetch(PDO::FETCH_ASSOC);
 
         $loanStmt = $pdo->prepare(

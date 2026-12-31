@@ -181,6 +181,15 @@ class CashDrawerController
                 'supplier_cash_payments_amount' => $metrics['supplier_cash_payments_amount'],
                 'supplier_reversal_cash_in_amount' => $metrics['supplier_reversal_cash_in_amount'],
                 'settlement_allocations_on_cash_sales_amount' => $metrics['settlement_allocations_on_cash_sales_amount'],
+                'paint_card_cash_out_amount' => $metrics['paint_card_cash_out_amount'],
+                'paint_card_claim_cash_in_amount' => $metrics['paint_card_claim_cash_in_amount'],
+                'paint_card_reversal_cash_out_amount' => $metrics['paint_card_reversal_cash_out_amount'],
+                'hawala_cash_out_amount' => $metrics['hawala_cash_out_amount'],
+                'hawala_client_cash_in_amount' => $metrics['hawala_client_cash_in_amount'],
+                'hawala_reversal_cash_out_amount' => $metrics['hawala_reversal_cash_out_amount'],
+                'loading_fee_cash_out_amount' => $metrics['loading_fee_cash_out_amount'],
+                'general_udhaar_cash_out_amount' => $metrics['general_udhaar_cash_out_amount'],
+                'general_udhaar_cash_in_amount' => $metrics['general_udhaar_cash_in_amount'],
                 'expected_closing_cash'  => $expectedCash,
                 'expenses_list'          => $expenses,
             ],
@@ -611,6 +620,15 @@ class CashDrawerController
                 'supplier_cash_payments_amount' => $metrics['supplier_cash_payments_amount'],
                 'supplier_reversal_cash_in_amount' => $metrics['supplier_reversal_cash_in_amount'],
                 'settlement_allocations_on_cash_sales_amount' => $metrics['settlement_allocations_on_cash_sales_amount'],
+                'paint_card_cash_out_amount' => $metrics['paint_card_cash_out_amount'],
+                'paint_card_claim_cash_in_amount' => $metrics['paint_card_claim_cash_in_amount'],
+                'paint_card_reversal_cash_out_amount' => $metrics['paint_card_reversal_cash_out_amount'],
+                'hawala_cash_out_amount' => $metrics['hawala_cash_out_amount'],
+                'hawala_client_cash_in_amount' => $metrics['hawala_client_cash_in_amount'],
+                'hawala_reversal_cash_out_amount' => $metrics['hawala_reversal_cash_out_amount'],
+                'loading_fee_cash_out_amount' => $metrics['loading_fee_cash_out_amount'],
+                'general_udhaar_cash_out_amount' => $metrics['general_udhaar_cash_out_amount'],
+                'general_udhaar_cash_in_amount' => $metrics['general_udhaar_cash_in_amount'],
                 'expected_closing_cash' => $expectedCash,
                 'actual_closing_cash'   => $actualClosingCash,
                 'cash_difference'       => $difference,
@@ -721,16 +739,37 @@ class CashDrawerController
             return;
         }
         $metrics = self::drawerCashMetrics($pdo, $id);
-        $shift['cash_sales_amount'] = $metrics['cash_sales_amount'];
-        $shift['other_sales_amount'] = $metrics['other_sales_amount'];
-        $shift['total_sales_amount'] = $metrics['cash_sales_amount'] + $metrics['other_sales_amount'];
-        $shift['cash_refunds_amount'] = $metrics['cash_refunds_amount'];
-        $shift['drawer_expenses_amount'] = $metrics['drawer_expenses_amount'];
-        $shift['customer_cash_payments_amount'] = $metrics['customer_cash_payments_amount'];
-        $shift['reversal_cash_out_amount'] = $metrics['reversal_cash_out_amount'];
-        $shift['supplier_cash_payments_amount'] = $metrics['supplier_cash_payments_amount'];
-        $shift['supplier_reversal_cash_in_amount'] = $metrics['supplier_reversal_cash_in_amount'];
-        $shift['expected_closing_cash'] = self::expectedCash((float)$shift['opening_balance'], $metrics);
+        // M-12: every expected-cash term is returned so the
+        // Z-report slip arithmetic reconciles exactly.
+        foreach (['customer_cash_payments_amount', 'reversal_cash_out_amount',
+                  'supplier_cash_payments_amount', 'supplier_reversal_cash_in_amount',
+                  'settlement_allocations_on_cash_sales_amount',
+                  'paint_card_cash_out_amount', 'paint_card_claim_cash_in_amount',
+                  'paint_card_reversal_cash_out_amount', 'hawala_cash_out_amount',
+                  'hawala_client_cash_in_amount', 'hawala_reversal_cash_out_amount',
+                  'loading_fee_cash_out_amount', 'general_udhaar_cash_out_amount',
+                  'general_udhaar_cash_in_amount'] as $term) {
+            $shift[$term] = $metrics[$term];
+        }
+        if (($shift['status'] ?? '') === 'CLOSED') {
+            // M-13: a closed shift returns its stored snapshot —
+            // expected/actual/difference and the stored sales/
+            // refund/expense totals as closed, never recomputed
+            // from later entries. List and detail agree.
+            foreach (['opening_balance', 'cash_sales_amount', 'other_sales_amount',
+                      'total_sales_amount', 'cash_refunds_amount',
+                      'drawer_expenses_amount', 'expected_closing_cash',
+                      'actual_closing_cash', 'cash_difference'] as $field) {
+                $shift[$field] = $shift[$field] !== null ? (float)$shift[$field] : null;
+            }
+        } else {
+            $shift['cash_sales_amount'] = $metrics['cash_sales_amount'];
+            $shift['other_sales_amount'] = $metrics['other_sales_amount'];
+            $shift['total_sales_amount'] = $metrics['cash_sales_amount'] + $metrics['other_sales_amount'];
+            $shift['cash_refunds_amount'] = $metrics['cash_refunds_amount'];
+            $shift['drawer_expenses_amount'] = $metrics['drawer_expenses_amount'];
+            $shift['expected_closing_cash'] = self::expectedCash((float)$shift['opening_balance'], $metrics);
+        }
         $expStmt = $pdo->prepare("SELECT * FROM drawer_expenses WHERE shift_id = ? ORDER BY id DESC LIMIT 50");
         $expStmt->execute([$id]);
         $shift['expenses_list'] = $expStmt->fetchAll(PDO::FETCH_ASSOC);
