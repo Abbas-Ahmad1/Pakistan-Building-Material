@@ -6,6 +6,7 @@ namespace App\Controllers;
 use App\Core\Auth;
 use App\Core\Database;
 use App\Core\Idempotency;
+use App\Core\InputValidation;
 use App\Core\Request;
 use App\Core\Response;
 use PDO;
@@ -126,10 +127,12 @@ class GeneralUdhaarController
             return;
         }
 
-        $branchScope = null;
-        if ($request->query('branch_id') !== null && $request->query('branch_id') !== ''
-            && $request->query('branch_id') !== 'all') {
-            $branchScope = (int)$request->query('branch_id');
+        // L-18: branch_id=abc used to become branch 0 and show
+        // empty lists with no error; it is a visible 422 now.
+        [$branchOk, $branchScope] = InputValidation::branchId($request->query('branch_id'), true);
+        if (!$branchOk) {
+            Response::error('branch_id must be a valid branch number or all.', 422);
+            return;
         }
         $bindings = $branchScope !== null ? [$branchScope] : [];
         $today = date('Y-m-d');
@@ -172,10 +175,15 @@ class GeneralUdhaarController
         // M-09: explicit pagination for both lists (defaults keep
         // the old first page); totals below say when more exist,
         // so neither list is ever silently truncated.
-        $loansLimit = max(1, min(500, (int)($request->query('loans_limit', 200))));
-        $loansOffset = max(0, (int)($request->query('loans_offset', 0)));
-        $repaymentsLimit = max(1, min(500, (int)($request->query('repayments_limit', 100))));
-        $repaymentsOffset = max(0, (int)($request->query('repayments_offset', 0)));
+        $loansLimit = InputValidation::pagination($request->query('loans_limit'), 200, 1, 500);
+        $loansOffset = InputValidation::pagination($request->query('loans_offset'), 0, 0, PHP_INT_MAX);
+        $repaymentsLimit = InputValidation::pagination($request->query('repayments_limit'), 100, 1, 500);
+        $repaymentsOffset = InputValidation::pagination($request->query('repayments_offset'), 0, 0, PHP_INT_MAX);
+        if ($loansLimit === null || $loansOffset === null
+            || $repaymentsLimit === null || $repaymentsOffset === null) {
+            Response::error('Pagination limits and offsets must be whole numbers (limits at least 1, offsets at least 0).', 422);
+            return;
+        }
 
         $loansCountStmt = $pdo->prepare(
             "SELECT COUNT(*) FROM general_loans l WHERE 1 = 1"
@@ -291,28 +299,52 @@ class GeneralUdhaarController
             return;
         }
 
-        $borrowerName = trim((string)$request->body('borrower_name', ''));
-        $mobile = trim((string)$request->body('mobile', '')) ?: null;
-        $amount = round((float)$request->body('amount', 0), 2);
-        $note = trim((string)$request->body('note', '')) ?: null;
+        // L-09: strict text/money/date/branch. '100abc' used to
+        // lend Rs. 100, an array name became "Array", INF and
+        // over-length values 500'd, branch_id=abc silently used
+        // the session branch.
+        $borrowerName = InputValidation::text($request, 'borrower_name', 150);
+        $mobile = InputValidation::text($request, 'mobile', 20);
+        $amountCents = InputValidation::moneyCents($request->body('amount'));
+        $amount = $amountCents === null ? null : $amountCents / 100;
+        $note = InputValidation::text($request, 'note', 255);
         $today = date('Y-m-d');
-        $loanDate = trim((string)$request->body('loan_date', $today));
-        $branchId = (int)$session['branchId'];
-        $requestedBranch = $request->body('branch_id');
-        if ($requestedBranch !== null && $requestedBranch !== '') {
-            $branchId = (int)$requestedBranch;
+        $loanDate = InputValidation::text($request, 'loan_date', 10, $today);
+        [$branchOk, $requestedBranch] = InputValidation::branchId($request->body('branch_id'));
+        if (!$branchOk) {
+            Response::error('branch_id must be a valid branch number.', 422);
+            return;
         }
+        $branchId = $requestedBranch ?? (int)$session['branchId'];
 
+        if ($borrowerName === null) {
+            Response::error('Borrower name must be text of at most 150 characters.', 422);
+            return;
+        }
         if ($borrowerName === '') {
             Response::error('Enter the name of the person taking udhaar.', 422);
             return;
         }
+        if ($mobile === null) {
+            Response::error('Enter a valid mobile number, e.g. 03001234567, or leave it empty.', 422);
+            return;
+        }
+        $mobile = $mobile ?: null;
         if ($mobile !== null && !preg_match('/^(\+92|0)3\d{9}$/', preg_replace('/[\s-]/', '', $mobile))) {
             Response::error('Enter a valid mobile number, e.g. 03001234567, or leave it empty.', 422);
             return;
         }
-        if ($amount <= 0) {
-            Response::error('Enter an amount greater than zero.', 422);
+        if ($amount === null || $amountCents <= 0) {
+            Response::error('Enter a valid amount greater than zero, e.g. 5000 or 5000.50.', 422);
+            return;
+        }
+        if ($note === null) {
+            Response::error('Note must be text of at most 255 characters.', 422);
+            return;
+        }
+        $note = $note ?: null;
+        if ($loanDate === null) {
+            Response::error('Udhaar date must be today (YYYY-MM-DD).', 422);
             return;
         }
         if ($loanDate !== $today) {
@@ -422,13 +454,24 @@ class GeneralUdhaarController
             return;
         }
 
-        $amount = round((float)$request->body('amount', 0), 2);
-        $note = trim((string)$request->body('note', '')) ?: null;
+        // L-09 strict money/text/date, as in storeLoan().
+        $amountCents = InputValidation::moneyCents($request->body('amount'));
+        $amount = $amountCents === null ? null : $amountCents / 100;
+        $note = InputValidation::text($request, 'note', 255);
         $today = date('Y-m-d');
-        $repayDate = trim((string)$request->body('repay_date', $today));
+        $repayDate = InputValidation::text($request, 'repay_date', 10, $today);
 
-        if ($amount <= 0) {
-            Response::error('Enter an amount greater than zero.', 422);
+        if ($amount === null || $amountCents <= 0) {
+            Response::error('Enter a valid amount greater than zero, e.g. 5000 or 5000.50.', 422);
+            return;
+        }
+        if ($note === null) {
+            Response::error('Note must be text of at most 255 characters.', 422);
+            return;
+        }
+        $note = $note ?: null;
+        if ($repayDate === null) {
+            Response::error('Repayment date must be today (YYYY-MM-DD).', 422);
             return;
         }
         if ($repayDate !== $today) {
@@ -451,13 +494,17 @@ class GeneralUdhaarController
                 Response::error('This udhaar entry is void; repayment cannot be recorded on it.', 409);
                 return;
             }
-            $balance = round((float)$loan['amount'] - self::repaidFor($pdo, $loanId), 2);
-            if ($balance <= 0.005) {
+            // Cents-exact balance (L-18): integer paisa, no
+            // float epsilon around "fully repaid".
+            $balanceCents = (int)round((float)$loan['amount'] * 100)
+                - (int)round(self::repaidFor($pdo, $loanId) * 100);
+            $balance = $balanceCents / 100;
+            if ($balanceCents <= 0) {
                 Database::rollBack();
                 Response::error('This udhaar is already fully repaid (cleared).', 409);
                 return;
             }
-            if ($amount > $balance + 0.005) {
+            if ($amountCents > $balanceCents) {
                 Database::rollBack();
                 Response::error(
                     'Amount is more than the remaining balance (Rs. '
@@ -487,8 +534,8 @@ class GeneralUdhaarController
             ]);
             $id = (int)$pdo->lastInsertId();
 
-            $newBalance = round($balance - $amount, 2);
-            $newStatus = $newBalance <= 0.005 ? 'CLEARED' : 'ACTIVE';
+            $newBalance = ($balanceCents - $amountCents) / 100;
+            $newStatus = $balanceCents - $amountCents <= 0 ? 'CLEARED' : 'ACTIVE';
             if ($newStatus !== $loan['status']) {
                 $pdo->prepare("UPDATE general_loans SET status = ? WHERE id = ?")
                     ->execute([$newStatus, $loanId]);
@@ -548,7 +595,15 @@ class GeneralUdhaarController
         $session = Auth::requireAuth($request);
         Auth::requireAdmin($session);
         $id = (int)($params['id'] ?? 0);
-        $reason = trim((string)$request->body('reason', '')) ?: null;
+        // Reason stays optional until the void dialog collects
+        // one (it currently sends {}); a non-text/over-length
+        // reason is a 422 instead of "Array"/a 500.
+        $reason = InputValidation::text($request, 'reason', 255);
+        if ($reason === null) {
+            Response::error('Void reason must be text of at most 255 characters.', 422);
+            return;
+        }
+        $reason = $reason ?: null;
         $pdo = Database::getConnection();
         if (!self::tablesExist($pdo)) {
             Response::error('General Udhaar is not set up on this server yet. Please run migration 038 first.', 409);
@@ -570,7 +625,7 @@ class GeneralUdhaarController
                 Response::error('This udhaar entry is already void.', 409);
                 return;
             }
-            if (self::repaidFor($pdo, $id) > 0.005) {
+            if ((int)round(self::repaidFor($pdo, $id) * 100) > 0) {
                 Database::rollBack();
                 Response::error('Repayments are recorded on this udhaar. Void the repayments first, then void the udhaar.', 409);
                 return;
@@ -615,7 +670,15 @@ class GeneralUdhaarController
         $session = Auth::requireAuth($request);
         Auth::requireAdmin($session);
         $id = (int)($params['id'] ?? 0);
-        $reason = trim((string)$request->body('reason', '')) ?: null;
+        // Reason stays optional until the void dialog collects
+        // one (it currently sends {}); a non-text/over-length
+        // reason is a 422 instead of "Array"/a 500.
+        $reason = InputValidation::text($request, 'reason', 255);
+        if ($reason === null) {
+            Response::error('Void reason must be text of at most 255 characters.', 422);
+            return;
+        }
+        $reason = $reason ?: null;
         $pdo = Database::getConnection();
         if (!self::tablesExist($pdo)) {
             Response::error('General Udhaar is not set up on this server yet. Please run migration 038 first.', 409);

@@ -53,6 +53,11 @@ const normalizeSale = (sale: Sale): Sale => ({
         : undefined,
 });
 
+// L-02: quantities are 2dp (e.g. 2.5 kg). Display them trimmed
+// (2.50 -> "2.5", 3.00 -> "3") instead of integer-rounding them.
+const roundQty = (value: number): number => Math.round(value * 100) / 100;
+const formatQty = (value: number): string => String(roundQty(Number(value) || 0));
+
 interface InvoiceLookupModalProps {
   initialSale?: Sale | null;
   initialTab?: 'details' | 'payment' | 'delivery' | 'returns' | 'history';
@@ -159,6 +164,11 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
 
   // Return Items State: Map of sale_item_id -> { returnQty: number, reason: string }
   const [returnMap, setReturnMap] = useState<Record<number, { returnQty: number; reason: string }>>({});
+  // L-02: raw text of each return-qty input, kept separate from the
+  // validated number so typing "2." on the way to "2.5" is not erased
+  // by a controlled numeric value, and an invalid entry stays visible
+  // (with an error) instead of being silently rounded/clamped.
+  const [returnQtyInputs, setReturnQtyInputs] = useState<Record<number, string>>({});
   const [returnNotes, setReturnNotes] = useState('');
   const [refundAction, setRefundAction] = useState<'AUTO' | 'CASH_REFUND' | 'LEDGER_ADJUSTMENT'>('AUTO');
   // Bank/card/wallet refund reference: backend requires
@@ -201,6 +211,7 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
         setPayAmount(sale.due_amount > 0 ? String(sale.due_amount) : '');
         // Reset return selections
         setReturnMap({});
+        setReturnQtyInputs({});
         setRefundAction('AUTO');
         setExternalRefundReference('');
         setReturnError(null);
@@ -377,13 +388,63 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
     }
   };
 
-  // Update item return qty
+  // Update item return qty from the +/- and All buttons. L-02:
+  // fractional quantities (2.5 kg) are allowed at 2dp, matching the
+  // backend Quantity validator; only the buttons clamp to the
+  // returnable maximum, typed entries are validated visibly below.
   const handleItemReturnChange = (itemId: number, maxReturnable: number, val: number) => {
-    const validQty = Math.max(0, Math.min(maxReturnable, Math.round(val)));
+    const validQty = roundQty(Math.max(0, Math.min(roundQty(maxReturnable), val)));
+    setReturnQtyInputs((prev) => ({ ...prev, [itemId]: String(validQty) }));
+    setReturnError(null);
     setReturnMap((prev) => ({
       ...prev,
       [itemId]: {
         returnQty: validQty,
+        reason: prev[itemId]?.reason || 'Customer return',
+      },
+    }));
+  };
+
+  // Typed return qty: keep exactly what was typed, accept at most
+  // 2 decimal places up to the returnable maximum, and show a
+  // visible error (leaving the last valid quantity in place and
+  // blocking Confirm in handleProcessReturn) instead of silently
+  // integer-rounding 2.5 to 3 or clamping an over-maximum entry.
+  const handleItemReturnInputChange = (
+    itemId: number,
+    maxReturnable: number,
+    raw: string,
+    unit: string
+  ) => {
+    setReturnQtyInputs((prev) => ({ ...prev, [itemId]: raw }));
+    const trimmed = raw.trim();
+    const max = roundQty(maxReturnable);
+    if (trimmed === '') {
+      setReturnError(null);
+      setReturnMap((prev) => ({
+        ...prev,
+        [itemId]: { returnQty: 0, reason: prev[itemId]?.reason || 'Customer return' },
+      }));
+      return;
+    }
+    if (!/^\d*(\.\d{0,2})?$/.test(trimmed) || trimmed === '.') {
+      setReturnError(
+        `Return quantity "${raw}" is not valid. Enter a quantity of zero or more with at most 2 decimal places, for example 2.5 ${unit}.`
+      );
+      return;
+    }
+    const parsed = Number(trimmed);
+    if (parsed > max) {
+      setReturnError(
+        `Return quantity ${formatQty(parsed)} ${unit} is more than the maximum returnable ${formatQty(max)} ${unit}. Please enter ${formatQty(max)} or less.`
+      );
+      return;
+    }
+    setReturnError(null);
+    setReturnMap((prev) => ({
+      ...prev,
+      [itemId]: {
+        returnQty: roundQty(parsed),
         reason: prev[itemId]?.reason || 'Customer return',
       },
     }));
@@ -426,7 +487,7 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
       }
     }
 
-    return { totalQty, totalRefund, itemsToReturn };
+    return { totalQty: roundQty(totalQty), totalRefund, itemsToReturn };
   }, [currentSale, returnMap, returnNotes]);
 
   // Process Item Returns & Inventory Restock
@@ -443,7 +504,37 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
       setErrorMessage('This sale is VOID. Returns cannot be processed against it.');
       return;
     }
+    // L-02: a typed quantity that is invalid (>2dp or over the
+    // returnable maximum) blocks Confirm with a visible error and
+    // focus on that field; it is never silently rounded or clamped.
+    if (currentSale?.items) {
+      for (const item of currentSale.items) {
+        if (!item.id) continue;
+        const maxReturnable = roundQty(
+          Math.max(0, Number(item.quantity || 0) - Number(item.returned_quantity || 0))
+        );
+        const raw = returnQtyInputs[item.id];
+        const trimmed = raw === undefined ? '' : raw.trim();
+        const typedQty = trimmed === '' ? 0 : Number(trimmed);
+        const invalidTyped =
+          trimmed !== '' &&
+          (!/^\d*(\.\d{0,2})?$/.test(trimmed) || trimmed === '.' || typedQty > maxReturnable);
+        const invalidSelected = (returnMap[item.id]?.returnQty || 0) > maxReturnable;
+        if (invalidTyped || invalidSelected) {
+          const unit = item.unit || 'pcs';
+          const message =
+            trimmed !== '' && !/^\d*(\.\d{0,2})?$/.test(trimmed)
+              ? `Return quantity "${raw}" for ${item.product_name || 'this item'} is not valid. Enter a quantity of zero or more with at most 2 decimal places, for example 2.5 ${unit}.`
+              : `Return quantity for ${item.product_name || 'this item'} is more than the maximum returnable ${formatQty(maxReturnable)} ${unit}. Please enter ${formatQty(maxReturnable)} or less.`;
+          setReturnError(message);
+          setErrorMessage(message);
+          document.getElementById(`return-qty-${item.id}`)?.focus();
+          return;
+        }
+      }
+    }
     if (!currentSale || returnSummary.itemsToReturn.length === 0) {
+      setReturnError('Please specify at least one item and quantity to return.');
       setErrorMessage('Please specify at least one item and quantity to return.');
       return;
     }
@@ -1448,9 +1539,10 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                     <div>
                       <p className="font-bold">Item Return & Automatic Inventory Restock</p>
                       <p className="text-[11px] text-amber-800 mt-0.5 leading-relaxed">
-                        Select the quantity to return for each line item. Returned stock will be automatically added back
-                        to the products catalog and inventory audit trail. Financial totals will be recalculated
-                        immediately.
+                        Select the quantity to return for each line item. Fractional quantities are allowed
+                        (for example 2.5 kg, at most 2 decimal places, up to the maximum returnable). Returned
+                        stock will be automatically added back to the products catalog and inventory audit trail.
+                        Financial totals will be recalculated immediately.
                       </p>
                     </div>
                   </div>
@@ -1472,7 +1564,7 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                       <tbody className="divide-y divide-stone-200">
                         {currentSale.items?.map((item) => {
                           const alreadyReturned = item.returned_quantity || 0;
-                          const maxReturnable = Math.max(0, item.quantity - alreadyReturned);
+                          const maxReturnable = roundQty(Math.max(0, item.quantity - alreadyReturned));
                           const currentReturnQty = returnMap[item.id!]?.returnQty || 0;
                           const effectivePrice = item.quantity > 0 ? item.line_total / item.quantity : item.unit_price;
                           const refundLine = Math.round(currentReturnQty * effectivePrice * 100) / 100;
@@ -1490,17 +1582,17 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                                 Rs. {item.unit_price?.toLocaleString()}
                               </td>
                               <td className="py-2.5 px-3 text-center font-bold text-stone-800">
-                                {item.quantity} {item.unit || 'pcs'}
+                                {formatQty(item.quantity)} {item.unit || 'pcs'}
                               </td>
                               <td className="py-2.5 px-3 text-center">
                                 {alreadyReturned > 0 ? (
-                                  <span className="text-rose-700 font-bold">{alreadyReturned}</span>
+                                  <span className="text-rose-700 font-bold">{formatQty(alreadyReturned)}</span>
                                 ) : (
                                   <span className="text-stone-400">0</span>
                                 )}
                               </td>
                               <td className="py-2.5 px-3 text-center font-bold text-emerald-700">
-                                {maxReturnable} {item.unit || 'pcs'}
+                                {formatQty(maxReturnable)} {item.unit || 'pcs'}
                               </td>
                               <td className="py-2.5 px-3 text-center">
                                 {maxReturnable <= 0 ? (
@@ -1518,18 +1610,23 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                                       -
                                     </button>
                                     <input
+                                      id={`return-qty-${item.id}`}
                                       type="number"
+                                      inputMode="decimal"
                                       min="0"
                                       max={maxReturnable}
-                                      value={currentReturnQty}
+                                      step="0.01"
+                                      aria-label={`Return quantity for ${item.product_name || 'item'} in ${item.unit || 'pcs'}, maximum ${formatQty(maxReturnable)}, fractional quantities like 2.5 are allowed`}
+                                      value={returnQtyInputs[item.id!] ?? String(currentReturnQty)}
                                       onChange={(e) =>
-                                        handleItemReturnChange(
+                                        handleItemReturnInputChange(
                                           item.id!,
                                           maxReturnable,
-                                          Number(e.target.value) || 0
+                                          e.target.value,
+                                          item.unit || 'pcs'
                                         )
                                       }
-                                      className="w-14 text-center py-1 border border-stone-300 rounded font-bold text-xs focus:ring-1 focus:ring-amber-500"
+                                      className="w-16 text-center py-1 border border-stone-300 rounded font-bold text-xs focus:ring-1 focus:ring-amber-500"
                                     />
                                     <button
                                       type="button"

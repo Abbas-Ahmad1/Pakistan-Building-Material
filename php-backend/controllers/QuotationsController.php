@@ -596,7 +596,7 @@ class QuotationsController
         // from the products table; staff lines keep their custom price
         // and only fall back to selling_price when unit_price is missing/zero.
         $productStmt = $pdo->prepare(
-            "SELECT id, selling_price, wholesale_price, status FROM products WHERE id = ?"
+            "SELECT id, selling_price, wholesale_price, status, show_on_storefront FROM products WHERE id = ?"
         );
         $lines = [];
         $reservedByProduct = [];
@@ -622,7 +622,14 @@ class QuotationsController
             $product = $productStmt->fetch(PDO::FETCH_ASSOC);
             // F-17: discontinued/inactive products cannot be quoted
             // (staff or public) — conversion would sell them.
-            if (!$product || $product['status'] !== 'active') {
+            // L-07: a public inquiry also cannot quote POS-only
+            // products (show_on_storefront = 0): they are hidden
+            // from the storefront, so naming one publicly must not
+            // create a quotable line. Same generic message, so the
+            // response does not confirm the hidden product exists,
+            // and no price is ever returned to the public caller.
+            if (!$product || $product['status'] !== 'active'
+                || ($isPublic && (int)($product['show_on_storefront'] ?? 1) !== 1)) {
                 Response::error('One or more quotation items are not available (discontinued/inactive products cannot be quoted).', 422);
                 return;
             }
@@ -898,6 +905,331 @@ class QuotationsController
     }
 
     /**
+     * PUT /api/quotations/{id} (L-03 minimal edit path)
+     *
+     * A DRAFT or SENT quotation that has not expired may be edited
+     * (lines and/or customer details), by ADMIN or by a cashier of
+     * the quotation's branch — the same permissions as create /
+     * status / convert. Quotations are created as SENT in the real
+     * flow, so SENT stays editable until acceptance; ACCEPTED/
+     * CONVERTED/CANCELLED are locked (409); an EXPIRED quotation,
+     * has passed, can never be edited or resurrected (409) — a
+     * fresh quotation at current rates is required.
+     *
+     * Fields are optional: an absent field keeps its stored value
+     * (so a customer-only edit need not resend lines, and the
+     * loading fee the edit form does not show is preserved).
+     * Pricing follows create: ADMIN custom rates, cashier at the
+     * catalog selling price — except a cashier may keep a line's
+     * existing rate unchanged (e.g. a public inquiry priced when
+     * it arrived), and the cashier 5% discount cap still applies.
+     * Branch and status cannot be changed here.
+     */
+    public function update(Request $request, array $params = []): void
+    {
+        $session = Auth::requireAuth($request);
+        self::assertWriteBranch($session, $request->body('branch_id'));
+        $id = (int)($params['id'] ?? 0);
+        if ($id <= 0) {
+            Response::error('Invalid quotation ID.', 422);
+            return;
+        }
+        $body = $request->body();
+        $has = static fn (string $key): bool => is_array($body) && array_key_exists($key, $body);
+        // Status is preserved by editing; checked against the stored row below.
+
+        $pdo = Database::getConnection();
+        $editedStatus = 'SENT';
+        Database::beginTransaction();
+        $fail = static function (string $message, int $status): void {
+            Database::rollBack();
+            Response::error($message, $status);
+        };
+        try {
+            $stmt = $pdo->prepare('SELECT * FROM quotations WHERE id = ? FOR UPDATE');
+            $stmt->execute([$id]);
+            $quote = $stmt->fetch(PDO::FETCH_ASSOC);
+            if (!$quote || self::hiddenFromCashier($session, $quote)) {
+                $fail('Quotation not found.', 404);
+            }
+            $validUntilStored = $quote['valid_until'] ?? null;
+            $isExpired = $quote['status'] === 'EXPIRED'
+                || ($validUntilStored !== null && $validUntilStored !== ''
+                    && substr((string)$validUntilStored, 0, 10) < date('Y-m-d'));
+            if ($isExpired) {
+                $fail('This quotation has expired and cannot be edited or reopened. Create a fresh quotation at current rates.', 409);
+            }
+            if (!in_array($quote['status'], ['DRAFT', 'SENT'], true)) {
+                $fail("Only a DRAFT or SENT quotation can be edited. This quotation is {$quote['status']}.", 409);
+            }
+            if ($has('status') && strtoupper(trim((string)$body['status'])) !== $quote['status']) {
+                $fail('Quotation status cannot be changed by editing. Use the status action instead.', 422);
+            }
+            if ($has('branch_id')) {
+                $requestedBranch = self::requestedBranchId($body['branch_id']);
+                $quoteBranch = $quote['branch_id'] !== null ? (int)$quote['branch_id'] : null;
+                if ($requestedBranch !== null && $requestedBranch !== $quoteBranch) {
+                    $fail('A quotation cannot be moved to another branch by editing.', 422);
+                }
+            }
+
+            // Existing lines: kept as-is when items are not sent,
+            // and their rates are the cashier's keep-unchanged set.
+            $existingStmt = $pdo->prepare(
+                'SELECT product_id, quantity, unit_price, line_total
+                 FROM quotation_items WHERE quotation_id = ? ORDER BY id ASC'
+            );
+            $existingStmt->execute([$id]);
+            $existingLines = $existingStmt->fetchAll(PDO::FETCH_ASSOC);
+            $existingRates = [];
+            foreach ($existingLines as $line) {
+                $existingRates[(int)$line['product_id']][] = round((float)$line['unit_price'], 2);
+            }
+
+            // Customer / header fields (absent = keep stored value).
+            $customerId = $quote['customer_id'] !== null ? (int)$quote['customer_id'] : null;
+            if ($has('customer_id')) {
+                $customerId = $body['customer_id'] ? (int)$body['customer_id'] : null;
+                if ($customerId !== null && $customerId <= 0) {
+                    $fail('Selected customer does not exist.', 422);
+                }
+            }
+            $customerName = $has('customer_name')
+                ? trim((string)$body['customer_name'])
+                : trim((string)($quote['customer_name'] ?? ''));
+            $customerPhone = $has('customer_phone')
+                ? (trim((string)$body['customer_phone']) ?: null)
+                : ($quote['customer_phone'] ?? null);
+            if ($customerId !== null) {
+                $custStmt = $pdo->prepare('SELECT name, phone FROM customers WHERE id = ?');
+                $custStmt->execute([$customerId]);
+                $custRow = $custStmt->fetch(PDO::FETCH_ASSOC);
+                if (!$custRow) {
+                    $fail('Selected customer does not exist.', 422);
+                }
+                if ($customerName === '') {
+                    $customerName = (string)$custRow['name'];
+                }
+                if (!$customerPhone) {
+                    $customerPhone = $custRow['phone'];
+                }
+            }
+            if ($customerName === '') {
+                $fail('Customer or contractor name is required.', 422);
+            }
+            $customerName = mb_substr($customerName, 0, 150, 'UTF-8');
+            if ($customerPhone !== null) {
+                $customerPhone = PhoneNumber::normalizePkMobile((string)$customerPhone)
+                    ?? mb_substr((string)$customerPhone, 0, 50, 'UTF-8');
+            }
+            $projectTitle = $has('project_title') && trim((string)$body['project_title']) !== ''
+                ? mb_substr(trim((string)$body['project_title']), 0, 200, 'UTF-8')
+                : ($quote['project_title'] ?? 'General Construction Estimate');
+            $notes = $has('notes')
+                ? (trim((string)$body['notes']) ?: null)
+                : self::notesWithoutLoadingMarker($quote['notes'] ?? null);
+
+            $validUntil = $validUntilStored !== null && $validUntilStored !== ''
+                ? substr((string)$validUntilStored, 0, 10) : null;
+            if ($has('valid_until')) {
+                if (!is_scalar($body['valid_until'])) {
+                    $fail('valid_until must be a valid date (YYYY-MM-DD).', 422);
+                }
+                $validUntilRaw = trim((string)$body['valid_until']);
+                if ($validUntilRaw !== '') {
+                    if (!preg_match('/^\d{4}-\d{2}-\d{2}([ T]\d{2}:\d{2}(:\d{2})?)?$/', $validUntilRaw)) {
+                        $fail('valid_until must be a valid date (YYYY-MM-DD).', 422);
+                    }
+                    $validUntilDay = substr($validUntilRaw, 0, 10);
+                    $validDate = \DateTimeImmutable::createFromFormat('!Y-m-d', $validUntilDay);
+                    if ($validDate === false || $validDate->format('Y-m-d') !== $validUntilDay) {
+                        $fail('valid_until must be a valid date (YYYY-MM-DD).', 422);
+                    }
+                    if ($validUntilDay < date('Y-m-d')) {
+                        $fail('valid_until cannot be in the past. Choose today or a future date.', 422);
+                    }
+                    $validUntil = $validUntilDay;
+                }
+            }
+
+            // Lines: absent = keep existing; present = full replace.
+            $lines = [];
+            $linesTotal = 0.0;
+            if (!$has('items')) {
+                foreach ($existingLines as $line) {
+                    $lines[] = [
+                        'product_id' => (int)$line['product_id'],
+                        'quantity' => round((float)$line['quantity'], 2),
+                        'unit_price' => round((float)$line['unit_price'], 2),
+                        'line_total' => round((float)$line['line_total'], 2),
+                    ];
+                    $linesTotal = round($linesTotal + (float)$line['line_total'], 2);
+                }
+            } else {
+                $items = $body['items'];
+                if (!is_array($items) || $items === []) {
+                    $fail('Quotation must contain at least one item.', 422);
+                }
+                if (count($items) > 100) {
+                    $fail('Quotation cannot contain more than 100 items.', 422);
+                }
+                $productStmt = $pdo->prepare(
+                    'SELECT id, selling_price, wholesale_price, status FROM products WHERE id = ?'
+                );
+                foreach ($items as $it) {
+                    if (!is_array($it)) {
+                        $fail('Each quotation item must be an object.', 422);
+                    }
+                    $pId = (int)($it['product_id'] ?? 0);
+                    $qtyRaw = $it['quantity'] ?? 0;
+                    $qty = is_numeric($qtyRaw) ? (float)$qtyRaw : 0.0;
+                    if ($pId <= 0 || $qty <= 0 || $qty > 1000000
+                        || abs($qty - round($qty, 2)) > 0.0000001) {
+                        $fail('Each quotation item needs a product and a valid quantity greater than zero with at most 2 decimal places.', 422);
+                    }
+                    $qty = round($qty, 2);
+                    $productStmt->execute([$pId]);
+                    $product = $productStmt->fetch(PDO::FETCH_ASSOC);
+                    if (!$product || $product['status'] !== 'active') {
+                        $fail('One or more quotation items are not available (discontinued/inactive products cannot be quoted).', 422);
+                    }
+                    $retailPrice = round((float)$product['selling_price'], 2);
+                    $tier = strtolower(trim((string)($it['price_tier'] ?? '')));
+                    if ($tier === 'wholesale' && !Policy::isAdmin($session)) {
+                        $fail('Wholesale pricing is ADMIN-only.', 403);
+                    }
+                    if (isset($it['edited_unit_price'])
+                        && $it['edited_unit_price'] !== null && $it['edited_unit_price'] !== '') {
+                        if (!is_numeric($it['edited_unit_price'])) {
+                            $fail('Edited price must be a number.', 422);
+                        }
+                        $price = round((float)$it['edited_unit_price'], 2);
+                        if ($price < 0) {
+                            $fail('Edited price cannot be negative.', 422);
+                        }
+                        if (!Policy::isAdmin($session) && $price < $retailPrice - 0.005) {
+                            $fail('A cashier can only raise the price at or above retail (Rs. '
+                                . number_format($retailPrice, 2) . ').', 422);
+                        }
+                    } elseif (!isset($it['unit_price']) || $it['unit_price'] === ''
+                        || (is_numeric($it['unit_price']) && (float)$it['unit_price'] <= 0)) {
+                        $price = ($tier === 'wholesale'
+                            && (float)($product['wholesale_price'] ?? 0) > 0)
+                            ? round((float)$product['wholesale_price'], 2)
+                            : $retailPrice;
+                    } else {
+                        if (!is_numeric($it['unit_price'])) {
+                            $fail('Quotation item prices must be numbers.', 422);
+                        }
+                        $price = round((float)$it['unit_price'], 2);
+                        if ($price < 0) {
+                            $fail('Quotation item prices cannot be negative.', 422);
+                        }
+                        // Cashier: catalog selling price, or the
+                        // line's existing rate kept unchanged.
+                        if (!Policy::isAdmin($session)
+                            && abs($price - $retailPrice) > 0.01
+                            && !in_array($price, $existingRates[$pId] ?? [], true)) {
+                            $fail('Custom quotation prices are ADMIN-only. A cashier quotes at the selling price (an existing line rate may be kept unchanged).', 403);
+                        }
+                    }
+                    $lineTotal = round($qty * $price, 2);
+                    $linesTotal = round($linesTotal + $lineTotal, 2);
+                    $lines[] = ['product_id' => $pId, 'quantity' => $qty,
+                                'unit_price' => $price, 'line_total' => $lineTotal];
+                }
+            }
+            if ($lines === []) {
+                $fail('Quotation must contain at least one item.', 422);
+            }
+
+            // Discount / loading fee (absent = keep stored value;
+            // loading fee falls back to the legacy notes marker).
+            $presented = self::presentQuote($quote, $session);
+            $discountAmount = round((float)($quote['discount_amount'] ?? 0), 2);
+            if ($has('discount_amount')) {
+                if (!is_numeric($body['discount_amount'])) {
+                    $fail('Discount must be a number.', 422);
+                }
+                $discountAmount = round((float)$body['discount_amount'], 2);
+            }
+            $loadingFee = round((float)$presented['loading_fee'], 2);
+            if ($has('loading_fee')) {
+                if (!is_numeric($body['loading_fee'])) {
+                    $fail('Loading fee must be a number.', 422);
+                }
+                $loadingFee = round((float)$body['loading_fee'], 2);
+            }
+            if ($discountAmount < 0) {
+                $fail('Discount cannot be negative. Send loading_fee as its own amount.', 422);
+            }
+            if ($loadingFee < 0) {
+                $fail('Loading fee cannot be negative.', 422);
+            }
+            if ($discountAmount > $linesTotal + 0.005) {
+                $fail('Discount cannot exceed the goods subtotal. Loading fee cannot be discounted.', 422);
+            }
+            if (!Policy::isAdmin($session)) {
+                $cap = Policy::cashierDiscountCap($linesTotal);
+                if ($discountAmount > $cap + 0.01) {
+                    $fail('Cashier discount is capped at 5% of the subtotal (Rs. '
+                        . number_format($cap, 2) . '); ask an ADMIN for a larger discount.', 403);
+                }
+            }
+            $grandTotal = max(0.0, round($linesTotal + $loadingFee - $discountAmount, 2));
+            $editedStatus = $quote['status'];
+
+            $upd = $pdo->prepare(
+                "UPDATE quotations SET customer_id = ?, customer_name = ?,
+                        customer_phone = ?, project_title = ?, valid_until = ?,
+                        subtotal = ?, discount_amount = ?, loading_fee = ?,
+                        grand_total = ?, notes = ?
+                 WHERE id = ? AND status IN ('DRAFT', 'SENT')"
+            );
+            $upd->execute([
+                $customerId, $customerName, $customerPhone, $projectTitle,
+                $validUntil, $linesTotal, $discountAmount, $loadingFee,
+                $grandTotal, $notes, $id,
+            ]);
+            $pdo->prepare('DELETE FROM quotation_items WHERE quotation_id = ?')
+                ->execute([$id]);
+            $itemStmt = $pdo->prepare(
+                'INSERT INTO quotation_items (quotation_id, product_id, quantity, unit_price, line_total)
+                 VALUES (?, ?, ?, ?, ?)'
+            );
+            foreach ($lines as $line) {
+                $itemStmt->execute([$id, $line['product_id'], $line['quantity'],
+                                    $line['unit_price'], $line['line_total']]);
+            }
+            Auth::logAudit(
+                $session['userId'], 'UPDATE_QUOTATION', 'Quotations', $id,
+                "Edited {$quote['status']} quotation {$quote['quotation_number']} (grand total Rs. "
+                    . number_format($grandTotal, 2) . ')',
+                $request->getClientIp()
+            );
+            Database::commit();
+        } catch (\Throwable $e) {
+            Database::rollBack();
+            error_log('Failed to update quotation: ' . $e->getMessage());
+            Response::error('Unable to update quotation. Please check details and try again.', 500);
+            return;
+        }
+
+        Response::success([
+            'id' => $id,
+            'status' => $editedStatus,
+            'subtotal' => $linesTotal,
+            'discount_amount' => $discountAmount,
+            'loading_fee' => $loadingFee,
+            'grand_total' => $grandTotal,
+            'requires_admin_conversion' => $loadingFee > 0.005,
+            'conversion_note' => $loadingFee > 0.005
+                ? 'This estimate includes a loading fee, so an ADMIN must convert it to a sale. A cashier cannot convert it.'
+                : null,
+        ], 'Quotation updated successfully');
+    }
+
+    /**
      * PUT /api/quotations/{id}/status
      */
     public function updateStatus(Request $request, array $params = []): void
@@ -923,7 +1255,7 @@ class QuotationsController
         Database::beginTransaction();
         try {
             $stmt = $pdo->prepare(
-                'SELECT id, branch_id, status, quotation_number FROM quotations WHERE id = ? FOR UPDATE'
+                'SELECT id, branch_id, status, quotation_number, valid_until FROM quotations WHERE id = ? FOR UPDATE'
             );
             $stmt->execute([$id]);
             $quote = $stmt->fetch(PDO::FETCH_ASSOC);
@@ -935,6 +1267,20 @@ class QuotationsController
             if ($quote['status'] === 'CONVERTED') {
                 Database::rollBack();
                 Response::error('A converted quotation cannot change status.', 409);
+                return;
+            }
+            // L-03: an expired quotation (EXPIRED status, or its
+            // valid_until date has passed) cannot be resurrected to
+            // DRAFT/SENT/ACCEPTED — prices may have moved, so a
+            // fresh quotation is required. Marking it EXPIRED is
+            // still allowed.
+            $validUntil = $quote['valid_until'] ?? null;
+            $isExpired = $quote['status'] === 'EXPIRED'
+                || ($validUntil !== null && $validUntil !== ''
+                    && substr((string)$validUntil, 0, 10) < date('Y-m-d'));
+            if ($isExpired && $status !== 'EXPIRED') {
+                Database::rollBack();
+                Response::error('This quotation has expired and cannot be reopened. Create a fresh quotation at current rates.', 409);
                 return;
             }
             // Conditional update closes the race with a concurrent conversion.

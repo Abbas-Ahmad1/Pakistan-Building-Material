@@ -5,6 +5,8 @@ namespace App\Controllers;
 
 use App\Core\Auth;
 use App\Core\Database;
+use App\Core\Idempotency;
+use App\Core\InputValidation;
 use App\Core\Request;
 use App\Core\Response;
 use PDO;
@@ -68,21 +70,43 @@ class OpeningBalancesController
         $session = Auth::requireAuth($request);
         Auth::requireAdmin($session);
 
-        $branchId = (int)$request->body('branch_id', 0);
-        $accountType = strtoupper(trim((string)$request->body('account_type', 'CASH')));
-        $amountRaw = $request->body('amount');
-        $amount = $amountRaw === null || $amountRaw === '' ? null : round((float)$amountRaw, 2);
-        $balanceDate = trim((string)$request->body('balance_date', ''));
+        // L-09/L-18 strict parsing: branch_id=abc, an array
+        // account_type/notes, amount '100abc' or INF (JSON
+        // 1e999) used to fall back, become "Array", record
+        // Rs. 100, or 500 on the DECIMAL column. All 422 now.
+        [$branchOk, $branchId] = InputValidation::branchId($request->body('branch_id'));
+        $accountTypeRaw = InputValidation::text($request, 'account_type', 10, 'CASH');
+        $accountType = $accountTypeRaw === null ? '' : strtoupper($accountTypeRaw);
+        $amountCents = InputValidation::moneyCents($request->body('amount'));
+        $amount = $amountCents === null ? null : $amountCents / 100;
+        $balanceDate = InputValidation::text($request, 'balance_date', 10);
         if ($balanceDate === '') {
             $balanceDate = date('Y-m-d');
         }
-        $notes = trim((string)$request->body('notes', '')) ?: null;
+        $notes = InputValidation::text($request, 'notes', 500);
 
-        if ($branchId <= 0 || !in_array($accountType, ['CASH', 'BANK'], true)
-            || $amount === null || $amount < 0) {
-            Response::error('Valid branch, account type (CASH/BANK) and amount >= 0 are required.', 422);
+        if (!$branchOk || $branchId === null
+            || !in_array($accountType, ['CASH', 'BANK'], true)
+            || $amount === null || $balanceDate === null || $notes === null) {
+            Response::error('Valid branch, account type (CASH/BANK), amount >= 0 (e.g. 50000 or 50000.50) and notes of at most 500 characters are required.', 422);
             return;
         }
+        $notes = $notes ?: null;
+
+        // L-10: honor the frontend Idempotency-Key (generic
+        // idempotency_records, scope opening_balance). Optional
+        // so older clients still work; when sent, a retry
+        // replays the original save instead of upserting and
+        // audit-logging a second time. Replay is checked before
+        // the M-19 lock below, so a retry after the branch has
+        // started trading still returns its original result.
+        $idempotencyKey = Idempotency::parseKey($request);
+        $idempotencyHash = $idempotencyKey !== null
+            ? Idempotency::requestHash(
+                ['scope' => 'opening_balance', 'user_id' => (int)$session['userId']],
+                $request->body()
+            )
+            : null;
         $parsed = \DateTimeImmutable::createFromFormat('!Y-m-d', $balanceDate);
         if ($parsed === false || $parsed->format('Y-m-d') !== $balanceDate) {
             Response::error('balance_date must be a valid YYYY-MM-DD date.', 422);
@@ -96,6 +120,13 @@ class OpeningBalancesController
         }
 
         $pdo = Database::getConnection();
+
+        if ($idempotencyKey !== null) {
+            $record = Idempotency::findRecord($pdo, 'opening_balance', $idempotencyKey, $idempotencyHash);
+            if ($record !== null) {
+                Idempotency::replayRecord($record, 'Opening balance already saved. Returning the original entry.');
+            }
+        }
 
         $pdo->beginTransaction();
         try {
@@ -115,6 +146,20 @@ class OpeningBalancesController
                 Response::error('Branch must exist and be ACTIVE.', 422);
                 return;
             }
+
+            // Concurrent retry: the original may have committed
+            // while we waited for the branch lock. Replay it
+            // instead of hitting the M-19 lock it created.
+            if ($idempotencyKey !== null) {
+                $record = Idempotency::findRecord($pdo, 'opening_balance', $idempotencyKey, $idempotencyHash);
+                if ($record !== null) {
+                    $pdo->rollBack();
+                    Idempotency::replayRecord($record, 'Opening balance already saved. Returning the original entry.');
+                }
+            }
+            $idempotencyRecordId = $idempotencyKey !== null
+                ? Idempotency::claim($pdo, 'opening_balance', $idempotencyKey, $idempotencyHash, (int)$session['userId'])
+                : null;
 
             // M-19: locked once the branch has transacted. This covers
             // a late first insert as well as correcting an existing
@@ -154,20 +199,31 @@ class OpeningBalancesController
                     . ($notes ? " ({$notes})" : ''),
                 $request->getClientIp(),
             ]);
+            $payload = [
+                'id' => $id, 'branch_id' => $branchId, 'account_type' => $accountType,
+                'amount' => $amount, 'balance_date' => $balanceDate, 'notes' => $notes,
+            ];
+            if ($idempotencyRecordId !== null) {
+                Idempotency::complete($pdo, $idempotencyRecordId, 'opening_balance', $id, $payload);
+            }
             $pdo->commit();
         } catch (\Throwable $e) {
             if ($pdo->inTransaction()) {
                 $pdo->rollBack();
+            }
+            if ($idempotencyKey !== null && Idempotency::isUniqueViolation($e)) {
+                $record = Idempotency::findRecord($pdo, 'opening_balance', $idempotencyKey, $idempotencyHash);
+                if ($record !== null) {
+                    Idempotency::replayRecord($record, 'Opening balance already saved. Returning the original entry.');
+                }
             }
             error_log('Opening balance failed: ' . $e->getMessage());
             Response::error('Unable to save opening balance. Please try again.', 500);
             return;
         }
 
-        Response::success([
-            'id' => $id, 'branch_id' => $branchId, 'account_type' => $accountType,
-            'amount' => $amount, 'balance_date' => $balanceDate, 'notes' => $notes,
-        ], 'Opening balance saved.', 201);
+        $payload['idempotent_replay'] = false;
+        Response::success($payload, 'Opening balance saved.', 201);
     }
 
     /**

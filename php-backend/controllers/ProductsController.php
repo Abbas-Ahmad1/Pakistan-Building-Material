@@ -245,11 +245,13 @@ class ProductsController
     }
 
     /**
-     * Public catalog for the storefront (no login). Picture/name fields
-     * only: never selling/purchase/cost/wholesale price, exact stock,
-     * supplier or branch stock detail. Availability is the in_stock
-     * boolean; the inquiry quotation prices lines server-side from the
-     * products table, so the price never needs to leave the server.
+     * Public catalog for the storefront (no login). L-10: picture +
+     * name only, plus id/category the storefront cards and filters
+     * need. Never price/cost, stock (exact or boolean), SKU, brand,
+     * description, unit, status, supplier or branch detail; the
+     * in_stock=1 filter still applies server-side without exposing
+     * availability per product, and the inquiry quotation prices
+     * lines server-side, so price never leaves the server.
      */
     private function publicIndex(Request $request): void
     {
@@ -262,16 +264,10 @@ class ProductsController
         $query = "
             SELECT
                 p.id,
-                p.sku,
                 p.name,
                 p.category_id,
                 c.name as category_name,
-                p.brand,
-                p.description,
-                p.unit,
-                (p.current_stock > 0) as in_stock,
-                p.image_url,
-                p.status
+                p.image_url
             FROM products p
             LEFT JOIN categories c ON p.category_id = c.id
         ";
@@ -320,8 +316,8 @@ class ProductsController
         // M-10: in_stock=1 (or true) keeps only products with
         // stock on hand. Any other value = no stock filter, so
         // an unchecked checkbox sending in_stock=0 cannot flip
-        // the catalog to out-of-stock only. The payload still
-        // carries only the in_stock boolean, never exact stock.
+        // the catalog to out-of-stock only. L-10: the filter is
+        // server-side only; no stock field is in the payload.
         $inStockRaw = $request->query('in_stock');
         if (is_scalar($inStockRaw)
             && in_array(strtolower(trim((string)$inStockRaw)), ['1', 'true'], true)) {
@@ -346,8 +342,8 @@ class ProductsController
         foreach ($products as &$prod) {
             $prod['id'] = (int)$prod['id'];
             $prod['category_id'] = (int)$prod['category_id'];
-            $prod['in_stock'] = (bool)$prod['in_stock'];
         }
+        unset($prod);
 
         Response::success($products, '', 200, [
             'total' => $total,

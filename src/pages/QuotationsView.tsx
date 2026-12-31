@@ -10,6 +10,7 @@ import {
   AlertCircle,
   RefreshCw,
   Eye,
+  Pencil,
 } from 'lucide-react';
 import { apiRequest } from '../services/api';
 import { useSettings } from '../context/SettingsContext';
@@ -72,8 +73,11 @@ export const QuotationsView: React.FC = () => {
   const [search, setSearch] = useState('');
   const [selectedStatus, setSelectedStatus] = useState('all');
 
-  // Modal: Create Quotation
+  // Modal: Create Quotation (also reused to edit a DRAFT/SENT quotation)
   const [showCreateModal, setShowCreateModal] = useState(false);
+  // L-03: non-null while editing that DRAFT/SENT quotation in the form.
+  const [editingQuotation, setEditingQuotation] = useState<any | null>(null);
+  const [editingLoadingFee, setEditingLoadingFee] = useState(0);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [pageError, setPageError] = useState<string | null>(null);
@@ -279,7 +283,82 @@ export const QuotationsView: React.FC = () => {
   };
 
   const subtotal = items.reduce((acc, it) => acc + it.quantity * it.unit_price, 0);
-  const grandTotal = Math.max(0, subtotal - Number(discountAmount || 0));
+  const grandTotal = Math.max(
+    0,
+    subtotal - Number(discountAmount || 0) + (editingQuotation ? editingLoadingFee : 0)
+  );
+
+  const resetQuotationForm = () => {
+    setEditingQuotation(null);
+    setEditingLoadingFee(0);
+    setSelectedCustomerId('');
+    setCustomerName('');
+    setCustomerPhone('');
+    setProjectTitle('Construction & Sanitary Package');
+    setValidUntil(new Date(Date.now() + 15 * 24 * 60 * 60 * 1000).toLocaleDateString('en-CA'));
+    setDiscountAmount(0);
+    setNotes('Rates are valid for 15 days due to market fluctuations in cement and pipe prices.');
+    setItems([]);
+    setProductSearch('');
+    setErrorMessage(null);
+  };
+
+  const handleOpenCreate = () => {
+    resetQuotationForm();
+    setShowCreateModal(true);
+  };
+
+  const handleCloseQuotationForm = () => {
+    setShowCreateModal(false);
+    resetQuotationForm();
+  };
+
+  // L-03: edit a DRAFT/SENT quotation in the same form. The backend
+  // re-checks status/not-expired and branch permission on save, and
+  // its error is shown in the modal (never a silent failure).
+  const handleOpenEdit = async (q: any) => {
+    try {
+      const res = await apiRequest<any>(`/api/quotations/${q.id}`);
+      if (!res.success || !res.data) {
+        setPageError(res.message || 'Quotation could not be loaded for editing. Please try again.');
+        return;
+      }
+      const detail = res.data;
+      if (detail.status !== 'DRAFT' && detail.status !== 'SENT') {
+        setPageError(`Only a DRAFT or SENT quotation can be edited. This quotation is ${detail.status}.`);
+        return;
+      }
+      setEditingQuotation(detail);
+      setEditingLoadingFee(Number(detail.loading_fee || 0));
+      setSelectedCustomerId(detail.customer_id ? String(detail.customer_id) : '');
+      setCustomerName(detail.customer_name || '');
+      setCustomerPhone(detail.customer_phone || '');
+      setProjectTitle(detail.project_title || '');
+      setValidUntil(
+        detail.valid_until
+          ? String(detail.valid_until).slice(0, 10)
+          : new Date(Date.now() + 15 * 24 * 60 * 60 * 1000).toLocaleDateString('en-CA')
+      );
+      setDiscountAmount(Number(detail.discount_amount || 0));
+      setNotes(cleanQuotationNotes(detail.notes));
+      setItems(
+        (Array.isArray(detail.items) ? detail.items : []).map((it: any) => ({
+          product_id: Number(it.product_id),
+          product_name: it.product_name || `Product #${it.product_id}`,
+          unit: it.unit || '',
+          quantity: Number(it.quantity || 0),
+          unit_price: Number(it.unit_price || 0),
+        }))
+      );
+      setProductSearch('');
+      setErrorMessage(null);
+      setPageError(null);
+      setShowCreateModal(true);
+    } catch (err) {
+      console.error('Error loading quotation for editing:', err);
+      setPageError('Quotation could not be loaded for editing. Please try again.');
+    }
+  };
 
   const handleCreateSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -338,26 +417,32 @@ export const QuotationsView: React.FC = () => {
         notes: notes.trim(),
         items,
       };
-      const res = await apiRequest('/api/quotations', {
-        method: 'POST',
-        headers: {
-          'Idempotency-Key': idempotencyKeyFor(createIdempotencyRef, createPayload, 'quotation-create'),
-        },
-        body: JSON.stringify(createPayload),
-      });
+      const res = editingQuotation
+        ? await apiRequest(`/api/quotations/${editingQuotation.id}`, {
+            method: 'PUT',
+            body: JSON.stringify(createPayload),
+          })
+        : await apiRequest('/api/quotations', {
+            method: 'POST',
+            headers: {
+              'Idempotency-Key': idempotencyKeyFor(createIdempotencyRef, createPayload, 'quotation-create'),
+            },
+            body: JSON.stringify(createPayload),
+          });
 
       if (res.success) {
         createIdempotencyRef.current = null;
+        if (editingQuotation) {
+          setToast({ kind: 'success', message: res.message || 'Quotation updated successfully.' });
+        }
         setShowCreateModal(false);
-        // Reset
-        setCustomerName('');
-        setCustomerPhone('');
-        setSelectedCustomerId('');
-        setItems([]);
-        setDiscountAmount(0);
+        resetQuotationForm();
         fetchQuotations();
       } else {
-        setErrorMessage(res.message || 'Failed to create quotation.');
+        setErrorMessage(
+          res.message ||
+            (editingQuotation ? 'Failed to update quotation.' : 'Failed to create quotation.')
+        );
       }
     } catch (err: any) {
       setErrorMessage(err.message || 'Network error.');
@@ -822,7 +907,7 @@ export const QuotationsView: React.FC = () => {
 
         <button
           type="button"
-          onClick={() => setShowCreateModal(true)}
+          onClick={handleOpenCreate}
           className="inline-flex items-center space-x-1.5 px-4 py-2 bg-amber-700 hover:bg-amber-800 text-white rounded-lg text-xs font-bold shadow-xs transition-colors"
         >
           <Plus className="w-4 h-4" />
@@ -974,7 +1059,7 @@ export const QuotationsView: React.FC = () => {
                           Validity date passed — re-quote at current rates
                         </span>
                       )}
-                      {q.status !== 'CONVERTED' && (
+                      {q.status !== 'CONVERTED' && q.status !== 'EXPIRED' && (
                         <select
                           aria-label="Change quotation status"
                           value={q.status}
@@ -1001,6 +1086,18 @@ export const QuotationsView: React.FC = () => {
                         >
                           <Eye className="w-4 h-4" />
                         </button>
+
+                        {(q.status === 'DRAFT' || q.status === 'SENT') && !isExpiredByDate(q) && (
+                          <button
+                            type="button"
+                            onClick={() => handleOpenEdit(q)}
+                            className="p-2 text-stone-600 hover:text-amber-800 hover:bg-amber-100 rounded transition-colors"
+                            title="Edit Quotation"
+                            aria-label={`Edit quotation ${q.quotation_number}`}
+                          >
+                            <Pencil className="w-4 h-4" />
+                          </button>
+                        )}
 
                         <button
                           type="button"
@@ -1078,13 +1175,17 @@ export const QuotationsView: React.FC = () => {
             <div className="p-4 bg-stone-900 text-white flex justify-between items-center shrink-0">
               <div className="flex items-center space-x-2">
                 <FileCheck className="w-5 h-5 text-amber-500" />
-                <h3 className="font-bold text-sm">Create New Quotation / Kaccha Bill</h3>
+                <h3 className="font-bold text-sm">
+                  {editingQuotation
+                    ? `Edit Quotation ${editingQuotation.quotation_number || ''}`
+                    : 'Create New Quotation / Kaccha Bill'}
+                </h3>
               </div>
               <button
                 type="button"
-                onClick={() => setShowCreateModal(false)}
+                onClick={handleCloseQuotationForm}
                 className="text-stone-400 hover:text-white p-2"
-                aria-label="Close create quotation"
+                aria-label={editingQuotation ? 'Close edit quotation' : 'Close create quotation'}
               >
                 <X className="w-5 h-5" />
               </button>
@@ -1366,6 +1467,15 @@ export const QuotationsView: React.FC = () => {
                     />
                   </div>
 
+                  {editingQuotation && editingLoadingFee > 0 && (
+                    <div className="flex justify-between text-stone-600">
+                      <span>Loading / Unloading Fee (kept as-is):</span>
+                      <span className="font-bold text-stone-900">
+                        Rs. {Number(editingLoadingFee).toLocaleString()}
+                      </span>
+                    </div>
+                  )}
+
                   <div className="pt-2 border-t border-stone-200 flex justify-between items-center font-black text-sm">
                     <span className="text-stone-900">Grand Total Estimate:</span>
                     <span className="text-base text-amber-800">
@@ -1379,7 +1489,7 @@ export const QuotationsView: React.FC = () => {
               <div className="flex justify-end space-x-2 pt-3 border-t border-stone-200">
                 <button
                   type="button"
-                  onClick={() => setShowCreateModal(false)}
+                  onClick={handleCloseQuotationForm}
                   className="px-4 py-2 border border-stone-300 text-stone-700 rounded-lg text-xs font-semibold hover:bg-stone-50"
                 >
                   Cancel
@@ -1389,7 +1499,13 @@ export const QuotationsView: React.FC = () => {
                   disabled={isSubmitting}
                   className="px-5 py-2 bg-amber-700 hover:bg-amber-800 text-white rounded-lg text-xs font-bold transition-colors"
                 >
-                  {isSubmitting ? 'Creating...' : 'Save & Generate Estimate'}
+                  {isSubmitting
+                    ? editingQuotation
+                      ? 'Saving...'
+                      : 'Creating...'
+                    : editingQuotation
+                      ? 'Save Changes'
+                      : 'Save & Generate Estimate'}
                 </button>
               </div>
             </form>

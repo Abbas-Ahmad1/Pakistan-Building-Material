@@ -207,9 +207,13 @@ class DrawerCashHelper
         // excluded (void is only allowed while the shift is OPEN, so
         // a closed report never changes). Tables may not exist until
         // migration 025 runs, so guard instead of breaking the drawer.
-        $paintCardOut = 0.0;
-        $paintCardIn = 0.0;
-        $paintCardReversalOut = 0.0;
+        // L-18: every term below is integer cents parsed from
+        // the DECIMAL sum string, like the older terms — the
+        // paint/hawala/loading/udhaar terms used to be float
+        // casts, so expected cash could drift a paisa.
+        $paintCardOutCents = 0;
+        $paintCardInCents = 0;
+        $paintCardReversalOutCents = 0;
         static $paintTablesExist = null;
         if ($paintTablesExist === null) {
             try {
@@ -239,7 +243,7 @@ class DrawerCashHelper
                  WHERE shift_id = ? AND status = 'ACTIVE'"
             );
             $paintOutStmt->execute([$shiftId]);
-            $paintCardOut = (float)$paintOutStmt->fetchColumn();
+            $paintCardOutCents = self::decimalToCents((string)$paintOutStmt->fetchColumn());
 
             // BIZ-16: a settlement reversed in this same shift nets
             // to zero here; reversed in a later shift it still counts
@@ -252,7 +256,7 @@ class DrawerCashHelper
                        AND (status = 'ACTIVE' OR reversal_shift_id IS NULL OR reversal_shift_id <> ?)"
                 );
                 $paintInStmt->execute([$shiftId, $shiftId]);
-                $paintCardIn = (float)$paintInStmt->fetchColumn();
+                $paintCardInCents = self::decimalToCents((string)$paintInStmt->fetchColumn());
 
                 $paintReversalStmt = $pdo->prepare(
                     "SELECT COALESCE(SUM(amount), 0) FROM paint_card_claim_settlements
@@ -261,14 +265,14 @@ class DrawerCashHelper
                        AND (shift_id IS NULL OR shift_id <> ?)"
                 );
                 $paintReversalStmt->execute([$shiftId, $shiftId]);
-                $paintCardReversalOut = (float)$paintReversalStmt->fetchColumn();
+                $paintCardReversalOutCents = self::decimalToCents((string)$paintReversalStmt->fetchColumn());
             } else {
                 $paintInStmt = $pdo->prepare(
                     "SELECT COALESCE(SUM(amount), 0) FROM paint_card_claim_settlements
                      WHERE shift_id = ? AND method = 'Cash'"
                 );
                 $paintInStmt->execute([$shiftId]);
-                $paintCardIn = (float)$paintInStmt->fetchColumn();
+                $paintCardInCents = self::decimalToCents((string)$paintInStmt->fetchColumn());
             }
         }
 
@@ -277,9 +281,9 @@ class DrawerCashHelper
         // the client enters it. VOID payments are excluded (void is
         // only allowed while the shift is OPEN). Guarded until the
         // migration runs, like paint cards above.
-        $hawalaOut = 0.0;
-        $hawalaIn = 0.0;
-        $hawalaReversalOut = 0.0;
+        $hawalaOutCents = 0;
+        $hawalaInCents = 0;
+        $hawalaReversalOutCents = 0;
         static $hawalaTablesExist = null;
         if ($hawalaTablesExist === null) {
             try {
@@ -296,7 +300,7 @@ class DrawerCashHelper
                  WHERE shift_id = ? AND status = 'ACTIVE'"
             );
             $hawalaOutStmt->execute([$shiftId]);
-            $hawalaOut = (float)$hawalaOutStmt->fetchColumn();
+            $hawalaOutCents = self::decimalToCents((string)$hawalaOutStmt->fetchColumn());
 
             // BIZ-16: same reversal rule as paint settlements above.
             if ($reversalColumnsExist) {
@@ -306,7 +310,7 @@ class DrawerCashHelper
                        AND (status = 'ACTIVE' OR reversal_shift_id IS NULL OR reversal_shift_id <> ?)"
                 );
                 $hawalaInStmt->execute([$shiftId, $shiftId]);
-                $hawalaIn = (float)$hawalaInStmt->fetchColumn();
+                $hawalaInCents = self::decimalToCents((string)$hawalaInStmt->fetchColumn());
 
                 $hawalaReversalStmt = $pdo->prepare(
                     "SELECT COALESCE(SUM(amount), 0) FROM hawala_client_funds
@@ -315,14 +319,14 @@ class DrawerCashHelper
                        AND (shift_id IS NULL OR shift_id <> ?)"
                 );
                 $hawalaReversalStmt->execute([$shiftId, $shiftId]);
-                $hawalaReversalOut = (float)$hawalaReversalStmt->fetchColumn();
+                $hawalaReversalOutCents = self::decimalToCents((string)$hawalaReversalStmt->fetchColumn());
             } else {
                 $hawalaInStmt = $pdo->prepare(
                     "SELECT COALESCE(SUM(amount), 0) FROM hawala_client_funds
                      WHERE shift_id = ? AND method = 'Cash'"
                 );
                 $hawalaInStmt->execute([$shiftId]);
-                $hawalaIn = (float)$hawalaInStmt->fetchColumn();
+                $hawalaInCents = self::decimalToCents((string)$hawalaInStmt->fetchColumn());
             }
         }
 
@@ -347,7 +351,7 @@ class DrawerCashHelper
                  WHERE shift_id = ? AND status = 'PAID'"
             );
             $hawalaOrderOutStmt->execute([$shiftId]);
-            $hawalaOut += (float)$hawalaOrderOutStmt->fetchColumn();
+            $hawalaOutCents += self::decimalToCents((string)$hawalaOrderOutStmt->fetchColumn());
         }
 
         // Loading / Unloading (migration 036): cash paid to the
@@ -355,7 +359,7 @@ class DrawerCashHelper
         // the bill's paid_amount, so only the payout is a term
         // here. VOID payments excluded (void only while OPEN).
         // Guarded until migration 036 runs, like paint/hawala.
-        $loadingFeeOut = 0.0;
+        $loadingFeeOutCents = 0;
         static $loadingTableExists = null;
         if ($loadingTableExists === null) {
             try {
@@ -372,7 +376,7 @@ class DrawerCashHelper
                  WHERE shift_id = ? AND status = 'ACTIVE'"
             );
             $loadingOutStmt->execute([$shiftId]);
-            $loadingFeeOut = (float)$loadingOutStmt->fetchColumn();
+            $loadingFeeOutCents = self::decimalToCents((string)$loadingOutStmt->fetchColumn());
         }
 
         // General Udhaar (migration 038): cash loan given leaves
@@ -380,8 +384,8 @@ class DrawerCashHelper
         // received it. Neither is sale/expense/profit. VOID rows
         // excluded (void only while OPEN, so closed reports never
         // change). Guarded until migration 038 runs.
-        $udhaarOut = 0.0;
-        $udhaarIn = 0.0;
+        $udhaarOutCents = 0;
+        $udhaarInCents = 0;
         static $udhaarTablesExist = null;
         if ($udhaarTablesExist === null) {
             try {
@@ -398,14 +402,14 @@ class DrawerCashHelper
                  WHERE shift_id = ? AND status <> 'VOID'"
             );
             $udhaarOutStmt->execute([$shiftId]);
-            $udhaarOut = (float)$udhaarOutStmt->fetchColumn();
+            $udhaarOutCents = self::decimalToCents((string)$udhaarOutStmt->fetchColumn());
 
             $udhaarInStmt = $pdo->prepare(
                 "SELECT COALESCE(SUM(amount), 0) FROM general_loan_repayments
                  WHERE shift_id = ? AND status = 'ACTIVE'"
             );
             $udhaarInStmt->execute([$shiftId]);
-            $udhaarIn = (float)$udhaarInStmt->fetchColumn();
+            $udhaarInCents = self::decimalToCents((string)$udhaarInStmt->fetchColumn());
         }
 
         // Cash refunds out of THIS shift: sales-return refunds keyed to
@@ -431,22 +435,25 @@ class DrawerCashHelper
             'supplier_reversal_cash_in_amount' => self::decimalToCents((string)$supplierReversalStmt->fetchColumn()) / 100,
             'settlement_allocations_on_cash_sales_amount' => self::decimalToCents((string)$settlementStmt->fetchColumn()) / 100,
             'drawer_expenses_amount' => self::decimalToCents((string)$expStmt->fetchColumn()) / 100,
-            'paint_card_cash_out_amount' => $paintCardOut,
-            'paint_card_claim_cash_in_amount' => $paintCardIn,
-            'hawala_cash_out_amount' => $hawalaOut,
-            'hawala_client_cash_in_amount' => $hawalaIn,
-            'paint_card_reversal_cash_out_amount' => $paintCardReversalOut,
-            'hawala_reversal_cash_out_amount' => $hawalaReversalOut,
-            'loading_fee_cash_out_amount' => $loadingFeeOut,
-            'general_udhaar_cash_out_amount' => $udhaarOut,
-            'general_udhaar_cash_in_amount' => $udhaarIn,
+            'paint_card_cash_out_amount' => $paintCardOutCents / 100,
+            'paint_card_claim_cash_in_amount' => $paintCardInCents / 100,
+            'hawala_cash_out_amount' => $hawalaOutCents / 100,
+            'hawala_client_cash_in_amount' => $hawalaInCents / 100,
+            'paint_card_reversal_cash_out_amount' => $paintCardReversalOutCents / 100,
+            'hawala_reversal_cash_out_amount' => $hawalaReversalOutCents / 100,
+            'loading_fee_cash_out_amount' => $loadingFeeOutCents / 100,
+            'general_udhaar_cash_out_amount' => $udhaarOutCents / 100,
+            'general_udhaar_cash_in_amount' => $udhaarInCents / 100,
             'cash_refunds_amount' => self::decimalToCents((string)$refStmt->fetchColumn()) / 100,
         ];
     }
 
     public static function expectedCash(float $openingFloat, array $metrics): float
     {
-        $cents = self::decimalToCents(number_format($openingFloat, 2, '.', ''))
+        // Integer-cents arithmetic throughout (L-18); metrics
+        // arrive as exact cents/100, so round() recovers the
+        // exact paisa count with no float drift.
+        $cents = (int)round($openingFloat * 100)
             + (int)round($metrics['cash_sales_amount'] * 100)
             - (int)round($metrics['settlement_allocations_on_cash_sales_amount'] * 100)
             + (int)round($metrics['customer_cash_payments_amount'] * 100)

@@ -3,6 +3,7 @@ declare(strict_types=1);
 namespace App\Controllers;
 use App\Core\Auth;
 use App\Core\Database;
+use App\Core\InputValidation;
 use App\Core\PhoneNumber;
 use App\Core\RateLimiter;
 use App\Core\Request;
@@ -47,6 +48,42 @@ class HawalaFormController
             try {
                 $exists = (bool)$pdo->query(
                     "SHOW COLUMNS FROM hawala_requests LIKE 'idempotency_key'"
+                )->fetchColumn();
+            } catch (\Throwable $e) { $exists = false; }
+        }
+        return $exists;
+    }
+
+    /** Whether migration 042 has run (riyal_rate column + nullable
+     *  sender_mobile). Until it has, submits still work: the rate
+     *  is validated but not stored, and an empty sender mobile is
+     *  stored as '' to satisfy the old NOT NULL column. */
+    private static function riyalRateColumnExists(PDO $pdo): bool
+    {
+        static $exists = null;
+        if ($exists === null) {
+            try {
+                $exists = (bool)$pdo->query(
+                    "SHOW COLUMNS FROM hawala_requests LIKE 'riyal_rate'"
+                )->fetchColumn();
+            } catch (\Throwable $e) { $exists = false; }
+        }
+        return $exists;
+    }
+
+    /** Whether migration 044 has run (Riyal-first form proof
+     *  columns). Until it has, submits still convert Riyal -> Rs.
+     *  server-side and store the Rs. amounts; only the entered
+     *  Riyal proof is not kept. */
+    private static function riyalAmountColumnsExist(PDO $pdo): bool
+    {
+        static $exists = null;
+        if ($exists === null) {
+            try {
+                $exists = (bool)$pdo->query(
+                    "SHOW COLUMNS FROM hawala_request_receivers LIKE 'riyal_amount'"
+                )->fetchColumn() && (bool)$pdo->query(
+                    "SHOW COLUMNS FROM hawala_requests LIKE 'riyal_total'"
                 )->fetchColumn();
             } catch (\Throwable $e) { $exists = false; }
         }
@@ -104,9 +141,17 @@ class HawalaFormController
     {
         $session = Auth::requireAuth($request); Auth::requireAdmin($session);
         $pdo = Database::getConnection(); if (!self::guard($pdo)) return;
-        $client = trim((string)$request->body('label', ''));
-        $pin = trim((string)$request->body('pin', ''));
-        $branchId = (int)($request->body('branch_id') ?: $session['branchId']);
+        // L-09/L-18: strict text/branch parsing — an array label
+        // used to become the literal "Array", an over-length one
+        // a 500, and branch_id=abc silently fell back to the
+        // session branch. All are visible 422s now.
+        $client = InputValidation::text($request, 'label', 150);
+        $pin = InputValidation::text($request, 'pin', 6);
+        [$branchOk, $requestedBranch] = InputValidation::branchId($request->body('branch_id'));
+        if ($client === null) { Response::error('Label must be text of at most 150 characters.', 422); return; }
+        if ($pin === null) { Response::error('PIN must be 4 to 6 digits.', 422); return; }
+        if (!$branchOk) { Response::error('branch_id must be a valid branch number.', 422); return; }
+        $branchId = $requestedBranch ?? (int)$session['branchId'];
         if ($client === '') { Response::error('Enter a label, e.g. Saudi Assistant.', 422); return; }
         if (!preg_match('/^\d{4,6}$/', $pin)) { Response::error('PIN must be 4 to 6 digits.', 422); return; }
         // Validate the branch BEFORE touching the working link:
@@ -205,7 +250,8 @@ class HawalaFormController
         if (RateLimiter::peek($linkFailKey, 900) >= 30) {
             Response::error('Too many attempts. Please wait 15 minutes and try again.', 429); return;
         }
-        $pin = trim((string)$request->body('pin', ''));
+        $pin = InputValidation::text($request, 'pin', 6);
+        if ($pin === null) $pin = ''; // non-text PIN: falls into the counted wrong-PIN path below
         if (!password_verify($pin, (string)$link['pin_hash'])) {
             RateLimiter::hit($ipFailKey, 10, 900, true);
             RateLimiter::hit($linkFailKey, 30, 900, true);
@@ -213,33 +259,83 @@ class HawalaFormController
         }
         // Validate ALL fields before the daily cap is counted, so
         // invalid attempts never burn the 50/day allowance (M-06).
-        $sender = trim((string)$request->body('sender_name', ''));
+        $sender = InputValidation::text($request, 'sender_name', 150);
+        if ($sender === null) { Response::error('Sender name must be text of at most 150 characters.', 422); return; }
         if ($sender === '') { Response::error('Enter the sender name.', 422); return; }
-        $senderMobile = PhoneNumber::normalizePkMobile((string)$request->body('sender_mobile', ''));
-        // Saudi numbers won't normalize as PK; accept 7-15 digit intl as-is.
-        if ($senderMobile === null) {
-            $rawMobile = preg_replace('/[^0-9+]/', '', (string)$request->body('sender_mobile', ''));
-            if (preg_match('/^\+?[0-9]{7,15}$/', $rawMobile)) $senderMobile = $rawMobile;
+        // Sender mobile is OPTIONAL (Abbas, 2026-12-31): empty is
+        // fine, but a provided number must be valid.
+        $senderMobileRaw = InputValidation::text($request, 'sender_mobile', 20);
+        if ($senderMobileRaw === null) { Response::error('Enter a valid sender mobile number, or leave it empty.', 422); return; }
+        $senderMobile = null;
+        if ($senderMobileRaw !== '') {
+            $senderMobile = PhoneNumber::normalizePkMobile($senderMobileRaw);
+            // Saudi numbers won't normalize as PK; accept 7-15 digit intl as-is.
+            if ($senderMobile === null) {
+                $rawMobile = preg_replace('/[^0-9+]/', '', $senderMobileRaw);
+                if (preg_match('/^\+?[0-9]{7,15}$/', $rawMobile)) $senderMobile = $rawMobile;
+            }
+            if ($senderMobile === null) { Response::error('Enter a valid sender mobile number, or leave it empty.', 422); return; }
         }
-        if ($senderMobile === null) { Response::error('Enter a valid sender mobile number.', 422); return; }
-        $note = trim((string)$request->body('note', '')) ?: null;
+        // Current Riyal rate (Rs. per Riyal): proof of the rate the
+        // assistant collected at. Required, sane range only.
+        // L-09: strict rate — '74abc' used to pass is_numeric
+        // checks downstream as 74 and INF (JSON 1e999) reached
+        // the DECIMAL column as a 500.
+        $riyalRate = InputValidation::decimalRate($request->body('riyal_rate'), 4, 1000.0);
+        if ($riyalRate === null) { Response::error('Enter a valid Riyal rate (Rs. per Riyal), e.g. 74.50.', 422); return; }
+        $note = InputValidation::text($request, 'note', 255);
+        if ($note === null) { Response::error('Note must be text of at most 255 characters.', 422); return; }
+        $note = $note ?: null;
         $raw = $request->body('receivers');
         if (!is_array($raw) || count($raw) === 0) { Response::error('Add at least one receiver.', 422); return; }
         if (count($raw) > 100) { Response::error('At most 100 receivers per request.', 422); return; }
-        $receivers = []; $total = 0.0;
+        // L-09: strict receiver fields in integer cents.
+        // '100abc' used to record Rs. 100, an array name became
+        // "Array", INF/over-length values 500'd on insert, and
+        // the float total could drift a paisa from the rows.
+        // Amount/total columns are DECIMAL(12,2).
+        $receivers = []; $totalCents = 0; $totalRiyalCents = 0;
+        // Riyal-first (Abbas, 2026-12-31): the assistant enters
+        // each receiver in Riyal and the server converts at the
+        // entered rate, Rs. = Riyal x rate, rounded to 2dp per
+        // receiver (integer arithmetic: riyal cents x rate scaled
+        // by 10000, half-up). A client-sent Rs. amount is never
+        // trusted when riyal_amount is present. An old cached
+        // Rs.-first form (amount only) still works: Rs. is taken
+        // as entered and the Riyal proof is derived at the rate.
+        $rateScaled = (int)round($riyalRate * 10000);
         foreach (array_values($raw) as $i => $r) {
             $n = $i + 1;
             if (!is_array($r)) { Response::error("Receiver {$n} details are missing.", 422); return; }
-            $name = trim((string)($r['receiver_name'] ?? $r['name'] ?? ''));
-            $mobile = PhoneNumber::normalizePkMobile((string)($r['mobile'] ?? $r['receiver_mobile'] ?? ''));
-            $address = trim((string)($r['address'] ?? '')) ?: null;
-            $amount = round((float)($r['amount'] ?? 0), 2);
+            $name = InputValidation::textValue($r['receiver_name'] ?? $r['name'] ?? null, 150);
+            $mobileRaw = InputValidation::textValue($r['mobile'] ?? $r['receiver_mobile'] ?? null, 20);
+            $address = InputValidation::textValue($r['address'] ?? null, 255);
+            if ($name === null) { Response::error("Receiver {$n} name must be text of at most 150 characters.", 422); return; }
             if ($name === '') { Response::error("Enter receiver {$n} name.", 422); return; }
+            $mobile = $mobileRaw === null ? null : PhoneNumber::normalizePkMobile($mobileRaw);
             if ($mobile === null) { Response::error("Enter a valid mobile number for receiver {$n} ({$name}), e.g. 03001234567.", 422); return; }
-            if ($amount <= 0) { Response::error("Enter the amount for receiver {$n} ({$name}).", 422); return; }
-            $receivers[] = [$name, $mobile, $address, $amount]; $total += $amount;
+            if ($address === null) { Response::error("Receiver {$n} address must be text of at most 255 characters.", 422); return; }
+            if (array_key_exists('riyal_amount', $r) && $r['riyal_amount'] !== null && $r['riyal_amount'] !== '') {
+                $riyalCents = InputValidation::moneyCents($r['riyal_amount'], 99999999999);
+                if ($riyalCents === null || $riyalCents <= 0) { Response::error("Enter a valid Riyal amount for receiver {$n} ({$name}), e.g. 1000 or 1000.50.", 422); return; }
+                $amountCents = intdiv($riyalCents * $rateScaled + 5000, 10000);
+            } else {
+                $amountCents = InputValidation::moneyCents($r['amount'] ?? null, 999999999999);
+                if ($amountCents === null || $amountCents <= 0) { Response::error("Enter a valid Riyal amount for receiver {$n} ({$name}), e.g. 1000 or 1000.50.", 422); return; }
+                $riyalCents = intdiv($amountCents * 10000 + intdiv($rateScaled, 2), $rateScaled);
+            }
+            if ($amountCents <= 0) { Response::error("Riyal amount for receiver {$n} ({$name}) is too small at this rate.", 422); return; }
+            $totalCents += $amountCents;
+            $totalRiyalCents += $riyalCents;
+            if ($totalCents > 999999999999) { Response::error('Total amount is too large. Split this into two requests.', 422); return; }
+            // Bind as exact decimal strings: a float bind of a
+            // large DECIMAL(12,2) amount can round at bind time.
+            $receivers[] = [$name, $mobile, $address ?: null,
+                sprintf('%d.%02d', intdiv($amountCents, 100), $amountCents % 100),
+                sprintf('%d.%02d', intdiv($riyalCents, 100), $riyalCents % 100)];
         }
-        $total = round($total, 2);
+        $total = $totalCents / 100;
+        $totalRiyal = $totalRiyalCents / 100;
         // Dedupe only when a key was sent AND migration 040 has run;
         // without the column the submit still works, just without
         // dedupe. A duplicate replays the original answer even if
@@ -281,16 +377,27 @@ class HawalaFormController
                 Database::rollBack();
                 Response::error('Daily limit reached for this form. Please contact the shop.', 429); return;
             }
-            if ($hasIdempotencyColumn) {
-                $stmt = $pdo->prepare("INSERT INTO hawala_requests (link_id, branch_id, sender_name, sender_mobile, total_amount, note, idempotency_key) VALUES (?, ?, ?, ?, ?, ?, ?)");
-                $stmt->execute([(int)$link['id'], (int)$locked['branch_id'], $sender, $senderMobile, $total, $note, $idempotencyKey]);
-            } else {
-                $stmt = $pdo->prepare("INSERT INTO hawala_requests (link_id, branch_id, sender_name, sender_mobile, total_amount, note) VALUES (?, ?, ?, ?, ?, ?)");
-                $stmt->execute([(int)$link['id'], (int)$locked['branch_id'], $sender, $senderMobile, $total, $note]);
-            }
+            $hasRiyalRateColumn = self::riyalRateColumnExists($pdo);
+            // Pre-042 the column is NOT NULL, so store '' for no
+            // mobile; post-042 store a real NULL.
+            $mobileToStore = $senderMobile ?? ($hasRiyalRateColumn ? null : '');
+            $cols = ['link_id', 'branch_id', 'sender_name', 'sender_mobile', 'total_amount', 'note'];
+            $vals = [(int)$link['id'], (int)$locked['branch_id'], $sender, $mobileToStore,
+                sprintf('%d.%02d', intdiv($totalCents, 100), $totalCents % 100), $note];
+            if ($hasRiyalRateColumn) { $cols[] = 'riyal_rate'; $vals[] = $riyalRate; }
+            $hasRiyalAmountColumns = self::riyalAmountColumnsExist($pdo);
+            if ($hasRiyalAmountColumns) { $cols[] = 'riyal_total'; $vals[] = sprintf('%d.%02d', intdiv($totalRiyalCents, 100), $totalRiyalCents % 100); }
+            if ($hasIdempotencyColumn) { $cols[] = 'idempotency_key'; $vals[] = $idempotencyKey; }
+            $stmt = $pdo->prepare("INSERT INTO hawala_requests (" . implode(', ', $cols) . ") VALUES (" . implode(', ', array_fill(0, count($cols), '?')) . ")");
+            $stmt->execute($vals);
             $reqId = (int)$pdo->lastInsertId();
-            $rs = $pdo->prepare("INSERT INTO hawala_request_receivers (request_id, receiver_name, mobile, address, amount) VALUES (?, ?, ?, ?, ?)");
-            foreach ($receivers as $r) $rs->execute(array_merge([$reqId], $r));
+            if ($hasRiyalAmountColumns) {
+                $rs = $pdo->prepare("INSERT INTO hawala_request_receivers (request_id, receiver_name, mobile, address, amount, riyal_amount) VALUES (?, ?, ?, ?, ?, ?)");
+                foreach ($receivers as $r) $rs->execute(array_merge([$reqId], $r));
+            } else {
+                $rs = $pdo->prepare("INSERT INTO hawala_request_receivers (request_id, receiver_name, mobile, address, amount) VALUES (?, ?, ?, ?, ?)");
+                foreach ($receivers as $r) $rs->execute([$reqId, $r[0], $r[1], $r[2], $r[3]]);
+            }
             Database::commit();
         } catch (\Throwable $e) {
             if ($pdo->inTransaction()) Database::rollBack();
@@ -303,7 +410,7 @@ class HawalaFormController
             }
             throw $e;
         }
-        Response::success(['request_id'=>$reqId,'total_amount'=>$total,'duplicate'=>false],
+        Response::success(['request_id'=>$reqId,'total_amount'=>$total,'total_riyal'=>$totalRiyal,'riyal_rate'=>$riyalRate,'duplicate'=>false],
             'Request received. The shop will check and approve it before payment.', 201);
     }
 
@@ -312,16 +419,19 @@ class HawalaFormController
     {
         $session = Auth::requireAuth($request); Auth::requireAdmin($session);
         $pdo = Database::getConnection(); if (!self::guard($pdo)) return;
-        $status = strtoupper(trim((string)$request->query('status', 'PENDING')));
-        if (!in_array($status, ['PENDING','APPROVED','REJECTED','ALL'], true)) $status = 'PENDING';
-        // Pagination (M-06): limit default 100, max 500; offset
-        // default 0. Non-numeric input falls back to the defaults.
-        $limitRaw = $request->query('limit');
-        $limit = is_numeric($limitRaw) ? (int)$limitRaw : 100;
-        $limit = max(1, min(500, $limit));
-        $offsetRaw = $request->query('offset');
-        $offset = is_numeric($offsetRaw) ? (int)$offsetRaw : 0;
-        $offset = max(0, $offset);
+        // L-18: an unknown status/limit/offset is a visible 422,
+        // not a silent fallback to PENDING/page 1 that looks like
+        // "no requests". Absent parameters keep their defaults.
+        $statusRaw = $request->query('status', 'PENDING');
+        $status = is_string($statusRaw) ? strtoupper(trim($statusRaw)) : '';
+        if (!in_array($status, ['PENDING','APPROVED','REJECTED','ALL'], true)) {
+            Response::error('status must be PENDING, APPROVED, REJECTED or ALL.', 422); return;
+        }
+        $limit = InputValidation::pagination($request->query('limit'), 100, 1, 500);
+        $offset = InputValidation::pagination($request->query('offset'), 0, 0, PHP_INT_MAX);
+        if ($limit === null || $offset === null) {
+            Response::error('limit and offset must be whole numbers (limit at least 1, offset at least 0).', 422); return;
+        }
         $where = $status !== 'ALL' ? " WHERE r.status = ? COLLATE utf8mb4_unicode_ci" : "";
         $countStmt = $pdo->prepare("SELECT COUNT(*) FROM hawala_requests r" . $where);
         $countStmt->execute($status !== 'ALL' ? [$status] : []);
@@ -341,12 +451,16 @@ class HawalaFormController
         $recv = $pdo->prepare("SELECT * FROM hawala_request_receivers WHERE request_id = ? ORDER BY id");
         foreach ($rows as &$r) {
             $r['id']=(int)$r['id']; $r['total_amount']=(float)$r['total_amount'];
+            $r['riyal_rate'] = isset($r['riyal_rate']) && $r['riyal_rate'] !== null ? (float)$r['riyal_rate'] : null;
+            $r['riyal_total'] = isset($r['riyal_total']) && $r['riyal_total'] !== null ? (float)$r['riyal_total'] : null;
+            if (($r['sender_mobile'] ?? '') === '') $r['sender_mobile'] = null;
             // Never echo the client's idempotency key back (Response
             // also strips it centrally; belt and braces).
             unset($r['idempotency_key']);
             $recv->execute([(int)$r['id']]);
             $r['receivers'] = array_map(fn($x)=>['id'=>(int)$x['id'],'receiver_name'=>$x['receiver_name'],
-                'mobile'=>$x['mobile'],'address'=>$x['address'],'amount'=>(float)$x['amount']],
+                'mobile'=>$x['mobile'],'address'=>$x['address'],'amount'=>(float)$x['amount'],
+                'riyal_amount'=>isset($x['riyal_amount']) && $x['riyal_amount'] !== null ? (float)$x['riyal_amount'] : null],
                 $recv->fetchAll(PDO::FETCH_ASSOC));
         }
         unset($r);
@@ -375,9 +489,17 @@ class HawalaFormController
             $rs->execute([$id]); $receivers = $rs->fetchAll(PDO::FETCH_ASSOC);
             if (!$receivers) { Database::rollBack(); Response::error('Request has no receivers.', 422); return; }
             $total = round(array_sum(array_map(fn($r)=>(float)$r['amount'], $receivers)), 2);
-            $note = trim('Online form request #' . $id . ($req['note'] ? ' — ' . $req['note'] : ''));
+            $rateNote = '';
+            if (!empty($req['riyal_rate']) && (float)$req['riyal_rate'] > 0) {
+                $rateText = rtrim(rtrim(number_format((float)$req['riyal_rate'], 4, '.', ''), '0'), '.');
+                $rateNote = !empty($req['riyal_total']) && (float)$req['riyal_total'] > 0
+                    ? ' | ' . number_format((float)$req['riyal_total'], 2) . ' Riyal at Rs. ' . $rateText . ' per Riyal'
+                    : ' | Riyal rate Rs. ' . $rateText . ' per Riyal (approx. '
+                        . number_format($total / (float)$req['riyal_rate'], 2) . ' Riyal)';
+            }
+            $note = trim('Online form request #' . $id . ($req['note'] ? ' — ' . $req['note'] : '') . $rateNote);
             $os = $pdo->prepare("INSERT INTO hawala_orders (branch_id, sender_name, sender_mobile, total_amount, order_date, note, created_by) VALUES (?, ?, ?, ?, CURDATE(), ?, ?)");
-            $os->execute([(int)$req['branch_id'], $req['sender_name'], $req['sender_mobile'], $total, $note, (int)$session['userId']]);
+            $os->execute([(int)$req['branch_id'], $req['sender_name'], ($req['sender_mobile'] ?? '') !== '' ? $req['sender_mobile'] : null, $total, $note, (int)$session['userId']]);
             $orderId = (int)$pdo->lastInsertId();
             $ins = $pdo->prepare("INSERT INTO hawala_order_receivers (order_id, branch_id, receiver_name, receiver_mobile, receiver_address, amount, created_by) VALUES (?, ?, ?, ?, ?, ?, ?)");
             foreach ($receivers as $r) $ins->execute([$orderId, (int)$req['branch_id'], $r['receiver_name'], $r['mobile'], $r['address'], (float)$r['amount'], (int)$session['userId']]);
@@ -397,7 +519,11 @@ class HawalaFormController
         $session = Auth::requireAuth($request); Auth::requireAdmin($session);
         $pdo = Database::getConnection(); if (!self::guard($pdo)) return;
         $id = (int)($params['id'] ?? 0);
-        $reason = trim((string)$request->body('reason', '')) ?: null;
+        // Reason stays optional (the admin prompt says so), but a
+        // non-text/over-length one is a 422, not "Array"/a 500.
+        $reason = InputValidation::text($request, 'reason', 255);
+        if ($reason === null) { Response::error('Reject reason must be text of at most 255 characters.', 422); return; }
+        $reason = $reason ?: null;
         $stmt = $pdo->prepare("UPDATE hawala_requests SET status='REJECTED', reviewed_by=?, reviewed_at=NOW(), reject_reason=? WHERE id=? AND status='PENDING' COLLATE utf8mb4_unicode_ci");
         $stmt->execute([(int)$session['userId'], $reason, $id]);
         if ($stmt->rowCount() === 0) { Response::error('Request not found or already reviewed.', 409); return; }

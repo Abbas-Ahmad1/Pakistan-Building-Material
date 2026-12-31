@@ -7,6 +7,7 @@ use App\Core\Auth;
 use App\Core\Database;
 use App\Core\DrawerCashHelper;
 use App\Core\Idempotency;
+use App\Core\InputValidation;
 use App\Core\Policy;
 use App\Core\Request;
 use App\Core\Response;
@@ -55,29 +56,32 @@ class CashDrawerController
         ];
     }
 
-    /** Parse a client branch_id: null = absent, -1 = 'all'/invalid. */
-    private static function requestedBranchId(mixed $value): ?int
-    {
-        if ($value === null || $value === '') {
-            return null;
-        }
-        if (is_int($value) || (is_string($value) && preg_match('/^-?\d+$/', trim($value)))) {
-            return (int)$value;
-        }
-        return -1;
-    }
-
-    /** Read guard: returns the effective branch (null = all, ADMIN only). */
+    /**
+     * Read guard: returns the effective branch (null = all, ADMIN
+     * only). L-18: an invalid branch_id ('abc', 0, -1, 1.5) is a
+     * visible 422 for ADMIN instead of the old silent fallback to
+     * the session branch / all branches; a cashier naming any
+     * other branch (or 'all') stays 403, existence not revealed.
+     */
     private static function readBranchScope(array $session, mixed $requested, bool $allowAllForAdmin): ?int
     {
-        $branchId = self::requestedBranchId($requested);
+        [$ok, $branchId] = InputValidation::branchId($requested, $allowAllForAdmin);
         if (!self::isAdmin($session)) {
-            if ($branchId !== null && $branchId !== (int)$session['branchId']) {
+            $namedOther = !$ok
+                || ($branchId !== null && $branchId !== (int)$session['branchId'])
+                || ($allowAllForAdmin && is_string($requested)
+                    && strtolower(trim($requested)) === 'all');
+            if ($namedOther) {
                 Response::error('Forbidden: You can only view cash drawer data for your branch.', 403);
             }
             return (int)$session['branchId'];
         }
-        if ($branchId === null || $branchId === -1) {
+        if (!$ok) {
+            Response::error($allowAllForAdmin
+                ? 'branch_id must be a valid branch number or all.'
+                : 'branch_id must be a valid branch number.', 422);
+        }
+        if ($branchId === null) {
             return $allowAllForAdmin ? null : (int)$session['branchId'];
         }
         return $branchId;
@@ -86,14 +90,38 @@ class CashDrawerController
     /** Write guard: returns the effective branch for the write. */
     private static function writeBranch(array $session, mixed $requested): int
     {
-        $branchId = self::requestedBranchId($requested);
+        [$ok, $branchId] = InputValidation::branchId($requested);
         if (!self::isAdmin($session)) {
-            if ($branchId !== null && $branchId !== (int)$session['branchId']) {
+            if (!$ok || ($branchId !== null && $branchId !== (int)$session['branchId'])) {
                 Response::error('Branch mismatch: you can only act in your session branch.', 422);
             }
             return (int)$session['branchId'];
         }
-        return ($branchId !== null && $branchId > 0) ? $branchId : (int)$session['branchId'];
+        if (!$ok) {
+            Response::error('branch_id must be a valid branch number.', 422);
+        }
+        return $branchId ?? (int)$session['branchId'];
+    }
+
+    /** Strict shift_id: absent/empty = 0 (own OPEN shift), else a
+     *  positive id. (int) on an array used to become shift 1. */
+    private static function requestedShiftId(Request $request): int
+    {
+        $raw = $request->body('shift_id');
+        if ($raw === null || $raw === '') {
+            return 0;
+        }
+        $id = InputValidation::positiveId($raw);
+        if ($id === null) {
+            Response::error('shift_id must be a valid shift number.', 422);
+        }
+        return $id;
+    }
+
+    /** Cents-exact sum of two 2dp money values (L-18). */
+    private static function addMoney(float $a, float $b): float
+    {
+        return ((int)round($a * 100) + (int)round($b * 100)) / 100;
     }
 
     /**
@@ -120,7 +148,7 @@ class CashDrawerController
 
         if (!$shift) {
             // Check if there's any other open shift for this branch (e.g. for admin oversight)
-            if ($session['role'] === 'ADMIN') {
+            if (self::isAdmin($session)) {
                 $anyStmt = $pdo->prepare("
                     SELECT cds.*, b.name AS branch_name, b.code AS branch_code
                     FROM cash_drawer_shifts cds
@@ -149,7 +177,7 @@ class CashDrawerController
         $liveExpenses = $metrics['drawer_expenses_amount'];
         $liveRefunds = $metrics['cash_refunds_amount'];
 
-        $openingFloat = (float)$shift['opening_balance'];
+        $openingFloat = DrawerCashHelper::decimalToCents((string)$shift['opening_balance']) / 100;
         $expectedCash = self::expectedCash($openingFloat, $metrics);
 
         // Fetch recent drawer expenses
@@ -173,7 +201,7 @@ class CashDrawerController
                 'opening_notes'          => $shift['opening_notes'] ?? null,
                 'cash_sales_amount'      => $liveCashSales,
                 'other_sales_amount'     => $liveOtherSales,
-                'total_sales_amount'     => $liveCashSales + $liveOtherSales,
+                'total_sales_amount'     => self::addMoney($liveCashSales, $liveOtherSales),
                 'cash_refunds_amount'    => $liveRefunds,
                 'drawer_expenses_amount' => $liveExpenses,
                 'customer_cash_payments_amount' => $metrics['customer_cash_payments_amount'],
@@ -204,28 +232,48 @@ class CashDrawerController
         $session = Auth::requireAuth($request);
         $cashierId = $session['userId'];
         $branchId = self::writeBranch($session, $request->body('branch_id'));
-        $openingFloat = (float)$request->body('opening_balance', 0);
-        $openingNotesRaw = $request->body('opening_notes', '');
-        if (!is_scalar($openingNotesRaw)) {
-            Response::error('opening_notes must be text.', 422);
+        // L-09 strict money/text: '100abc' used to open with a
+        // Rs. 100 float, INF/array balances reached the DECIMAL
+        // column as a 500 or Rs. 1.
+        $openingCents = InputValidation::moneyCents($request->body('opening_balance', 0));
+        if ($openingCents === null) {
+            Response::error('Opening balance must be a valid amount of zero or more, e.g. 5000 or 5000.50.', 422);
             return;
         }
-        $openingNotes = trim((string)$openingNotesRaw) ?: null;
+        $openingFloat = $openingCents / 100;
+        $openingNotes = InputValidation::text($request, 'opening_notes', 5000);
+        if ($openingNotes === null) {
+            Response::error('opening_notes must be text of at most 5000 characters.', 422);
+            return;
+        }
+        $openingNotes = $openingNotes ?: null;
 
-        if ($openingFloat < 0) {
-            Response::error('Opening balance cannot be negative.', 422);
-            return;
-        }
+        // L-10: honor the frontend Idempotency-Key (generic
+        // idempotency_records, scope drawer_open). Optional so
+        // older clients still work; when sent, a retry replays
+        // the original shift instead of 409 "already open" —
+        // the double-tap that timed out did open the shift.
+        $idempotencyKey = Idempotency::parseKey($request);
+        $idempotencyHash = $idempotencyKey !== null
+            ? Idempotency::requestHash(
+                ['scope' => 'drawer_open', 'user_id' => (int)$session['userId']],
+                $request->body()
+            )
+            : null;
 
         $pdo = Database::getConnection();
 
-        // One OPEN shift per cashier, race-safe (Batch 2, audit item
-        // 29): the check-then-insert used to run unlocked, so two
-        // simultaneous opens (double-click / two tabs) both passed
-        // the check and created two OPEN shifts. The cashier's user
-        // row is now locked FOR UPDATE inside a transaction, which
-        // serializes opens for that cashier without any migration
-        // (migration 017 will add the database-level guarantee).
+        if ($idempotencyKey !== null) {
+            $record = Idempotency::findRecord($pdo, 'drawer_open', $idempotencyKey, $idempotencyHash);
+            if ($record !== null) {
+                Idempotency::replayRecord($record, 'Shift already opened. Returning the original shift.');
+            }
+        }
+
+        // One OPEN shift per cashier, race-safe: the cashier's
+        // user row is locked FOR UPDATE inside a transaction,
+        // which serializes opens for that cashier; migration
+        // 023's unique index is the database-level backstop.
         // The rule is per cashier across ALL branches: an old shift
         // left open in another branch must be closed first, so cash
         // responsibility is never split between two drawers.
@@ -236,6 +284,32 @@ class CashDrawerController
             if (!$userLock->fetchColumn()) {
                 Database::rollBack();
                 Response::error('User not found.', 404);
+                return;
+            }
+
+            // Concurrent retry with the same key: the original
+            // may have committed while we waited for the user
+            // lock. Replay it instead of 409ing on the shift it
+            // just opened.
+            if ($idempotencyKey !== null) {
+                $record = Idempotency::findRecord($pdo, 'drawer_open', $idempotencyKey, $idempotencyHash);
+                if ($record !== null) {
+                    Database::rollBack();
+                    Idempotency::replayRecord($record, 'Shift already opened. Returning the original shift.');
+                }
+            }
+            $idempotencyRecordId = $idempotencyKey !== null
+                ? Idempotency::claim($pdo, 'drawer_open', $idempotencyKey, $idempotencyHash, (int)$session['userId'])
+                : null;
+
+            // A named branch that does not exist / is inactive is
+            // a 422, not an FK-violation 500 on insert (L-18).
+            $branchStmt = $pdo->prepare("SELECT status FROM branches WHERE id = ?");
+            $branchStmt->execute([$branchId]);
+            $branchStatus = $branchStmt->fetchColumn();
+            if ($branchStatus === false || strtoupper((string)$branchStatus) !== 'ACTIVE') {
+                Database::rollBack();
+                Response::error('Selected branch does not exist or is not active. Choose a valid branch and try again.', 422);
                 return;
             }
 
@@ -288,13 +362,30 @@ class CashDrawerController
                 $request->getClientIp()
             );
 
+            $openPayload = array_merge(self::branchMeta($pdo, $branchId), [
+                'shift_id'        => $shiftId,
+                'shift_code'      => $shiftCode,
+                'opening_balance' => $openingFloat,
+                'opening_notes'   => $openingNotes,
+            ]);
+            if ($idempotencyRecordId !== null) {
+                Idempotency::complete($pdo, $idempotencyRecordId, 'cash_drawer_shift', $shiftId, $openPayload);
+            }
+
             Database::commit();
         } catch (\Throwable $e) {
             Database::rollBack();
-            // Migration 023's one-OPEN-shift-per-cashier unique index
-            // is the backstop if two opens race past the row lock:
-            // that is a friendly conflict, not a server error.
             if (Idempotency::isUniqueViolation($e)) {
+                // A same-key retry that won the race replays; any
+                // other unique hit is migration 023's
+                // one-OPEN-shift-per-cashier backstop, a friendly
+                // conflict rather than a server error.
+                if ($idempotencyKey !== null) {
+                    $record = Idempotency::findRecord($pdo, 'drawer_open', $idempotencyKey, $idempotencyHash);
+                    if ($record !== null) {
+                        Idempotency::replayRecord($record, 'Shift already opened. Returning the original shift.');
+                    }
+                }
                 Response::error('You already have an open shift. Please close it first.', 409);
                 return;
             }
@@ -303,12 +394,8 @@ class CashDrawerController
             return;
         }
 
-        Response::success(array_merge(self::branchMeta($pdo, $branchId), [
-            'shift_id'        => $shiftId,
-            'shift_code'      => $shiftCode,
-            'opening_balance' => $openingFloat,
-            'opening_notes'   => $openingNotes,
-        ]), "Shift {$shiftCode} opened successfully!");
+        $openPayload['idempotent_replay'] = false;
+        Response::success($openPayload, "Shift {$shiftCode} opened successfully!");
     }
 
     /**
@@ -318,47 +405,48 @@ class CashDrawerController
     {
         $session = Auth::requireAuth($request);
         self::writeBranch($session, $request->body('branch_id'));
-        $amount = (float)$request->body('amount', 0);
-        $category = trim((string)$request->body('category', 'Miscellaneous'));
-        $note = trim((string)($request->body('note') ?? $request->body('notes') ?? $request->body('title') ?? $request->body('description') ?? ''));
-        $paidTo = trim((string)$request->body('paid_to', '')) ?: null;
-        $shiftId = (int)$request->body('shift_id', 0);
+        // L-09 strict money/text: '100abc' used to pay Rs. 100,
+        // array fields became "Array"/shift 1, INF 500'd.
+        $amountCents = InputValidation::moneyCents($request->body('amount'));
+        $amount = $amountCents === null ? null : $amountCents / 100;
+        $category = InputValidation::text($request, 'category', 100, 'Miscellaneous');
+        $noteRaw = $request->body('note') ?? $request->body('notes')
+            ?? $request->body('title') ?? $request->body('description');
+        $note = InputValidation::textValue($noteRaw, 5000);
+        $paidTo = InputValidation::text($request, 'paid_to', 150);
+        $shiftId = self::requestedShiftId($request);
 
-        if ($amount <= 0) {
-            Response::error('Expense amount must be greater than zero.', 422);
+        if ($amount === null || $amountCents <= 0) {
+            Response::error('Expense amount must be a valid amount greater than zero, e.g. 500 or 500.50.', 422);
             return;
         }
-
+        if ($category === null || $note === null || $paidTo === null) {
+            Response::error('Category (max 100 characters), reason (max 5000) and paid-to (max 150) must be text.', 422);
+            return;
+        }
+        $category = $category ?: 'Miscellaneous';
+        $paidTo = $paidTo ?: null;
         if ($note === '') {
             Response::error('A reason or description for the petty cash expense is required.', 422);
             return;
         }
         // Drawer petty cash is a cash expense: cashier cap Rs. 5,000
         // (owner decision, major 1), same as the expenses screen.
-        $amount = round($amount, 2);
         Policy::assertCashierCashExpense($session, $amount);
 
         $pdo = Database::getConnection();
 
-        // Idempotency (major 12): retried petty cash must not pay out twice.
-        // FE09: the key is REQUIRED (frontend always sends one) so a
+        // Idempotency: retried petty cash must not pay out twice.
+        // The key is REQUIRED (frontend always sends one) so a
         // keyless retry can never pay out a second time.
-        $idempotencyKey = Idempotency::parseKey($request);
-        if ($idempotencyKey === null) {
-            Response::error('Idempotency-Key header is required for a drawer expense.', 422);
-            return;
-        }
-        $idempotencyHash = $idempotencyKey !== null
-            ? Idempotency::requestHash(
-                ['scope' => 'drawer_expense', 'user_id' => (int)$session['userId']],
-                $request->body()
-            )
-            : null;
-        if ($idempotencyKey !== null) {
-            $record = Idempotency::findRecord($pdo, 'drawer_expense', $idempotencyKey, $idempotencyHash);
-            if ($record !== null) {
-                Idempotency::replayRecord($record, 'Petty cash expense already recorded. Returning the original expense.');
-            }
+        $idempotencyKey = Idempotency::requireKey($request, 'record a drawer expense');
+        $idempotencyHash = Idempotency::requestHash(
+            ['scope' => 'drawer_expense', 'user_id' => (int)$session['userId']],
+            $request->body()
+        );
+        $record = Idempotency::findRecord($pdo, 'drawer_expense', $idempotencyKey, $idempotencyHash);
+        if ($record !== null) {
+            Idempotency::replayRecord($record, 'Petty cash expense already recorded. Returning the original expense.');
         }
 
         if ($shiftId <= 0) {
@@ -399,17 +487,13 @@ class CashDrawerController
             // we waited for the lock and filled the daily cap. Replay
             // it instead of rejecting with 403. (Hash mismatch exits
             // 409; transaction rolls back on connection close.)
-            if ($idempotencyKey !== null) {
-                $record = Idempotency::findRecord($pdo, 'drawer_expense', $idempotencyKey, $idempotencyHash);
-                if ($record !== null) {
-                    Database::rollBack();
-                    Idempotency::replayRecord($record, 'Petty cash expense already recorded. Returning the original expense.');
-                }
+            $record = Idempotency::findRecord($pdo, 'drawer_expense', $idempotencyKey, $idempotencyHash);
+            if ($record !== null) {
+                Database::rollBack();
+                Idempotency::replayRecord($record, 'Petty cash expense already recorded. Returning the original expense.');
             }
             Policy::assertCashierDailyCashExpense($pdo, $session, $amount);
-            $idempotencyRecordId = $idempotencyKey !== null
-                ? Idempotency::claim($pdo, 'drawer_expense', $idempotencyKey, $idempotencyHash, (int)$session['userId'])
-                : null;
+            $idempotencyRecordId = Idempotency::claim($pdo, 'drawer_expense', $idempotencyKey, $idempotencyHash, (int)$session['userId']);
             // Lock and verify ownership inside the transaction so the
             // shift cannot be closed/swapped between check and insert.
             // Another cashier's shift, another branch's shift (non-admin)
@@ -478,16 +562,14 @@ class CashDrawerController
                 'shift_id'   => $shiftId,
                 'amount'     => $amount,
             ];
-            if ($idempotencyRecordId !== null) {
-                Idempotency::complete($pdo, $idempotencyRecordId, 'drawer_expense', $expenseId, $expensePayload);
-            }
+            Idempotency::complete($pdo, $idempotencyRecordId, 'drawer_expense', $expenseId, $expensePayload);
             Database::commit();
 
             $expensePayload['idempotent_replay'] = false;
             Response::success($expensePayload, 'Petty cash expense recorded successfully', 201);
         } catch (\Throwable $e) {
             Database::rollBack();
-            if ($idempotencyKey !== null && Idempotency::isUniqueViolation($e)) {
+            if (Idempotency::isUniqueViolation($e)) {
                 $record = Idempotency::findRecord($pdo, 'drawer_expense', $idempotencyKey, $idempotencyHash);
                 if ($record !== null) {
                     Idempotency::replayRecord($record, 'Petty cash expense already recorded. Returning the original expense.');
@@ -505,17 +587,21 @@ class CashDrawerController
     {
         $session = Auth::requireAuth($request);
         self::writeBranch($session, $request->body('branch_id'));
-        $shiftId = (int)$request->body('shift_id', 0);
-        $actualClosingCashRaw = $request->body('actual_closing_cash');
-        if ($actualClosingCashRaw === null
-            || (is_string($actualClosingCashRaw) && trim($actualClosingCashRaw) === '')
-            || !is_numeric($actualClosingCashRaw)
-            || (float)$actualClosingCashRaw < 0) {
-            Response::error('Actual closing cash is required and must be zero or more.', 422);
+        $shiftId = self::requestedShiftId($request);
+        // L-09 strict money: INF passed is_numeric and >2dp was
+        // silently rounded by the DECIMAL column, so the counted
+        // cash could differ from what the cashier typed.
+        $actualCents = InputValidation::moneyCents($request->body('actual_closing_cash'));
+        if ($actualCents === null) {
+            Response::error('Actual closing cash is required and must be a valid amount of zero or more, e.g. 12500 or 12500.50.', 422);
             return;
         }
-        $actualClosingCash = (float)$actualClosingCashRaw;
-        $closingNotes = trim((string)$request->body('closing_notes', ''));
+        $actualClosingCash = $actualCents / 100;
+        $closingNotes = InputValidation::text($request, 'closing_notes', 5000);
+        if ($closingNotes === null) {
+            Response::error('closing_notes must be text of at most 5000 characters.', 422);
+            return;
+        }
 
         $pdo = Database::getConnection();
 
@@ -567,9 +653,10 @@ class CashDrawerController
             $finalRefunds = $metrics['cash_refunds_amount'];
             $finalExpenses = $metrics['drawer_expenses_amount'];
 
-            $opening = (float)$shift['opening_balance'];
+            $opening = DrawerCashHelper::decimalToCents((string)$shift['opening_balance']) / 100;
             $expectedCash = self::expectedCash($opening, $metrics);
-            $difference = round($actualClosingCash - $expectedCash, 2);
+            // Cents-exact difference (L-18).
+            $difference = ($actualCents - (int)round($expectedCash * 100)) / 100;
 
             $update = $pdo->prepare("
                 UPDATE cash_drawer_shifts SET
@@ -588,7 +675,7 @@ class CashDrawerController
             ");
 
             $update->execute([
-                $finalCashSales, $finalOtherSales, $finalCashSales + $finalOtherSales,
+                $finalCashSales, $finalOtherSales, self::addMoney($finalCashSales, $finalOtherSales),
                 $finalRefunds, $finalExpenses, $expectedCash, $actualClosingCash,
                 $difference, $closingNotes ?: null, $shiftId
             ]);
@@ -612,7 +699,7 @@ class CashDrawerController
                 'opening_balance'       => $opening,
                 'cash_sales_amount'     => $finalCashSales,
                 'other_sales_amount'    => $finalOtherSales,
-                'total_sales'           => $finalCashSales + $finalOtherSales,
+                'total_sales'           => self::addMoney($finalCashSales, $finalOtherSales),
                 'cash_refunds_amount'   => $finalRefunds,
                 'drawer_expenses_amount'=> $finalExpenses,
                 'customer_cash_payments_amount' => $metrics['customer_cash_payments_amount'],
@@ -662,8 +749,27 @@ class CashDrawerController
         // Cashier: own shifts in the session branch only (a mismatched or
         // 'all' branch_id is 403). ADMIN: all branches, optional filter.
         $branchScope = self::readBranchScope($session, $request->query('branch_id'), true);
+        // L-18: a garbage date used to filter to an empty history
+        // with no error; it is a visible 422 now.
         $dateFrom = $request->query('date_from');
         $dateTo = $request->query('date_to');
+        foreach (['date_from' => $dateFrom, 'date_to' => $dateTo] as $field => $value) {
+            if ($value === null || $value === '') {
+                continue;
+            }
+            $parsed = is_string($value)
+                ? \DateTimeImmutable::createFromFormat('!Y-m-d', trim($value))
+                : false;
+            if ($parsed === false || $parsed->format('Y-m-d') !== trim((string)$value)) {
+                Response::error("{$field} must be a valid YYYY-MM-DD date.", 422);
+                return;
+            }
+        }
+        if (is_string($dateFrom) && is_string($dateTo)
+            && $dateFrom !== '' && $dateTo !== '' && trim($dateFrom) > trim($dateTo)) {
+            Response::error('date_from cannot be after date_to.', 422);
+            return;
+        }
 
         $pdo = Database::getConnection();
 
@@ -765,7 +871,7 @@ class CashDrawerController
         } else {
             $shift['cash_sales_amount'] = $metrics['cash_sales_amount'];
             $shift['other_sales_amount'] = $metrics['other_sales_amount'];
-            $shift['total_sales_amount'] = $metrics['cash_sales_amount'] + $metrics['other_sales_amount'];
+            $shift['total_sales_amount'] = self::addMoney($metrics['cash_sales_amount'], $metrics['other_sales_amount']);
             $shift['cash_refunds_amount'] = $metrics['cash_refunds_amount'];
             $shift['drawer_expenses_amount'] = $metrics['drawer_expenses_amount'];
             $shift['expected_closing_cash'] = self::expectedCash((float)$shift['opening_balance'], $metrics);

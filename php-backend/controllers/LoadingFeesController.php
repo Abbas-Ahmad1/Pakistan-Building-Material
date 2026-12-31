@@ -6,6 +6,7 @@ namespace App\Controllers;
 use App\Core\Auth;
 use App\Core\Database;
 use App\Core\Idempotency;
+use App\Core\InputValidation;
 use App\Core\Request;
 use App\Core\Response;
 use PDO;
@@ -138,12 +139,24 @@ class LoadingFeesController
         $isAdmin = ($session['role'] ?? '') === 'ADMIN';
         $pdo = Database::getConnection();
 
+        // L-18: branch_id=abc used to become branch 0 (empty
+        // lists, no error) for ADMIN and was silently ignored
+        // for a cashier. Invalid is a 422; a cashier naming
+        // another branch is 403, like the cash drawer reads.
+        [$branchOk, $requestedBranch] = InputValidation::branchId($request->query('branch_id'), true);
+        if (!$branchOk) {
+            Response::error('branch_id must be a valid branch number or all.', 422);
+            return;
+        }
         $branchScope = null;
         if (!$isAdmin) {
+            if ($requestedBranch !== null && $requestedBranch !== (int)$session['branchId']) {
+                Response::error('Forbidden: You can only view loading fees for your branch.', 403);
+                return;
+            }
             $branchScope = (int)$session['branchId'];
-        } elseif ($request->query('branch_id') !== null && $request->query('branch_id') !== ''
-            && $request->query('branch_id') !== 'all') {
-            $branchScope = (int)$request->query('branch_id');
+        } else {
+            $branchScope = $requestedBranch;
         }
         $branchSql = $branchScope !== null ? ' AND s.branch_id = ?' : '';
         $bindings = $branchScope !== null ? [$branchScope] : [];
@@ -151,10 +164,15 @@ class LoadingFeesController
         // M-09: explicit pagination for both lists (defaults keep
         // the old first page); totals below say when more exist,
         // so neither list is ever silently truncated.
-        $entriesLimit = max(1, min(500, (int)($request->query('entries_limit', 100))));
-        $entriesOffset = max(0, (int)($request->query('entries_offset', 0)));
-        $paymentsLimit = max(1, min(500, (int)($request->query('payments_limit', 100))));
-        $paymentsOffset = max(0, (int)($request->query('payments_offset', 0)));
+        $entriesLimit = InputValidation::pagination($request->query('entries_limit'), 100, 1, 500);
+        $entriesOffset = InputValidation::pagination($request->query('entries_offset'), 0, 0, PHP_INT_MAX);
+        $paymentsLimit = InputValidation::pagination($request->query('payments_limit'), 100, 1, 500);
+        $paymentsOffset = InputValidation::pagination($request->query('payments_offset'), 0, 0, PHP_INT_MAX);
+        if ($entriesLimit === null || $entriesOffset === null
+            || $paymentsLimit === null || $paymentsOffset === null) {
+            Response::error('Pagination limits and offsets must be whole numbers (limits at least 1, offsets at least 0).', 422);
+            return;
+        }
 
         $entriesCountStmt = $pdo->prepare(
             "SELECT COUNT(*) FROM sales s
@@ -263,28 +281,50 @@ class LoadingFeesController
             return;
         }
 
-        $mazdoorName = trim((string)$request->body('mazdoor_name', ''));
-        $amount = round((float)$request->body('amount', 0), 2);
-        $notes = trim((string)$request->body('notes', '')) ?: null;
+        // L-09: strict text/money/date/branch. '100abc' used to
+        // pay Rs. 100, an array name became "Array", INF and
+        // over-length values 500'd, branch_id=abc silently used
+        // the session branch.
+        $mazdoorName = InputValidation::text($request, 'mazdoor_name', 150);
+        $amountCents = InputValidation::moneyCents($request->body('amount'));
+        $amount = $amountCents === null ? null : $amountCents / 100;
+        $notes = InputValidation::text($request, 'notes', 255);
         $today = date('Y-m-d');
-        $paymentDate = trim((string)$request->body('payment_date', $today));
+        $paymentDate = InputValidation::text($request, 'payment_date', 10, $today);
 
+        [$branchOk, $requestedBranch] = InputValidation::branchId($request->body('branch_id'));
+        if (!$branchOk) {
+            Response::error('branch_id must be a valid branch number.', 422);
+            return;
+        }
         $branchId = (int)$session['branchId'];
-        $requestedBranch = $request->body('branch_id');
-        if ($requestedBranch !== null && $requestedBranch !== '' && (int)$requestedBranch !== $branchId) {
+        if ($requestedBranch !== null && $requestedBranch !== $branchId) {
             if (!$isAdmin) {
                 Response::error('Mazdoor payment branch must be your session branch. Switch branch first.', 422);
                 return;
             }
-            $branchId = (int)$requestedBranch;
+            $branchId = $requestedBranch;
         }
 
+        if ($mazdoorName === null) {
+            Response::error('Mazdoor name must be text of at most 150 characters.', 422);
+            return;
+        }
         if ($mazdoorName === '') {
             Response::error('Enter the mazdoor name.', 422);
             return;
         }
-        if ($amount <= 0) {
-            Response::error('Enter an amount greater than zero.', 422);
+        if ($amount === null || $amountCents <= 0) {
+            Response::error('Enter a valid amount greater than zero, e.g. 500 or 500.50.', 422);
+            return;
+        }
+        if ($notes === null) {
+            Response::error('Notes must be text of at most 255 characters.', 422);
+            return;
+        }
+        $notes = $notes ?: null;
+        if ($paymentDate === null) {
+            Response::error('Payment date must be today (YYYY-MM-DD).', 422);
             return;
         }
         if ($paymentDate !== $today) {
@@ -312,7 +352,9 @@ class LoadingFeesController
             }
 
             $balance = self::totals($pdo, $branchId)['balance_payable'];
-            if ($amount > $balance + 0.005) {
+            // Cents-exact compare (L-18): no float epsilon that
+            // could let a paisa over the payable balance through.
+            if ($amountCents > (int)round($balance * 100)) {
                 Database::rollBack();
                 Response::error(
                     'Amount is more than the loading fee balance payable (Rs. '
@@ -372,7 +414,7 @@ class LoadingFeesController
             'paid_by' => (int)$session['userId'],
             'notes' => $notes,
             'status' => 'ACTIVE',
-            'balance_payable' => round($balance - $amount, 2),
+            'balance_payable' => ((int)round($balance * 100) - $amountCents) / 100,
         ], 'Mazdoor payment recorded. Drawer cash is reduced by this amount.', 201);
     }
 
@@ -385,7 +427,15 @@ class LoadingFeesController
         $session = Auth::requireAuth($request);
         Auth::requireAdmin($session);
         $id = (int)($params['id'] ?? 0);
-        $reason = trim((string)$request->body('reason', '')) ?: null;
+        // Reason stays optional until the void dialog collects
+        // one (it currently sends {}); a non-text/over-length
+        // reason is a 422 instead of "Array"/a 500.
+        $reason = InputValidation::text($request, 'reason', 255);
+        if ($reason === null) {
+            Response::error('Void reason must be text of at most 255 characters.', 422);
+            return;
+        }
+        $reason = $reason ?: null;
         $pdo = Database::getConnection();
 
         Database::beginTransaction();

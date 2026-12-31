@@ -25,6 +25,114 @@ class PurchasesController
             || str_contains($e->getMessage(), '1062');
     }
 
+    /**
+     * L-05: a 2dp money input (tax / discount / paid) in exact cents.
+     * Missing/empty means zero (existing frontend behaviour); anything
+     * negative, non-numeric or finer than a paisa (10.005) is null so
+     * the caller rejects it with 422 instead of the database silently
+     * rounding the stored tax/discount away from the computed total.
+     */
+    private static function parseMoneyCents(mixed $raw): ?int
+    {
+        if ($raw === null || (is_string($raw) && trim($raw) === '')) {
+            return 0;
+        }
+        return SupplierPaymentService::parseAmountToCents($raw);
+    }
+
+    /**
+     * L-01/L-05: a unit cost in ten-thousandths of a rupee. Unit cost
+     * is DECIMAL(14,4) by design (landed cost), so up to 4dp is exact;
+     * a 5th decimal would be rounded by the database while PHP math
+     * used the raw value, so it is rejected (null) instead.
+     */
+    private static function parseUnitCostTenThousandths(mixed $raw): ?int
+    {
+        if (is_int($raw)) {
+            return ($raw >= 0 && $raw <= 9999999999) ? $raw * 10000 : null;
+        }
+        if (is_float($raw)) {
+            if (!is_finite($raw) || $raw < 0 || $raw > 9999999999.9999) {
+                return null;
+            }
+            $tenK = (int)round($raw * 10000);
+            if (abs($raw * 10000 - $tenK) > max(0.001, abs($raw) * 0.000000001)) {
+                return null;
+            }
+            return $tenK;
+        }
+        if (is_string($raw)) {
+            $raw = trim($raw);
+            if (preg_match('/^(?:([0-9]{1,10})(?:\.([0-9]{0,4}))?|\.([0-9]{1,4}))$/', $raw, $m) !== 1) {
+                return null;
+            }
+            $whole = isset($m[1]) && $m[1] !== '' ? (int)$m[1] : 0;
+            $fraction = ($m[2] ?? '') !== '' ? $m[2] : ($m[3] ?? '');
+            return $whole * 10000 + (int)str_pad($fraction, 4, '0');
+        }
+        return null;
+    }
+
+    /** Exact 4dp unit cost from a DECIMAL(14,4) database string. */
+    private static function decimalToTenThousandths(string $value): int
+    {
+        $value = trim($value);
+        $negative = str_starts_with($value, '-');
+        if ($negative || str_starts_with($value, '+')) {
+            $value = substr($value, 1);
+        }
+        $parts = explode('.', $value, 2);
+        $tenK = ((int)($parts[0] === '' ? '0' : $parts[0])) * 10000;
+        if (isset($parts[1])) {
+            $tenK += (int)str_pad(substr($parts[1], 0, 4), 4, '0');
+            // A value finer than 4dp (should not exist in a DECIMAL(14,4)
+            // column) rounds half-up rather than truncating.
+            if (isset($parts[1][4]) && $parts[1][4] >= '5') {
+                $tenK++;
+            }
+        }
+        return $negative ? -$tenK : $tenK;
+    }
+
+    private static function tenThousandthsToDecimal(int $tenK): string
+    {
+        $sign = $tenK < 0 ? '-' : '';
+        $abs = abs($tenK);
+        return sprintf('%s%d.%04d', $sign, intdiv($abs, 10000), $abs % 10000);
+    }
+
+    /**
+     * L-01: line value in cents from a 2dp quantity and a 4dp unit
+     * cost, rounded ONCE to the paisa. The old path truncated the
+     * unit cost to 2dp first (Rs. 10.1234 became Rs. 10.12), losing
+     * the fraction on every unit so the last paisa(s) of a bill
+     * could never settle.
+     */
+    private static function lineCentsFromQtyAndUnit(float $qty, int $unitTenK): int
+    {
+        $qtyHundredths = (int)round($qty * 100);
+        if ($qtyHundredths === 0 || $unitTenK === 0) {
+            return 0;
+        }
+        if (abs($unitTenK) > intdiv(PHP_INT_MAX - 5000, abs($qtyHundredths))) {
+            return (int)round((float)$qtyHundredths * (float)$unitTenK / 10000);
+        }
+        $product = $qtyHundredths * $unitTenK;
+        return $product >= 0
+            ? intdiv($product + 5000, 10000)
+            : -intdiv(-$product + 5000, 10000);
+    }
+
+    /** 4dp unit cost implied by an exact line total and quantity. */
+    private static function unitTenKFromLineCents(int $lineCents, float $qty): int
+    {
+        $qtyHundredths = (int)round($qty * 100);
+        if ($qtyHundredths <= 0) {
+            return 0;
+        }
+        return (int)round($lineCents * 10000 / $qtyHundredths);
+    }
+
     /** Replay response for an already-created purchase key. */
     private static function replayPurchase(PDO $pdo, string $key, ?string $requestHash = null): bool
     {
@@ -366,10 +474,13 @@ class PurchasesController
 
         $supplierId = (int)$request->body('supplier_id', 0);
         $items = $request->body('items', []);
-        $subtotal = (float)$request->body('subtotal', 0);
-        $taxAmount = (float)$request->body('tax_amount', 0);
-        $discountAmount = (float)$request->body('discount_amount', 0);
-        $paidAmount = (float)$request->body('paid_amount', 0);
+        // L-05: tax/discount/paid are 2dp money. Validate the RAW
+        // inputs in exact cents: a float cast silently turned
+        // "10.005" (or "abc") into a value the DECIMAL(14,2) column
+        // then rounded differently from the computed grand total.
+        $taxCents = self::parseMoneyCents($request->body('tax_amount'));
+        $discountCents = self::parseMoneyCents($request->body('discount_amount'));
+        $paidCents = self::parseMoneyCents($request->body('paid_amount'));
         $paymentMethod = trim((string)$request->body('payment_method', 'Bank Transfer'));
         $notes = trim((string)$request->body('notes', ''));
         $branchId = (int)($session['branchId'] ?? 0);
@@ -378,11 +489,14 @@ class PurchasesController
             Response::error('Purchase branch must be your session branch. Switch branch first.', 422);
             return;
         }
-        if ($taxAmount < 0 || $discountAmount < 0 || $paidAmount < 0
-            || SupplierPaymentService::parseAmountToCents($paidAmount) === null) {
-            Response::error('Tax, discount and paid amount cannot be negative.', 422);
+        if ($taxCents === null || $discountCents === null || $paidCents === null) {
+            Response::error(
+                'Tax, discount and paid amount must be amounts of zero or more with at most 2 decimal places (for example 100.50).',
+                422
+            );
             return;
         }
+        $paidAmount = $paidCents / 100;
 
         if ($supplierId <= 0) {
             Response::error('Supplier is required.', 422);
@@ -394,36 +508,46 @@ class PurchasesController
             return;
         }
 
-        // Server-calculated totals from item lines (client totals ignored).
-        $calculatedSubtotal = 0.0;
-        foreach ($items as $item) {
+        // Server-calculated totals from item lines (client totals
+        // ignored), in exact cents so subtotal + tax - discount =
+        // grand total to the paisa (L-05). Unit cost keeps its 4dp
+        // precision; each line rounds to cents once (L-01).
+        $items = array_values($items);
+        $lineCentsByIndex = [];
+        $unitTenKByIndex = [];
+        $subtotalCents = 0;
+        foreach ($items as $itemIdx => $item) {
             if (!is_array($item)) {
                 Response::error('Each purchase item must be an object.', 422);
                 return;
             }
             // BIZ-11: shared 2dp quantity validator.
             $qty = Quantity::positive($item['quantity'] ?? null);
-            $cost = (float)($item['unit_cost'] ?? 0);
-            if ((int)($item['product_id'] ?? 0) <= 0 || $qty === null || $cost < 0 || !is_finite($cost)) {
-                Response::error('Each purchase item needs a product, a quantity greater than zero with at most 2 decimal places and a valid unit cost.', 422);
+            $unitTenK = self::parseUnitCostTenThousandths($item['unit_cost'] ?? null);
+            if ((int)($item['product_id'] ?? 0) <= 0 || $qty === null || $unitTenK === null) {
+                Response::error('Each purchase item needs a product, a quantity greater than zero with at most 2 decimal places and a unit cost of zero or more with at most 4 decimal places.', 422);
                 return;
             }
-            // Stage G optional per-batch selling prices for this purchase.
+            // Stage G optional per-batch selling prices for this
+            // purchase: 2dp money, same rule as tax/discount (L-05).
             foreach (['retail_selling_price', 'wholesale_selling_price', 'new_selling_price'] as $priceField) {
                 if (isset($item[$priceField]) && $item[$priceField] !== ''
-                    && (float)$item[$priceField] < 0) {
-                    Response::error('Batch selling prices cannot be negative.', 422);
+                    && self::parseMoneyCents($item[$priceField]) === null) {
+                    Response::error('Batch selling prices must be amounts of zero or more with at most 2 decimal places.', 422);
                     return;
                 }
             }
-            $calculatedSubtotal += round($qty * $cost, 2);
+            $lineCentsByIndex[$itemIdx] = self::lineCentsFromQtyAndUnit($qty, $unitTenK);
+            $unitTenKByIndex[$itemIdx] = $unitTenK;
+            $subtotalCents += $lineCentsByIndex[$itemIdx];
         }
-        $subtotal = round($calculatedSubtotal, 2);
-        if ($discountAmount > $subtotal + $taxAmount) {
+        $subtotal = $subtotalCents / 100;
+        if ($discountCents > $subtotalCents + $taxCents) {
             Response::error('Discount cannot exceed the purchase total.', 422);
             return;
         }
-        $grandTotal = round($subtotal + $taxAmount - $discountAmount, 2);
+        $grandCents = $subtotalCents + $taxCents - $discountCents;
+        $grandTotal = $grandCents / 100;
         // F03: batch/WAC cost is the NET landed cost — tax added and
         // discount removed, allocated proportionally to line value
         // (factor = grand_total / subtotal). E.g. A 10@100 + B 10@300,
@@ -444,42 +568,42 @@ class PurchasesController
         // The batch unit cost is then landed-line / qty at 4dp
         // (migration 032), so batch value reconciles within a paisa
         // for ordinary quantities.
-        $landedLineTotals = [];
+        // Landed line totals stay in exact cents (L-05).
+        $landedLineCents = [];
         {
             $weights = [];
             $weightSum = 0.0;
-            foreach (array_values($items) as $idx => $item) {
-                $w = $subtotal > 0
-                    ? round((float)$item['quantity'] * (float)$item['unit_cost'], 2)
+            foreach ($items as $idx => $item) {
+                $w = $subtotalCents > 0
+                    ? (float)$lineCentsByIndex[$idx]
                     : (float)$item['quantity'];
                 $weights[$idx] = $w;
                 $weightSum += $w;
             }
-            $grandCents = (int)round($grandTotal * 100);
             $allocatedCents = 0;
             $remainders = [];
             foreach ($weights as $idx => $w) {
                 $exact = $weightSum > 0 ? $grandCents * $w / $weightSum : 0.0;
                 $floor = (int)floor($exact);
-                $landedLineTotals[$idx] = $floor;
+                $landedLineCents[$idx] = $floor;
                 $remainders[$idx] = $exact - $floor;
                 $allocatedCents += $floor;
             }
             $order = array_keys($remainders);
             usort($order, static fn($a, $b) => $remainders[$b] <=> $remainders[$a]);
             for ($i = 0; $allocatedCents < $grandCents && $order !== []; $i++) {
-                $landedLineTotals[$order[$i % count($order)]]++;
+                $landedLineCents[$order[$i % count($order)]]++;
                 $allocatedCents++;
             }
-            foreach ($landedLineTotals as $idx => $cents) {
-                $landedLineTotals[$idx] = $cents / 100;
-            }
         }
-        if ($paidAmount > $grandTotal + 0.01) {
+        // L-05: no silent one-paisa overpayment; paid + due must foot
+        // to the grand total exactly.
+        if ($paidCents > $grandCents) {
             Response::error('Paid amount cannot exceed the purchase total.', 422);
             return;
         }
-        $dueAmount = round(max(0.00, $grandTotal - $paidAmount), 2);
+        $dueCents = $grandCents - $paidCents;
+        $dueAmount = $dueCents / 100;
         // Canonical payment method; cash initial payment needs open shift.
         try {
             $normalizedPayment = SupplierPaymentService::normalizeInput(
@@ -522,8 +646,14 @@ class PurchasesController
             ");
 
             $insPO->execute([
-                $poNumber, $supplierId, $branchId, $subtotal, $taxAmount, $discountAmount,
-                $grandTotal, $paidAmount, $dueAmount, $paymentStatus, $notes ?: null,
+                $poNumber, $supplierId, $branchId,
+                SupplierPaymentService::centsToDecimal($subtotalCents),
+                SupplierPaymentService::centsToDecimal($taxCents),
+                SupplierPaymentService::centsToDecimal($discountCents),
+                SupplierPaymentService::centsToDecimal($grandCents),
+                SupplierPaymentService::centsToDecimal($paidCents),
+                SupplierPaymentService::centsToDecimal($dueCents),
+                $paymentStatus, $notes ?: null,
                 $session['userId'], $idempotencyKey,
                 $idempotencyKey !== null ? $idempotencyHash : null
             ]);
@@ -559,16 +689,15 @@ class PurchasesController
 
             $prodQuery = $pdo->prepare("SELECT id, name, purchase_price, current_stock FROM products WHERE id = ?");
 
-            foreach (array_values($items) as $itemIdx => $it) {
+            foreach ($items as $itemIdx => $it) {
                 $pId = (int)$it['product_id'];
                 $qty = (float)$it['quantity'];
-                $unitCost = (float)$it['unit_cost'];
-                $lineTotal = round($qty * $unitCost, 2);
                 // BIZ-07: 4dp unit cost from the exact landed line
                 // total allocated above (residual-safe).
-                $landedUnitCost = $qty > 0
-                    ? round(($landedLineTotals[$itemIdx] ?? $lineTotal) / $qty, 4)
-                    : round($unitCost, 4);
+                $landedUnitCost = self::unitTenKFromLineCents(
+                    $landedLineCents[$itemIdx] ?? $lineCentsByIndex[$itemIdx],
+                    $qty
+                ) / 10000;
 
                 $prodQuery->execute([$pId]);
                 $prod = $prodQuery->fetch(PDO::FETCH_ASSOC);
@@ -580,8 +709,12 @@ class PurchasesController
                 $stockBefore = (float)$prod['current_stock'];
                 $stockAfter = $stockBefore + $qty;
 
-                // Insert item
-                $insItem->execute([$purchaseId, $pId, $qty, $unitCost, $lineTotal]);
+                // Insert item at its exact 4dp cost / paisa line total.
+                $insItem->execute([
+                    $purchaseId, $pId, $qty,
+                    self::tenThousandthsToDecimal($unitTenKByIndex[$itemIdx]),
+                    SupplierPaymentService::centsToDecimal($lineCentsByIndex[$itemIdx]),
+                ]);
                 $purchaseItemId = (int)$pdo->lastInsertId();
 
                 // Batch/WAC first: helper reads pre-purchase stock to compute
@@ -627,14 +760,19 @@ class PurchasesController
                     paid_amount = paid_amount + ?,
                     payable_balance = payable_balance + ?
                 WHERE id = ?
-            ")->execute([$grandTotal, $paidAmount, $dueAmount, $supplierId]);
+            ")->execute([
+                SupplierPaymentService::centsToDecimal($grandCents),
+                SupplierPaymentService::centsToDecimal($paidCents),
+                SupplierPaymentService::centsToDecimal($dueCents),
+                $supplierId,
+            ]);
 
             // 5. Initial payment with allocation (drawer counts it once
             // through supplier_payments.shift_id for cash).
-            if ($paidAmount > 0) {
+            if ($paidCents > 0) {
                 $initialPaymentId = SupplierPaymentService::insertPayment(
                     $pdo, $supplierId, $branchId, $shiftId, $purchaseId,
-                    ['amount_cents' => SupplierPaymentService::parseAmountToCents($paidAmount),
+                    ['amount_cents' => $paidCents,
                      'method' => $paymentMethod, 'reference_no' => $poNumber,
                      'notes' => "Initial payment for PO #{$poNumber}", 'idempotency_key' => null],
                     (int)$session['userId'], null
@@ -643,30 +781,37 @@ class PurchasesController
                     $pdo, $initialPaymentId, null, $supplierId, $branchId, (int)$session['userId'],
                     ['type' => 'purchase', 'id' => $purchaseId, 'purchase_number' => $poNumber,
                      'paid_cents' => 0,
-                     'remaining_cents' => SupplierPaymentService::parseAmountToCents($grandTotal)],
-                    SupplierPaymentService::parseAmountToCents($paidAmount)
+                     'remaining_cents' => $grandCents],
+                    $paidCents
                 );
                 // applyAllocation rewrote paid/due from paid_cents=0; restore
                 // the true due (grand - initial paid) before advance step.
                 $pdo->prepare('UPDATE purchases SET paid_amount = ?, due_amount = ?, payment_status = ? WHERE id = ?')
-                    ->execute([$paidAmount, $dueAmount, $paymentStatus, $purchaseId]);
+                    ->execute([
+                        SupplierPaymentService::centsToDecimal($paidCents),
+                        SupplierPaymentService::centsToDecimal($dueCents),
+                        $paymentStatus, $purchaseId,
+                    ]);
             }
 
             // 6. Existing advance settles remaining due immediately.
             $advance = ['advance_applied' => 0.0, 'advance_remaining' => 0.0, 'allocations' => []];
-            if ($dueAmount > 0) {
+            if ($dueCents > 0) {
                 $advance = SupplierPaymentService::consumeAdvance($pdo, $supplierId, $branchId, [
                     'type' => 'purchase', 'id' => $purchaseId, 'purchase_number' => $poNumber,
-                    'paid_cents' => SupplierPaymentService::parseAmountToCents($paidAmount),
-                    'remaining_cents' => SupplierPaymentService::parseAmountToCents($dueAmount),
+                    'paid_cents' => $paidCents,
+                    'remaining_cents' => $dueCents,
                 ], (int)$session['userId']);
-                $advanceApplied = (float)$advance['advance_applied'];
-                if ($advanceApplied > 0) {
-                    $paidAmount = round($paidAmount + $advanceApplied, 2);
-                    $dueAmount = round($dueAmount - $advanceApplied, 2);
-                    $paymentStatus = $dueAmount <= 0.01 ? 'PAID' : 'PARTIAL';
+                $advanceAppliedCents = (int)round((float)$advance['advance_applied'] * 100);
+                if ($advanceAppliedCents > 0) {
+                    $paidCents += $advanceAppliedCents;
+                    $dueCents -= $advanceAppliedCents;
+                    $paidAmount = $paidCents / 100;
+                    $dueAmount = $dueCents / 100;
+                    // L-05: a remaining paisa is PARTIAL, never PAID.
+                    $paymentStatus = $dueCents === 0 ? 'PAID' : 'PARTIAL';
                     $pdo->prepare('UPDATE suppliers SET payable_balance = payable_balance - ? WHERE id = ?')
-                        ->execute([$advanceApplied, $supplierId]);
+                        ->execute([SupplierPaymentService::centsToDecimal($advanceAppliedCents), $supplierId]);
                 }
             }
 
@@ -998,26 +1143,34 @@ class PurchasesController
             }
             $itemIds = array_keys($requested);
             sort($itemIds);
-            $placeholders = implode(',', array_fill(0, count($itemIds), '?'));
+            // Lock every line of the bill, not only the requested
+            // ones: L-01 final-return detection below must know
+            // whether this return completes the WHOLE bill.
             $itemStmt = $pdo->prepare(
-                "SELECT id, product_id, quantity, unit_cost FROM purchase_items
-                 WHERE purchase_id = ? AND id IN ({$placeholders}) ORDER BY id ASC FOR UPDATE"
+                'SELECT id, product_id, quantity, unit_cost FROM purchase_items
+                 WHERE purchase_id = ? ORDER BY id ASC FOR UPDATE'
             );
-            $itemStmt->execute(array_merge([$purchaseId], $itemIds));
-            $purchaseItems = [];
+            $itemStmt->execute([$purchaseId]);
+            $allPurchaseItems = [];
             foreach ($itemStmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
-                $purchaseItems[(int)$row['id']] = $row;
+                $allPurchaseItems[(int)$row['id']] = $row;
             }
-            if (count($purchaseItems) !== count($itemIds)) {
-                throw new SupplierPaymentException('One or more return items do not belong to this purchase bill.');
+            $purchaseItems = [];
+            foreach ($itemIds as $requestedItemId) {
+                if (!isset($allPurchaseItems[$requestedItemId])) {
+                    throw new SupplierPaymentException('One or more return items do not belong to this purchase bill.');
+                }
+                $purchaseItems[$requestedItemId] = $allPurchaseItems[$requestedItemId];
             }
+            $allItemIds = array_keys($allPurchaseItems);
+            $placeholders = implode(',', array_fill(0, count($allItemIds), '?'));
             $returnedStmt = $pdo->prepare(
                 "SELECT purchase_item_id, COALESCE(SUM(quantity), 0) AS returned_qty
                  FROM purchase_return_items
                  WHERE purchase_item_id IN ({$placeholders})
                  GROUP BY purchase_item_id"
             );
-            $returnedStmt->execute($itemIds);
+            $returnedStmt->execute($allItemIds);
             $alreadyReturned = [];
             foreach ($returnedStmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
                 $alreadyReturned[(int)$row['purchase_item_id']] = (float)$row['returned_qty'];
@@ -1036,6 +1189,24 @@ class PurchasesController
                     ));
                 }
             }
+
+            // L-01: is this the final return of the whole bill (every
+            // line fully returned after it)? If so its credit is set
+            // below to the bill's remaining credit exactly
+            // (grand_total - already returned_amount), so rounding in
+            // earlier partial returns can never leave a last paisa of
+            // payable unsettled — or over-credit the supplier.
+            $isFinalReturn = $allPurchaseItems !== [];
+            foreach ($allPurchaseItems as $allItemId => $allRow) {
+                $returnedAfter = ($alreadyReturned[$allItemId] ?? 0.0)
+                    + ($requested[$allItemId] ?? 0.0);
+                if ($returnedAfter < (float)$allRow['quantity'] - 0.001) {
+                    $isFinalReturn = false;
+                    break;
+                }
+            }
+            $remainingBillCreditCents = SupplierPaymentService::decimalToCents((string)$purchase['grand_total'])
+                - SupplierPaymentService::decimalToCents((string)($purchase['returned_amount'] ?? '0'));
 
             // Stage 3: lock and validate selected batches. A selected
             // batch must belong to this bill, supplier, branch and item
@@ -1097,7 +1268,9 @@ class PurchasesController
                 $qty = $reqLine['quantity'];
                 $row = $purchaseItems[$purchaseItemId];
                 $batchId = $reqLine['batch_id'];
-                $unitCostCents = SupplierPaymentService::decimalToCents((string)$row['unit_cost']);
+                // L-01: keep the full 4dp unit cost; truncating it to
+                // paisa here lost the fraction on every unit returned.
+                $unitCostTenK = self::decimalToTenThousandths((string)$row['unit_cost']);
                 $alreadyNet = false;
                 if ($batchId !== null) {
                     $batch = $selectedBatches[$batchId];
@@ -1115,7 +1288,7 @@ class PurchasesController
                             'Selected batch #' . $batchId . ' does not belong to this purchase bill, supplier, branch and product.'
                         );
                     }
-                    $batchCostCents = SupplierPaymentService::decimalToCents((string)$batch['unit_cost']);
+                    $batchCostTenK = self::decimalToTenThousandths((string)$batch['unit_cost']);
                     // F03: a batch from this bill carries either the
                     // legacy gross cost (= bill line cost) or the net
                     // landed cost (line cost x grand_total/subtotal,
@@ -1125,11 +1298,13 @@ class PurchasesController
                     // cost, so tax/discount is not applied twice.
                     $billSubtotalCents = SupplierPaymentService::decimalToCents((string)$purchase['subtotal']);
                     $billGrandCents = SupplierPaymentService::decimalToCents((string)$purchase['grand_total']);
-                    $expectedLandedCents = $billSubtotalCents > 0
-                        ? (int)round($unitCostCents * $billGrandCents / $billSubtotalCents)
-                        : $batchCostCents;
-                    if ($batchCostCents !== $unitCostCents
-                        && abs($batchCostCents - $expectedLandedCents) > 1) {
+                    $expectedLandedTenK = $billSubtotalCents > 0
+                        ? (int)round($unitCostTenK * $billGrandCents / $billSubtotalCents)
+                        : $batchCostTenK;
+                    // Tolerance stays one paisa (100 ten-thousandths),
+                    // as before, but neither cost is truncated first.
+                    if ($batchCostTenK !== $unitCostTenK
+                        && abs($batchCostTenK - $expectedLandedTenK) > 100) {
                         throw new SupplierPaymentException(
                             'Selected batch #' . $batchId . ' cost does not match this purchase bill line.'
                         );
@@ -1149,23 +1324,23 @@ class PurchasesController
                     // bill (free goods + tax, no proportion exists)
                     // credits at the batch landed cost directly.
                     if ($billSubtotalCents <= 0) {
-                        $unitCostCents = $batchCostCents;
+                        $unitCostTenK = $batchCostTenK;
                         $alreadyNet = true;
                     }
                 }
-                $lineCents = (int)round($qty * $unitCostCents);
+                $lineCents = self::lineCentsFromQtyAndUnit($qty, $unitCostTenK);
                 $totalCents += $lineCents;
                 $lines[] = [
                     'purchase_item_id' => $purchaseItemId,
                     'batch_id' => $batchId,
                     'product_id' => (int)$row['product_id'],
                     'quantity' => $qty,
-                    'unit_cost_cents' => $unitCostCents,
+                    'unit_cost_ten_k' => $unitCostTenK,
                     'line_cents' => $lineCents,
                     'already_net' => $alreadyNet,
                 ];
             }
-            if ($totalCents <= 0) {
+            if ($totalCents <= 0 && !$isFinalReturn) {
                 throw new SupplierPaymentException('Return total must be greater than zero.');
             }
 
@@ -1199,7 +1374,7 @@ class PurchasesController
                 $allocatedCents = $alreadyNetCents;
                 foreach ($lines as $idx => $line) {
                     $lines[$idx]['gross_line_cents'] = $line['line_cents'];
-                    $lines[$idx]['gross_unit_cost_cents'] = $line['unit_cost_cents'];
+                    $lines[$idx]['gross_unit_cost_ten_k'] = $line['unit_cost_ten_k'];
                     if (!empty($line['already_net'])) {
                         continue;
                     }
@@ -1218,18 +1393,64 @@ class PurchasesController
                     $allocatedCents++;
                 }
                 foreach ($lines as $idx => $line) {
-                    $lines[$idx]['unit_cost_cents'] = $line['quantity'] > 0
-                        ? (int)round($line['line_cents'] / $line['quantity'])
-                        : 0;
+                    $lines[$idx]['unit_cost_ten_k'] =
+                        self::unitTenKFromLineCents($line['line_cents'], $line['quantity']);
                 }
                 $totalCents = $targetNetCents;
             } else {
                 foreach ($lines as $idx => $line) {
                     $lines[$idx]['gross_line_cents'] = $line['line_cents'];
-                    $lines[$idx]['gross_unit_cost_cents'] = $line['unit_cost_cents'];
+                    $lines[$idx]['gross_unit_cost_ten_k'] = $line['unit_cost_ten_k'];
                 }
             }
-            if ($totalCents <= 0) {
+            // L-01 final settlement: cumulative return credit for a
+            // fully returned bill equals its grand total exactly.
+            // Earlier partial returns each rounded to the paisa (and,
+            // before this fix, truncated 4dp unit costs), so this
+            // last return absorbs the residual instead of leaving a
+            // paisa of due that no later return can settle. A bill
+            // already credited in full settles at zero further credit
+            // rather than over-crediting supplier advance.
+            if ($isFinalReturn) {
+                $targetTotalCents = max(0, $remainingBillCreditCents);
+                $deltaCents = $targetTotalCents - $totalCents;
+                if ($deltaCents !== 0) {
+                    if ($targetTotalCents > 0) {
+                        $grossTotalCents = max(0, $grossTotalCents + $deltaCents);
+                    }
+                    // Largest line first; a negative delta never
+                    // drives a line below zero.
+                    $order = array_keys($lines);
+                    usort($order, static fn($a, $b) => $lines[$b]['line_cents'] <=> $lines[$a]['line_cents']);
+                    foreach ($order as $idx) {
+                        if ($deltaCents === 0) {
+                            break;
+                        }
+                        $adjust = $deltaCents > 0
+                            ? $deltaCents
+                            : -min(-$deltaCents, $lines[$idx]['line_cents']);
+                        if ($adjust === 0) {
+                            continue;
+                        }
+                        $lines[$idx]['line_cents'] += $adjust;
+                        if ($targetTotalCents > 0
+                            && $lines[$idx]['gross_line_cents'] + $adjust >= 0) {
+                            $lines[$idx]['gross_line_cents'] += $adjust;
+                            $lines[$idx]['gross_unit_cost_ten_k'] = self::unitTenKFromLineCents(
+                                $lines[$idx]['gross_line_cents'],
+                                $lines[$idx]['quantity']
+                            );
+                        }
+                        $lines[$idx]['unit_cost_ten_k'] = self::unitTenKFromLineCents(
+                            $lines[$idx]['line_cents'],
+                            $lines[$idx]['quantity']
+                        );
+                        $deltaCents -= $adjust;
+                    }
+                    $totalCents = $targetTotalCents;
+                }
+            }
+            if ($totalCents < 0 || ($totalCents === 0 && !$isFinalReturn)) {
                 throw new SupplierPaymentException('Return credit after purchase discount must be greater than zero.', 422);
             }
 
@@ -1291,7 +1512,7 @@ class PurchasesController
                      VALUES (?, ?, ?, ?, ?, ?, ?)'
                 )->execute([
                     $returnId, $line['purchase_item_id'], $line['batch_id'], $line['product_id'], $line['quantity'],
-                    SupplierPaymentService::centsToDecimal($line['unit_cost_cents']),
+                    self::tenThousandthsToDecimal($line['unit_cost_ten_k']),
                     SupplierPaymentService::centsToDecimal($line['line_cents']),
                 ]);
 
@@ -1382,8 +1603,8 @@ class PurchasesController
                     'batch_id' => $line['batch_id'],
                     'product_id' => $line['product_id'],
                     'quantity' => $line['quantity'],
-                    'unit_cost' => $line['unit_cost_cents'] / 100,
-                    'gross_unit_cost' => $line['gross_unit_cost_cents'] / 100,
+                    'unit_cost' => $line['unit_cost_ten_k'] / 10000,
+                    'gross_unit_cost' => $line['gross_unit_cost_ten_k'] / 10000,
                     'line_total' => $line['line_cents'] / 100,
                     'gross_line_total' => $line['gross_line_cents'] / 100,
                     'discount_amount' => ($line['gross_line_cents'] - $line['line_cents']) / 100,

@@ -259,6 +259,7 @@ $router->delete('/api/categories/subcategories/{id}', [CategoriesController::cla
 $router->get('/api/quotations', [QuotationsController::class, 'index']);
 $router->get('/api/quotations/{id}', [QuotationsController::class, 'show']);
 $router->post('/api/quotations', [QuotationsController::class, 'store']);
+$router->put('/api/quotations/{id}', [QuotationsController::class, 'update']);
 $router->put('/api/quotations/{id}/status', [QuotationsController::class, 'updateStatus']);
 $router->post('/api/quotations/{id}/convert-to-sale', [QuotationsController::class, 'convertToSale']);
 $router->delete('/api/quotations/{id}', [QuotationsController::class, 'destroy']);

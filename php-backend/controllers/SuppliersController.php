@@ -62,8 +62,14 @@ class SuppliersController
         }
 
         if ($status && $status !== 'all') {
+            // L-04: unknown status is a clear 422, not an empty list.
+            $canonical = self::canonicalStatus($status);
+            if ($canonical === null) {
+                self::invalidStatusError();
+                return;
+            }
             $query .= " AND s.status = :status";
-            $bindings[':status'] = $status;
+            $bindings[':status'] = $canonical;
         }
 
         $query .= " ORDER BY s.payable_balance DESC, s.company ASC";
@@ -140,6 +146,24 @@ class SuppliersController
         Response::success($supplier);
     }
 
+    /** L-04: the only supplier statuses (mirrors the edit-form select). */
+    private const ALLOWED_STATUSES = ['ACTIVE', 'INACTIVE'];
+
+    /** Canonical supplier status, or null when not whitelisted. */
+    private static function canonicalStatus(mixed $raw): ?string
+    {
+        if (!is_scalar($raw)) {
+            return null;
+        }
+        $status = strtoupper(trim((string)$raw));
+        return in_array($status, self::ALLOWED_STATUSES, true) ? $status : null;
+    }
+
+    private static function invalidStatusError(): void
+    {
+        Response::error('Supplier status must be ACTIVE or INACTIVE.', 422);
+    }
+
     /**
      * POST /api/suppliers
      */
@@ -147,6 +171,27 @@ class SuppliersController
     {
         $session = Auth::requireAuth($request);
         Auth::requireAdmin($session);
+
+        // L-04: honour an Idempotency-Key when the caller sends one
+        // (same generic-record pattern as product create), so a retry
+        // replays the original supplier instead of duplicating it.
+        // Optional, not required: the current Suppliers screen does
+        // not send a key yet, and requiring one would break it.
+        $idempotencyKey = Idempotency::parseKey($request);
+        $idempotencyHash = $idempotencyKey !== null
+            ? Idempotency::requestHash(
+                ['scope' => 'supplier_create', 'user_id' => (int)$session['userId']],
+                $request->body()
+            )
+            : null;
+        if ($idempotencyKey !== null) {
+            $record = Idempotency::findRecord(
+                Database::getConnection(), 'supplier_create', $idempotencyKey, $idempotencyHash
+            );
+            if ($record !== null) {
+                Idempotency::replayRecord($record, 'Supplier already created. Returning the original supplier.');
+            }
+        }
 
         $name = trim((string)$request->body('name', ''));
         $company = trim((string)$request->body('company', ''));
@@ -156,6 +201,15 @@ class SuppliersController
         $openingBalance = (float)$request->body('opening_balance', 0);
         if ($openingBalance > 0) {
             Response::error('Opening payable cannot be added while creating a supplier. Create the supplier first, then ADMIN adds Opening Payable with branch selection.', 422);
+            return;
+        }
+        // L-04: a supplied status must be whitelisted, never stored raw.
+        $statusRaw = $request->body('status');
+        $status = ($statusRaw === null || $statusRaw === '')
+            ? 'ACTIVE'
+            : self::canonicalStatus($statusRaw);
+        if ($status === null) {
+            self::invalidStatusError();
             return;
         }
 
@@ -169,16 +223,42 @@ class SuppliersController
 
         $pdo = Database::getConnection();
 
-        $stmt = $pdo->prepare("
-            INSERT INTO suppliers (name, company, phone, email, address, payable_balance, total_purchases)
-            VALUES (?, ?, ?, ?, ?, 0, 0)
-        ");
-        $stmt->execute([$displayName, $companyName, $phone, $email, $address]);
-        $id = (int)$pdo->lastInsertId();
+        Database::beginTransaction();
+        try {
+            // Claim inside the create transaction: record, supplier
+            // and audit commit or roll back together.
+            $idempotencyRecordId = $idempotencyKey !== null
+                ? Idempotency::claim($pdo, 'supplier_create', $idempotencyKey, $idempotencyHash, (int)$session['userId'])
+                : null;
+            $stmt = $pdo->prepare("
+                INSERT INTO suppliers (name, company, phone, email, address, payable_balance, total_purchases, status)
+                VALUES (?, ?, ?, ?, ?, 0, 0, ?)
+            ");
+            $stmt->execute([$displayName, $companyName, $phone, $email, $address, $status]);
+            $id = (int)$pdo->lastInsertId();
 
-        Auth::logAudit($session['userId'], 'CREATE_SUPPLIER', 'Suppliers', $id, "Added supplier: {$companyName}", $request->getClientIp());
+            Auth::logAudit($session['userId'], 'CREATE_SUPPLIER', 'Suppliers', $id, "Added supplier: {$companyName}", $request->getClientIp());
 
-        Response::success(['id' => $id, 'name' => $displayName, 'company' => $companyName], 'Supplier created successfully', 201);
+            $resultPayload = ['id' => $id, 'name' => $displayName, 'company' => $companyName, 'status' => $status];
+            if ($idempotencyRecordId !== null) {
+                Idempotency::complete($pdo, $idempotencyRecordId, 'supplier', $id, $resultPayload);
+            }
+            Database::commit();
+        } catch (\Throwable $e) {
+            Database::rollBack();
+            if ($idempotencyKey !== null && Idempotency::isUniqueViolation($e)) {
+                $record = Idempotency::findRecord($pdo, 'supplier_create', $idempotencyKey, $idempotencyHash);
+                if ($record !== null) {
+                    Idempotency::replayRecord($record, 'Supplier already created. Returning the original supplier.');
+                }
+            }
+            error_log('Failed to create supplier: ' . $e->getMessage());
+            Response::error('Unable to create supplier. Please check details and try again.', 500);
+            return;
+        }
+
+        $resultPayload['idempotent_replay'] = false;
+        Response::success($resultPayload, 'Supplier created successfully', 201);
     }
 
     /**
@@ -205,7 +285,26 @@ class SuppliersController
         $phone = trim((string)$request->body('phone', $sup['phone']));
         $email = trim((string)$request->body('email', (string)$sup['email'])) ?: null;
         $address = trim((string)$request->body('address', (string)$sup['address'])) ?: null;
-        $status = $request->body('status', $sup['status']);
+        // L-04: blank name AND company is rejected (same rule as
+        // create); a single blank side is filled from the other, so
+        // a blank name/company is never stored.
+        if ($name === '' && $company === '') {
+            Response::error('Supplier contact person or company name is required.', 422);
+            return;
+        }
+        if ($name === '') {
+            $name = $company;
+        }
+        if ($company === '') {
+            $company = $name;
+        }
+        // L-04: status whitelist; absent keeps the stored status.
+        $statusRaw = $request->body('status', $sup['status']);
+        $status = self::canonicalStatus($statusRaw);
+        if ($status === null) {
+            self::invalidStatusError();
+            return;
+        }
 
         $update = $pdo->prepare("
             UPDATE suppliers SET name = ?, company = ?, phone = ?, email = ?, address = ?, status = ?
@@ -229,34 +328,42 @@ class SuppliersController
 
         $pdo = Database::getConnection();
 
-        $exists = $pdo->prepare("SELECT id FROM suppliers WHERE id = ?");
-        $exists->execute([$id]);
-        if (!$exists->fetch(PDO::FETCH_ASSOC)) {
-            Response::error('Supplier not found.', 404);
-            return;
-        }
-        $counts = [];
-        foreach ([
-            'purchases' => 'purchases', 'payments' => 'supplier_payments',
-            'opening_payables' => 'supplier_opening_payables',
-            'allocations' => 'supplier_payment_allocations',
-            'purchase_returns' => 'purchase_returns',
-        ] as $label => $table) {
-            $check = $pdo->prepare("SELECT COUNT(*) FROM {$table} WHERE supplier_id = ?");
-            $check->execute([$id]);
-            $counts[$label] = (int)$check->fetchColumn();
-        }
-        if (array_sum($counts) > 0) {
-            Response::error(
-                'Cannot delete supplier with financial history (' .
-                implode(', ', array_map(static fn ($k, $v) => "{$k}: {$v}", array_keys($counts), $counts)) .
-                '). You may mark them as INACTIVE.', 409
-            );
-            return;
-        }
-
+        // L-04: counts and delete run in ONE transaction with the
+        // supplier row locked FOR UPDATE, so a purchase/product
+        // linked concurrently (its FK check takes a shared lock on
+        // this row) cannot slip in between the count and the
+        // delete. Linked products are counted too: deleting would
+        // silently SET NULL their supplier.
         Database::beginTransaction();
         try {
+            $exists = $pdo->prepare("SELECT id FROM suppliers WHERE id = ? FOR UPDATE");
+            $exists->execute([$id]);
+            if (!$exists->fetch(PDO::FETCH_ASSOC)) {
+                Database::rollBack();
+                Response::error('Supplier not found.', 404);
+                return;
+            }
+            $counts = [];
+            foreach ([
+                'purchases' => 'purchases', 'payments' => 'supplier_payments',
+                'opening_payables' => 'supplier_opening_payables',
+                'allocations' => 'supplier_payment_allocations',
+                'purchase_returns' => 'purchase_returns',
+                'products' => 'products',
+            ] as $label => $table) {
+                $check = $pdo->prepare("SELECT COUNT(*) FROM {$table} WHERE supplier_id = ?");
+                $check->execute([$id]);
+                $counts[$label] = (int)$check->fetchColumn();
+            }
+            if (array_sum($counts) > 0) {
+                Database::rollBack();
+                Response::error(
+                    'Cannot delete supplier with linked records (' .
+                    implode(', ', array_map(static fn ($k, $v) => "{$k}: {$v}", array_keys($counts), $counts)) .
+                    '). You may mark them as INACTIVE.', 409
+                );
+                return;
+            }
             $pdo->prepare("DELETE FROM suppliers WHERE id = ?")->execute([$id]);
             $pdo->prepare(
                 'INSERT INTO audit_logs (user_id, action, module, record_id, details, ip_address)

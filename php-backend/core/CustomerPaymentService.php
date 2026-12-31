@@ -616,7 +616,8 @@ class CustomerPaymentService
                 sort($ids);
                 $placeholders = implode(',', array_fill(0, count($ids), '?'));
                 $stmt = $pdo->prepare(
-                    "SELECT id, invoice_number, grand_total, paid_amount, due_amount, payment_status, status
+                    "SELECT id, invoice_number, grand_total, net_total, returned_amount,
+                            paid_amount, due_amount, payment_status, status
                      FROM sales
                      WHERE id IN ({$placeholders}) ORDER BY id ASC FOR UPDATE"
                 );
@@ -645,14 +646,27 @@ class CustomerPaymentService
                         self::centsToDecimal(self::decimalToCents((string)$row['settled_amount']) - $cents);
                 } else {
                     $row = $saleRows[(int)$allocation['sale_id']] ?? null;
+                    // L-06: cap reopened due on the NET bill total
+                    // (paid + due = net_total after returns), not the
+                    // original grand_total. Capping on grand_total let
+                    // a reversal reopen due for goods already returned,
+                    // so the customer owed money for a returned item.
+                    // Legacy rows without net_total derive it the same
+                    // way the returns code does: grand - returned.
+                    $netTotalCents = $row === null ? 0 : max(0, ($row['net_total'] ?? null) !== null
+                        ? self::decimalToCents((string)$row['net_total'])
+                        : self::decimalToCents((string)$row['grand_total'])
+                            - self::decimalToCents((string)($row['returned_amount'] ?? '0')));
                     if (!$row
                         || ($row['status'] ?? 'COMPLETED') === 'VOID'
                         || self::decimalToCents((string)$row['paid_amount']) < $cents
                         || self::decimalToCents((string)$row['due_amount']) + $cents
-                            > self::decimalToCents((string)$row['grand_total'])) {
+                            > $netTotalCents) {
                         throw new CustomerPaymentException(
                             'An invoice settled by this payment cannot be reopened safely '
-                            . '(it may have returns or corrections). Please review the customer ledger manually.',
+                            . '(it may have returns or corrections; the net bill total after returns is Rs. '
+                            . self::formatCents($netTotalCents)
+                            . ', and reopened due cannot exceed it). Please review the customer ledger manually.',
                             409
                         );
                     }

@@ -220,7 +220,6 @@ class AuthController
             return;
         }
 
-        $pdo = Database::getConnection();
         $pdo->beginTransaction();
         try {
             // Lock the ADMIN role row so two concurrent setup requests
@@ -651,6 +650,17 @@ class AuthController
      */
     public function logout(Request $request, array $params = []): void
     {
+        // L-10: logout was the one unthrottled auth endpoint —
+        // each call costs a session lookup (and an audit write
+        // for a live token), so token-spraying it was free DB
+        // load. Same per-IP fixed window as login/setup-status,
+        // generous for a shared shop NAT; fail-closed like the
+        // other auth buckets.
+        if (!RateLimiter::hit('auth:logout:' . $request->getClientIp(),
+                RateLimiter::limitFromEnv('RATE_LIMIT_LOGOUT_PER_MINUTE', 120), 60, true)) {
+            Response::error('Too many requests. Please try again shortly.', 429);
+            return;
+        }
         $token = $request->getBearerToken();
         if ($token) {
             // BE-10: LOGIN was audited but LOGOUT was not. Audit only

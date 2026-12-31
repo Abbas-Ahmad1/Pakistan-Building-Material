@@ -82,12 +82,35 @@ class ReportsController
     }
 
     /**
+     * L-18: no report endpoint consumes a `month` parameter (periods
+     * are date_from/date_to, or today/this-month for summary), and
+     * dead-stock / price-change-alerts / daily take no branch_id.
+     * Silently ignoring such a parameter returned a misleading
+     * all-branches / current-month report with 200; reject it with
+     * a clear 422 instead (an invalid month value included).
+     */
+    private static function rejectUnsupportedParams(Request $request, array $names): void
+    {
+        foreach ($names as $name) {
+            $raw = $request->query($name);
+            if ($raw === null || $raw === '') {
+                continue;
+            }
+            if ($name === 'month') {
+                Response::error('month is not supported on this report; use date_from and date_to (YYYY-MM-DD) for the period.', 422);
+            }
+            Response::error("{$name} is not supported on this report.", 422);
+        }
+    }
+
+    /**
      * GET /api/reports/profit-loss (P&L Financial Analysis)
      */
     public function profitLoss(Request $request, array $params = []): void
     {
         $session = Auth::requireAuth($request);
         Auth::requireAdmin($session);
+        self::rejectUnsupportedParams($request, ['month']);
 
         [$dateFrom, $dateTo] = self::dateRange($request);
         $pdo = Database::getConnection();
@@ -393,6 +416,7 @@ class ReportsController
     {
         $session = Auth::requireAuth($request);
         Auth::requireAdmin($session);
+        self::rejectUnsupportedParams($request, ['month']);
 
         $rawLimit = $request->query('limit');
         if ($rawLimit !== null && $rawLimit !== ''
@@ -490,6 +514,7 @@ class ReportsController
     {
         $session = Auth::requireAuth($request);
         $isAdmin = ($session['role'] ?? '') === 'ADMIN';
+        self::rejectUnsupportedParams($request, ['month']);
         // BIZ-24: validate any date params even though summary is
         // today/month based; bad dates must not silently return 200.
         self::dateRange($request);
@@ -659,6 +684,7 @@ class ReportsController
     {
         $session = Auth::requireAuth($request);
         Auth::requireAdmin($session);
+        self::rejectUnsupportedParams($request, ['month', 'branch_id']);
 
         $rawDays = $request->query('days');
         if ($rawDays !== null && $rawDays !== ''
@@ -748,6 +774,7 @@ class ReportsController
     {
         $session = Auth::requireAuth($request);
         Auth::requireAdmin($session);
+        self::rejectUnsupportedParams($request, ['month', 'branch_id']);
 
         $rawThreshold = $request->query('threshold');
         if ($rawThreshold !== null && $rawThreshold !== ''
@@ -915,6 +942,7 @@ class ReportsController
             Response::error('date must be a valid YYYY-MM-DD date.', 422);
             return;
         }
+        self::rejectUnsupportedParams($request, ['month']);
         if ($request->query('branch_id') !== null && $request->query('branch_id') !== '') {
             Response::error('branch_id is not supported on the daily report; it returns every branch (cashiers see only their own).', 422);
             return;
@@ -1336,6 +1364,19 @@ class ReportsController
             foreach ($fields as $f) {
                 if (!in_array($f, ['sales_count', 'void_count', 'sales_return_count'], true)) {
                     $formatted[$f] = $row[$f] / 100;
+                }
+            }
+            if (!$isAdmin) {
+                // L-08: General Udhaar is ADMIN-only and supplier
+                // payments are ADMIN-only elsewhere, so a cashier's
+                // own-branch row must not carry those totals. Null
+                // (not 0) so the UI cannot present them as real
+                // zeroes. net_cash_movement still includes the cash
+                // that actually left/entered the drawer, so drawer
+                // reconciliation stays truthful.
+                foreach (['supplier_payments_paid', 'supplier_cash_paid',
+                          'general_udhaar_cash_out', 'general_udhaar_cash_in'] as $adminOnlyField) {
+                    $formatted[$adminOnlyField] = null;
                 }
             }
             $out[] = $formatted;
