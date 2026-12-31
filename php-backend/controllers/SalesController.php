@@ -1135,6 +1135,23 @@ class SalesController
                 $pdo->prepare(
                     "UPDATE sale_items SET unit_cost = ?, line_profit = ? WHERE id = ?"
                 )->execute([$actualUnitCost, $actualLineProfit, $saleItemId]);
+                // H-01 masking: exact COGS/batch costs are ADMIN-only.
+                // A cashier gets the same shape with every cost/profit
+                // figure zeroed (selling prices and quantities stay),
+                // so the response can never leak purchase cost.
+                $isAdminActor = (($session['role'] ?? '') === 'ADMIN');
+                $presentedLayers = $consumption['consumed_layers'];
+                if (!$isAdminActor) {
+                    foreach ($presentedLayers as &$layer) {
+                        foreach (['cost', 'batch_unit_cost', 'cogs_unit_cost',
+                                  'subtotal_cost'] as $costKey) {
+                            if (array_key_exists($costKey, $layer)) {
+                                $layer[$costKey] = 0.0;
+                            }
+                        }
+                    }
+                    unset($layer);
+                }
                 $saleItemSummaries[] = [
                     'sale_item_id' => $saleItemId,
                     'product_id' => $pi['product_id'],
@@ -1143,9 +1160,9 @@ class SalesController
                     'unit_price' => $pi['unit_price'],
                     'line_revenue' => $pi['quoted_revenue'],
                     'order_discount_allocated' => $pi['order_discount_allocated'] ?? 0.00,
-                    'line_profit' => (($session['role'] ?? '') === 'ADMIN') ? $actualLineProfit : 0.0,
-                    'line_cogs' => $actualLineCost,
-                    'batch_layers' => $consumption['consumed_layers'],
+                    'line_profit' => $isAdminActor ? $actualLineProfit : 0.0,
+                    'line_cogs' => $isAdminActor ? $actualLineCost : 0.0,
+                    'batch_layers' => $presentedLayers,
                 ];
 
                 // Deduct stock from catalog and branch stock

@@ -49,11 +49,16 @@ class ZakatController
      *   and Credit are not bank money and never count.
      * - receivables: customer khata outstanding (> 0) plus supplier
      *   advances (payments AND purchase-return credits beyond
-     *   allocations, F-13 — prepaid goods are an asset). Breakdown
-     *   fields are returned too.
+     *   allocations, F-13 — prepaid goods are an asset), paint-card
+     *   claims, a negative hawala balance, and General Udhaar
+     *   outstanding (H-04, migration 038 — cash lent out is still
+     *   the owner's wealth). Breakdown fields are returned too.
      * - liabilities: supplier payables (> 0) plus customer advances
      *   (khata money held beyond allocations — owed back to
-     *   customers as goods or refund).
+     *   customers as goods or refund), hawala client money held,
+     *   and the Loading balance payable (H-04, migration 036 —
+     *   mazdoor amanat billed on non-void bills, not yet paid out,
+     *   is not the owner's wealth).
      * - nisab: 612.36g silver x settings silver_rate_per_gram when
      *   set, else the previous Rs. 260/g benchmark. zakat_rate from
      *   settings when set, else 2.5%.
@@ -108,8 +113,12 @@ class ZakatController
         $hawalaBalance = self::hawalaClientBalance($pdo);
         $hawalaReceivable = round(max(0.0, -$hawalaBalance), 2);
         $hawalaHeld = round(max(0.0, $hawalaBalance), 2);
+        // H-04: General Udhaar cash has left the drawer but is
+        // still owed back — a receivable, like khata.
+        $generalUdhaar = self::generalUdhaarOutstanding($pdo);
         $receivables = round(
-            $customerDue + $supplierAdvances + $paintClaim + $hawalaReceivable, 2);
+            $customerDue + $supplierAdvances + $paintClaim + $hawalaReceivable
+            + $generalUdhaar, 2);
 
         // 5. Liabilities: supplier payables + customer advances held.
         $supplierPayables = (float)$pdo->query("
@@ -119,7 +128,11 @@ class ZakatController
         $customerAdvances = self::advanceTotal(
             $pdo, 'customer_payments', 'customer_payment_allocations', 'customer_id'
         );
-        $liabilities = round($supplierPayables + $customerAdvances + $hawalaHeld, 2);
+        // H-04: loading fees billed but not yet paid to the mazdoor
+        // are amanat held for him — a liability, not wealth.
+        $loadingPayable = self::loadingBalancePayable($pdo);
+        $liabilities = round(
+            $supplierPayables + $customerAdvances + $hawalaHeld + $loadingPayable, 2);
 
         // 6. Nisab + rate from settings when configured.
         $settings = [];
@@ -162,6 +175,8 @@ class ZakatController
             'hawala_receivable'    => $hawalaReceivable,
             'hawala_client_money_held' => $hawalaHeld,
             'hawala_client_balance' => $hawalaBalance,
+            'general_udhaar_receivable' => $generalUdhaar,
+            'loading_payable'      => $loadingPayable,
             // Totals.
             'total_assets'         => $totalAssets,
             'net_zakatable_wealth' => $netZakatable,
@@ -410,6 +425,59 @@ class ZakatController
             // Pre-028 database: direct payments only.
         }
         return round($funds - $paid, 2);
+    }
+
+    /**
+     * H-04: General Udhaar outstanding (migration 038): non-void
+     * loans minus ACTIVE repayments on them, floored at zero —
+     * the same balance_receivable GeneralUdhaarController reports.
+     */
+    private static function generalUdhaarOutstanding(PDO $pdo): float
+    {
+        try {
+            $given = (float)$pdo->query(
+                "SELECT COALESCE(SUM(amount), 0) FROM general_loans
+                 WHERE status <> 'VOID'"
+            )->fetchColumn();
+            $repaid = (float)$pdo->query(
+                "SELECT COALESCE(SUM(r.amount), 0)
+                 FROM general_loan_repayments r
+                 INNER JOIN general_loans l ON l.id = r.loan_id
+                   AND l.status <> 'VOID'
+                 WHERE r.status = 'ACTIVE'"
+            )->fetchColumn();
+        } catch (\Throwable $e) {
+            return 0.0; // Pre-038 database.
+        }
+        return round(max(0.0, $given - $repaid), 2);
+    }
+
+    /**
+     * H-04: Loading balance payable (migration 036), billed-fee
+     * basis (owner decision 2026-12-31): fees on non-void bills
+     * minus ACTIVE mazdoor payments, floored at zero — exactly
+     * LoadingFeesController::totals, never negative wealth.
+     */
+    private static function loadingBalancePayable(PDO $pdo): float
+    {
+        try {
+            $billed = (float)$pdo->query(
+                "SELECT COALESCE(SUM(COALESCE(loading_fee, 0)), 0)
+                 FROM sales WHERE status <> 'VOID'"
+            )->fetchColumn();
+        } catch (\Throwable $e) {
+            return 0.0;
+        }
+        $paid = 0.0;
+        try {
+            $paid = (float)$pdo->query(
+                "SELECT COALESCE(SUM(amount), 0) FROM loading_fee_payments
+                 WHERE status = 'ACTIVE'"
+            )->fetchColumn();
+        } catch (\Throwable $e) {
+            // Pre-036 database: no mazdoor payments recorded.
+        }
+        return round(max(0.0, $billed - $paid), 2);
     }
 
     /**

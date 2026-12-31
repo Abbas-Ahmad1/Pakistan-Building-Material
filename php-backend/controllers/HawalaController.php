@@ -69,6 +69,68 @@ class HawalaController
         return $id ? (int)$id : null;
     }
 
+    /**
+     * H-02: serialize every hawala money write (payouts and client
+     * funds) on one named lock so a cashier balance check can never
+     * race a concurrent payout/fund entry. Freed at request end,
+     * after commit/rollback (same pattern as InvoiceHelper).
+     */
+    private static function lockClientBalance(PDO $pdo): void
+    {
+        $lockStmt = $pdo->prepare('SELECT GET_LOCK(?, 10)');
+        $lockStmt->execute(['hawala_client_balance']);
+        if ((int)$lockStmt->fetchColumn() !== 1) {
+            throw new \RuntimeException('Hawala balance is busy with another entry. Please retry.');
+        }
+    }
+
+    /**
+     * Global single-client balance, exactly as index() computes it:
+     * ACTIVE client funds (advance + settlement) minus ACTIVE direct
+     * payments minus PAID receivers on ACTIVE orders. Positive =
+     * client money still with the shop.
+     */
+    private static function globalClientBalance(PDO $pdo): float
+    {
+        $funds = (float)$pdo->query(
+            "SELECT COALESCE(SUM(amount), 0) FROM hawala_client_funds WHERE status = 'ACTIVE'"
+        )->fetchColumn();
+        $paidOut = (float)$pdo->query(
+            "SELECT COALESCE(SUM(amount), 0) FROM hawala_payments WHERE status = 'ACTIVE'"
+        )->fetchColumn();
+        if (self::ordersTablesExist($pdo)) {
+            $paidOut += (float)$pdo->query(
+                "SELECT COALESCE(SUM(r.amount), 0)
+                 FROM hawala_order_receivers r
+                 INNER JOIN hawala_orders o ON o.id = r.order_id AND o.status = 'ACTIVE'
+                 WHERE r.status = 'PAID'"
+            )->fetchColumn();
+        }
+        return round($funds - $paidOut, 2);
+    }
+
+    /**
+     * H-02 (owner decision 2026-12-31): a cashier may pay out only
+     * up to the client's available balance; above that an ADMIN
+     * must pay. Returns the visible error message, or null when the
+     * payout may proceed. ADMIN is unrestricted.
+     */
+    private static function cashierPayoutBlocker(PDO $pdo, bool $isAdmin, float $amount): ?string
+    {
+        if ($isAdmin) {
+            return null;
+        }
+        $available = max(0.0, self::globalClientBalance($pdo));
+        if ($amount <= $available + 0.004) {
+            return null;
+        }
+        return 'This payout of Rs. ' . number_format($amount, 2)
+            . ' is more than the client balance available (Rs. '
+            . number_format($available, 2) . '). A cashier can pay only up to the client balance; '
+            . 'ask an ADMIN to make this payment, or record the client advance/settlement first. '
+            . 'Nothing was paid.';
+    }
+
     /** Strict Y-m-d date or null (no strtotime rollovers). */
     private static function parseDate(mixed $raw): ?string
     {
@@ -671,6 +733,13 @@ class HawalaController
 
         Database::beginTransaction();
         try {
+            self::lockClientBalance($pdo);
+            $blocker = self::cashierPayoutBlocker($pdo, $isAdmin, $amount);
+            if ($blocker !== null) {
+                Database::rollBack();
+                Response::error($blocker, 403);
+                return;
+            }
             $shiftId = self::lockOpenShift($pdo, (int)$session['userId'], $branchId);
             if ($shiftId === null) {
                 Database::rollBack();
@@ -820,6 +889,14 @@ class HawalaController
             Response::error('Method must be Cash or Bank.', 422);
             return;
         }
+        // H-02: a fake Bank settlement erases a receivable without
+        // any drawer cash moving, so Bank client money is ADMIN-only.
+        // Cashiers record Cash into their own open shift, where the
+        // drawer count reconciles it.
+        if (!$isAdmin && $method === 'Bank') {
+            Response::error('Bank client money can only be recorded by an ADMIN. Record Cash in your open shift, or ask an ADMIN to record this bank entry. Nothing was recorded.', 403);
+            return;
+        }
         if ($fundDate === null || $fundDate > $today) {
             Response::error('Date must be a valid date and cannot be in the future.', 422);
             return;
@@ -835,6 +912,7 @@ class HawalaController
 
         Database::beginTransaction();
         try {
+            self::lockClientBalance($pdo);
             $shiftId = null;
             if ($method === 'Cash') {
                 $shiftId = self::lockOpenShift($pdo, (int)$session['userId'], $branchId);
@@ -1213,6 +1291,7 @@ class HawalaController
 
         Database::beginTransaction();
         try {
+            self::lockClientBalance($pdo);
             $idempotencyRecordId = Idempotency::claim(
                 $pdo, 'hawala_receiver_pay', $idempotencyKey, $idempotencyHash, (int)$session['userId']
             );
@@ -1242,6 +1321,13 @@ class HawalaController
             if ($row['status'] === 'PAID') {
                 Database::rollBack();
                 Response::error("{$row['receiver_name']} is already marked Paid. Refresh the list to see the latest status.", 409);
+                return;
+            }
+            // H-02: cashier pays only up to the client balance.
+            $blocker = self::cashierPayoutBlocker($pdo, $isAdmin, round((float)$row['amount'], 2));
+            if ($blocker !== null) {
+                Database::rollBack();
+                Response::error($blocker, 403);
                 return;
             }
 
@@ -1633,6 +1719,7 @@ class HawalaController
         $pdo = Database::getConnection();
         Database::beginTransaction();
         try {
+            self::lockClientBalance($pdo);
             $stmt = $pdo->prepare(
                 "SELECT * FROM hawala_client_funds WHERE id = ? FOR UPDATE"
             );

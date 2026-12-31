@@ -1646,6 +1646,12 @@ export const HawalaView: React.FC = () => {
                   onChange={(e) => { setPaymentForm({ ...paymentForm, amount: e.target.value }); setPaymentError(null); }}
                   className={inputClass}
                 />
+                {!isAdmin && (
+                  <p className="text-[11px] text-stone-500 mt-1">
+                    Client balance available: <span className="font-bold text-stone-700">{rs(Math.max(0, globalBalance))}</span>.
+                    A cashier can pay only up to this balance; above it an ADMIN must pay.
+                  </p>
+                )}
               </div>
 
               <div>
@@ -1753,8 +1759,11 @@ export const HawalaView: React.FC = () => {
                   className={inputClass}
                 >
                   <option value="Cash">Cash</option>
-                  <option value="Bank">Bank</option>
+                  {isAdmin && <option value="Bank">Bank</option>}
                 </select>
+                {!isAdmin && (
+                  <p className="text-[11px] text-stone-500 mt-1">Bank client money can only be recorded by an ADMIN.</p>
+                )}
               </div>
 
               <div>

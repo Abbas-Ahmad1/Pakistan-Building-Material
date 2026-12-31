@@ -105,11 +105,10 @@ class ReportsController
         // as snapshot, so it is included here when voided_at is known
         // and reversed in its void period; legacy VOID rows without
         // voided_at stay excluded (their reversal period is unknown).
-        // Bridge (F-09): gross_sales (gross lines) - total_discounts
-        // (line discounts + order discount) + total_loading_fees
-        // = original revenue before returns/voids. Loading-fee
-        // changes after the sale are period adjustments when the
-        // sale_loading_fee_adjustments table exists (see below).
+        // Bridge: gross_sales (gross lines) - total_discounts
+        // (line discounts + order discount) = original goods revenue
+        // before returns/voids. Loading fees are mazdoor amanat and
+        // never enter revenue (memo below, H-03).
         $salesQuery = "
             SELECT
                 COUNT(*) as total_sales_count,
@@ -203,49 +202,57 @@ class ReportsController
         $salesData['gross_profit'] = round(
             (float)$salesData['gross_profit'] - (float)$voidData['void_profit'], 2);
 
-        // Loading-fee changes (F-08): updateLoadingFee mutates the
-        // sale row, so without a dated adjustment record a later
-        // change restates the sale period. When the
-        // sale_loading_fee_adjustments table exists (migration
-        // pending, see coordinator note), attribute each diff to the
-        // period it was recorded in: in-period sales are shown at
-        // their period-end fee (later diffs removed) and diffs
-        // recorded in this period on earlier sales are added here.
-        // Revenue moves by the diff; gross profit does NOT — the
-        // loading fee is mazdoor amanat, never shop profit.
-        $loadingAdjustment = 0.00;
-        try {
-            $adjQuery = "
-                SELECT COALESCE(SUM(CASE
-                    WHEN s.sale_date >= :d_from1 AND s.sale_date < :d_to1
-                         AND a.created_at >= :d_to2 THEN -a.amount_diff
-                    WHEN s.sale_date < :d_from2
-                         AND a.created_at >= :d_from3
-                         AND a.created_at < :d_to3 THEN a.amount_diff
-                    ELSE 0 END), 0)
-                FROM sale_loading_fee_adjustments a
-                INNER JOIN sales s ON s.id = a.sale_id
-                WHERE 1=1
-            ";
-            $adjBindings = [
-                ':d_from1' => $dateFrom, ':d_to1' => self::dayAfter($dateTo),
-                ':d_to2' => self::dayAfter($dateTo),
-                ':d_from2' => $dateFrom, ':d_from3' => $dateFrom,
-                ':d_to3' => self::dayAfter($dateTo),
-            ];
-            if ($branchId !== null) {
-                $adjQuery .= " AND s.branch_id = :b_id";
-                $adjBindings[':b_id'] = $branchId;
-            }
-            $adjStmt = $pdo->prepare($adjQuery);
-            $adjStmt->execute($adjBindings);
-            $loadingAdjustment = round((float)$adjStmt->fetchColumn(), 2);
-        } catch (\Throwable $e) {
-            $loadingAdjustment = 0.00; // Table not migrated yet.
+        // H-03: loading fees are mazdoor amanat, never revenue or
+        // profit. They are reported as a memo OUTSIDE the revenue
+        // waterfall (billed in period / paid to mazdoor in period /
+        // current balance payable), so the waterfall foots exactly:
+        // gross_sales - total_discounts - returns - voids
+        // = total_revenue. Billed basis (owner decision 2026-12-31):
+        // fees on non-void bills count even before the customer pays.
+        $memoBindings = [':d_from' => $dateFrom, ':d_to' => self::dayAfter($dateTo)];
+        $memoBranchSql = '';
+        if ($branchId !== null) {
+            $memoBranchSql = ' AND branch_id = :b_id';
+            $memoBindings[':b_id'] = $branchId;
         }
-        // Loading fee is mazdoor amanat: excluded from revenue and
-        // profit alike, so fee adjustments move neither.
-        $loadingAdjustment = 0.00;
+        $billedStmt = $pdo->prepare(
+            "SELECT COALESCE(SUM(COALESCE(loading_fee, 0)), 0) FROM sales
+             WHERE status <> 'VOID' AND sale_date >= :d_from AND sale_date < :d_to"
+            . $memoBranchSql
+        );
+        $billedStmt->execute($memoBindings);
+        $loadingBilled = round((float)$billedStmt->fetchColumn(), 2);
+
+        $loadingPaid = 0.00;
+        $loadingAllPaid = 0.00;
+        $loadingTableExists = (bool)$pdo->query(
+            "SHOW TABLES LIKE 'loading_fee_payments'"
+        )->fetchColumn();
+        if ($loadingTableExists) {
+            $paidStmt = $pdo->prepare(
+                "SELECT COALESCE(SUM(amount), 0) FROM loading_fee_payments
+                 WHERE status = 'ACTIVE' AND payment_date >= :d_from AND payment_date < :d_to"
+                . $memoBranchSql
+            );
+            $paidStmt->execute($memoBindings);
+            $loadingPaid = round((float)$paidStmt->fetchColumn(), 2);
+
+            $allPaidStmt = $pdo->prepare(
+                "SELECT COALESCE(SUM(amount), 0) FROM loading_fee_payments
+                 WHERE status = 'ACTIVE'" . $memoBranchSql
+            );
+            $allPaidStmt->execute($branchId !== null ? [':b_id' => $branchId] : []);
+            $loadingAllPaid = round((float)$allPaidStmt->fetchColumn(), 2);
+        }
+        // Current balance payable (all time, same branch scope),
+        // exactly as LoadingFeesController::totals computes it.
+        $allBilledStmt = $pdo->prepare(
+            "SELECT COALESCE(SUM(COALESCE(loading_fee, 0)), 0) FROM sales
+             WHERE status <> 'VOID'" . $memoBranchSql
+        );
+        $allBilledStmt->execute($branchId !== null ? [':b_id' => $branchId] : []);
+        $loadingPayable = round(
+            (float)$allBilledStmt->fetchColumn() - $loadingAllPaid, 2);
 
         // Inventory adjustments (F-14): shrinkage (OUT) is a loss and
         // found stock (IN) a gain in the period recorded, at the
@@ -311,15 +318,17 @@ class ReportsController
             'total_sales_count'   => (int)$salesData['total_sales_count'],
             'total_revenue'       => (float)$salesData['total_revenue'],
             'gross_sales'         => (float)$salesData['gross_sales'],
-            // F-09 bridge: gross_sales - total_discounts
-            // + total_loading_fees - returns - voids
-            // + loading_fee_adjustment = total_revenue.
+            // Waterfall foots exactly: gross_sales - total_discounts
+            // - returns - voids = total_revenue (H-03). Loading fees
+            // are an amanat memo outside revenue, never added in.
             'total_discounts'     => round((float)$salesData['total_line_discounts']
                 + (float)$salesData['total_order_discounts'], 2),
             'total_line_discounts'  => (float)$salesData['total_line_discounts'],
             'total_order_discounts' => (float)$salesData['total_order_discounts'],
-            'total_loading_fees'    => (float)$salesData['total_loading_fees'],
-            'loading_fee_adjustment' => $loadingAdjustment,
+            'total_loading_fees'    => $loadingBilled,
+            'loading_fees_billed'   => $loadingBilled,
+            'loading_fees_paid_mazdoor' => $loadingPaid,
+            'loading_balance_payable' => $loadingPayable,
             'total_sales_returns' => (float)$salesData['total_sales_returns'],
             'total_voids'         => (float)$voidData['void_revenue'],
             'void_count'          => (int)$voidData['void_count'],

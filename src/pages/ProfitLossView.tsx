@@ -18,7 +18,8 @@ export const ProfitLossView: React.FC = () => {
 
   // GET /api/reports/profit-loss returns a FLAT object:
   // { date_from, date_to, total_sales_count, total_revenue, gross_sales,
-  //   total_discounts, total_loading_fees, loading_fee_adjustment,
+  //   total_discounts, loading_fees_billed, loading_fees_paid_mazdoor,
+  //   loading_balance_payable (amanat memo, outside revenue),
   //   total_sales_returns, total_voids, void_count,
   //   inventory_adjustment, total_cogs, gross_profit,
   //   total_expenses, net_profit, net_profit_margin,
@@ -103,8 +104,9 @@ export const ProfitLossView: React.FC = () => {
     gross_sales: num(pnlData?.gross_sales),
     total_revenue: num(pnlData?.total_revenue),
     total_discounts: num(pnlData?.total_discounts),
-    total_loading_fees: num(pnlData?.total_loading_fees),
-    loading_fee_adjustment: num(pnlData?.loading_fee_adjustment),
+    loading_fees_billed: num(pnlData?.loading_fees_billed ?? pnlData?.total_loading_fees),
+    loading_fees_paid_mazdoor: num(pnlData?.loading_fees_paid_mazdoor),
+    loading_balance_payable: num(pnlData?.loading_balance_payable),
     total_voids: num(pnlData?.total_voids),
     void_count: num(pnlData?.void_count),
     inventory_adjustment: num(pnlData?.inventory_adjustment),
@@ -323,20 +325,6 @@ export const ProfitLossView: React.FC = () => {
               </span>
             </div>
             <div className="flex justify-between items-center text-stone-500 pl-4">
-              <span>Add: Loading / Unloading Fees</span>
-              <span className="text-emerald-700 font-semibold">
-                + Rs. {Number(summary.total_loading_fees).toLocaleString()}
-              </span>
-            </div>
-            {summary.loading_fee_adjustment !== 0 && (
-              <div className="flex justify-between items-center text-stone-500 pl-4">
-                <span>Loading Fee Changes Recorded in Period (older bills)</span>
-                <span className={summary.loading_fee_adjustment >= 0 ? 'text-emerald-700 font-semibold' : 'text-rose-600 font-semibold'}>
-                  {summary.loading_fee_adjustment >= 0 ? '+ ' : '- '}Rs. {Math.abs(Number(summary.loading_fee_adjustment)).toLocaleString()}
-                </span>
-              </div>
-            )}
-            <div className="flex justify-between items-center text-stone-500 pl-4">
               <span>Less: Sales Returns Recorded in Period</span>
               <span className="text-rose-600 font-semibold">
                 - Rs. {Number(summary.total_sales_returns).toLocaleString()}
@@ -353,6 +341,25 @@ export const ProfitLossView: React.FC = () => {
             <div className="flex justify-between items-center font-black text-stone-900 pl-4 pt-1 bg-stone-50 p-2 rounded">
               <span>Net Sales Revenue</span>
               <span className="text-amber-800">Rs. {Number(summary.total_revenue).toLocaleString()}</span>
+            </div>
+            {/* H-03: loading fees are mazdoor amanat, never revenue.
+                Memo only, outside the waterfall above. */}
+            <div className="pl-4 pt-2 mt-1 border-t border-dashed border-stone-200 space-y-1 text-stone-500">
+              <div className="text-[11px] font-bold uppercase tracking-wider text-stone-400">
+                Memo: Loading / Unloading (Mazdoor Amanat, not shop income)
+              </div>
+              <div className="flex justify-between items-center">
+                <span>Loading Fees Billed in Period</span>
+                <span className="font-semibold">Rs. {Number(summary.loading_fees_billed).toLocaleString()}</span>
+              </div>
+              <div className="flex justify-between items-center">
+                <span>Paid to Mazdoor in Period</span>
+                <span className="font-semibold">Rs. {Number(summary.loading_fees_paid_mazdoor).toLocaleString()}</span>
+              </div>
+              <div className="flex justify-between items-center">
+                <span>Balance Payable to Mazdoor (today)</span>
+                <span className="font-semibold">Rs. {Number(summary.loading_balance_payable).toLocaleString()}</span>
+              </div>
             </div>
           </div>
 

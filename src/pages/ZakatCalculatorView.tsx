@@ -54,6 +54,11 @@ export const ZakatCalculatorView: React.FC = () => {
   const [inventoryValue, setInventoryValue] = useState(0);
   const [receivablesValue, setReceivablesValue] = useState(0);
   const [liabilitiesValue, setLiabilitiesValue] = useState(0);
+  // H-04 breakdown lines inside the totals above (display only):
+  // General Udhaar owed back to the shop, and mazdoor loading
+  // amanat still payable. Both are already in the loaded totals.
+  const [generalUdhaarReceivable, setGeneralUdhaarReceivable] = useState(0);
+  const [loadingPayable, setLoadingPayable] = useState(0);
   const [notes, setNotes] = useState('');
 
   // Silver rate (Rs./gram) is editable — market rate changes, so the
@@ -91,6 +96,8 @@ export const ZakatCalculatorView: React.FC = () => {
         setInventoryValue(num(d.inventory_value ?? d.inventory));
         setReceivablesValue(num(d.receivables ?? d.receivables_value));
         setLiabilitiesValue(num(d.liabilities ?? d.liabilities_value));
+        setGeneralUdhaarReceivable(num(d.general_udhaar_receivable));
+        setLoadingPayable(num(d.loading_payable));
         setCashBalance(num(d.cash ?? d.cash_balance ?? d.suggested_cash));
         setBankBalance(num(d.bank ?? d.bank_balance ?? d.suggested_bank));
         if (num(d.silver_rate_per_gram) > 0) setSilverRatePerGram(num(d.silver_rate_per_gram));
@@ -372,7 +379,8 @@ export const ZakatCalculatorView: React.FC = () => {
                       className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs font-bold text-stone-900 focus:ring-1 focus:ring-emerald-500"
                     />
                     <span className="text-[11px] text-stone-400">
-                      Loaded from customer khata balances — edit if some udhaar is not recoverable
+                      Loaded from customer khata balances — edit if some udhaar is not recoverable.
+                      Includes General Udhaar receivable: Rs. {formatMoney(generalUdhaarReceivable)}
                     </span>
                   </div>
 
@@ -440,7 +448,8 @@ export const ZakatCalculatorView: React.FC = () => {
                     className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs font-bold text-rose-700 focus:ring-1 focus:ring-emerald-500"
                   />
                   <span className="text-[11px] text-stone-400">
-                    Loaded from supplier payables — edit if needed (cement mills, pipe factories & distributors)
+                    Loaded from supplier payables — edit if needed (cement mills, pipe factories & distributors).
+                    Includes Loading payable to mazdoor (amanat): Rs. {formatMoney(loadingPayable)}
                   </span>
                 </div>
               </div>
