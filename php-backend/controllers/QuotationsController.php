@@ -631,6 +631,40 @@ class QuotationsController
                 Response::error('Wholesale price sirf ADMIN de sakta hai. (Wholesale pricing is ADMIN-only.)', 403);
                 return;
             }
+            // Cart price edit (Abbas, 2026-12-31): a staff estimate
+            // line may carry edited_unit_price for this bill only.
+            // Same rule as checkout: ADMIN any non-negative price,
+            // cashier only at/above retail. Public inquiries can
+            // never set it (ignored, priced from catalog below).
+            if (!$isPublic && isset($it['edited_unit_price'])
+                && $it['edited_unit_price'] !== null && $it['edited_unit_price'] !== '') {
+                if (!is_numeric($it['edited_unit_price'])) {
+                    Response::error('Edited price must be a number.', 422);
+                    return;
+                }
+                $editedPrice = round((float)$it['edited_unit_price'], 2);
+                $retailPrice = round((float)$product['selling_price'], 2);
+                if ($editedPrice < 0) {
+                    Response::error('Edited price cannot be negative.', 422);
+                    return;
+                }
+                if (!Policy::isAdmin($session) && $editedPrice < $retailPrice - 0.005) {
+                    Response::error(
+                        'Cashier price retail Rs. ' . number_format($retailPrice, 2)
+                        . ' se kam nahi kar sakta; sirf zyada kar sakta hai. '
+                        . '(A cashier can only raise the cart price at or above retail.)',
+                        422
+                    );
+                    return;
+                }
+                $lineTotal = round($qty * $editedPrice, 2);
+                $linesTotal = round($linesTotal + $lineTotal, 2);
+                $itemDiscountTotal = round($itemDiscountTotal
+                    + max(0.0, round((float)($it['discount'] ?? 0), 2)), 2);
+                $lines[] = ['product_id' => $pId, 'quantity' => $qty,
+                            'unit_price' => $editedPrice, 'line_total' => $lineTotal];
+                continue;
+            }
             // M-23: a staff line that names its price_tier (POS
             // Estimate beside Confirm Payment) is priced by the
             // SERVER from the FIFO batches that would be consumed,
@@ -1268,8 +1302,11 @@ class QuotationsController
                     // this branch/quantity, exactly what checkout
                     // would charge now.
                     $linePrice = round((float)$policyItem['unit_price'], 2);
-                    if (abs($linePrice
-                            - round((float)$policyItem['selling_price'], 2)) > 0.01) {
+                    // Cart price edit: a line at/above retail is a
+                    // raised udhaar rate a cashier may convert; only
+                    // below-retail prices (wholesale/custom) need the
+                    // batch-price check / ADMIN below.
+                    if ($linePrice < round((float)$policyItem['selling_price'], 2) - 0.01) {
                         $pId = (int)$policyItem['product_id'];
                         $reservedQty = $reservedByProduct[$pId] ?? 0.0;
                         $batchQuote = InventoryBatchHelper::quoteBatchPricing(

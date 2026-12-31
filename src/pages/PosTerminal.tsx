@@ -28,6 +28,7 @@ import {
   ShieldAlert,
   UserCheck,
   FileText,
+  Pencil,
 } from 'lucide-react';
 import { apiRequest } from '../services/api';
 import { Product, Customer, CartItem, Sale, Category, CashDrawerShift } from '../types';
@@ -146,6 +147,10 @@ export const PosTerminal: React.FC = () => {
 
   // Cart State
   const [cart, setCart] = useState<CartItem[]>([]);
+  // Cart price edit: which line is being edited + its input/error.
+  const [editingPriceId, setEditingPriceId] = useState<number | null>(null);
+  const [priceEditInput, setPriceEditInput] = useState('');
+  const [priceEditError, setPriceEditError] = useState<string | null>(null);
   const [orderDiscount, setOrderDiscount] = useState<number>(0);
   const [loadingFee, setLoadingFee] = useState<number>(0);
 
@@ -854,6 +859,8 @@ export const PosTerminal: React.FC = () => {
           return {
             ...item,
             priceTier: nextTier,
+            editedUnitPrice: null,
+            originalUnitPrice: null,
             unitPrice: nextPrice,
             lineTotal: Math.max(0, Math.round((item.quantity * nextPrice - item.discount) * 100) / 100),
           };
@@ -866,6 +873,148 @@ export const PosTerminal: React.FC = () => {
   // Remove from cart
   const removeFromCart = (productId: number) => {
     setCart((prev) => prev.filter((item) => item.product.id !== productId));
+    if (editingPriceId === productId) {
+      setEditingPriceId(null);
+      setPriceEditError(null);
+    }
+  };
+
+  // Cart price edit (Abbas, 2026-12-31): change this bill's line
+  // price only; catalog price untouched. ADMIN any non-negative
+  // price; cashier only at/above retail (udhaar rate), reducing
+  // below retail stays on the discount path. Server enforces too.
+  const startPriceEdit = (item: CartItem) => {
+    setEditingPriceId(item.product.id);
+    setPriceEditInput(String(item.unitPrice));
+    setPriceEditError(null);
+  };
+  const savePriceEdit = (item: CartItem) => {
+    const value = Number(priceEditInput);
+    if (priceEditInput.trim() === '' || !Number.isFinite(value)) {
+      setPriceEditError('Price number mein likhein. (Enter a numeric price.)');
+      return;
+    }
+    const price = Math.round(value * 100) / 100;
+    if (price < 0) {
+      setPriceEditError('Price negative nahi ho sakti. (Price cannot be negative.)');
+      return;
+    }
+    if (!isAdmin && price < item.product.selling_price - 0.005) {
+      setPriceEditError(
+        `Cashier price retail Rs. ${item.product.selling_price.toLocaleString()} se kam nahi kar sakta; sirf zyada kar sakta hai.`
+      );
+      return;
+    }
+    setCart((prev) =>
+      prev.map((it) => {
+        if (it.product.id !== item.product.id) return it;
+        const original = it.originalUnitPrice ?? it.unitPrice;
+        const isEdited = Math.abs(price - original) > 0.005;
+        return {
+          ...it,
+          unitPrice: price,
+          editedUnitPrice: isEdited ? price : null,
+          originalUnitPrice: isEdited ? original : null,
+          lineTotal: Math.max(0, Math.round((it.quantity * price - it.discount) * 100) / 100),
+        };
+      })
+    );
+    setEditingPriceId(null);
+    setPriceEditError(null);
+  };
+  const resetPriceEdit = (item: CartItem) => {
+    setCart((prev) =>
+      prev.map((it) => {
+        if (it.product.id !== item.product.id) return it;
+        const original = it.originalUnitPrice ?? it.product.selling_price;
+        return {
+          ...it,
+          unitPrice: original,
+          editedUnitPrice: null,
+          originalUnitPrice: null,
+          lineTotal: Math.max(0, Math.round((it.quantity * original - it.discount) * 100) / 100),
+        };
+      })
+    );
+    setEditingPriceId(null);
+    setPriceEditError(null);
+  };
+  // Small edit button + inline editor, shared by desktop/mobile cart.
+  const renderPriceEdit = (item: CartItem) => {
+    const isEdited = item.editedUnitPrice !== null && item.editedUnitPrice !== undefined;
+    if (editingPriceId !== item.product.id) {
+      return (
+        <span className="inline-flex items-center gap-1.5 flex-wrap">
+          <button
+            type="button"
+            onClick={() => startPriceEdit(item)}
+            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-bold bg-amber-50 text-amber-800 border border-amber-300 hover:bg-amber-100"
+            title="Edit price for this bill only"
+          >
+            <Pencil className="w-3 h-3" /> Edit price
+          </button>
+          {isEdited && (
+            <>
+              <span className="px-1.5 py-0.5 rounded text-[11px] font-black bg-amber-700 text-white">Edited</span>
+              <span className="text-[11px] text-stone-400 line-through">
+                Rs. {(item.originalUnitPrice ?? item.product.selling_price).toLocaleString()}
+              </span>
+              <button
+                type="button"
+                onClick={() => resetPriceEdit(item)}
+                className="text-[11px] font-bold text-amber-700 hover:text-amber-900 underline"
+                title="Restore original price"
+              >
+                Reset
+              </button>
+            </>
+          )}
+        </span>
+      );
+    }
+    return (
+      <span className="inline-flex flex-col gap-1">
+        <span className="inline-flex items-center gap-1">
+          <span className="text-[11px] font-bold text-stone-500">Rs.</span>
+          <input
+            type="number"
+            min="0"
+            step="any"
+            autoFocus
+            value={priceEditInput}
+            onChange={(e) => { setPriceEditInput(e.target.value); setPriceEditError(null); }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') savePriceEdit(item);
+              if (e.key === 'Escape') { setEditingPriceId(null); setPriceEditError(null); }
+            }}
+            aria-label={`Edited price for ${item.product.name}`}
+            className={`w-24 px-2 py-1 text-xs font-black bg-white border rounded focus:ring-1 focus:ring-amber-500 ${priceEditError ? 'border-rose-400 bg-rose-50' : 'border-stone-300'}`}
+          />
+          <button
+            type="button"
+            onClick={() => savePriceEdit(item)}
+            className="px-2 py-1 rounded text-[11px] font-black bg-stone-900 text-white hover:bg-stone-800"
+          >
+            Save
+          </button>
+          <button
+            type="button"
+            onClick={() => { setEditingPriceId(null); setPriceEditError(null); }}
+            className="px-2 py-1 rounded text-[11px] font-bold bg-stone-100 text-stone-600 border border-stone-200 hover:bg-stone-200"
+          >
+            Cancel
+          </button>
+        </span>
+        {!isAdmin && (
+          <span className="text-[11px] text-stone-400">
+            Cashier sirf retail Rs. {item.product.selling_price.toLocaleString()} ya zyada kar sakta hai.
+          </span>
+        )}
+        {priceEditError && (
+          <span className="text-[11px] font-bold text-rose-700" role="alert">{priceEditError}</span>
+        )}
+      </span>
+    );
   };
 
   // Cart Calculations
@@ -900,6 +1049,8 @@ export const PosTerminal: React.FC = () => {
       return `Discount (Rs. ${discount.toLocaleString()}) cannot exceed the goods subtotal (Rs. ${cartSubtotal.toLocaleString()}).`;
     if (cart.some((item) => !(item.quantity > 0) || !(item.unitPrice >= 0) || item.discount < 0))
       return 'A cart line has an invalid quantity, price or line discount. Please fix the cart.';
+    if (!isAdmin && cart.some((item) => item.editedUnitPrice != null && item.editedUnitPrice < item.product.selling_price - 0.005))
+      return 'Cashier edited price retail se kam nahi kar sakta; sirf zyada kar sakta hai.';
     return null;
   };
 
@@ -1039,6 +1190,9 @@ export const PosTerminal: React.FC = () => {
         setCart((prev) =>
           prev.map((item) => {
             const q = quoted.get(item.product.id);
+            // Edited lines keep the edited price; quote refresh
+            // must never silently overwrite it.
+            if (item.editedUnitPrice != null) return item;
             if (!q || Math.abs(q.unit_price - item.unitPrice) <= 0.01) return item;
             return {
               ...item,
@@ -1292,6 +1446,7 @@ export const PosTerminal: React.FC = () => {
             delivered_quantity: deliveredQty,
             remaining_quantity: Math.max(0, item.quantity - deliveredQty),
             unit_price: item.unitPrice,
+            edited_unit_price: item.editedUnitPrice ?? undefined,
             price_tier: item.priceTier,
             discount: item.discount,
           };
@@ -1496,6 +1651,7 @@ export const PosTerminal: React.FC = () => {
           product_id: item.product.id,
           quantity: item.quantity,
           unit_price: item.unitPrice,
+          edited_unit_price: item.editedUnitPrice ?? undefined,
           // M-23: server prices tier lines from FIFO batches, so a
           // batch-priced cart estimates at the checkout total.
           price_tier: item.priceTier,
@@ -2505,8 +2661,8 @@ export const PosTerminal: React.FC = () => {
                     {renderOverStockWarning(item)}
 
                     {/* Pricing Row: Price Tier, Unit Price & Grand Charged Line Total */}
-                    <div className="flex items-center justify-between text-xs pt-1 border-t border-stone-100">
-                      <div className="flex items-center space-x-2">
+                    <div className="flex items-center justify-between gap-2 flex-wrap text-xs pt-1 border-t border-stone-100">
+                      <div className="flex items-center gap-2 flex-wrap min-w-0">
                         <button
                           type="button"
                           disabled={!isAdmin}
@@ -2524,6 +2680,7 @@ export const PosTerminal: React.FC = () => {
                         <span className="text-[11px] text-stone-500">
                           @ Rs. {item.unitPrice.toLocaleString()}
                         </span>
+                        {renderPriceEdit(item)}
                       </div>
 
                       <div className="text-right">
@@ -2709,7 +2866,7 @@ export const PosTerminal: React.FC = () => {
         </div>
 
         {/* ================= 4. STICKY / FIXED BOTTOM CHECKOUT BUTTON ================= */}
-        <div className="sticky bottom-0 z-20 bg-white p-3.5 md:p-4 border-t border-stone-200 shadow-[0_-2px_10px_rgba(0,0,0,0.05)] shrink-0 flex items-center space-x-2.5">
+        <div className="sticky bottom-0 z-20 bg-white p-3 md:p-3.5 border-t border-stone-200 shadow-[0_-2px_10px_rgba(0,0,0,0.05)] shrink-0 flex items-center gap-2 min-w-0">
           <button
             type="button"
             disabled={cart.length === 0}
@@ -2740,9 +2897,9 @@ export const PosTerminal: React.FC = () => {
             type="button"
             disabled={cart.length === 0 || isSubmitting || isCreatingEstimate}
             onClick={handleCheckout}
-            className="flex-1 min-h-[56px] py-3 px-4 bg-stone-900 hover:bg-stone-800 active:scale-[0.99] disabled:bg-stone-200 disabled:text-stone-400 disabled:cursor-not-allowed text-white font-bold rounded-xl text-xs md:text-sm flex items-center justify-between shadow-sm border border-stone-900 disabled:border-stone-200 transition-colors focus:outline-none focus:ring-2 focus:ring-amber-500 focus:ring-offset-2 group"
+            className="flex-1 min-w-0 min-h-[56px] py-3 px-3 bg-stone-900 hover:bg-stone-800 active:scale-[0.99] disabled:bg-stone-200 disabled:text-stone-400 disabled:cursor-not-allowed text-white font-bold rounded-xl text-xs md:text-sm flex items-center justify-between gap-2 shadow-sm border border-stone-900 disabled:border-stone-200 transition-colors focus:outline-none focus:ring-2 focus:ring-amber-500 focus:ring-offset-2 group"
           >
-            <div className="flex items-center space-x-2.5 min-w-0">
+            <div className="flex items-center gap-2 min-w-0 flex-1">
               <div className="w-8 h-8 rounded-lg bg-white/10 flex items-center justify-center shrink-0">
                 {isSubmitting ? (
                   <RefreshCw className="w-4 h-4 animate-spin text-white" />
@@ -2750,17 +2907,17 @@ export const PosTerminal: React.FC = () => {
                   <Printer className="w-4 h-4 text-amber-400" />
                 )}
               </div>
-              <div className="text-left truncate">
-                <div className="text-xs sm:text-sm font-bold tracking-wide leading-tight">
+              <div className="text-left min-w-0 flex-1">
+                <div className="text-xs sm:text-sm font-bold tracking-wide leading-tight truncate">
                   {isSubmitting ? 'Processing Bill...' : 'Payment / Confirm Order'}
                 </div>
-                <div className="text-[11px] text-stone-300 font-medium leading-tight mt-0.5">
+                <div className="text-[11px] text-stone-300 font-medium leading-tight mt-0.5 truncate">
                   {cart.length} {cart.length === 1 ? 'item' : 'items'} • {paymentMethod}
                 </div>
               </div>
             </div>
 
-            <div className="px-3 py-1.5 bg-amber-700 text-stone-950 rounded-lg font-black text-sm sm:text-base tracking-tight shrink-0 ml-2">
+            <div className="px-2.5 py-1.5 bg-amber-700 text-stone-950 rounded-lg font-black text-sm sm:text-base tracking-tight shrink-0 whitespace-nowrap">
               Rs. {grandTotal.toLocaleString()}
             </div>
           </button>
@@ -3079,6 +3236,9 @@ export const PosTerminal: React.FC = () => {
                             {item.priceTier === 'wholesale' ? 'Wholesale' : 'Retail'} @ Rs. {item.unitPrice.toLocaleString()}
                           </button>
                           <span className="font-black text-stone-900">Rs. {item.lineTotal.toLocaleString()}</span>
+                        </div>
+                        <div className="flex items-center text-xs">
+                          {renderPriceEdit(item)}
                         </div>
                       </div>
                     );

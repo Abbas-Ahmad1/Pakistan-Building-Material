@@ -881,7 +881,33 @@ class SalesController
                 $reservedByProduct[$pId] = round($alreadyReserved + $qty, 2);
                 $lineRevenue = $quote['revenue'];
                 $unitPrice = $quote['weighted_unit_price'];
-                if ($clientPrice !== null
+                // Cart price edit (Abbas, 2026-12-31): edited_unit_price
+                // overrides this bill's line price only; the catalog
+                // price is untouched. ADMIN may set any non-negative
+                // price. A cashier may only raise the price at/above
+                // the retail selling price (udhaar rate); reducing
+                // below retail stays on the 5% discount-cap path.
+                $editedPrice = null;
+                if (isset($item['edited_unit_price']) && $item['edited_unit_price'] !== null && $item['edited_unit_price'] !== '') {
+                    if (!is_numeric($item['edited_unit_price'])) {
+                        throw new \Exception("EDITED_PRICE: '{$prod['name']}' ki edited price number honi chahiye. (Edited price must be a number.)");
+                    }
+                    $editedPrice = round((float)$item['edited_unit_price'], 2);
+                    if ($editedPrice < 0) {
+                        throw new \Exception("EDITED_PRICE: '{$prod['name']}' ki edited price negative nahi ho sakti. (Edited price cannot be negative.)");
+                    }
+                    if (!Policy::isAdmin($session) && $editedPrice < $sellingPrice - 0.005) {
+                        throw new \Exception(
+                            "EDITED_PRICE: Cashier '{$prod['name']}' ki price retail Rs. "
+                            . number_format($sellingPrice, 2)
+                            . " se kam nahi kar sakta; sirf zyada kar sakta hai. Kam karne ke liye discount (max 5%) ya ADMIN se kahein. "
+                            . '(A cashier can only raise the cart price at or above retail.)'
+                        );
+                    }
+                    $unitPrice = $editedPrice;
+                    $lineRevenue = round($editedPrice * $qty, 2);
+                }
+                if ($editedPrice === null && $clientPrice !== null
                     && abs($clientPrice - $unitPrice) > 0.01
                     && abs($clientPrice - $sellingPrice) > 0.01
                     && !($wholesalePrice > 0 && abs($clientPrice - $wholesalePrice) <= 0.01)) {
@@ -923,6 +949,13 @@ class SalesController
                     'selling_price'       => $sellingPrice,
                     'wholesale_price'     => $wholesalePrice,
                     'quoted_revenue'      => $lineRevenue,
+                    // Batch-priced revenue before any cart price edit:
+                    // the consumption check below compares batch
+                    // revenue against this, so a legitimate edited
+                    // price is not mistaken for a batch price change.
+                    'batch_quoted_revenue' => $quote['revenue'],
+                    'edited_unit_price'   => $editedPrice,
+                    'original_unit_price' => $quote['weighted_unit_price'],
                     'global_stock_before' => (float)$prod['current_stock'] - $alreadyReserved,
                     'branch_stock_before' => $branchStockBefore - $alreadyReserved,
                     'product_name'        => $prod['name'],
@@ -1187,7 +1220,7 @@ class SalesController
                     $pi['selling_price'],
                     $pi['wholesale_price']
                 );
-                if (abs($consumption['revenue'] - $pi['quoted_revenue']) > 0.01) {
+                if (abs($consumption['revenue'] - ($pi['batch_quoted_revenue'] ?? $pi['quoted_revenue'])) > 0.01) {
                     throw new \Exception("Price mismatch for '{$pi['product_name']}': batch prices changed during checkout. Please retry.");
                 }
 
@@ -1348,6 +1381,26 @@ class SalesController
                 $request->getClientIp()
             );
 
+            // Cart price edits are audit-logged in this transaction
+            // (direct insert, like the credit override below) so an
+            // edited bill price is always traceable to its actor.
+            foreach ($processedItems as $piAudit) {
+                if (($piAudit['edited_unit_price'] ?? null) !== null
+                    && abs((float)$piAudit['edited_unit_price'] - (float)$piAudit['original_unit_price']) > 0.005) {
+                    $pdo->prepare(
+                        "INSERT INTO audit_logs (user_id, action, module, record_id, details, ip_address)
+                         VALUES (?, 'CART_PRICE_EDIT', 'Sales', ?, ?, ?)"
+                    )->execute([
+                        $userId, $saleId,
+                        "Cart price edited on invoice #{$invoiceNumber}: '{$piAudit['product_name']}' Rs. "
+                            . number_format((float)$piAudit['original_unit_price'], 2)
+                            . ' -> Rs. ' . number_format((float)$piAudit['edited_unit_price'], 2)
+                            . ' x ' . $piAudit['quantity'],
+                        $request->getClientIp(),
+                    ]);
+                }
+            }
+
             if ($creditLimitOverrideUsed) {
                 // Direct insert (not Auth::logAudit, which swallows
                 // failures) so the override audit is part of this
@@ -1443,7 +1496,7 @@ class SalesController
                 }
             }
             $msg = $e->getMessage();
-            foreach (['MOBILE_REQUIRED:', 'CUSTOMER_NAME_REQUIRED:', 'ZERO_PRICE:'] as $prefix) {
+            foreach (['MOBILE_REQUIRED:', 'CUSTOMER_NAME_REQUIRED:', 'ZERO_PRICE:', 'EDITED_PRICE:'] as $prefix) {
                 if (str_contains($msg, $prefix)) {
                     Response::error(trim(str_replace($prefix, '', $msg)), 422);
                     return;

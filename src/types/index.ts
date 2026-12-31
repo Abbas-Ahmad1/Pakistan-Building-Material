@@ -630,6 +630,10 @@ export interface CartItem {
   quantity: number;
   delivered_quantity: number;
   unitPrice: number;
+  // Cart price edit (this bill only): editedUnitPrice overrides the
+  // line price; originalUnitPrice is the pre-edit price shown struck.
+  editedUnitPrice?: number | null;
+  originalUnitPrice?: number | null;
   priceTier: 'retail' | 'wholesale';
   discount: number;
   lineTotal: number;
