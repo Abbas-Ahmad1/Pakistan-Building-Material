@@ -131,7 +131,10 @@ export const PurchasesView: React.FC = () => {
           `/api/purchases?search=${encodeURIComponent(search)}&limit=${PAGE_SIZE}&offset=${append ? purchases.length : 0}`
         ),
         apiRequest<Supplier[]>('/api/suppliers'),
-        apiRequest<Product[]>('/api/products'),
+        // L-11 bounded load: backend caps limit at 1000; the warning
+        // below fires if the catalog is larger, so truncation is
+        // never silent in the inward form.
+        apiRequest<Product[]>('/api/products?limit=1000'),
       ]);
       if (seq !== purchasesSeqRef.current) return;
 
@@ -152,8 +155,15 @@ export const PurchasesView: React.FC = () => {
       // failure there looks like "no suppliers/products exist".
       if (supRes.success && Array.isArray(supRes.data)) setSuppliers(supRes.data);
       else failures.push(supRes.message || 'Suppliers could not be loaded for the purchase form.');
-      if (prodRes.success && Array.isArray(prodRes.data)) setProducts(prodRes.data);
-      else failures.push(prodRes.message || 'Products could not be loaded for the purchase form.');
+      if (prodRes.success && Array.isArray(prodRes.data)) {
+        setProducts(prodRes.data);
+        const prodTotal = prodRes.total !== undefined && prodRes.total !== null ? Number(prodRes.total) : null;
+        if (prodTotal !== null && prodTotal > prodRes.data.length) {
+          failures.push(
+            `Product list for the purchase form shows the first ${prodRes.data.length} of ${prodTotal} products — a product beyond that will not appear in the dropdown.`
+          );
+        }
+      } else failures.push(prodRes.message || 'Products could not be loaded for the purchase form.');
       setPageError(failures.length ? failures.join(' ') : null);
     } catch (err) {
       console.error('Error fetching purchases data:', err);

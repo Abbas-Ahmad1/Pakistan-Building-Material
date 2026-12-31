@@ -173,7 +173,15 @@ class BranchesController
                 VALUES (?, ?, 0.00, ?)
             ");
             foreach ($products as $p) {
-                $bsInsert->execute([$branchId, $p['id'], $p['minimum_stock'] ?: 5.00]);
+                // L-13: an explicit product threshold of 0 means
+                // "no low-stock alert" and must stay 0; the old
+                // `?: 5.00` coerced it back to 5. Only a missing
+                // value (should not happen: NOT NULL DEFAULT 5)
+                // falls back to the schema default.
+                $bsInsert->execute([
+                    $branchId, $p['id'],
+                    $p['minimum_stock'] === null ? 5.00 : (float)$p['minimum_stock'],
+                ]);
             }
 
             Auth::logAudit($session['userId'], 'CREATE_BRANCH', 'Branches', $branchId, "Created branch: {$name} ({$code})", $request->getClientIp());
@@ -295,7 +303,7 @@ class BranchesController
             if ($status === 'INACTIVE' && $locked['status'] === 'ACTIVE') {
                 if ((int)$locked['is_main'] === 1) {
                     Database::rollBack();
-                    Response::error('Main branch deactivate nahi ho sakti. Pehle kisi aur branch ko main banayein. (The main branch cannot be deactivated.)', 422);
+                    Response::error('The main branch cannot be deactivated. Make another branch main first.', 422);
                     return;
                 }
                 $activeCount = (int)$pdo->query(
@@ -303,7 +311,7 @@ class BranchesController
                 )->fetchColumn();
                 if ($activeCount <= 1) {
                     Database::rollBack();
-                    Response::error('Ye aakhri ACTIVE branch hai; deactivate karne se sab ke login band ho jayenge. (The last active branch cannot be deactivated.)', 422);
+                    Response::error('This is the last ACTIVE branch and cannot be deactivated; deactivating it would lock out every login.', 422);
                     return;
                 }
                 $userStmt = $pdo->prepare(
@@ -317,7 +325,7 @@ class BranchesController
                 // (verifySession requires an ACTIVE session branch).
                 if ((int)$session['branchId'] === $id) {
                     Database::rollBack();
-                    Response::error('Aap khud is branch par hain; deactivate karne se aap ka session band ho jayega. Pehle doosri branch par switch karein. (You are currently on this branch; switch to another branch before deactivating it.)', 422);
+                    Response::error('You are currently on this branch; switch to another branch before deactivating it, or your own session will be closed.', 422);
                     return;
                 }
                 // BE-08: an OPEN shift on this branch would be stranded
@@ -328,15 +336,48 @@ class BranchesController
                 $openShiftStmt->execute([$id]);
                 if ((int)$openShiftStmt->fetchColumn() > 0) {
                     Database::rollBack();
-                    Response::error('Is branch par OPEN cash drawer shift hai; pehle shift close karein, phir branch deactivate karein. (This branch has an open cash drawer shift; close it before deactivating.)', 422);
+                    Response::error('This branch has an open cash drawer shift; close the shift before deactivating the branch.', 422);
                     return;
                 }
                 if ($activeUsers > 0) {
                     Database::rollBack();
                     Response::error(
-                        "Is branch par {$activeUsers} active user(s) hain; deactivate karne se un ke login band ho jayenge. "
-                        . 'Pehle users ko doosri branch par move ya deactivate karein. '
-                        . '(Branch has active users; move or deactivate them first.)',
+                        "This branch has {$activeUsers} active user(s); deactivating it would lock out their logins. "
+                        . 'Move or deactivate those users first.',
+                        422
+                    );
+                    return;
+                }
+                // L-12: a branch still holding stock cannot be
+                // deactivated. Its stock would become unreachable
+                // (transfers and sales require an ACTIVE branch,
+                // adjustments there can only decrease it) while
+                // still counting in global stock and
+                // valuation, with no screen able to move it out.
+                // Transfer or adjust the stock to zero first.
+                $stockStmt = $pdo->prepare(
+                    "SELECT COUNT(*) AS sku_count,
+                            COALESCE(SUM(ABS(current_stock)), 0) AS units
+                     FROM branch_stocks
+                     WHERE branch_id = ? AND current_stock <> 0"
+                );
+                $stockStmt->execute([$id]);
+                $stockRow = $stockStmt->fetch(PDO::FETCH_ASSOC);
+                $batchStmt = $pdo->prepare(
+                    "SELECT COUNT(*) FROM inventory_batches
+                     WHERE branch_id = ? AND remaining_quantity > 0"
+                );
+                $batchStmt->execute([$id]);
+                $batchLayers = (int)$batchStmt->fetchColumn();
+                if ((int)($stockRow['sku_count'] ?? 0) > 0 || $batchLayers > 0) {
+                    Database::rollBack();
+                    Response::error(
+                        'This branch still holds stock ('
+                        . (int)$stockRow['sku_count'] . ' product(s), '
+                        . rtrim(rtrim(number_format((float)$stockRow['units'], 2, '.', ''), '0'), '.')
+                        . ' unit(s), ' . $batchLayers . ' batch layer(s)) and cannot be deactivated. '
+                        . 'Transfer the stock to another branch or adjust it to zero first, then deactivate. '
+                        . 'Nothing was changed.',
                         422
                     );
                     return;
@@ -449,6 +490,44 @@ class BranchesController
                 'assigned users' => ["SELECT COUNT(*) FROM users WHERE branch_id = ?", [$id]],
                 'active sessions' => ["SELECT COUNT(*) FROM user_sessions WHERE branch_id = ?", [$id]],
             ];
+            // L-12: tables added by migrations 036-044 also link
+            // to a branch (loading-fee payments 036, hawala form
+            // links/requests 037, general udhaar 038, riyal 043).
+            // They were missing, so such a branch fell through to
+            // the generic FK 409 instead of the named-blocker
+            // message. Expense reversal (039) and transfer layers
+            // (041) add no branch link of their own: expenses and
+            // stock_transfers above already cover them. Each table
+            // is probed first (SHOW TABLES pattern used elsewhere)
+            // so a database that has not run that migration yet
+            // still gets the guard for everything it does have,
+            // instead of a 500 on a missing table.
+            $optionalLinkChecks = [
+                'loading fee payments' => ['loading_fee_payments',
+                    "SELECT COUNT(*) FROM loading_fee_payments WHERE branch_id = ?"],
+                'hawala form links' => ['hawala_form_links',
+                    "SELECT COUNT(*) FROM hawala_form_links WHERE branch_id = ?"],
+                'hawala form requests' => ['hawala_requests',
+                    "SELECT COUNT(*) FROM hawala_requests WHERE branch_id = ?"],
+                'hawala form receivers' => ['hawala_request_receivers',
+                    "SELECT COUNT(*) FROM hawala_request_receivers hrr
+                     INNER JOIN hawala_requests hr ON hr.id = hrr.request_id
+                     WHERE hr.branch_id = ?"],
+                'general udhaar loans' => ['general_loans',
+                    "SELECT COUNT(*) FROM general_loans WHERE branch_id = ?"],
+                'general udhaar repayments' => ['general_loan_repayments',
+                    "SELECT COUNT(*) FROM general_loan_repayments WHERE branch_id = ?"],
+                'riyal transactions' => ['riyal_transactions',
+                    "SELECT COUNT(*) FROM riyal_transactions WHERE branch_id = ?"],
+            ];
+            foreach ($optionalLinkChecks as $label => [$table, $sql]) {
+                // Escape LIKE wildcards in the table name itself.
+                $likeTable = str_replace('_', '\\_', $table);
+                $exists = (bool)$pdo->query("SHOW TABLES LIKE '{$likeTable}'")->fetchColumn();
+                if ($exists) {
+                    $linkChecks[$label] = [$sql, [$id]];
+                }
+            }
             $blockers = [];
             foreach ($linkChecks as $label => [$sql, $bind]) {
                 $check = $pdo->prepare($sql);
@@ -461,10 +540,10 @@ class BranchesController
             if ($blockers !== []) {
                 Database::rollBack();
                 Response::error(
-                    'Branch delete nahi ho sakti: is branch ke linked records hain — '
+                    'This branch cannot be deleted because linked records exist: '
                     . implode(', ', $blockers)
-                    . '. Branch ko INACTIVE kar dein; history mehfooz rahegi. '
-                    . '(Cannot delete a branch with linked records; set it to INACTIVE instead. Nothing was deleted.)',
+                    . '. Set the branch to INACTIVE instead so its history is preserved. '
+                    . 'Nothing was deleted.',
                     409
                 );
                 return;
@@ -610,7 +689,9 @@ class BranchesController
                 COALESCE(SUM(COALESCE(s.net_total, s.grand_total) - COALESCE(s.loading_fee, 0)), 0) as total_revenue,
                 COALESCE(SUM(COALESCE(s.net_total, s.grand_total) - COALESCE(s.loading_fee, 0)), 0) as net_revenue,
                 COALESCE(SUM(s.gross_profit - COALESCE(s.loading_fee, 0)), 0) as total_gross_profit,
-                COALESCE(SUM(s.paid_amount), 0) as total_cash_collected,
+                COALESCE(SUM(CASE WHEN s.payment_method = 'Cash' THEN s.paid_amount ELSE 0 END), 0) as total_cash_collected,
+                COALESCE(SUM(s.paid_amount), 0) as total_paid_collected,
+                COALESCE(SUM(CASE WHEN s.payment_method = 'Cash' THEN 0 ELSE s.paid_amount END), 0) as total_non_cash_collected,
                 COALESCE(SUM(s.due_amount), 0) as total_credit_due
             FROM branches b
             LEFT JOIN sales s ON b.id = s.branch_id AND s.sale_date >= :d_from AND s.sale_date < :d_to AND s.status = 'COMPLETED'
@@ -621,13 +702,24 @@ class BranchesController
 
         $stmt->execute([':d_from' => $dateFrom, ':d_to' => $dateToExclusive]);
         $data = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        // L-12: total_cash_collected is CASH only (payment_method
+        // 'Cash', the canonical stored value); it used to sum
+        // paid_amount for every method, so Bank Transfer/Card/
+        // EasyPaisa/JazzCash/Cheque collections were reported as
+        // cash. The all-methods total stays available as
+        // total_paid_collected (and the non-cash part as
+        // total_non_cash_collected) so existing readers keep a
+        // compatible field. Note the basis: paid_amount is the
+        // checkout payment on the sale row, net of returns; later
+        // khata payments against the bill are not in this figure.
         // total_revenue/net_revenue are NET of returns (major 4):
         // net_total already subtracts returned goods, gross_profit
         // and paid_amount are likewise reduced by each return.
         // gross_revenue and total_returns stay visible for context.
         foreach ($data as &$row) {
             foreach (['gross_revenue', 'total_returns', 'total_revenue', 'net_revenue',
-                      'total_gross_profit', 'total_cash_collected', 'total_credit_due'] as $field) {
+                      'total_gross_profit', 'total_cash_collected', 'total_paid_collected',
+                      'total_non_cash_collected', 'total_credit_due'] as $field) {
                 $row[$field] = round((float)$row[$field], 2);
             }
             $row['total_invoices'] = (int)$row['total_invoices'];
@@ -645,7 +737,7 @@ class BranchesController
         unset($row);
         Response::success($data, '', 200, [
             'basis' => 'SALE_DATE_CURRENT_NET',
-            'basis_note' => 'Branch analytics use sale-date basis at current net values: a later return or void restates the original sale period. Profit & Loss uses event-period basis (returns/voids in the period recorded), so totals can differ for the same dates.',
+            'basis_note' => 'Branch analytics use sale-date basis at current net values: a later return or void restates the original sale period. Profit & Loss uses event-period basis (returns/voids in the period recorded), so totals can differ for the same dates. total_cash_collected counts Cash checkout payments only; total_paid_collected counts every payment method.',
         ]);
     }
 
@@ -727,10 +819,23 @@ class BranchesController
             $branchLockOrder = [$fromBranchId, $toBranchId];
             sort($branchLockOrder);
             foreach ($branchLockOrder as $bid) {
-                $bStmt = $pdo->prepare("SELECT status FROM branches WHERE id = ? FOR UPDATE");
+                $bStmt = $pdo->prepare("SELECT name, status FROM branches WHERE id = ? FOR UPDATE");
                 $bStmt->execute([$bid]);
-                if ($bStmt->fetchColumn() !== 'ACTIVE') {
-                    throw new \Exception('TRANSFER_422: Both branches must exist and be ACTIVE.');
+                $branchRow = $bStmt->fetch(PDO::FETCH_ASSOC);
+                if (!$branchRow || $branchRow['status'] !== 'ACTIVE') {
+                    // L-12: transfers involving an INACTIVE (or
+                    // missing) branch are blocked; name the branch
+                    // so the admin knows which one to reactivate.
+                    throw new \Exception(
+                        'TRANSFER_422: Stock cannot be transferred '
+                        . ($bid === $fromBranchId ? 'from' : 'to')
+                        . ' branch #' . $bid
+                        . ($branchRow ? " ({$branchRow['name']})" : '')
+                        . ' because it '
+                        . ($branchRow ? 'is INACTIVE' : 'does not exist')
+                        . '. Both branches must exist and be ACTIVE; reactivate the branch first. '
+                        . 'Nothing was transferred.'
+                    );
                 }
             }
 
@@ -739,7 +844,7 @@ class BranchesController
                 "SELECT current_stock FROM branch_stocks
                  WHERE branch_id = ? AND product_id = ? FOR UPDATE"
             );
-            $prodStmt = $pdo->prepare("SELECT name, purchase_price, selling_price, wholesale_price FROM products WHERE id = ?");
+            $prodStmt = $pdo->prepare("SELECT name, purchase_price, selling_price, wholesale_price, minimum_stock FROM products WHERE id = ?");
             $sourceStock = [];
             foreach ($qtyByProduct as $pId => $qty) {
                 $prodStmt->execute([$pId]);
@@ -787,9 +892,12 @@ class BranchesController
                 "SELECT current_stock FROM branch_stocks
                  WHERE branch_id = ? AND product_id = ? FOR UPDATE"
             );
+            // L-12/L-13: a branch_stock row created by a transfer
+            // inherits the product's own low-stock threshold
+            // (0 stays 0), not a hard-coded 5.
             $addTo = $pdo->prepare("
                 INSERT INTO branch_stocks (branch_id, product_id, current_stock, minimum_stock)
-                VALUES (?, ?, ?, 5.00)
+                VALUES (?, ?, ?, ?)
                 ON DUPLICATE KEY UPDATE current_stock = current_stock + VALUES(current_stock)
             ");
             $invTx = $pdo->prepare("
@@ -810,12 +918,29 @@ class BranchesController
             $batchDec = $pdo->prepare(
                 "UPDATE inventory_batches SET remaining_quantity = remaining_quantity - ? WHERE id = ?"
             );
+            // L-12: purchase_item_id travels with the layer (the
+            // schema has the column; transfer() used to drop it,
+            // so a transferred batch lost its purchase-line
+            // traceability even though the layer ledger kept it).
             $batchIns = $pdo->prepare("
                 INSERT INTO inventory_batches (
-                    product_id, branch_id, supplier_id, purchase_id, batch_number,
+                    product_id, branch_id, supplier_id, purchase_id, purchase_item_id, batch_number,
                     unit_cost, retail_selling_price, wholesale_selling_price,
                     initial_quantity, remaining_quantity, received_date, notes
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ");
+            // L-12: every moved slice also lands in
+            // inventory_batch_transactions (source TRANSFER_OUT,
+            // destination TRANSFER_IN, reference = transfer id),
+            // the same batch audit trail purchases/sales write.
+            // Before, only the layer ledger (041) and the
+            // branch-level inventory_transactions recorded a
+            // transfer, so per-batch history had a gap.
+            $batchTxIns = $pdo->prepare("
+                INSERT INTO inventory_batch_transactions (
+                    batch_id, transaction_type, reference_type, reference_id,
+                    quantity, unit_cost, unit_price, remaining_quantity_after
+                ) VALUES (?, ?, 'TRANSFER', ?, ?, ?, ?, ?)
             ");
             // M-20 (migration 041): record every moved slice so a
             // later reversal can restore the exact layers/costs
@@ -837,7 +962,7 @@ class BranchesController
                 $targetStockStmt->execute([$toBranchId, $pId]);
                 $targetBefore = $targetStockStmt->fetchColumn();
                 $targetBefore = $targetBefore === false ? 0.0 : (float)$targetBefore;
-                $addTo->execute([$toBranchId, $pId, $qty]);
+                $addTo->execute([$toBranchId, $pId, $qty, (float)($prod['minimum_stock'] ?? 5)]);
 
                 // Move batches FIFO preserving cost; legacy uncovered
                 // quantity moves at product purchase price.
@@ -848,17 +973,30 @@ class BranchesController
                     if ($remaining <= 0.0001) {
                         break;
                     }
-                    $move = min($remaining, (float)$batch['remaining_quantity']);
+                    $move = round(min($remaining, (float)$batch['remaining_quantity']), 2);
                     $batchDec->execute([$move, $batch['id']]);
+                    $batchTxIns->execute([
+                        $batch['id'], 'TRANSFER_OUT', $transferId, -$move,
+                        round((float)$batch['unit_cost'], 4),
+                        (float)$batch['retail_selling_price'],
+                        round((float)$batch['remaining_quantity'] - $move, 2),
+                    ]);
                     $batchIns->execute([
                         $pId, $toBranchId, $batch['supplier_id'], $batch['purchase_id'],
+                        $batch['purchase_item_id'] ?? null,
                         $batch['batch_number'], $batch['unit_cost'],
                         $batch['retail_selling_price'], $batch['wholesale_selling_price'],
                         $move, $move, $batch['received_date'],
                         "Transferred from Branch #{$fromBranchId} (Transfer #{$transferNumber})",
                     ]);
+                    $destBatchId = (int)$pdo->lastInsertId();
+                    $batchTxIns->execute([
+                        $destBatchId, 'TRANSFER_IN', $transferId, $move,
+                        round((float)$batch['unit_cost'], 4),
+                        (float)$batch['retail_selling_price'], $move,
+                    ]);
                     $layerIns->execute([
-                        $transferId, $pId, $batch['id'], (int)$pdo->lastInsertId(),
+                        $transferId, $pId, $batch['id'], $destBatchId,
                         $batch['supplier_id'], $batch['purchase_id'], $batch['purchase_item_id'] ?? null,
                         $batch['batch_number'], $batch['unit_cost'],
                         $batch['retail_selling_price'], $batch['wholesale_selling_price'],
@@ -876,13 +1014,18 @@ class BranchesController
                         ? (float)$prod['wholesale_price'] : $legacyRetail;
                     $legacyReceivedDate = date('Y-m-d H:i:s');
                     $batchIns->execute([
-                        $pId, $toBranchId, null, null,
+                        $pId, $toBranchId, null, null, null,
                         'TRF-' . $transferNumber, $legacyCost, $legacyRetail, $legacyWholesale,
                         $remaining, $remaining, $legacyReceivedDate,
                         "Transferred from Branch #{$fromBranchId} without batch cover (Transfer #{$transferNumber})",
                     ]);
+                    $legacyDestBatchId = (int)$pdo->lastInsertId();
+                    $batchTxIns->execute([
+                        $legacyDestBatchId, 'TRANSFER_IN', $transferId, $remaining,
+                        round($legacyCost, 4), $legacyRetail, $remaining,
+                    ]);
                     $layerIns->execute([
-                        $transferId, $pId, null, (int)$pdo->lastInsertId(),
+                        $transferId, $pId, null, $legacyDestBatchId,
                         null, null, null,
                         'TRF-' . $transferNumber, $legacyCost, $legacyRetail, $legacyWholesale,
                         $remaining, $legacyReceivedDate,
@@ -1046,12 +1189,18 @@ class BranchesController
             $branchLockOrder = [$fromBranchId, $toBranchId];
             sort($branchLockOrder);
             foreach ($branchLockOrder as $bid) {
-                $bStmt = $pdo->prepare("SELECT status FROM branches WHERE id = ? FOR UPDATE");
+                $bStmt = $pdo->prepare("SELECT name, status FROM branches WHERE id = ? FOR UPDATE");
                 $bStmt->execute([$bid]);
-                if ($bStmt->fetchColumn() !== 'ACTIVE') {
+                $branchRow = $bStmt->fetch(PDO::FETCH_ASSOC);
+                if (!$branchRow || $branchRow['status'] !== 'ACTIVE') {
                     throw new \Exception(
-                        'TRANSFER_REV_409: Both branches must exist and be ACTIVE to reverse this transfer. '
-                        . 'Reactivate the branch first, then reverse.'
+                        'TRANSFER_REV_409: Branch #' . $bid
+                        . ($branchRow ? " ({$branchRow['name']})" : '')
+                        . ' is '
+                        . ($branchRow ? 'INACTIVE' : 'missing')
+                        . ', so this transfer cannot be reversed. '
+                        . 'Both branches must exist and be ACTIVE; reactivate the branch first, then reverse. '
+                        . 'Nothing was changed.'
                     );
                 }
             }
@@ -1060,19 +1209,22 @@ class BranchesController
             // product), in deterministic product order.
             $itemStmt = $pdo->prepare("
                 SELECT sti.product_id, SUM(sti.quantity) AS quantity,
-                       COALESCE(p.name, CONCAT('Product #', sti.product_id)) AS product_name
+                       COALESCE(p.name, CONCAT('Product #', sti.product_id)) AS product_name,
+                       COALESCE(p.minimum_stock, 5) AS minimum_stock
                 FROM stock_transfer_items sti
                 LEFT JOIN products p ON p.id = sti.product_id
                 WHERE sti.transfer_id = ?
-                GROUP BY sti.product_id, p.name
+                GROUP BY sti.product_id, p.name, p.minimum_stock
                 ORDER BY sti.product_id ASC
             ");
             $itemStmt->execute([$id]);
             $qtyByProduct = [];
             $nameByProduct = [];
+            $minStockByProduct = [];
             foreach ($itemStmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
                 $qtyByProduct[(int)$row['product_id']] = round((float)$row['quantity'], 2);
                 $nameByProduct[(int)$row['product_id']] = (string)$row['product_name'];
+                $minStockByProduct[(int)$row['product_id']] = (float)$row['minimum_stock'];
             }
             if ($qtyByProduct === []) {
                 throw new \Exception(
@@ -1297,15 +1449,17 @@ class BranchesController
                 UPDATE branch_stocks SET current_stock = current_stock - ?
                 WHERE branch_id = ? AND product_id = ?
             ");
+            // L-13: a recreated source row inherits the product
+            // threshold (0 stays 0), not a hard-coded 5.
             $addSource = $pdo->prepare("
                 INSERT INTO branch_stocks (branch_id, product_id, current_stock, minimum_stock)
-                VALUES (?, ?, ?, 5.00)
+                VALUES (?, ?, ?, ?)
                 ON DUPLICATE KEY UPDATE current_stock = current_stock + VALUES(current_stock)
             ");
             foreach ($qtyByProduct as $pId => $qty) {
                 $insRevItem->execute([$reversalId, $pId, $qty]);
                 $deductDest->execute([$qty, $toBranchId, $pId]);
-                $addSource->execute([$fromBranchId, $pId, $qty]);
+                $addSource->execute([$fromBranchId, $pId, $qty, $minStockByProduct[$pId] ?? 5.0]);
             }
 
             $batchDec = $pdo->prepare(
@@ -1329,6 +1483,21 @@ class BranchesController
                     quantity, received_date
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ");
+            // L-12: batch audit rows for the reversal too
+            // (destination TRANSFER_OUT, restored TRANSFER_IN,
+            // reference = reversal transfer id), mirroring
+            // transfer(). Running remaining quantities are tracked
+            // because several layers can hit the same batch.
+            $batchTxIns = $pdo->prepare("
+                INSERT INTO inventory_batch_transactions (
+                    batch_id, transaction_type, reference_type, reference_id,
+                    quantity, unit_cost, unit_price, remaining_quantity_after
+                ) VALUES (?, ?, 'TRANSFER', ?, ?, ?, ?, ?)
+            ");
+            $batchRemainingAfter = [];
+            foreach ($batchById as $bid => $bRow) {
+                $batchRemainingAfter[$bid] = (float)$bRow['remaining_quantity'];
+            }
             // Snapshot references (supplier/purchase) may have been
             // deleted since the transfer; restore them only when
             // they still exist, never fail the reversal on an FK.
@@ -1352,6 +1521,15 @@ class BranchesController
                 $layerQty = round((float)$layer['quantity'], 2);
                 $destId = (int)$layer['destination_batch_id'];
                 $batchDec->execute([$layerQty, $destId]);
+                $batchRemainingAfter[$destId] = round(
+                    ($batchRemainingAfter[$destId] ?? 0) - $layerQty, 2
+                );
+                $batchTxIns->execute([
+                    $destId, 'TRANSFER_OUT', $reversalId, -$layerQty,
+                    round((float)$layer['unit_cost'], 4),
+                    (float)$layer['retail_selling_price'],
+                    $batchRemainingAfter[$destId],
+                ]);
 
                 $sourceId = $layer['source_batch_id'] !== null
                     ? (int)$layer['source_batch_id'] : 0;
@@ -1365,6 +1543,9 @@ class BranchesController
                     // put the quantity back into that exact layer.
                     $batchInc->execute([$layerQty, $sourceId]);
                     $restoredId = $sourceId;
+                    $batchRemainingAfter[$restoredId] = round(
+                        ($batchRemainingAfter[$restoredId] ?? 0) + $layerQty, 2
+                    );
                 } else {
                     $batchIns->execute([
                         $pId, $fromBranchId,
@@ -1378,7 +1559,14 @@ class BranchesController
                         . "{$transferNumber} from Branch #{$toBranchId}",
                     ]);
                     $restoredId = (int)$pdo->lastInsertId();
+                    $batchRemainingAfter[$restoredId] = $layerQty;
                 }
+                $batchTxIns->execute([
+                    $restoredId, 'TRANSFER_IN', $reversalId, $layerQty,
+                    round((float)$layer['unit_cost'], 4),
+                    (float)$layer['retail_selling_price'],
+                    $batchRemainingAfter[$restoredId],
+                ]);
                 $layerIns->execute([
                     $reversalId, $pId, $destId, $restoredId,
                     $layer['supplier_id'], $layer['purchase_id'], $layer['purchase_item_id'],

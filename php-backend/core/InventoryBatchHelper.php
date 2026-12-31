@@ -378,11 +378,11 @@ class InventoryBatchHelper
             if ($pricingMode === 'MARKUP' && $markupPercent > 0) {
                 // Selling Price = Cost * (1 + Markup% / 100)
                 $newSellingPrice = round($unitCost * (1 + ($markupPercent / 100)), 2);
-                $changeReason = "Auto-updated via MARKUP ({$markupPercent}%) on new purchase cost Rs. " . number_format($unitCost, 2);
+                $changeReason = "Auto-updated via MARKUP ({$markupPercent}%) on new purchase cost Rs. " . number_format($unitCost, 4);
             } elseif ($pricingMode === 'MARGIN' && $marginPercent > 0 && $marginPercent < 100) {
                 // Selling Price = Cost / (1 - Margin% / 100)
                 $newSellingPrice = round($unitCost / (1 - ($marginPercent / 100)), 2);
-                $changeReason = "Auto-updated via MARGIN ({$marginPercent}%) on new purchase cost Rs. " . number_format($unitCost, 2);
+                $changeReason = "Auto-updated via MARGIN ({$marginPercent}%) on new purchase cost Rs. " . number_format($unitCost, 4);
             }
 
             if ($newSellingPrice !== $oldSellingPrice && $newSellingPrice > 0) {
@@ -415,7 +415,7 @@ class InventoryBatchHelper
 
         // 8. Record in product_price_history if cost changed or price changed
         if (abs($unitCost - $oldCost) > 0.001 || $priceChanged) {
-            $reason = $changeReason ?: ("Stock inward at Rs. " . number_format($unitCost, 2) . " (Previous: Rs. " . number_format($oldCost, 2) . ")");
+            $reason = $changeReason ?: ("Stock inward at Rs. " . number_format($unitCost, 4) . " (Previous: Rs. " . number_format($oldCost, 4) . ")");
             $insHist = $pdo->prepare("
                 INSERT INTO product_price_history (
                     product_id, branch_id, old_cost, new_cost, cost_change_percent,

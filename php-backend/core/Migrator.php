@@ -540,8 +540,20 @@ class Migrator
      * change is checked for existence only (its pre-migration type
      * is not recorded anywhere to compare against).
      *
+     * L-14: indexes and foreign keys are checked the same
+     * read-only way (presence by name only, from
+     * information_schema.STATISTICS / TABLE_CONSTRAINTS). A
+     * skipped ADD INDEX / ADD FOREIGN KEY (already-applied
+     * error swallowed, conditional dynamic DDL) otherwise left
+     * "applied" claiming a constraint the database does not
+     * enforce. Extra indexes/FKs are never flagged, and nothing
+     * is created or dropped here. Conditionally-added indexes
+     * whose DDL lives in a string literal (017/033/035, skipped
+     * on duplicate data by design) are deliberately NOT
+     * expected; 017 keeps its dedicated status warning.
+     *
      * @param string[] $appliedNames
-     * @return array{ok: bool, mismatches: string[], tables_checked: int, columns_checked: int}
+     * @return array{ok: bool, mismatches: string[], tables_checked: int, columns_checked: int, indexes_checked: int, foreign_keys_checked: int}
      */
     public function verifySchemaShape(array $appliedNames): array
     {
@@ -586,6 +598,54 @@ class Migrator
             }
         }
 
+        // L-14: index / foreign-key presence (read-only).
+        [$expectedIndexes, $expectedForeignKeys] = $this->expectedIndexesAndForeignKeys($appliedNames);
+        $actualIndexes = [];
+        $stmt = $this->pdo->query(
+            "SELECT DISTINCT TABLE_NAME, INDEX_NAME
+             FROM information_schema.STATISTICS
+             WHERE TABLE_SCHEMA = DATABASE()"
+        );
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $actualIndexes[(string)$row['TABLE_NAME']][(string)$row['INDEX_NAME']] = true;
+        }
+        $actualForeignKeys = [];
+        $stmt = $this->pdo->query(
+            "SELECT TABLE_NAME, CONSTRAINT_NAME
+             FROM information_schema.TABLE_CONSTRAINTS
+             WHERE CONSTRAINT_SCHEMA = DATABASE()
+               AND CONSTRAINT_TYPE = 'FOREIGN KEY'"
+        );
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $actualForeignKeys[(string)$row['TABLE_NAME']][(string)$row['CONSTRAINT_NAME']] = true;
+        }
+        $indexesChecked = 0;
+        foreach ($expectedIndexes as $table => $indexes) {
+            if (!isset($actual[$table])) {
+                continue; // Missing table already reported above.
+            }
+            foreach ($indexes as $index => $source) {
+                $indexesChecked++;
+                if (!isset($actualIndexes[$table][$index])) {
+                    $mismatches[] = "index `{$index}` on `{$table}` is missing "
+                        . "(expected from {$source})";
+                }
+            }
+        }
+        $foreignKeysChecked = 0;
+        foreach ($expectedForeignKeys as $table => $foreignKeys) {
+            if (!isset($actual[$table])) {
+                continue;
+            }
+            foreach ($foreignKeys as $constraint => $source) {
+                $foreignKeysChecked++;
+                if (!isset($actualForeignKeys[$table][$constraint])) {
+                    $mismatches[] = "foreign key `{$constraint}` on `{$table}` is missing "
+                        . "(expected from {$source})";
+                }
+            }
+        }
+
         if (count($mismatches) > 100) {
             $extra = count($mismatches) - 100;
             $mismatches = array_slice($mismatches, 0, 100);
@@ -597,6 +657,8 @@ class Migrator
             'mismatches' => $mismatches,
             'tables_checked' => $tablesChecked,
             'columns_checked' => $columnsChecked,
+            'indexes_checked' => $indexesChecked,
+            'foreign_keys_checked' => $foreignKeysChecked,
         ];
     }
 
@@ -676,6 +738,288 @@ class Migrator
     }
 
     /**
+     * L-14: expected index and foreign-key names per table for
+     * the applied migration set, derived exactly like
+     * expectedSchema(): baseline from database.sql (skipping
+     * anything first introduced by a still-pending migration),
+     * then applied migrations' CREATE TABLE / ALTER ADD/DROP
+     * INDEX and FOREIGN KEY effects replayed in file order.
+     * Presence by name only; column lists and referential
+     * actions are not compared (a same-named index over wrong
+     * columns still passes -- narrower than columns, but it
+     * catches the skipped-DDL case without false alarms).
+     *
+     * @param string[] $appliedNames
+     * @return array{0: array<string, array<string, string>>, 1: array<string, array<string, string>>}
+     *         [table => index => source, table => constraint => source]
+     */
+    private function expectedIndexesAndForeignKeys(array $appliedNames): array
+    {
+        $appliedSet = array_fill_keys($appliedNames, true);
+        $allFiles = $this->getAllMigrationFiles();
+
+        $effectsByFile = [];
+        $introducedBy = [];
+        foreach ($allFiles as $file) {
+            $sql = file_get_contents($this->migrationsDir . '/' . $file);
+            $effects = $sql === false ? [] : self::migrationIndexFkEffects($sql);
+            $effectsByFile[$file] = $effects;
+            foreach ($effects as [$kind, $table, $name, $isAdd]) {
+                if (!$isAdd) {
+                    continue;
+                }
+                $key = $kind . "\0" . $table . "\0" . $name;
+                if (!isset($introducedBy[$key])) {
+                    $introducedBy[$key] = $file;
+                }
+            }
+        }
+
+        $indexes = [];
+        $foreignKeys = [];
+        $freshSchema = dirname($this->migrationsDir) . '/database.sql';
+        if (is_file($freshSchema)) {
+            $sql = file_get_contents($freshSchema);
+            if ($sql !== false) {
+                foreach (self::splitStatements($sql) as $statement) {
+                    $created = self::parseCreateTableIndexes($statement);
+                    if ($created === null) {
+                        continue;
+                    }
+                    [$table, $tableIndexes, $tableForeignKeys] = $created;
+                    foreach ($tableIndexes as $name) {
+                        $key = "index\0" . $table . "\0" . $name;
+                        if (isset($introducedBy[$key])
+                            && !isset($appliedSet[$introducedBy[$key]])) {
+                            continue; // Introduced by a pending migration.
+                        }
+                        $indexes[$table][$name] = 'database.sql (fresh-install schema)';
+                    }
+                    foreach ($tableForeignKeys as $name) {
+                        $key = "fk\0" . $table . "\0" . $name;
+                        if (isset($introducedBy[$key])
+                            && !isset($appliedSet[$introducedBy[$key]])) {
+                            continue;
+                        }
+                        $foreignKeys[$table][$name] = 'database.sql (fresh-install schema)';
+                    }
+                }
+            }
+        }
+
+        foreach ($allFiles as $file) {
+            if (!isset($appliedSet[$file])) {
+                continue;
+            }
+            foreach ($effectsByFile[$file] as [$kind, $table, $name, $isAdd]) {
+                if ($kind === 'index') {
+                    if ($isAdd) {
+                        $indexes[$table][$name] = $file;
+                    } else {
+                        unset($indexes[$table][$name]);
+                    }
+                } elseif ($isAdd) {
+                    $foreignKeys[$table][$name] = $file;
+                } else {
+                    unset($foreignKeys[$table][$name]);
+                }
+            }
+        }
+
+        return [$indexes, $foreignKeys];
+    }
+
+    /**
+     * Index/FK effects of one migration file, in statement
+     * order: list of [kind ('index'|'fk'), table, name, isAdd]
+     * from CREATE TABLE definitions, CREATE [UNIQUE] INDEX, and
+     * ALTER ADD/DROP INDEX/KEY/PRIMARY KEY/FOREIGN KEY actions.
+     * Unnamed foreign keys are skipped (the server invents the
+     * constraint name); an unnamed index takes its first
+     * column's name, as MySQL/MariaDB name it. DDL inside string
+     * literals (conditional dynamic SQL in 017/033/035, skipped
+     * on duplicate data by design) is ignored so a deliberate
+     * skip is not reported as drift.
+     *
+     * @return array<int, array{0: string, 1: string, 2: string, 3: bool}>
+     */
+    private static function migrationIndexFkEffects(string $sql): array
+    {
+        $effects = [];
+        foreach (self::splitStatements($sql) as $statement) {
+            $created = self::parseCreateTableIndexes($statement);
+            if ($created !== null) {
+                [$table, $tableIndexes, $tableForeignKeys] = $created;
+                foreach ($tableIndexes as $name) {
+                    $effects[] = ['index', $table, $name, true];
+                }
+                foreach ($tableForeignKeys as $name) {
+                    $effects[] = ['fk', $table, $name, true];
+                }
+                continue;
+            }
+            $bare = self::stripStringLiterals($statement);
+            if (preg_match('/^\s*CREATE\s+(?:UNIQUE\s+)?INDEX\s+`?([A-Za-z0-9_]+)`?\s+ON\s+`([^`]+)`/i', $bare, $m)) {
+                $effects[] = ['index', $m[2], $m[1], true];
+                continue;
+            }
+            if (!preg_match('/^\s*ALTER\s+TABLE\s+`([^`]+)`/i', $bare, $m)) {
+                continue;
+            }
+            $table = $m[1];
+            foreach (self::splitAlterActions($bare) as $actionSql) {
+                $action = trim((string)preg_replace(
+                    '/^\s*ALTER\s+TABLE\s+`[^`]+`\s+/i',
+                    '',
+                    $actionSql
+                ));
+                if (preg_match('/^ADD\s+(?:UNIQUE\s+)?(?:INDEX|KEY)(?:\s+IF\s+NOT\s+EXISTS)?\s*(?:`([A-Za-z0-9_]+)`|([A-Za-z0-9_]+))?\s*\(\s*`?([A-Za-z0-9_]+)`?/i', $action, $am)) {
+                    $name = ($am[1] ?? '') !== '' ? $am[1]
+                        : ((($am[2] ?? '') !== '' && strtoupper($am[2]) !== 'IF') ? $am[2] : $am[3]);
+                    $effects[] = ['index', $table, $name, true];
+                } elseif (preg_match('/^ADD\s+PRIMARY\s+KEY\b/i', $action)) {
+                    $effects[] = ['index', $table, 'PRIMARY', true];
+                } elseif (preg_match('/^ADD\s+CONSTRAINT\s+`?([A-Za-z0-9_]+)`?\s+FOREIGN\s+KEY\b/i', $action, $am)) {
+                    $effects[] = ['fk', $table, $am[1], true];
+                } elseif (preg_match('/^DROP\s+(?:INDEX|KEY)\s+(?:IF\s+EXISTS\s+)?`?([A-Za-z0-9_]+)`?/i', $action, $am)) {
+                    $effects[] = ['index', $table, $am[1], false];
+                } elseif (preg_match('/^DROP\s+PRIMARY\s+KEY\b/i', $action)) {
+                    $effects[] = ['index', $table, 'PRIMARY', false];
+                } elseif (preg_match('/^DROP\s+(?:FOREIGN\s+KEY|CONSTRAINT)\s+(?:IF\s+EXISTS\s+)?`?([A-Za-z0-9_]+)`?/i', $action, $am)) {
+                    $effects[] = ['fk', $table, $am[1], false];
+                } elseif (preg_match('/^RENAME\s+(?:INDEX|KEY)\s+`?([A-Za-z0-9_]+)`?\s+TO\s+`?([A-Za-z0-9_]+)`?/i', $action, $am)) {
+                    $effects[] = ['index', $table, $am[1], false];
+                    $effects[] = ['index', $table, $am[2], true];
+                }
+            }
+        }
+        return $effects;
+    }
+
+    /**
+     * Parse a CREATE TABLE statement into
+     * [table, index names, foreign-key constraint names], or
+     * null when the statement is not one. Only named indexes
+     * (plus PRIMARY KEY and unnamed indexes, named after their
+     * first column) and named FK constraints count; inline
+     * column UNIQUE/PRIMARY KEY and CHECK constraints are not
+     * index/FK shape here.
+     *
+     * @return ?array{0: string, 1: string[], 2: string[]}
+     */
+    private static function parseCreateTableIndexes(string $statement): ?array
+    {
+        $body = self::createTableBody($statement);
+        if ($body === null) {
+            return null;
+        }
+        [$table, $bodyText] = $body;
+        $indexes = [];
+        $foreignKeys = [];
+        foreach (self::splitTopLevel($bodyText) as $definition) {
+            $definition = trim($definition);
+            if (preg_match('/^(?:UNIQUE\s+)?(?:INDEX|KEY)\s+(?:`([A-Za-z0-9_]+)`|([A-Za-z0-9_]+))?\s*\(\s*`?([A-Za-z0-9_]+)`?/i', $definition, $dm)) {
+                $indexes[] = ($dm[1] ?? '') !== '' ? $dm[1]
+                    : ((($dm[2] ?? '') !== '') ? $dm[2] : $dm[3]);
+            } elseif (preg_match('/^PRIMARY\s+KEY\b/i', $definition)) {
+                $indexes[] = 'PRIMARY';
+            } elseif (preg_match('/^CONSTRAINT\s+`?([A-Za-z0-9_]+)`?\s+FOREIGN\s+KEY\b/i', $definition, $dm)) {
+                $foreignKeys[] = $dm[1];
+            }
+        }
+        return [$table, $indexes, $foreignKeys];
+    }
+
+    /**
+     * [table, column-list body] of a CREATE TABLE statement, or
+     * null. Shared by the column and index/FK parsers.
+     *
+     * @return ?array{0: string, 1: string}
+     */
+    private static function createTableBody(string $statement): ?array
+    {
+        if (!preg_match('/^\s*CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?`([^`]+)`\s*\(/i', $statement, $m, PREG_OFFSET_CAPTURE)) {
+            return null;
+        }
+        $table = $m[1][0];
+        $start = $m[0][1] + strlen($m[0][0]) - 1; // offset of '('
+        $depth = 0;
+        $length = strlen($statement);
+        $end = null;
+        for ($i = $start; $i < $length; $i++) {
+            $ch = $statement[$i];
+            if ($ch === "'" || $ch === '"' || $ch === '`') {
+                $quote = $ch;
+                $i++;
+                while ($i < $length) {
+                    $c = $statement[$i];
+                    $i++;
+                    if ($c === '\\' && $quote !== '`' && $i < $length) {
+                        $i++;
+                        continue;
+                    }
+                    if ($c === $quote) {
+                        if ($i < $length && $statement[$i] === $quote) {
+                            $i++;
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                $i--; // outer loop advances past the closing quote
+                continue;
+            }
+            if ($ch === '(') {
+                $depth++;
+            } elseif ($ch === ')') {
+                $depth--;
+                if ($depth === 0) {
+                    $end = $i;
+                    break;
+                }
+            }
+        }
+        if ($end === null) {
+            return null;
+        }
+        return [$table, substr($statement, $start + 1, $end - $start - 1)];
+    }
+
+    /** Blank out single/double-quoted string literals (quotes kept). */
+    private static function stripStringLiterals(string $sql): string
+    {
+        $out = '';
+        $length = strlen($sql);
+        for ($i = 0; $i < $length; $i++) {
+            $ch = $sql[$i];
+            if ($ch !== "'" && $ch !== '"') {
+                $out .= $ch;
+                continue;
+            }
+            $out .= $ch;
+            $i++;
+            while ($i < $length) {
+                $c = $sql[$i];
+                $i++;
+                if ($c === '\\' && $i < $length) {
+                    $i++;
+                    continue;
+                }
+                if ($c === $ch) {
+                    if ($i < $length && $sql[$i] === $ch) {
+                        $i++;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            $out .= $ch;
+            $i--; // outer loop advances past the closing quote
+        }
+        return $out;
+    }
+
+    /**
      * Column effects of one migration file, in statement order:
      * list of [table, column, normalized type|null-for-drop] from
      * CREATE TABLE column lists and ALTER ADD/MODIFY/CHANGE/DROP
@@ -738,53 +1082,13 @@ class Migrator
      */
     private static function parseCreateTable(string $statement): ?array
     {
-        if (!preg_match('/^\s*CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?`([^`]+)`\s*\(/i', $statement, $m, PREG_OFFSET_CAPTURE)) {
+        $body = self::createTableBody($statement);
+        if ($body === null) {
             return null;
         }
-        $table = $m[1][0];
-        $start = $m[0][1] + strlen($m[0][0]) - 1; // offset of '('
-        $depth = 0;
-        $length = strlen($statement);
-        $end = null;
-        for ($i = $start; $i < $length; $i++) {
-            $ch = $statement[$i];
-            if ($ch === "'" || $ch === '"' || $ch === '`') {
-                $quote = $ch;
-                $i++;
-                while ($i < $length) {
-                    $c = $statement[$i];
-                    $i++;
-                    if ($c === '\\' && $quote !== '`' && $i < $length) {
-                        $i++;
-                        continue;
-                    }
-                    if ($c === $quote) {
-                        if ($i < $length && $statement[$i] === $quote) {
-                            $i++;
-                            continue;
-                        }
-                        break;
-                    }
-                }
-                $i--; // outer loop advances past the closing quote
-                continue;
-            }
-            if ($ch === '(') {
-                $depth++;
-            } elseif ($ch === ')') {
-                $depth--;
-                if ($depth === 0) {
-                    $end = $i;
-                    break;
-                }
-            }
-        }
-        if ($end === null) {
-            return null;
-        }
-        $body = substr($statement, $start + 1, $end - $start - 1);
+        [$table, $bodyText] = $body;
         $columns = [];
-        foreach (self::splitTopLevel($body) as $definition) {
+        foreach (self::splitTopLevel($bodyText) as $definition) {
             if (preg_match('/^\s*`([^`]+)`\s+(.+)$/s', $definition, $dm)) {
                 $type = self::parseColumnType($dm[2]);
                 if ($type !== null) {
@@ -1008,11 +1312,15 @@ class Migrator
         $schemaMismatches = [];
         $schemaTablesChecked = 0;
         $schemaColumnsChecked = 0;
+        $schemaIndexesChecked = 0;
+        $schemaForeignKeysChecked = 0;
         try {
             $verification = $this->verifySchemaShape($appliedNames);
             $schemaMismatches = $verification['mismatches'];
             $schemaTablesChecked = $verification['tables_checked'];
             $schemaColumnsChecked = $verification['columns_checked'];
+            $schemaIndexesChecked = $verification['indexes_checked'];
+            $schemaForeignKeysChecked = $verification['foreign_keys_checked'];
             if ($schemaMismatches !== []) {
                 $warnings[] = 'Schema shape verification (DB-02) found '
                     . count($schemaMismatches) . ' mismatch(es): applied migrations '
@@ -1046,6 +1354,8 @@ class Migrator
             'schema_mismatches' => $schemaMismatches,
             'schema_tables_checked' => $schemaTablesChecked,
             'schema_columns_checked' => $schemaColumnsChecked,
+            'schema_indexes_checked' => $schemaIndexesChecked,
+            'schema_foreign_keys_checked' => $schemaForeignKeysChecked,
         ];
     }
 }

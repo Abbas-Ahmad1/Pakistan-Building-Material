@@ -34,7 +34,10 @@ interface UsersManagementProps {
 }
 
 export const UsersManagement: React.FC<UsersManagementProps> = ({ onBack }) => {
-  const { user } = useAuth();
+  const { user, currentBranch } = useAuth();
+  // L-11: new-user branch defaults to the signed-in admin's branch,
+  // not a hardcoded branch 1.
+  const defaultBranchId = user?.branch_id || currentBranch?.id || 1;
   const [users, setUsers] = useState<ManagedUser[]>([]);
   const [branches, setBranches] = useState<BranchOption[]>([]);
   const [isLoading, setIsLoading] = useState(true);
@@ -58,7 +61,7 @@ export const UsersManagement: React.FC<UsersManagementProps> = ({ onBack }) => {
     password: '',
     confirmPassword: '',
     role_id: 2,
-    branch_id: 1,
+    branch_id: 1, // replaced with defaultBranchId when the modal opens
   });
   const [createError, setCreateError] = useState<string | null>(null);
   const [isCreating, setIsCreating] = useState(false);
@@ -92,7 +95,7 @@ export const UsersManagement: React.FC<UsersManagementProps> = ({ onBack }) => {
     setEditUsername(u.username);
     setEditEmail(u.email || '');
     setEditRoleId(roleIdForUser(u));
-    setEditBranchId(Number(u.branch_id) || 1);
+    setEditBranchId(Number(u.branch_id) || defaultBranchId);
     setEditStatus(u.status === 'inactive' ? 'inactive' : 'active');
     setEditPassword('');
     setConfirmPassword('');
@@ -145,7 +148,7 @@ export const UsersManagement: React.FC<UsersManagementProps> = ({ onBack }) => {
       setCreateError('Full name and username are required.');
       return;
     }
-    if (createForm.password.length < 8) {
+    if (createForm.password.length < 10) {
       setCreateError('Password must be at least 10 characters long.');
       return;
     }
@@ -175,7 +178,7 @@ export const UsersManagement: React.FC<UsersManagementProps> = ({ onBack }) => {
         password: '',
         confirmPassword: '',
         role_id: 2,
-        branch_id: 1,
+        branch_id: defaultBranchId,
       });
       setSuccessToast(res.message || `User ${createForm.username} created successfully!`);
       setTimeout(() => setSuccessToast(null), 4000);
@@ -220,6 +223,7 @@ export const UsersManagement: React.FC<UsersManagementProps> = ({ onBack }) => {
             type="button"
             onClick={() => {
               setCreateError(null);
+              setCreateForm((prev) => ({ ...prev, branch_id: defaultBranchId }));
               setShowCreateModal(true);
             }}
             className="inline-flex items-center space-x-1.5 px-3.5 py-2 bg-amber-800 hover:bg-amber-900 text-white rounded-lg text-xs font-bold shadow-xs transition-colors"

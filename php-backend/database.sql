@@ -1508,6 +1508,8 @@ CREATE TABLE `hawala_requests` (
   -- Migration 042: Riyal rate (Rs. per Riyal) the assistant
   -- collected at, as proof; NULL for pre-042 requests.
   `riyal_rate` DECIMAL(10,4) DEFAULT NULL,
+  -- Migration 044: total Riyal entered on the Riyal-first form.
+  `riyal_total` DECIMAL(14,2) DEFAULT NULL,
   `note` VARCHAR(255) DEFAULT NULL,
   -- Migration 040: public-form submit idempotency (per link).
   `idempotency_key` VARCHAR(64) DEFAULT NULL,
@@ -1526,7 +1528,8 @@ CREATE TABLE `hawala_requests` (
   CONSTRAINT `fk_hawala_req_reviewer` FOREIGN KEY (`reviewed_by`) REFERENCES `users` (`id`) ON DELETE SET NULL,
   CONSTRAINT `fk_hawala_req_order` FOREIGN KEY (`approved_order_id`) REFERENCES `hawala_orders` (`id`) ON DELETE SET NULL,
   CONSTRAINT `chk_hawala_req_total` CHECK (`total_amount` > 0),
-  CONSTRAINT `chk_hawala_req_riyal_rate` CHECK (`riyal_rate` IS NULL OR (`riyal_rate` > 0 AND `riyal_rate` <= 1000))
+  CONSTRAINT `chk_hawala_req_riyal_rate` CHECK (`riyal_rate` IS NULL OR (`riyal_rate` > 0 AND `riyal_rate` <= 1000)),
+  CONSTRAINT `chk_hawala_req_riyal_total` CHECK (`riyal_total` IS NULL OR `riyal_total` > 0)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE `hawala_request_receivers` (
@@ -1536,10 +1539,14 @@ CREATE TABLE `hawala_request_receivers` (
   `mobile` VARCHAR(20) NOT NULL,
   `address` VARCHAR(255) DEFAULT NULL,
   `amount` DECIMAL(12,2) NOT NULL,
+  -- Migration 044: Riyal entered for this receiver (proof);
+  -- amount above is the server-converted Rs. (Riyal x rate).
+  `riyal_amount` DECIMAL(12,2) DEFAULT NULL,
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   INDEX `idx_hawala_req_recv` (`request_id`),
   CONSTRAINT `fk_hawala_req_recv_req` FOREIGN KEY (`request_id`) REFERENCES `hawala_requests` (`id`) ON DELETE CASCADE,
-  CONSTRAINT `chk_hawala_req_recv_amount` CHECK (`amount` > 0)
+  CONSTRAINT `chk_hawala_req_recv_amount` CHECK (`amount` > 0),
+  CONSTRAINT `chk_hawala_req_recv_riyal` CHECK (`riyal_amount` IS NULL OR `riyal_amount` > 0)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- 32e3. GENERAL UDHAAR (migration 038)
@@ -1714,7 +1721,8 @@ INSERT INTO `schema_migrations` (`migration`) VALUES
   ('040_hawala_request_idempotency.sql'),
   ('041_transfer_reversal.sql'),
   ('042_hawala_riyal_rate.sql'),
-  ('043_riyal_transactions.sql')
+  ('043_riyal_transactions.sql'),
+  ('044_hawala_form_riyal_amount.sql')
 ON DUPLICATE KEY UPDATE `migration` = `migration`;
 
 SET FOREIGN_KEY_CHECKS = 1;

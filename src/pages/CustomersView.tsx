@@ -28,6 +28,7 @@ import { ReceiptModal } from '../components/pos/ReceiptModal';
 import { idempotencyKeyFor, IdempotencyRef } from '../utils/idempotency';
 
 import { useAuth } from '../context/AuthContext';
+import { formatMoney } from '../utils/format';
 
 export const CustomersView: React.FC = () => {
   const { user, currentBranch } = useAuth();
@@ -73,6 +74,10 @@ export const CustomersView: React.FC = () => {
   const voidOpeningIdempotencyRef = useRef<IdempotencyRef>(null);
   const [paymentResult, setPaymentResult] = useState('');
   const [createError, setCreateError] = useState('');
+  // L-11: double-submit guard + per-field required errors.
+  const [isCreatingCustomer, setIsCreatingCustomer] = useState(false);
+  const creatingCustomerRef = useRef(false);
+  const [createFieldErrors, setCreateFieldErrors] = useState<Record<string, string>>({});
   const [listError, setListError] = useState('');
 
   // Opening Udhaar (ADMIN) Modal
@@ -200,13 +205,28 @@ export const CustomersView: React.FC = () => {
   // Create Customer
   const handleCreateCustomer = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newCustomer.name.trim()) return;
+    if (creatingCustomerRef.current) return; // double-submit guard
+    const failField = (id: string, msg: string) => {
+      setCreateFieldErrors({ [id]: msg });
+      setCreateError(msg);
+      requestAnimationFrame(() => document.getElementById(id)?.focus());
+    };
+    if (!newCustomer.name.trim()) { failField('customer-name', 'Customer name is required.'); return; }
     // BIZ-12: mobile is the khata identity — required, canonical PK.
     if (!/^(\+92|0)3\d{9}$/.test(newCustomer.phone.replace(/[\s-]/g, ''))) {
-      setCreateError('A valid mobile number is required (e.g. 03001234567). It is the customer khata identity.');
+      failField('customer-phone', 'A valid mobile number is required (e.g. 03001234567). It is the customer khata identity.');
       return;
     }
-
+    if (isAdmin && newCustomer.credit_limit.trim() !== '') {
+      const limit = Number(newCustomer.credit_limit);
+      if (!Number.isFinite(limit) || limit < 0) {
+        failField('customer-credit-limit', 'Credit limit must be a valid amount of Rs. 0 or more.');
+        return;
+      }
+    }
+    creatingCustomerRef.current = true;
+    setIsCreatingCustomer(true);
+    setCreateFieldErrors({});
     setCreateError('');
     try {
       const res = await apiRequest<{ success: boolean; data: Customer }>('/api/customers', {
@@ -237,6 +257,9 @@ export const CustomersView: React.FC = () => {
     } catch (err) {
       console.error('Error creating customer:', err);
       setCreateError('Customer could not be created. Please try again.');
+    } finally {
+      creatingCustomerRef.current = false;
+      setIsCreatingCustomer(false);
     }
   };
 
@@ -275,9 +298,9 @@ export const CustomersView: React.FC = () => {
         const advance = Number(res.data.advance_amount || 0);
         const newBalance = Number(res.data.new_balance || 0);
         setPaymentResult(
-          `Payment recorded. Allocated to udhaar: Rs. ${allocated.toLocaleString()}` +
-            (advance > 0 ? `, advance: Rs. ${advance.toLocaleString()}` : '') +
-            `. New balance: Rs. ${newBalance.toLocaleString()}.`
+          `Payment recorded. Allocated to udhaar: Rs. ${formatMoney(allocated)}` +
+            (advance > 0 ? `, advance: Rs. ${formatMoney(advance)}` : '') +
+            `. New balance: Rs. ${formatMoney(newBalance)}.`
         );
         // Success: next payment in this modal is a new attempt.
         paymentIdempotencyRef.current = null;
@@ -457,9 +480,9 @@ export const CustomersView: React.FC = () => {
         setOpeningResult(
           'Opening udhaar added.' +
             (applied > 0
-              ? ` Existing advance Rs. ${applied.toLocaleString()} applied immediately.`
+              ? ` Existing advance Rs. ${formatMoney(applied)} applied immediately.`
               : '') +
-            ` New balance: Rs. ${Number(res.data.new_balance || 0).toLocaleString()}.`
+            ` New balance: Rs. ${formatMoney(res.data.new_balance || 0)}.`
         );
         setOpeningForm({ ...openingForm, amount: '', source_reference: '', notes: '' });
         fetchCustomers();
@@ -516,11 +539,11 @@ export const CustomersView: React.FC = () => {
       if (res.success && res.data) {
         reversalIdempotencyRef.current = null;
         setReversalResult(
-          `Payment reversed. Udhaar reopened: Rs. ${Number(res.data.allocated_reopened || 0).toLocaleString()}` +
+          `Payment reversed. Udhaar reopened: Rs. ${formatMoney(res.data.allocated_reopened || 0)}` +
             (Number(res.data.advance_removed || 0) > 0
-              ? `, advance removed: Rs. ${Number(res.data.advance_removed).toLocaleString()}`
+              ? `, advance removed: Rs. ${formatMoney(res.data.advance_removed)}`
               : '') +
-            `. New balance: Rs. ${Number(res.data.new_balance || 0).toLocaleString()}.`
+            `. New balance: Rs. ${formatMoney(res.data.new_balance || 0)}.`
         );
         setReversalReason('');
         setLedgerCustomer({
@@ -678,7 +701,7 @@ export const CustomersView: React.FC = () => {
       if (res.success && res.data) {
         voidOpeningIdempotencyRef.current = null;
         setVoidOpeningResult(
-          `Opening udhaar voided. New balance: Rs. ${Number(res.data.new_balance || 0).toLocaleString()}.`
+          `Opening udhaar voided. New balance: Rs. ${formatMoney(res.data.new_balance || 0)}.`
         );
         setVoidOpeningReason('');
         fetchCustomers();
@@ -715,7 +738,7 @@ export const CustomersView: React.FC = () => {
         <div className="flex items-center space-x-2">
           <button
             type="button"
-            onClick={() => setShowAddModal(true)}
+            onClick={() => { setCreateError(''); setCreateFieldErrors({}); setShowAddModal(true); }}
             className="inline-flex items-center space-x-1.5 px-3.5 py-2 bg-amber-700 hover:bg-amber-800 text-white rounded-lg text-xs font-bold shadow-xs transition-colors"
           >
             <UserPlus className="w-4 h-4" />
@@ -764,7 +787,7 @@ export const CustomersView: React.FC = () => {
             <DollarSign className="w-4 h-4 text-emerald-600" />
           </div>
           <div className="mt-2 text-2xl font-black text-amber-600">
-            {totalMarketDue === undefined ? '—' : `Rs. ${totalMarketDue.toLocaleString()}`}
+            {totalMarketDue === undefined ? '—' : `Rs. ${formatMoney(totalMarketDue)}`}
           </div>
           <span className="text-[11px] text-stone-500">Uncollected market credit</span>
         </div>
@@ -863,21 +886,21 @@ export const CustomersView: React.FC = () => {
                     </td>
 
                     <td className="py-3 px-4 text-right font-medium text-stone-600">
-                      {Number(c.credit_limit) > 0 ? `Rs. ${Number(c.credit_limit).toLocaleString()}` : 'No Limit'}
+                      {Number(c.credit_limit) > 0 ? `Rs. ${formatMoney(c.credit_limit)}` : 'No Limit'}
                     </td>
 
                     <td className="py-3 px-4 text-right font-semibold text-stone-900">
-                      Rs. {(Number(c.total_purchases) || 0).toLocaleString()}
+                      Rs. {formatMoney(c.total_purchases)}
                     </td>
 
                     <td className="py-3 px-4 text-right font-semibold text-emerald-700">
-                      Rs. {(Number(c.total_paid) || 0).toLocaleString()}
+                      Rs. {formatMoney(c.total_paid)}
                     </td>
 
                     <td className="py-3 px-4 text-right font-black">
                       {c.outstanding_balance > 0 ? (
                         <span className="text-rose-700 bg-rose-50 px-2 py-0.5 rounded border border-rose-200">
-                          Rs. {(Number(c.outstanding_balance) || 0).toLocaleString()}
+                          Rs. {formatMoney(c.outstanding_balance)}
                         </span>
                       ) : (
                         <span className="text-emerald-700">Rs. 0 (Clear)</span>
@@ -994,7 +1017,7 @@ export const CustomersView: React.FC = () => {
             <div className="p-3 bg-amber-50 rounded-lg border border-amber-200 text-xs text-amber-900 flex justify-between">
               <span>Current Outstanding Due:</span>
               <span className="font-black text-rose-700">
-                Rs. {paymentCustomer.outstanding_balance?.toLocaleString()}
+                Rs. {formatMoney(paymentCustomer.outstanding_balance)}
               </span>
             </div>
 
@@ -1098,42 +1121,59 @@ export const CustomersView: React.FC = () => {
               </button>
             </div>
 
-            <form onSubmit={handleCreateCustomer} className="space-y-3">
+            <form onSubmit={handleCreateCustomer} noValidate className="space-y-3">
               <div>
-                <label className="block text-xs font-semibold text-stone-700 mb-1">Full Name / Firm Name *</label>
+                <label htmlFor="customer-name" className="block text-xs font-semibold text-stone-700 mb-1">Full Name / Firm Name <span className="text-rose-600 font-black">*</span></label>
                 <input
+                  id="customer-name"
                   type="text"
                   required
+                  aria-invalid={!!createFieldErrors['customer-name']}
                   placeholder="e.g. Master Builders & Plumbers"
                   value={newCustomer.name}
-                  onChange={(e) => setNewCustomer({ ...newCustomer, name: e.target.value })}
-                  className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs"
+                  onChange={(e) => { setCreateFieldErrors({}); setNewCustomer({ ...newCustomer, name: e.target.value }); }}
+                  className={`w-full px-3 py-2 border rounded-lg text-xs ${createFieldErrors['customer-name'] ? 'border-rose-500 ring-2 ring-rose-200' : 'border-stone-300'}`}
                 />
+                {createFieldErrors['customer-name'] && (
+                  <p role="alert" className="mt-1 text-xs font-bold text-rose-700">{createFieldErrors['customer-name']}</p>
+                )}
               </div>
 
               <div className="grid grid-cols-2 gap-2">
                 <div>
-                  <label className="block text-xs font-semibold text-stone-700 mb-1">Mobile Number <span className="text-rose-600 font-black">*</span></label>
+                  <label htmlFor="customer-phone" className="block text-xs font-semibold text-stone-700 mb-1">Mobile Number <span className="text-rose-600 font-black">*</span></label>
                   <input
+                    id="customer-phone"
                     type="tel"
                     required
+                    aria-invalid={!!createFieldErrors['customer-phone']}
                     placeholder="0300-1234567"
-                    aria-label="0300-1234567"
                     value={newCustomer.phone}
-                    onChange={(e) => setNewCustomer({ ...newCustomer, phone: e.target.value })}
-                    className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs"
+                    onChange={(e) => { setCreateFieldErrors({}); setNewCustomer({ ...newCustomer, phone: e.target.value }); }}
+                    className={`w-full px-3 py-2 border rounded-lg text-xs ${createFieldErrors['customer-phone'] ? 'border-rose-500 ring-2 ring-rose-200' : 'border-stone-300'}`}
                   />
+                  {createFieldErrors['customer-phone'] && (
+                    <p role="alert" className="mt-1 text-xs font-bold text-rose-700">{createFieldErrors['customer-phone']}</p>
+                  )}
                 </div>
                 {isAdmin && (
                   <div>
-                    <label className="block text-xs font-semibold text-stone-700 mb-1">Credit Limit (Rs.)</label>
+                    <label htmlFor="customer-credit-limit" className="block text-xs font-semibold text-stone-700 mb-1">Credit Limit (Rs.)</label>
                     <input
+                      id="customer-credit-limit"
                       type="number"
+                      min="0"
+                      step="0.01"
+                      inputMode="decimal"
+                      aria-invalid={!!createFieldErrors['customer-credit-limit']}
                       placeholder="e.g. 200000"
                       value={newCustomer.credit_limit}
-                      onChange={(e) => setNewCustomer({ ...newCustomer, credit_limit: e.target.value })}
-                      className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs"
+                      onChange={(e) => { setCreateFieldErrors({}); setNewCustomer({ ...newCustomer, credit_limit: e.target.value }); }}
+                      className={`w-full px-3 py-2 border rounded-lg text-xs ${createFieldErrors['customer-credit-limit'] ? 'border-rose-500 ring-2 ring-rose-200' : 'border-stone-300'}`}
                     />
+                    {createFieldErrors['customer-credit-limit'] && (
+                      <p role="alert" className="mt-1 text-xs font-bold text-rose-700">{createFieldErrors['customer-credit-limit']}</p>
+                    )}
                   </div>
                 )}
               </div>
@@ -1155,7 +1195,7 @@ export const CustomersView: React.FC = () => {
                 branch using the &quot;Opening Udhaar&quot; button.
               </p>
               {createError && (
-                <div className="p-3 bg-rose-50 rounded-lg border border-rose-200 text-xs text-rose-800">
+                <div role="alert" className="p-3 bg-rose-50 rounded-lg border border-rose-200 text-xs font-semibold text-rose-800">
                   {createError}
                 </div>
               )}
@@ -1163,16 +1203,18 @@ export const CustomersView: React.FC = () => {
               <div className="flex justify-end space-x-2 pt-3 border-t border-stone-100">
                 <button
                   type="button"
+                  disabled={isCreatingCustomer}
                   onClick={() => setShowAddModal(false)}
-                  className="px-4 py-2 border border-stone-300 text-stone-700 rounded-lg text-xs font-semibold hover:bg-stone-50"
+                  className="px-4 py-2 border border-stone-300 text-stone-700 rounded-lg text-xs font-semibold hover:bg-stone-50 disabled:opacity-40"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="px-4 py-2 bg-amber-700 hover:bg-amber-800 text-white rounded-lg text-xs font-bold"
+                  disabled={isCreatingCustomer}
+                  className="px-4 py-2 bg-amber-700 hover:bg-amber-800 disabled:opacity-50 text-white rounded-lg text-xs font-bold"
                 >
-                  Save Contractor
+                  {isCreatingCustomer ? 'Saving...' : 'Save Contractor'}
                 </button>
               </div>
             </form>
@@ -1322,7 +1364,7 @@ export const CustomersView: React.FC = () => {
                 <h3 className="text-base font-bold text-stone-900">Reverse Payment</h3>
                 <p className="text-xs text-stone-500 mt-0.5">
                   {ledgerCustomer.name} - {reversalEntry.reference} - Rs.{' '}
-                  {reversalEntry.credit.toLocaleString()} ({reversalEntry.payment_method || 'Cash'})
+                  {formatMoney(reversalEntry.credit)} ({reversalEntry.payment_method || 'Cash'})
                 </p>
               </div>
               <button
@@ -1573,7 +1615,7 @@ export const CustomersView: React.FC = () => {
                 <h3 className="text-base font-bold text-stone-900">Void Opening Udhaar</h3>
                 <p className="text-xs text-stone-500 mt-0.5">
                   {ledgerCustomer.name} - {voidOpeningEntry.reference} - Rs.{' '}
-                  {voidOpeningEntry.debit.toLocaleString()}
+                  {formatMoney(voidOpeningEntry.debit)}
                   {voidOpeningEntry.branch_name ? ` (${voidOpeningEntry.branch_name})` : ''}
                 </p>
               </div>
@@ -1668,18 +1710,18 @@ export const CustomersView: React.FC = () => {
             <div className="p-4 bg-stone-50 border-b border-stone-200 grid grid-cols-2 gap-3 sm:flex sm:justify-between sm:items-center text-xs shrink-0">
               <div>
                 <span className="text-stone-500 block">Total Purchases:</span>
-                <span className="font-bold text-stone-900">Rs. {ledgerCustomer.total_purchases?.toLocaleString()}</span>
+                <span className="font-bold text-stone-900">Rs. {formatMoney(ledgerCustomer.total_purchases)}</span>
               </div>
               <div>
                 <span className="text-stone-500 block">Total Received:</span>
-                <span className="font-bold text-emerald-700">Rs. {ledgerCustomer.total_paid?.toLocaleString()}</span>
+                <span className="font-bold text-emerald-700">Rs. {formatMoney(ledgerCustomer.total_paid)}</span>
               </div>
               <div>
                 <span className="text-stone-500 block">Current Outstanding Balance:</span>
                 <span className="font-black text-rose-700 text-sm">
                   Rs.{' '}
-                  {(ledgerSummary?.outstanding_balance ??
-                    ledgerCustomer.outstanding_balance)?.toLocaleString()}
+                  {formatMoney(ledgerSummary?.outstanding_balance ??
+                    ledgerCustomer.outstanding_balance)}
                 </span>
                 {ledgerSummary && (
                   <span className="block text-[11px] text-stone-500">
@@ -1692,7 +1734,7 @@ export const CustomersView: React.FC = () => {
               <div>
                 <span className="text-stone-500 block">Advance:</span>
                 <span className="font-bold text-emerald-700">
-                  Rs. {(ledgerSummary?.advance_amount ?? 0).toLocaleString()}
+                  Rs. {formatMoney(ledgerSummary?.advance_amount ?? 0)}
                 </span>
               </div>
             </div>
@@ -1741,19 +1783,19 @@ export const CustomersView: React.FC = () => {
                     <div className="bg-stone-50 border border-stone-200 rounded-lg p-2">
                       <span className="block text-[11px] uppercase font-bold text-stone-500">Total Amount</span>
                       <span className="font-black text-stone-900">
-                        Rs. {(invoicesSummary?.total_amount ?? 0).toLocaleString()}
+                        Rs. {formatMoney(invoicesSummary?.total_amount ?? 0)}
                       </span>
                     </div>
                     <div className="bg-stone-50 border border-stone-200 rounded-lg p-2">
                       <span className="block text-[11px] uppercase font-bold text-stone-500">Paid on Bills</span>
                       <span className="font-black text-emerald-700">
-                        Rs. {(invoicesSummary?.total_paid_invoices ?? 0).toLocaleString()}
+                        Rs. {formatMoney(invoicesSummary?.total_paid_invoices ?? 0)}
                       </span>
                     </div>
                     <div className="bg-stone-50 border border-stone-200 rounded-lg p-2">
                       <span className="block text-[11px] uppercase font-bold text-stone-500">Due on Bills</span>
                       <span className="font-black text-rose-700">
-                        Rs. {(invoicesSummary?.total_due ?? 0).toLocaleString()}
+                        Rs. {formatMoney(invoicesSummary?.total_due ?? 0)}
                       </span>
                     </div>
                   </div>
@@ -1763,7 +1805,7 @@ export const CustomersView: React.FC = () => {
                         ? 'All branches'
                         : 'Your branch only'}
                       {invoicesSummary.advance_amount > 0
-                        ? ` • Advance: Rs. ${invoicesSummary.advance_amount.toLocaleString()}`
+                        ? ` • Advance: Rs. ${formatMoney(invoicesSummary.advance_amount)}`
                         : ''}
                       {' • Click a bill to open the full invoice.'}
                     </p>
@@ -1863,14 +1905,14 @@ export const CustomersView: React.FC = () => {
                                 </span>
                               </td>
                               <td className="py-2 text-right font-medium text-stone-900">
-                                Rs. {Number(inv.grand_total).toLocaleString()}
+                                Rs. {formatMoney(inv.grand_total)}
                               </td>
                               <td className="py-2 text-right font-semibold text-emerald-700">
-                                Rs. {Number(inv.paid_amount).toLocaleString()}
+                                Rs. {formatMoney(inv.paid_amount)}
                               </td>
                               <td className="py-2 text-right font-semibold text-rose-700">
                                 {Number(inv.due_amount) > 0
-                                  ? `Rs. ${Number(inv.due_amount).toLocaleString()}`
+                                  ? `Rs. ${formatMoney(inv.due_amount)}`
                                   : '-'}
                               </td>
                               <td className="py-2 text-right">
@@ -1973,7 +2015,7 @@ export const CustomersView: React.FC = () => {
                               {entry.allocations
                                 .map(
                                   (a) =>
-                                    `${a.entry_type === 'REVERSAL' ? 'Reversal: ' : ''}${a.target_type === 'sale' ? a.invoice_number || `Invoice #${a.sale_id}` : `Opening Udhaar #${a.opening_receivable_id}`} Rs. ${a.amount.toLocaleString()}`
+                                    `${a.entry_type === 'REVERSAL' ? 'Reversal: ' : ''}${a.target_type === 'sale' ? a.invoice_number || `Invoice #${a.sale_id}` : `Opening Udhaar #${a.opening_receivable_id}`} Rs. ${formatMoney(a.amount)}`
                                 )
                                 .join(', ')}
                             </span>
@@ -2017,13 +2059,13 @@ export const CustomersView: React.FC = () => {
                             )}
                         </td>
                         <td className="py-2 text-right font-medium text-stone-900">
-                          {entry.debit > 0 ? `Rs. ${entry.debit.toLocaleString()}` : '-'}
+                          {entry.debit > 0 ? `Rs. ${formatMoney(entry.debit)}` : '-'}
                         </td>
                         <td className="py-2 text-right font-semibold text-emerald-700">
-                          {entry.credit > 0 ? `Rs. ${entry.credit.toLocaleString()}` : '-'}
+                          {entry.credit > 0 ? `Rs. ${formatMoney(entry.credit)}` : '-'}
                         </td>
                         <td className="py-2 text-right font-black text-stone-900">
-                          Rs. {entry.running_balance.toLocaleString()}
+                          Rs. {formatMoney(entry.running_balance)}
                         </td>
                       </tr>
                     ))}

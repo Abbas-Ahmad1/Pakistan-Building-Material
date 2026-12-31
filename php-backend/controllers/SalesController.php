@@ -862,8 +862,8 @@ class SalesController
                 if ($clientTier === 'wholesale' || $clientTier === 'retail') {
                     $tier = $clientTier;
                 } elseif ($clientPrice !== null && $wholesalePrice > 0
-                    && abs($clientPrice - $wholesalePrice) <= 0.01
-                    && abs($clientPrice - $sellingPrice) > 0.01) {
+                    && abs($clientPrice - $wholesalePrice) < 0.005
+                    && abs($clientPrice - $sellingPrice) >= 0.005) {
                     $tier = 'wholesale';
                 } else {
                     $tier = 'retail';
@@ -907,10 +907,15 @@ class SalesController
                     $unitPrice = $editedPrice;
                     $lineRevenue = round($editedPrice * $qty, 2);
                 }
+                // L-17: per-unit prices are rounded to the paisa on
+                // both sides, so a match must be exact (< half a
+                // paisa). The old 1-paisa tolerance let a stale/
+                // invented unit price pass at qty 1000 with a
+                // Rs. 10 line difference from what was quoted.
                 if ($editedPrice === null && $clientPrice !== null
-                    && abs($clientPrice - $unitPrice) > 0.01
-                    && abs($clientPrice - $sellingPrice) > 0.01
-                    && !($wholesalePrice > 0 && abs($clientPrice - $wholesalePrice) <= 0.01)) {
+                    && abs($clientPrice - $unitPrice) >= 0.005
+                    && abs($clientPrice - $sellingPrice) >= 0.005
+                    && !($wholesalePrice > 0 && abs($clientPrice - $wholesalePrice) < 0.005)) {
                     throw new \Exception("Price mismatch for '{$prod['name']}': price must match the batch selling price for the selected tier.");
                 }
                 if ($discount < 0 || $discount > $lineRevenue) {
@@ -1686,19 +1691,32 @@ class SalesController
         $custStmt = $pdo->prepare('SELECT name, phone FROM customers WHERE id = ?');
         $custStmt->execute([(int)$sale['customer_id']]);
         $customer = $custStmt->fetch(PDO::FETCH_ASSOC) ?: [];
+        $isAdmin = ($session['role'] ?? '') === 'ADMIN';
         $itemsStmt = $pdo->prepare(
-            'SELECT id, product_id, quantity, unit_price, line_total, delivered_quantity, remaining_quantity
+            'SELECT id, product_id, quantity, unit_cost, unit_price, order_discount_allocated,
+                    line_total, line_profit, delivered_quantity, remaining_quantity
              FROM sale_items WHERE sale_id = ? ORDER BY id ASC'
         );
         $itemsStmt->execute([(int)$sale['id']]);
         $items = [];
+        $totalDeliveredQty = 0.0;
+        $totalRemainingQty = 0.0;
         foreach ($itemsStmt->fetchAll(PDO::FETCH_ASSOC) as $it) {
+            $totalDeliveredQty += (float)($it['delivered_quantity'] ?? 0);
+            $totalRemainingQty += (float)($it['remaining_quantity'] ?? 0);
+            // L-17 receipt/replay reconciliation: same per-item
+            // fields the original 201 response carried (profit/
+            // COGS ADMIN-only, as there), so a replayed receipt
+            // prints the same breakdown as the first attempt.
             $items[] = [
                 'sale_item_id' => (int)$it['id'],
                 'product_id' => (int)$it['product_id'],
                 'quantity' => (float)$it['quantity'],
                 'unit_price' => (float)$it['unit_price'],
                 'line_revenue' => (float)$it['line_total'],
+                'order_discount_allocated' => (float)($it['order_discount_allocated'] ?? 0),
+                'line_profit' => $isAdmin ? (float)$it['line_profit'] : 0.0,
+                'line_cogs' => $isAdmin ? round((float)$it['quantity'] * (float)$it['unit_cost'], 2) : 0.0,
                 'delivered_quantity' => $it['delivered_quantity'] !== null ? (float)$it['delivered_quantity'] : null,
                 'remaining_quantity' => $it['remaining_quantity'] !== null ? (float)$it['remaining_quantity'] : null,
             ];
@@ -1706,7 +1724,6 @@ class SalesController
         $branchStmt = $pdo->prepare('SELECT name, address, phone FROM branches WHERE id = ?');
         $branchStmt->execute([(int)($sale['branch_id'] ?? 0)]);
         $branchContact = $branchStmt->fetch(PDO::FETCH_ASSOC) ?: [];
-        $isAdmin = ($session['role'] ?? '') === 'ADMIN';
         Response::success([
             'sale_id' => (int)$sale['id'],
             'branch_id' => (int)($sale['branch_id'] ?? 0),
@@ -1728,10 +1745,18 @@ class SalesController
             'due_amount' => (float)$sale['due_amount'],
             'payment_status' => (string)$sale['payment_status'],
             'delivery_status' => (string)($sale['delivery_status'] ?? 'DELIVERED'),
+            'delivered_quantity' => round($totalDeliveredQty, 2),
+            'remaining_quantity' => round($totalRemainingQty, 2),
+            // Not stored per sale and not safely separable from
+            // later khata allocations to this invoice, so a replay
+            // cannot reconstruct the advance split; totals above
+            // (paid/due) already include it.
             'advance_applied' => 0.0,
             'advance_remaining' => 0.0,
             'cogs_total' => $isAdmin ? (float)($sale['cogs_total'] ?? 0) : 0.0,
             'gross_profit' => $isAdmin ? round((float)($sale['gross_profit'] ?? 0) - (float)($sale['loading_fee'] ?? 0), 2) : 0.0,
+            'line_profit_total' => $isAdmin ? round((float)($sale['gross_profit'] ?? 0) - (float)($sale['loading_fee'] ?? 0), 2) : 0.0,
+            'loading_fee_income' => (float)($sale['loading_fee'] ?? 0),
             'items' => $items,
             'idempotent_replay' => true,
         ], "Invoice #{$sale['invoice_number']} already recorded. Returning the original invoice.", 200);

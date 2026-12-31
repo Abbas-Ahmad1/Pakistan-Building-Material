@@ -569,7 +569,7 @@ There are **no default credentials**. While no user exists, the login
 screen shows a one-time **Create Administrator Account** form.
 
 1. Open `https://your-domain.example`, create the owner ADMIN account
-   (strong password, min. 8 characters), entering the `SETUP_TOKEN`
+   (strong password, min. 10 characters), entering the `SETUP_TOKEN`
    value from `php-backend/.env` in the form's **Setup Token** field
    (step 5). The form disables itself permanently afterwards
    (`POST /api/auth/setup` returns 409 once any user exists) — so do
@@ -577,7 +577,8 @@ screen shows a one-time **Create Administrator Account** form.
    remove the `SETUP_TOKEN` line from `.env` (or rotate it); it has
    done its job and must not stay there.
 
-> **Password length (BE-11):** passwords are capped at **72 bytes** (bcrypt
+> **Password length (BE-11):** new passwords need at least **10 characters**
+> and are capped at **72 bytes** (bcrypt
 > silently ignores anything past 72 bytes, so longer ones are now rejected
 > with a clear message instead of being quietly truncated; multibyte
 > characters count as more than one byte). Anyone whose existing password

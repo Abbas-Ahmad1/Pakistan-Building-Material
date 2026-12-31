@@ -6,6 +6,7 @@ namespace App\Controllers;
 use App\Core\Auth;
 use App\Core\Database;
 use App\Core\Idempotency;
+use App\Core\InputValidation;
 use App\Core\InventoryBatchHelper;
 use App\Core\Request;
 use App\Core\Response;
@@ -211,13 +212,34 @@ class InventoryController
         $session = Auth::requireAuth($request);
         Auth::requireAdmin($session);
 
-        $productId = (int)$request->body('product_id', 0);
-        $reason = trim((string)($request->body('reason') ?: $request->body('notes') ?: 'Physical stock audit'));
-        $branchId = (int)($request->body('branch_id') ?: $session['branchId']);
+        $productId = InputValidation::positiveId($request->body('product_id')) ?? 0;
+        if (($request->body('reason') !== null && $request->stringBody('reason') === null)
+            || ($request->body('notes') !== null && $request->stringBody('notes') === null)) {
+            Response::error('Adjustment reason must be plain text.', 422);
+            return;
+        }
+        $reasonRaw = $request->stringBody('reason')
+            ?? $request->stringBody('notes');
+        $reason = trim((string)$reasonRaw) !== ''
+            ? trim((string)$reasonRaw) : 'Physical stock audit';
+        if (mb_strlen($reason) > 1000) {
+            Response::error('Adjustment reason must be 1000 characters or less.', 422);
+            return;
+        }
+        $branchRaw = $request->body('branch_id');
+        $branchId = ($branchRaw === null || $branchRaw === '' || $branchRaw === 0 || $branchRaw === '0')
+            ? (int)$session['branchId']
+            : (InputValidation::positiveId($branchRaw) ?? 0);
+        if ($branchId <= 0) {
+            Response::error('Valid branch ID is required.', 422);
+            return;
+        }
         // Two explicit contracts, never a silent default:
         //  (a) adjustment_type ADJUSTMENT_IN|ADJUSTMENT_OUT + quantity (>0)
         //  (b) new_stock = absolute branch stock to set (>=0)
-        $adjustmentType = strtoupper(trim((string)$request->body('adjustment_type', '')));
+        $adjustmentTypeRaw = $request->stringBody('adjustment_type', '');
+        $adjustmentType = $adjustmentTypeRaw !== null
+            ? strtoupper(trim($adjustmentTypeRaw)) : '__INVALID__';
         $quantityRaw = $request->body('quantity');
         $newStockRaw = $request->body('new_stock');
 
@@ -229,7 +251,8 @@ class InventoryController
             Response::error('adjustment_type must be ADJUSTMENT_IN or ADJUSTMENT_OUT.', 422);
             return;
         }
-        if ($adjustmentType !== '' && ($quantityRaw === null || !is_numeric($quantityRaw) || (float)$quantityRaw <= 0)) {
+        if ($adjustmentType !== '' && ($quantityRaw === null || !is_numeric($quantityRaw)
+            || !is_finite((float)$quantityRaw) || (float)$quantityRaw <= 0)) {
             Response::error('Quantity greater than zero is required for adjustment.', 422);
             return;
         }
@@ -237,7 +260,8 @@ class InventoryController
             Response::error('Provide adjustment_type with quantity, or new_stock to set absolute stock.', 422);
             return;
         }
-        if ($newStockRaw !== null && (!is_numeric($newStockRaw) || (float)$newStockRaw < 0)) {
+        if ($newStockRaw !== null && (!is_numeric($newStockRaw)
+            || !is_finite((float)$newStockRaw) || (float)$newStockRaw < 0)) {
             Response::error('new_stock cannot be negative.', 422);
             return;
         }
@@ -248,6 +272,17 @@ class InventoryController
             if ($qtyValue !== null && is_numeric($qtyValue)
                 && abs((float)$qtyValue - round((float)$qtyValue, 2)) > 0.0000001) {
                 Response::error('Stock quantities can have at most 2 decimal places.', 422);
+                return;
+            }
+        }
+
+        foreach (['retail_selling_price', 'wholesale_selling_price'] as $priceField) {
+            $priceRaw = $request->body($priceField);
+            if ($priceRaw !== null && $priceRaw !== ''
+                && (!is_numeric($priceRaw) || !is_finite((float)$priceRaw)
+                    || (float)$priceRaw < 0
+                    || abs((float)$priceRaw - round((float)$priceRaw, 2)) > 0.0000001)) {
+                Response::error('Adjustment batch selling prices must be numbers of 0 or more with at most 2 decimal places.', 422);
                 return;
             }
         }
@@ -282,7 +317,7 @@ class InventoryController
             // sale) serialize instead of both computing from a stale
             // unlocked value and overwriting each other.
             $prodStmt = $pdo->prepare(
-                "SELECT id, name, sku, purchase_price, selling_price, wholesale_price, current_stock
+                "SELECT id, name, sku, purchase_price, selling_price, wholesale_price, current_stock, minimum_stock
                  FROM products WHERE id = ? FOR UPDATE"
             );
             $prodStmt->execute([$productId]);
@@ -292,9 +327,10 @@ class InventoryController
                 Response::error('Product not found.', 404);
                 return;
             }
-            $branchStmt = $pdo->prepare("SELECT id FROM branches WHERE id = ? FOR UPDATE");
+            $branchStmt = $pdo->prepare("SELECT id, name, status FROM branches WHERE id = ? FOR UPDATE");
             $branchStmt->execute([$branchId]);
-            if (!$branchStmt->fetchColumn()) {
+            $branchRow = $branchStmt->fetch(PDO::FETCH_ASSOC);
+            if (!$branchRow) {
                 Database::rollBack();
                 Response::error('Branch not found.', 422);
                 return;
@@ -321,6 +357,21 @@ class InventoryController
             }
 
             $difference = round($newStock - $currentBranchStock, 2);
+            // L-12/L-13: stock cannot be increased into an
+            // INACTIVE branch (it would be trapped there:
+            // deactivation with stock is blocked and transfers
+            // require ACTIVE branches). Decreasing/zeroing an
+            // inactive branch stays allowed so it can be cleaned
+            // up. Reactivate the branch to add stock.
+            if ($difference > 0.001 && $branchRow['status'] !== 'ACTIVE') {
+                Database::rollBack();
+                Response::error(
+                    "Branch #{$branchId} ({$branchRow['name']}) is INACTIVE, so stock cannot be added there. "
+                    . 'Reactivate the branch first, then adjust. Nothing was changed.',
+                    422
+                );
+                return;
+            }
             $payload = [
                 'product_id'   => $productId,
                 'branch_id'    => $branchId,
@@ -340,12 +391,14 @@ class InventoryController
 
             $txType = ($difference > 0) ? 'ADJUSTMENT_IN' : 'ADJUSTMENT_OUT';
 
-            // Update branch stock
+            // Update branch stock. L-13: a row created here
+            // inherits the product threshold (0 stays 0), not a
+            // hard-coded 5.
             $pdo->prepare("
                 INSERT INTO branch_stocks (branch_id, product_id, current_stock, minimum_stock)
-                VALUES (?, ?, ?, 5.00)
+                VALUES (?, ?, ?, ?)
                 ON DUPLICATE KEY UPDATE current_stock = VALUES(current_stock)
-            ")->execute([$branchId, $productId, $newStock]);
+            ")->execute([$branchId, $productId, $newStock, (float)($product['minimum_stock'] ?? 5)]);
 
             // Update product global stock
             $pdo->prepare("UPDATE products SET current_stock = current_stock + ? WHERE id = ?")
@@ -373,7 +426,7 @@ class InventoryController
             // (ReportsController) values the gain/loss from it, so
             // OUT carries the actual FIFO cost depleted, not the
             // latest purchase price.
-            $txUnitCost = (float)$product['purchase_price'];
+            $txUnitCost = round((float)$product['purchase_price'], 4);
             if ($batchDelta > 0.001) {
                 $adjRetail = $request->body('retail_selling_price') !== null
                     && (float)$request->body('retail_selling_price') > 0
@@ -419,11 +472,14 @@ class InventoryController
                         (float)$b['retail_selling_price'], $newRem,
                     ]);
                     $depletedQty = round($depletedQty + $take, 2);
-                    $depletedValue = round($depletedValue + $take * (float)$b['unit_cost'], 2);
+                    // L-13: accumulate at full precision; rounding
+                    // each slice to 2dp drifted the unit cost.
+                    $depletedValue += $take * (float)$b['unit_cost'];
                     $toDeplete = round($toDeplete - $take, 2);
                 }
                 if ($difference < 0 && $depletedQty > 0.001) {
-                    $txUnitCost = round($depletedValue / $depletedQty, 2);
+                    // unit_cost is DECIMAL(14,4): keep 4dp.
+                    $txUnitCost = round($depletedValue / $depletedQty, 4);
                 }
             }
 

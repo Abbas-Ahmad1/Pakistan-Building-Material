@@ -79,8 +79,8 @@ php-backend/
 5. Set a random `SETUP_TOKEN` of at least 32 characters in `.env` first
    (SEC-01 fail closed: outside `APP_ENV=local`, setup is disabled with
    a clear error while the token is unset or too short). Then open the
-   app and create the first administrator via the one-time setup form,
-   entering the token. There are no default credentials; setup disables
+   app and create the first administrator via the one-time setup form
+   (password: at least 10 characters), entering the token. There are no default credentials; setup disables
    itself once any user exists — remove/rotate `SETUP_TOKEN` afterwards.
    Create cashier accounts from Users Management.
 6. If migrating from SQLite (CLI only; never expose migrate.php on the web), run `php migrate.php` via command line.

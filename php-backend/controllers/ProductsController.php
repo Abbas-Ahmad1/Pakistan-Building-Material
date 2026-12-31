@@ -6,6 +6,7 @@ namespace App\Controllers;
 use App\Core\Auth;
 use App\Core\Database;
 use App\Core\Idempotency;
+use App\Core\InputValidation;
 use App\Core\ImageUrl;
 use App\Core\InventoryBatchHelper;
 use App\Core\Request;
@@ -46,6 +47,143 @@ class ProductsController
     }
 
     /**
+     * L-13: strict non-negative decimal field. Returns null for
+     * bool/array/object, non-numeric text ('100abc'), INF/NAN, a
+     * negative value, more than $decimals decimal places, or a
+     * value beyond the column maximum, so the caller answers a
+     * clear 422 instead of the old (float) cast silently storing
+     * 0 / a truncated value, or the database answering 500.
+     * Absent/null/'' is the caller's default decision, not here.
+     */
+    private static function decimalField(mixed $value, int $decimals, float $max): ?float
+    {
+        if (is_int($value) || is_float($value)) {
+            if (!is_finite((float)$value)) {
+                return null;
+            }
+            $number = (float)$value;
+            if (abs($number - round($number, $decimals)) > 0.0000001) {
+                return null;
+            }
+        } elseif (is_string($value)
+            && preg_match('/^[0-9]{1,12}(?:\.[0-9]{1,' . $decimals . '})?$/', trim($value)) === 1) {
+            $number = (float)trim($value);
+        } else {
+            return null;
+        }
+        return ($number >= 0 && $number <= $max) ? round($number, $decimals) : null;
+    }
+
+    /**
+     * Optional foreign-key id: [true, null] for absent/null/''/0
+     * (the form sends null or '' for "none"), [true, id] for a
+     * positive id, [false, null] for anything else ('abc', -1,
+     * 1.5, array) so the caller 422s instead of an FK 500.
+     *
+     * @return array{0: bool, 1: ?int}
+     */
+    private static function optionalId(mixed $value): array
+    {
+        if ($value === null || $value === '' || $value === 0 || $value === '0') {
+            return [true, null];
+        }
+        $id = InputValidation::positiveId($value);
+        return $id !== null ? [true, $id] : [false, null];
+    }
+
+    /**
+     * L-13: category / subcategory / supplier must exist, and a
+     * subcategory must belong to the chosen category. Before,
+     * a mismatched pair (or a non-existent id) was stored as-is
+     * or failed on the FK as a 500. Returns an English error
+     * message, or null when the combination is valid.
+     */
+    private static function catalogRefError(
+        PDO $pdo, int $categoryId, ?int $subcategoryId, ?int $supplierId
+    ): ?string {
+        $stmt = $pdo->prepare("SELECT id FROM categories WHERE id = ?");
+        $stmt->execute([$categoryId]);
+        if (!$stmt->fetchColumn()) {
+            return 'Selected category does not exist.';
+        }
+        if ($subcategoryId !== null) {
+            $stmt = $pdo->prepare("SELECT category_id FROM subcategories WHERE id = ?");
+            $stmt->execute([$subcategoryId]);
+            $subCategoryId = $stmt->fetchColumn();
+            if ($subCategoryId === false) {
+                return 'Selected subcategory does not exist.';
+            }
+            if ((int)$subCategoryId !== $categoryId) {
+                return 'Selected subcategory does not belong to the selected category. '
+                    . 'Choose a subcategory of that category, or change the category.';
+            }
+        }
+        if ($supplierId !== null) {
+            $stmt = $pdo->prepare("SELECT id FROM suppliers WHERE id = ?");
+            $stmt->execute([$supplierId]);
+            if (!$stmt->fetchColumn()) {
+                return 'Selected supplier does not exist.';
+            }
+        }
+        return null;
+    }
+
+    /**
+     * L-13: SKU/barcode uniqueness plus the ambiguity guard.
+     * POS search matches barcode first, then SKU, so a barcode
+     * equal to another product's SKU (or a SKU equal to another
+     * product's barcode, or a product whose own SKU equals its
+     * barcode) makes a scan resolve to the wrong product.
+     * Comparisons use the column collation (case-insensitive),
+     * matching search. $enforceAmbiguity is false on update when
+     * neither value changed, so a legacy cross-match does not
+     * trap unrelated edits; fixing either value re-enables it.
+     * Returns [message, httpCode] or null when clean.
+     *
+     * @return array{0: string, 1: int}|null
+     */
+    private static function skuBarcodeError(
+        PDO $pdo, string $sku, ?string $barcode,
+        ?int $excludeId, bool $enforceAmbiguity
+    ): ?array {
+        if ($enforceAmbiguity && $barcode !== null
+            && strcasecmp($sku, $barcode) === 0) {
+            return ['SKU and barcode cannot be the same value; a POS scan would be ambiguous. '
+                . 'Use a different barcode, or leave the barcode empty.', 422];
+        }
+        $excludeSql = $excludeId !== null ? ' AND id != ?' : '';
+        $excludeBind = $excludeId !== null ? [$excludeId] : [];
+        $checks = [
+            ["SELECT id FROM products WHERE sku = ?{$excludeSql}",
+                array_merge([$sku], $excludeBind),
+                'A product with this SKU already exists.'],
+        ];
+        if ($barcode !== null) {
+            $checks[] = ["SELECT id FROM products WHERE barcode = ?{$excludeSql}",
+                array_merge([$barcode], $excludeBind),
+                'A product with this Barcode already exists.'];
+            if ($enforceAmbiguity) {
+                $checks[] = ["SELECT id FROM products WHERE sku = ?{$excludeSql}",
+                    array_merge([$barcode], $excludeBind),
+                    'This barcode is already used as another product\'s SKU; a POS scan would be ambiguous. '
+                    . 'Use a different barcode.'];
+                $checks[] = ["SELECT id FROM products WHERE barcode = ?{$excludeSql}",
+                    array_merge([$sku], $excludeBind),
+                    'This SKU is already used as another product\'s barcode; a POS scan would be ambiguous. '
+                    . 'Use a different SKU.'];
+            }
+        }
+        foreach ($checks as [$sql, $bind, $message]) {
+            $stmt = $pdo->prepare($sql);
+            $stmt->execute($bind);
+            if ($stmt->fetchColumn()) {
+                return [$message, 409];
+            }
+        }
+        return null;
+    }
+
+    /**
      * GET /api/products
      */
     public function index(Request $request, array $params = []): void
@@ -75,9 +213,12 @@ class ProductsController
         // caller sends them. POS/catalog callers that send no limit
         // still receive the whole catalog, as before; paged callers
         // (Inventory/Products) get a top-level `total` either way.
+        // L-16: default bound 1000 (existing max) so no caller can
+        // pull an unbounded catalog; total still reports full count
+        // and paged callers pass limit/offset as before.
         $rawLimit = $request->query('limit');
         $limit = ($rawLimit === null || $rawLimit === '')
-            ? null
+            ? 1000
             : max(1, min(1000, (int)$rawLimit));
         $offset = max(0, (int)($request->query('offset', 0)));
 
@@ -525,9 +666,36 @@ class ProductsController
             Idempotency::replayRecord($record, 'Product already created. Returning the original product.');
         }
 
-        $name = trim((string)$request->body('name', ''));
-        $sku = trim((string)$request->body('sku', ''));
-        $categoryId = (int)$request->body('category_id', 0);
+        // L-13: strict field validation (types, lengths,
+        // negatives, decimal places, column maxima) with clear
+        // English 422s. The old (string)/(int)/(float) casts
+        // silently turned arrays into "Array", 'abc' prices into
+        // 0 and over-length text into a database 500. Absent,
+        // null or '' numeric fields keep their old defaults.
+        $name = InputValidation::text($request, 'name', 255);
+        $sku = InputValidation::text($request, 'sku', 100);
+        $barcode = InputValidation::text($request, 'barcode', 100);
+        $brand = InputValidation::text($request, 'brand', 100);
+        $description = InputValidation::text($request, 'description', 20000);
+        if ($name === null || $sku === null || $barcode === null
+            || $brand === null || $description === null) {
+            Response::error('Product name (max 255 characters), SKU and barcode (max 100), brand (max 100) and description (max 20000) must be plain text within those lengths.', 422);
+            return;
+        }
+        $barcode = $barcode !== '' ? $barcode : null;
+        $brand = $brand !== '' ? $brand : null;
+        $description = $description !== '' ? $description : null;
+        $categoryId = InputValidation::positiveId($request->body('category_id'));
+        [$subOk, $subcategoryId] = self::optionalId($request->body('subcategory_id'));
+        [$supOk, $supplierId] = self::optionalId($request->body('supplier_id'));
+        if ($name === '' || $categoryId === null) {
+            Response::error('Product name and a valid category are required.', 422);
+            return;
+        }
+        if (!$subOk || !$supOk) {
+            Response::error('Subcategory and supplier must be valid ids, or empty for none.', 422);
+            return;
+        }
         // M-11: validate the unit server-side (the form's dropdown
         // is not a guarantee). Not supplied defaults to Piece; a
         // supplied unknown/empty/non-text unit is a 422. Accepted
@@ -538,49 +706,119 @@ class ProductsController
             Response::error(self::invalidUnitMessage(trim((string)$unitRaw)), 422);
             return;
         }
-        $sellingPrice = (float)$request->body('selling_price', 0);
+        // purchase_price is DECIMAL(14,4): a 4dp landed cost is
+        // legitimate and must not be rounded to the paisa.
+        $numericFields = [
+            // field => [decimals, max, default, label]
+            'purchase_price' => [4, 9999999999.9999, 0.0, 'Purchase price'],
+            'selling_price' => [2, 999999999999.99, 0.0, 'Selling price'],
+            'wholesale_price' => [2, 999999999999.99, 0.0, 'Wholesale price'],
+            'current_stock' => [2, 9999999999.99, 0.0, 'Opening stock'],
+            'minimum_stock' => [2, 9999999999.99, 5.0, 'Minimum stock'],
+            'markup_percentage' => [2, 999999.99, 0.0, 'Markup percentage'],
+            'margin_percentage' => [2, 999999.99, 0.0, 'Margin percentage'],
+        ];
+        $numbers = [];
+        foreach ($numericFields as $field => [$decimals, $max, $default, $label]) {
+            $raw = $request->body($field);
+            if ($raw === null || $raw === '') {
+                $numbers[$field] = $default;
+                continue;
+            }
+            $parsed = self::decimalField($raw, $decimals, $max);
+            if ($parsed === null) {
+                Response::error("{$label} must be a number of 0 or more with at most {$decimals} decimal places.", 422);
+                return;
+            }
+            $numbers[$field] = $parsed;
+        }
+        $purchasePrice = $numbers['purchase_price'];
+        $sellingPrice = $numbers['selling_price'];
+        $wholesalePrice = $numbers['wholesale_price'];
+        $initialStock = $numbers['current_stock'];
+        // L-13: an explicit minimum_stock of 0 stays 0 (no
+        // low-stock alert); only an absent field defaults to 5.
+        $minStock = $numbers['minimum_stock'];
+        $markupPercentage = $numbers['markup_percentage'];
+        $marginPercentage = $numbers['margin_percentage'];
 
-        if ($name === '' || $categoryId <= 0) {
-            Response::error('Product name and category are required.', 422);
+        $imageUrlRaw = $request->body('image_url', '');
+        if (!is_string($imageUrlRaw) && $imageUrlRaw !== null) {
+            Response::error('image_url must be a valid image URL.', 422);
             return;
         }
-
-        // Auto-generate SKU if not provided
-        if ($sku === '') {
-            $sku = 'PRD-' . strtoupper(substr(uniqid(), -6));
+        $imageUrl = trim((string)$imageUrlRaw) ?: null;
+        if ($imageUrl !== null && !ImageUrl::isValid($imageUrl)) {
+            Response::error('image_url must be an https URL or a same-site upload path.', 422);
+            return;
+        }
+        $statusRaw = $request->stringBody('status', 'active');
+        $status = $statusRaw !== null ? strtolower(trim($statusRaw)) : '';
+        if (!in_array($status, ['active', 'inactive', 'discontinued'], true)) {
+            Response::error('Status must be active, inactive or discontinued.', 422);
+            return;
+        }
+        $showOnStorefront = self::parseStorefrontFlag($request->body('show_on_storefront'));
+        if ($showOnStorefront === -1) {
+            Response::error('show_on_storefront must be true or false.', 422);
+            return;
+        }
+        $showOnStorefront = $showOnStorefront ?? 1;
+        $pricingModeRaw = $request->stringBody('pricing_mode', 'FIXED');
+        $pricingMode = $pricingModeRaw !== null
+            ? strtoupper(trim($pricingModeRaw)) : '';
+        if (!in_array($pricingMode, ['FIXED', 'MARKUP', 'MARGIN'], true)) {
+            Response::error('Pricing mode must be FIXED, MARKUP or MARGIN.', 422);
+            return;
+        }
+        $autoPriceUpdate = self::parseStorefrontFlag($request->body('auto_price_update'));
+        if ($autoPriceUpdate === -1) {
+            Response::error('auto_price_update must be true or false.', 422);
+            return;
+        }
+        $autoPriceUpdate = $autoPriceUpdate ?? 0;
+        if ($pricingMode === 'MARGIN' && $marginPercentage >= 100) {
+            Response::error('Target margin percentage must be strictly less than 100%.', 422);
+            return;
         }
 
         $pdo = Database::getConnection();
-
-        // Check uniqueness of SKU and barcode
-        $checkStmt = $pdo->prepare("SELECT id FROM products WHERE sku = ?");
-        $checkStmt->execute([$sku]);
-        if ($checkStmt->fetch()) {
-            Response::error('A product with this SKU already exists.', 409);
+        $refError = self::catalogRefError($pdo, $categoryId, $subcategoryId, $supplierId);
+        if ($refError !== null) {
+            Response::error($refError, 422);
             return;
         }
 
-        $barcode = trim((string)$request->body('barcode', '')) ?: null;
-        if ($barcode) {
-            $bcStmt = $pdo->prepare("SELECT id FROM products WHERE barcode = ?");
-            $bcStmt->execute([$barcode]);
-            if ($bcStmt->fetch()) {
-                Response::error('A product with this Barcode already exists.', 409);
+        // Auto-generate SKU if not provided; regenerate on the
+        // rare collision with an existing SKU or barcode instead
+        // of failing the create with a 409 the admin cannot fix.
+        if ($sku === '') {
+            for ($attempt = 0; $attempt < 10; $attempt++) {
+                $candidate = 'PRD-' . strtoupper(substr(uniqid(), -6));
+                if (self::skuBarcodeError($pdo, $candidate, null, null, true) === null) {
+                    $sku = $candidate;
+                    break;
+                }
+            }
+            if ($sku === '') {
+                Response::error('Unable to generate a unique SKU. Please enter a SKU manually.', 409);
                 return;
             }
         }
+        $skuBarcodeError = self::skuBarcodeError($pdo, $sku, $barcode, null, true);
+        if ($skuBarcodeError !== null) {
+            Response::error($skuBarcodeError[0], $skuBarcodeError[1]);
+            return;
+        }
 
-        $subcategoryId = $request->body('subcategory_id') ? (int)$request->body('subcategory_id') : null;
-        $supplierId = $request->body('supplier_id') ? (int)$request->body('supplier_id') : null;
-        $brand = trim((string)$request->body('brand', '')) ?: null;
-        $description = trim((string)$request->body('description', '')) ?: null;
-        $purchasePrice = (float)$request->body('purchase_price', 0);
-        $wholesalePrice = (float)$request->body('wholesale_price', 0);
-        $initialStock = (float)$request->body('current_stock', 0);
         // Stage F per-branch opening stock: optional opening_stock array
         // [{branch_id, quantity, unit_cost?}]. Legacy current_stock maps to
         // the session branch (never hard-coded branch 1).
         $openingStockInput = $request->body('opening_stock');
+        if ($openingStockInput !== null && !is_array($openingStockInput)) {
+            Response::error('Opening stock rows must be a list of objects with branch_id and quantity.', 422);
+            return;
+        }
         // F-16: opening rows are a LIST, not keyed by branch — two
         // rows for one branch (different costs/prices) each become
         // their own batch instead of the second silently
@@ -592,28 +830,31 @@ class ProductsController
                     Response::error('Opening stock rows must be objects with branch_id and quantity.', 422);
                     return;
                 }
-                $bId = (int)($row['branch_id'] ?? 0);
-                $qty = (float)($row['quantity'] ?? 0);
-                $cost = isset($row['unit_cost']) && $row['unit_cost'] !== ''
-                    ? (float)$row['unit_cost'] : null;
-                if ($bId <= 0 || $qty < 0 || ($cost !== null && $cost < 0)
-                    || abs($qty - round($qty, 2)) > 0.0000001) {
-                    Response::error('Opening stock needs a valid branch, quantity >= 0 with at most 2 decimal places and cost >= 0.', 422);
+                $bId = InputValidation::positiveId($row['branch_id'] ?? null);
+                $qty = self::decimalField($row['quantity'] ?? null, 2, 9999999999.99);
+                $costRaw = $row['unit_cost'] ?? null;
+                $cost = ($costRaw === null || $costRaw === '')
+                    ? null : self::decimalField($costRaw, 4, 9999999999.9999);
+                if ($bId === null || $qty === null
+                    || ($costRaw !== null && $costRaw !== '' && $cost === null)) {
+                    Response::error('Opening stock needs a valid branch, quantity of 0 or more with at most 2 decimal places and cost of 0 or more with at most 4 decimal places.', 422);
                     return;
                 }
-                $retailPrice = isset($row['retail_selling_price']) && $row['retail_selling_price'] !== ''
-                    ? (float)$row['retail_selling_price'] : null;
-                $wholesalePriceRow = isset($row['wholesale_selling_price']) && $row['wholesale_selling_price'] !== ''
-                    ? (float)$row['wholesale_selling_price'] : null;
-                if (($retailPrice !== null && $retailPrice < 0)
-                    || ($wholesalePriceRow !== null && $wholesalePriceRow < 0)) {
-                    Response::error('Opening stock batch selling prices cannot be negative.', 422);
+                $retailRaw = $row['retail_selling_price'] ?? null;
+                $retailPrice = ($retailRaw === null || $retailRaw === '')
+                    ? null : self::decimalField($retailRaw, 2, 999999999999.99);
+                $wholesaleRaw = $row['wholesale_selling_price'] ?? null;
+                $wholesalePriceRow = ($wholesaleRaw === null || $wholesaleRaw === '')
+                    ? null : self::decimalField($wholesaleRaw, 2, 999999999999.99);
+                if (($retailRaw !== null && $retailRaw !== '' && $retailPrice === null)
+                    || ($wholesaleRaw !== null && $wholesaleRaw !== '' && $wholesalePriceRow === null)) {
+                    Response::error('Opening stock batch selling prices must be numbers of 0 or more with at most 2 decimal places.', 422);
                     return;
                 }
                 if ($qty > 0) {
                     $openingRows[] = [
                         'branch_id' => $bId,
-                        'quantity' => round($qty, 2), 'unit_cost' => $cost,
+                        'quantity' => $qty, 'unit_cost' => $cost,
                         'retail_selling_price' => $retailPrice,
                         'wholesale_selling_price' => $wholesalePriceRow,
                     ];
@@ -623,13 +864,12 @@ class ProductsController
         } elseif ($initialStock > 0) {
             $openingRows[] = [
                 'branch_id' => (int)$session['branchId'],
-                'quantity' => round($initialStock, 2), 'unit_cost' => null,
+                'quantity' => $initialStock, 'unit_cost' => null,
                 'retail_selling_price' => null, 'wholesale_selling_price' => null,
             ];
-            $initialStock = round($initialStock, 2);
         }
-        if ($initialStock < 0 || abs($initialStock - round($initialStock, 2)) > 0.0000001) {
-            Response::error('Opening stock cannot be negative and can have at most 2 decimal places.', 422);
+        if ($initialStock > 9999999999.99) {
+            Response::error('Opening stock total is too large.', 422);
             return;
         }
         $openingByBranch = [];
@@ -637,53 +877,23 @@ class ProductsController
             $openingByBranch[$openingRow['branch_id']] =
                 round(($openingByBranch[$openingRow['branch_id']] ?? 0) + $openingRow['quantity'], 2);
         }
-        $minStock = (float)$request->body('minimum_stock', 5);
-        $imageUrlRaw = $request->body('image_url', '');
-        if (!is_string($imageUrlRaw) && $imageUrlRaw !== null) {
-            Response::error('image_url must be a valid image URL.', 422);
-            return;
-        }
-        $imageUrl = trim((string)$imageUrlRaw) ?: null;
-        if ($imageUrl !== null && !ImageUrl::isValid($imageUrl)) {
-            Response::error('image_url must be an https URL or a same-site upload path.', 422);
-            return;
-        }
-        $status = strtolower(trim((string)$request->body('status', 'active')));
-        if (!in_array($status, ['active', 'inactive', 'discontinued'], true)) {
-            Response::error('Status must be active, inactive or discontinued.', 422);
-            return;
-        }
-        $showOnStorefront = self::parseStorefrontFlag($request->body('show_on_storefront'));
-        if ($showOnStorefront === -1) {
-            Response::error('show_on_storefront must be true or false.', 422);
-            return;
-        }
-        $showOnStorefront = $showOnStorefront ?? 1;
-        $pricingMode = in_array($request->body('pricing_mode'), ['FIXED', 'MARKUP', 'MARGIN'], true) ? $request->body('pricing_mode') : 'FIXED';
-        $markupPercentage = (float)$request->body('markup_percentage', 0);
-        $marginPercentage = (float)$request->body('margin_percentage', 0);
-        $autoPriceUpdate = $request->body('auto_price_update') ? 1 : 0;
-
-        // Validation: price values must be non-negative
-        if ($purchasePrice < 0 || $sellingPrice < 0 || $wholesalePrice < 0) {
-            Response::error('Purchase price, selling price, and wholesale price cannot be negative.', 422);
-            return;
-        }
-
-        // Validation: Margin percentage cannot be 100% or greater
-        if ($pricingMode === 'MARGIN' && $marginPercentage >= 100) {
-            Response::error('Target margin percentage must be strictly less than 100%.', 422);
-            return;
-        }
-
-        if ($pricingMode === 'MARKUP' && $markupPercentage < 0) {
-            Response::error('Markup percentage cannot be negative.', 422);
-            return;
-        }
-
-        if ($pricingMode === 'MARGIN' && $marginPercentage < 0) {
-            Response::error('Margin percentage cannot be negative.', 422);
-            return;
+        // Opening stock may only land on an ACTIVE branch; check
+        // before the transaction so this is a clear 422, not the
+        // old in-transaction exception surfacing as a 500.
+        if ($openingByBranch !== []) {
+            $branchIds = array_keys($openingByBranch);
+            $placeholders = implode(',', array_fill(0, count($branchIds), '?'));
+            $activeStmt = $pdo->prepare(
+                "SELECT id FROM branches WHERE status = 'ACTIVE' AND id IN ({$placeholders})"
+            );
+            $activeStmt->execute($branchIds);
+            $activeIds = array_map('intval', $activeStmt->fetchAll(PDO::FETCH_COLUMN));
+            foreach ($branchIds as $bId) {
+                if (!in_array($bId, $activeIds, true)) {
+                    Response::error("Opening stock branch #{$bId} must exist and be ACTIVE.", 422);
+                    return;
+                }
+            }
         }
 
         // Auto-compute selling price on creation if markup/margin provided and selling_price <= 0
@@ -693,19 +903,25 @@ class ProductsController
             } elseif ($pricingMode === 'MARGIN' && $marginPercentage > 0 && $marginPercentage < 100) {
                 $sellingPrice = round($purchasePrice / (1 - ($marginPercentage / 100)), 2);
             }
+            if ($sellingPrice > 999999999999.99) {
+                Response::error('Calculated selling price is too large. Reduce the purchase price or percentage.', 422);
+                return;
+            }
         }
 
         // F-05: opening WAC is the quantity-weighted cost of the
         // opening rows (rows without a cost use purchase_price),
         // not blindly purchase_price when row costs differ.
-        $openingWac = $purchasePrice;
+        // L-13: kept at 4dp (the weighted_avg_cost column width);
+        // rounding to 2dp here drifted every later AVCO figure.
+        $openingWac = round($purchasePrice, 4);
         if ($initialStock > 0) {
             $openingValue = 0.0;
             foreach ($openingRows as $openingRow) {
                 $openingValue += $openingRow['quantity']
                     * ($openingRow['unit_cost'] ?? $purchasePrice);
             }
-            $openingWac = round($openingValue / $initialStock, 2);
+            $openingWac = round($openingValue / $initialStock, 4);
         }
 
         Database::beginTransaction();
@@ -736,18 +952,19 @@ class ProductsController
 
             $productId = (int)$pdo->lastInsertId();
 
-            // Initialize stock in branch_stocks for all active branches
-            $branches = $pdo->query("SELECT id FROM branches WHERE status = 'ACTIVE'")->fetchAll(PDO::FETCH_COLUMN);
+            // L-13: seed branch_stocks for ALL branches, INACTIVE
+            // included. Seeding only ACTIVE branches left a
+            // reactivated branch with no stock row for products
+            // created while it was inactive, so its threshold
+            // silently fell back / was recreated as 5 by the next
+            // transfer or adjustment. Opening stock itself was
+            // already restricted to ACTIVE branches above.
+            $branches = $pdo->query("SELECT id FROM branches")->fetchAll(PDO::FETCH_COLUMN);
             $bsInsert = $pdo->prepare("
                 INSERT INTO branch_stocks (branch_id, product_id, current_stock, minimum_stock)
                 VALUES (?, ?, ?, ?)
             ");
 
-            foreach (array_keys($openingByBranch) as $bId) {
-                if (!in_array($bId, array_map('intval', $branches), true)) {
-                    throw new \Exception('Opening stock branch must be an ACTIVE branch.');
-                }
-            }
             foreach ($branches as $bId) {
                 $stockForBranch = $openingByBranch[(int)$bId] ?? 0.00;
                 $bsInsert->execute([$bId, $productId, $stockForBranch, $minStock]);
@@ -820,6 +1037,10 @@ class ProductsController
                     Idempotency::replayRecord($record, 'Product already created. Returning the original product.');
                 }
             }
+            if ($e instanceof \PDOException && (string)$e->getCode() === '23000') {
+                Response::error('A product with this SKU or barcode already exists.', 409);
+                return;
+            }
             error_log("Failed to create product: " . $e->getMessage());
             Response::error('Unable to create product. Please verify inputs and try again.', 500);
         }
@@ -844,14 +1065,88 @@ class ProductsController
             return;
         }
 
-        $name = trim((string)$request->body('name', $prod['name']));
-        $sku = trim((string)$request->body('sku', $prod['sku']));
-        $barcode = trim((string)$request->body('barcode', (string)$prod['barcode'])) ?: null;
-        $categoryId = (int)$request->body('category_id', $prod['category_id']);
-        $subcategoryId = $request->body('subcategory_id') !== null ? (int)$request->body('subcategory_id') : $prod['subcategory_id'];
-        $supplierId = $request->body('supplier_id') !== null ? (int)$request->body('supplier_id') : $prod['supplier_id'];
-        $brand = $request->body('brand', $prod['brand']);
-        $description = $request->body('description', $prod['description']);
+        // L-13: strict field validation with clear English
+        // 422s, same rules as store(). Absent/null/'' fields keep
+        // the stored value (the edit form always sends the full
+        // product; partial API updates stay partial). Before,
+        // array/object values, over-length text, negative
+        // minimum_stock, a non-existent category/subcategory/
+        // supplier and a duplicate barcode all reached the
+        // database and surfaced as a 500, and 'abc' prices were
+        // silently cast to 0.
+        $textFields = [
+            // field => [max length, stored value, label]
+            'name' => [255, (string)$prod['name'], 'Product name'],
+            'sku' => [100, (string)$prod['sku'], 'SKU'],
+            'barcode' => [100, (string)($prod['barcode'] ?? ''), 'Barcode'],
+            'brand' => [100, (string)($prod['brand'] ?? ''), 'Brand'],
+            'description' => [20000, (string)($prod['description'] ?? ''), 'Description'],
+        ];
+        $texts = [];
+        foreach ($textFields as $field => [$maxLength, $stored, $label]) {
+            $raw = $request->body($field);
+            if ($raw === null) {
+                $texts[$field] = $stored;
+                continue;
+            }
+            // Type-check with a generous cap first: a legacy
+            // over-length description sent back unchanged must
+            // not trap the edit, but a changed value must fit.
+            $parsed = InputValidation::textValue($raw, 100000);
+            if ($parsed === null) {
+                Response::error("{$label} must be plain text.", 422);
+                return;
+            }
+            if ($parsed !== $stored && mb_strlen($parsed) > $maxLength) {
+                Response::error("{$label} must be {$maxLength} characters or less.", 422);
+                return;
+            }
+            $texts[$field] = $parsed;
+        }
+        $name = $texts['name'];
+        $sku = $texts['sku'];
+        $barcode = $texts['barcode'] !== '' ? $texts['barcode'] : null;
+        $brand = $texts['brand'] !== '' ? $texts['brand'] : null;
+        $description = $texts['description'] !== '' ? $texts['description'] : null;
+        if ($name === '' || $sku === '') {
+            Response::error('Product name and SKU are required and cannot be blank.', 422);
+            return;
+        }
+        $categoryRaw = $request->body('category_id');
+        $categoryId = ($categoryRaw === null || $categoryRaw === '')
+            ? (int)$prod['category_id']
+            : InputValidation::positiveId($categoryRaw);
+        if ($categoryId === null) {
+            Response::error('A valid category is required.', 422);
+            return;
+        }
+        // Subcategory/supplier: absent keeps the stored value;
+        // an explicit null/''/0 clears it (form sends null).
+        $subcategoryId = $prod['subcategory_id'] !== null
+            ? (int)$prod['subcategory_id'] : null;
+        if ($request->body('subcategory_id') !== null
+            || array_key_exists('subcategory_id', (array)$request->body())) {
+            [$subOk, $subcategoryId] = self::optionalId($request->body('subcategory_id'));
+            if (!$subOk) {
+                Response::error('Subcategory must be a valid id, or empty for none.', 422);
+                return;
+            }
+        }
+        $supplierId = $prod['supplier_id'] !== null
+            ? (int)$prod['supplier_id'] : null;
+        if ($request->body('supplier_id') !== null
+            || array_key_exists('supplier_id', (array)$request->body())) {
+            [$supOk, $supplierId] = self::optionalId($request->body('supplier_id'));
+            if (!$supOk) {
+                Response::error('Supplier must be a valid id, or empty for none.', 422);
+                return;
+            }
+        }
+        $refError = self::catalogRefError($pdo, $categoryId, $subcategoryId, $supplierId);
+        if ($refError !== null) {
+            Response::error($refError, 422);
+            return;
+        }
         // M-11: validate only a supplied, CHANGED unit. The edit
         // form always sends the unit, so an existing product with
         // a legacy unit outside the allowed list must stay
@@ -875,10 +1170,36 @@ class ProductsController
                 $unit = $canonical;
             }
         }
-        $purchasePrice = (float)$request->body('purchase_price', $prod['purchase_price']);
-        $sellingPrice = (float)$request->body('selling_price', $prod['selling_price']);
-        $wholesalePrice = (float)$request->body('wholesale_price', $prod['wholesale_price']);
-        $minStock = (float)$request->body('minimum_stock', $prod['minimum_stock']);
+        $numericFields = [
+            // field => [decimals, max, stored value, label]
+            'purchase_price' => [4, 9999999999.9999, (float)$prod['purchase_price'], 'Purchase price'],
+            'selling_price' => [2, 999999999999.99, (float)$prod['selling_price'], 'Selling price'],
+            'wholesale_price' => [2, 999999999999.99, (float)($prod['wholesale_price'] ?? 0), 'Wholesale price'],
+            'minimum_stock' => [2, 9999999999.99, (float)$prod['minimum_stock'], 'Minimum stock'],
+            'markup_percentage' => [2, 999999.99, (float)($prod['markup_percentage'] ?? 0), 'Markup percentage'],
+            'margin_percentage' => [2, 999999.99, (float)($prod['margin_percentage'] ?? 0), 'Margin percentage'],
+        ];
+        $numbers = [];
+        foreach ($numericFields as $field => [$decimals, $max, $stored, $label]) {
+            $raw = $request->body($field);
+            if ($raw === null || $raw === '') {
+                $numbers[$field] = $stored;
+                continue;
+            }
+            $parsed = self::decimalField($raw, $decimals, $max);
+            if ($parsed === null) {
+                Response::error("{$label} must be a number of 0 or more with at most {$decimals} decimal places.", 422);
+                return;
+            }
+            $numbers[$field] = $parsed;
+        }
+        $purchasePrice = $numbers['purchase_price'];
+        $sellingPrice = $numbers['selling_price'];
+        $wholesalePrice = $numbers['wholesale_price'];
+        // L-13: explicit 0 stays 0; absent keeps the stored value.
+        $minStock = $numbers['minimum_stock'];
+        $markupPercentage = $numbers['markup_percentage'];
+        $marginPercentage = $numbers['margin_percentage'];
         $imageUrlRaw = $request->body('image_url', $prod['image_url']);
         if (!is_string($imageUrlRaw) && $imageUrlRaw !== null) {
             Response::error('image_url must be a valid image URL.', 422);
@@ -893,42 +1214,61 @@ class ProductsController
             Response::error('image_url must be an https URL or a same-site upload path.', 422);
             return;
         }
-        $status = strtolower(trim((string)$request->body('status', $prod['status'])));
+        $statusRaw = $request->stringBody('status', (string)$prod['status']);
+        $status = $statusRaw !== null ? strtolower(trim($statusRaw)) : '';
         if (!in_array($status, ['active', 'inactive', 'discontinued'], true)) {
             Response::error('Status must be active, inactive or discontinued.', 422);
             return;
         }
-        $pricingMode = in_array($request->body('pricing_mode'), ['FIXED', 'MARKUP', 'MARGIN'], true) ? $request->body('pricing_mode') : ($prod['pricing_mode'] ?: 'FIXED');
-        $markupPercentage = $request->body('markup_percentage') !== null ? (float)$request->body('markup_percentage') : (float)($prod['markup_percentage'] ?? 0);
-        $marginPercentage = $request->body('margin_percentage') !== null ? (float)$request->body('margin_percentage') : (float)($prod['margin_percentage'] ?? 0);
-        $autoPriceUpdate = $request->body('auto_price_update') !== null ? ($request->body('auto_price_update') ? 1 : 0) : (int)($prod['auto_price_update'] ?? 0);
+        $pricingModeRaw = $request->body('pricing_mode') === null
+            ? (string)($prod['pricing_mode'] ?: 'FIXED')
+            : $request->stringBody('pricing_mode');
+        $pricingMode = $pricingModeRaw !== null
+            ? strtoupper(trim($pricingModeRaw)) : '';
+        if (!in_array($pricingMode, ['FIXED', 'MARKUP', 'MARGIN'], true)) {
+            Response::error('Pricing mode must be FIXED, MARKUP or MARGIN.', 422);
+            return;
+        }
+        $autoPriceUpdate = self::parseStorefrontFlag($request->body('auto_price_update'));
+        if ($autoPriceUpdate === -1) {
+            Response::error('auto_price_update must be true or false.', 422);
+            return;
+        }
+        $autoPriceUpdate = $autoPriceUpdate ?? (int)($prod['auto_price_update'] ?? 0);
         $showOnStorefront = self::parseStorefrontFlag($request->body('show_on_storefront'));
         if ($showOnStorefront === -1) {
             Response::error('show_on_storefront must be true or false.', 422);
             return;
         }
         $showOnStorefront = $showOnStorefront ?? (int)($prod['show_on_storefront'] ?? 1);
-
-        // Validation: price values must be non-negative
-        if ($purchasePrice < 0 || $sellingPrice < 0 || $wholesalePrice < 0) {
-            Response::error('Purchase price, selling price, and wholesale price cannot be negative.', 422);
-            return;
-        }
-
-        // Validation: Margin percentage cannot be 100% or greater (Cost / (1 - margin/100) would be division by zero or negative)
         if ($pricingMode === 'MARGIN' && $marginPercentage >= 100) {
             Response::error('Target margin percentage must be strictly less than 100%.', 422);
             return;
         }
-
-        if ($pricingMode === 'MARKUP' && $markupPercentage < 0) {
-            Response::error('Markup percentage cannot be negative.', 422);
+        $changeReason = InputValidation::text(
+            $request, 'change_reason', 1000, 'Manual product catalog update'
+        );
+        if ($changeReason === null) {
+            Response::error('Change reason must be plain text of 1000 characters or less.', 422);
             return;
         }
-
-        if ($pricingMode === 'MARGIN' && $marginPercentage < 0) {
-            Response::error('Margin percentage cannot be negative.', 422);
-            return;
+        // L-13 lost-update guard (opt-in, no migration needed:
+        // products.updated_at already exists). A client that
+        // read the product sends expected_updated_at back; if
+        // another admin saved in between, the update is a 409
+        // instead of silently overwriting their change. Clients
+        // that send nothing keep the old behaviour. Caveat:
+        // updated_at has one-second precision, so two saves in
+        // the same second cannot be told apart.
+        $expectedUpdatedAt = null;
+        $expectedRaw = $request->body('expected_updated_at');
+        if ($expectedRaw !== null && $expectedRaw !== '') {
+            if (!is_string($expectedRaw)
+                || preg_match('/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}$/', trim($expectedRaw)) !== 1) {
+                Response::error('expected_updated_at must be a timestamp like 2026-12-31 21:00:00, exactly as returned by the product read.', 422);
+                return;
+            }
+            $expectedUpdatedAt = str_replace('T', ' ', trim($expectedRaw));
         }
 
         // Dynamic formula calculation if selling price is not explicitly set or when using dynamic pricing
@@ -936,29 +1276,49 @@ class ProductsController
             if ($pricingMode === 'MARKUP' && $markupPercentage > 0) {
                 // If selling price was unchanged or user is applying the markup mode
                 $calculatedSelling = round($purchasePrice * (1 + ($markupPercentage / 100)), 2);
-                if ($sellingPrice <= 0 || ($request->body('selling_price') === null && (float)$prod['purchase_price'] != $purchasePrice)) {
+                if ($sellingPrice <= 0 || (($request->body('selling_price') === null || $request->body('selling_price') === '') && (float)$prod['purchase_price'] != $purchasePrice)) {
                     $sellingPrice = $calculatedSelling;
                 }
             } elseif ($pricingMode === 'MARGIN' && $marginPercentage > 0 && $marginPercentage < 100) {
                 $calculatedSelling = round($purchasePrice / (1 - ($marginPercentage / 100)), 2);
-                if ($sellingPrice <= 0 || ($request->body('selling_price') === null && (float)$prod['purchase_price'] != $purchasePrice)) {
+                if ($sellingPrice <= 0 || (($request->body('selling_price') === null || $request->body('selling_price') === '') && (float)$prod['purchase_price'] != $purchasePrice)) {
                     $sellingPrice = $calculatedSelling;
                 }
             }
         }
 
-        // Check SKU uniqueness
-        $skuCheck = $pdo->prepare("SELECT id FROM products WHERE sku = ? AND id != ?");
-        $skuCheck->execute([$sku, $id]);
-        if ($skuCheck->fetch()) {
-            Response::error('Another product with this SKU already exists.', 409);
+        if ($sellingPrice > 999999999999.99) {
+            Response::error('Calculated selling price is too large. Reduce the purchase price or percentage.', 422);
+            return;
+        }
+
+        // SKU/barcode uniqueness + ambiguity guard (L-13). The
+        // ambiguity part only bites when SKU or barcode actually
+        // changed, so a legacy cross-match does not trap
+        // unrelated edits.
+        $skuBarcodeChanged = strcasecmp($sku, (string)$prod['sku']) !== 0
+            || strcasecmp((string)$barcode, (string)($prod['barcode'] ?? '')) !== 0;
+        $skuBarcodeError = self::skuBarcodeError(
+            $pdo, $sku, $barcode, $id, $skuBarcodeChanged
+        );
+        if ($skuBarcodeError !== null) {
+            $message = $skuBarcodeError[0];
+            if ($skuBarcodeError[1] === 409
+                && str_contains($message, 'this SKU already exists')) {
+                $message = 'Another product with this SKU already exists.';
+            } elseif ($skuBarcodeError[1] === 409
+                && str_contains($message, 'this Barcode already exists')) {
+                $message = 'Another product with this Barcode already exists.';
+            }
+            Response::error($message, $skuBarcodeError[1]);
             return;
         }
 
         $oldCost = (float)$prod['purchase_price'];
         $oldSelling = (float)$prod['selling_price'];
         $oldWholesale = (float)($prod['wholesale_price'] ?? 0);
-        $costChanged = abs($purchasePrice - $oldCost) > 0.001;
+        // 4dp cost: a 0.0005 change is a real cost change.
+        $costChanged = abs($purchasePrice - $oldCost) > 0.00005;
         $priceChanged = abs($sellingPrice - $oldSelling) > 0.001;
         $wholesaleChanged = abs($wholesalePrice - $oldWholesale) > 0.001;
 
@@ -982,12 +1342,23 @@ class ProductsController
         // decision (flagged in the batch report).
         Database::beginTransaction();
         try {
-            $lockStmt = $pdo->prepare("SELECT id, unit, current_stock FROM products WHERE id = ? FOR UPDATE");
+            $lockStmt = $pdo->prepare("SELECT id, unit, current_stock, updated_at FROM products WHERE id = ? FOR UPDATE");
             $lockStmt->execute([$id]);
             $lockedProd = $lockStmt->fetch(PDO::FETCH_ASSOC);
             if (!$lockedProd) {
                 Database::rollBack();
                 Response::error('Product not found.', 404);
+                return;
+            }
+            if ($expectedUpdatedAt !== null
+                && (string)$lockedProd['updated_at'] !== $expectedUpdatedAt) {
+                Database::rollBack();
+                Response::error(
+                    'This product was changed by someone else after you opened it '
+                    . "(last saved {$lockedProd['updated_at']}). Nothing was saved; "
+                    . 'reload the product, check the latest values, then apply your change again.',
+                    409
+                );
                 return;
             }
             // BIZ-10: the unit is locked once stock or any history
@@ -1041,21 +1412,44 @@ class ProductsController
                 $id
             ]);
 
-            // List/detail read COALESCE(branch_stocks.minimum_stock,
-            // products.minimum_stock), so the branch rows must follow
-            // the catalog threshold or the edit appears to revert.
-            $pdo->prepare("UPDATE branch_stocks SET minimum_stock = ? WHERE product_id = ?")
-                ->execute([$minStock, $id]);
+            // L-13 threshold handling. List/detail read
+            // COALESCE(branch_stocks.minimum_stock,
+            // products.minimum_stock), so branch rows that were
+            // following the old catalog threshold must follow the
+            // new one or the edit appears to revert. But the old
+            // blanket UPDATE overwrote every branch's own
+            // customized threshold. Now only rows still equal to
+            // the OLD catalog value follow; a branch set to a
+            // different value keeps it. The same statement seeds
+            // a missing row for every branch (e.g. one that was
+            // INACTIVE when the product was created) at zero
+            // stock with the new threshold, 0 included.
+            $pdo->prepare(
+                "INSERT INTO branch_stocks (branch_id, product_id, current_stock, minimum_stock)
+                 SELECT id, ?, 0, ? FROM branches
+                 ON DUPLICATE KEY UPDATE minimum_stock = IF(
+                     ABS(minimum_stock - ?) < 0.005,
+                     VALUES(minimum_stock), minimum_stock)"
+            )->execute([$id, $minStock, (float)$prod['minimum_stock']]);
 
             $batchesRepriced = 0;
             if ($priceChanged || $wholesaleChanged) {
-                // Retail follows a selling-price change; wholesale
-                // follows an explicit wholesale change, or mirrors
-                // retail when it was only mirroring the old retail
-                // price (same rule as bulk-price-update).
+                // L-13 batch-price flattening fix: only batches
+                // whose retail price was MIRRORING the old catalog
+                // selling price (equal, or unset 0.00) follow the
+                // new catalog price. A batch deliberately priced
+                // differently (e.g. an opening-stock row with its
+                // own price) keeps its price instead of being
+                // flattened to the catalog price. Wholesale keeps
+                // its existing rule: follows an explicit wholesale
+                // change, or mirrors retail when it was only
+                // mirroring the old retail price.
                 $batchUpd = $pdo->prepare(
                     "UPDATE inventory_batches
-                     SET retail_selling_price = CASE WHEN ? THEN ? ELSE retail_selling_price END,
+                     SET retail_selling_price = CASE
+                             WHEN ? AND (retail_selling_price <= 0
+                                  OR ABS(retail_selling_price - ?) < 0.005)
+                             THEN ? ELSE retail_selling_price END,
                          wholesale_selling_price = CASE
                              WHEN ? THEN ?
                              WHEN ? AND (wholesale_selling_price <= 0
@@ -1064,7 +1458,7 @@ class ProductsController
                      WHERE product_id = ? AND remaining_quantity > 0"
                 );
                 $batchUpd->execute([
-                    $priceChanged ? 1 : 0, $sellingPrice,
+                    $priceChanged ? 1 : 0, $oldSelling, $sellingPrice,
                     $wholesaleChanged ? 1 : 0,
                     $wholesalePrice > 0 ? $wholesalePrice : $sellingPrice,
                     $priceChanged ? 1 : 0, $oldSelling, $sellingPrice,
@@ -1087,7 +1481,7 @@ class ProductsController
             // Audit price or cost history if modified (strictly record only if changed)
             if ($costChanged || $priceChanged || $wholesaleChanged) {
                 $priceChangePercent = ($oldSelling > 0 && $priceChanged) ? round((($sellingPrice - $oldSelling) / $oldSelling) * 100, 2) : 0.0;
-                $reason = trim((string)$request->body('change_reason', 'Manual product catalog update'));
+                $reason = $changeReason;
                 $pdo->prepare("
                     INSERT INTO product_price_history (
                         product_id, branch_id, old_cost, new_cost, cost_change_percent,
@@ -1103,14 +1497,25 @@ class ProductsController
 
             Auth::logAudit($session['userId'], 'UPDATE_PRODUCT', 'Products', $id, "Updated product: {$name} ({$sku})" . ($batchesRepriced > 0 ? "; {$batchesRepriced} remaining batches repriced" : ''), $request->getClientIp());
 
+            $updatedAtStmt = $pdo->prepare("SELECT updated_at FROM products WHERE id = ?");
+            $updatedAtStmt->execute([$id]);
+            $newUpdatedAt = $updatedAtStmt->fetchColumn();
+
             Database::commit();
             Response::success(
-                ['batches_repriced' => $batchesRepriced],
+                [
+                    'batches_repriced' => $batchesRepriced,
+                    'updated_at' => $newUpdatedAt !== false ? (string)$newUpdatedAt : null,
+                ],
                 'Product updated successfully'
                     . ($batchesRepriced > 0 ? " ({$batchesRepriced} stock batches repriced)." : '')
             );
         } catch (\Throwable $e) {
             Database::rollBack();
+            if ($e instanceof \PDOException && (string)$e->getCode() === '23000') {
+                Response::error('Another product with this SKU or barcode already exists. Nothing was saved.', 409);
+                return;
+            }
             error_log("Failed to update product: " . $e->getMessage());
             Response::error('Unable to update product. Please verify inputs and try again.', 500);
         }
@@ -1243,10 +1648,28 @@ class ProductsController
         }
 
         $productIds = $request->body('product_ids', []);
+        // L-17: a non-array product_ids must never fall through to
+        // the category/supplier (potentially all-products) scope.
+        if ($productIds !== null && $productIds !== [] && !is_array($productIds)) {
+            Response::error('product_ids must be an array of product IDs.', 422);
+            return;
+        }
+        if (is_array($productIds)) {
+            foreach ($productIds as $pid) {
+                if (!is_numeric($pid) || (int)$pid <= 0) {
+                    Response::error('product_ids must contain only positive product IDs.', 422);
+                    return;
+                }
+            }
+        }
         $categoryId = $request->body('category_id');
         $supplierId = $request->body('supplier_id');
-        $reason = trim((string)$request->body('reason', 'Bulk price adjustment'))
-            ?: 'Bulk price adjustment';
+        $reason = InputValidation::text($request, 'reason', 1000, 'Bulk price adjustment');
+        if ($reason === null) {
+            Response::error('Reason must be plain text of 1000 characters or less.', 422);
+            return;
+        }
+        $reason = $reason !== '' ? $reason : 'Bulk price adjustment';
 
         $actionType = strtoupper(trim((string)(
             $request->body('action_type') ?? $request->body('adjustment_type', 'PERCENT')
@@ -1333,24 +1756,58 @@ class ProductsController
             $batchesUpdated = 0;
             $updStmt = $pdo->prepare("UPDATE products SET selling_price = ? WHERE id = ?");
             // POS prices come from the FIFO batches actually consumed
-            // (major 3), so a bulk price change must rewrite the
+            // (major 3), so a bulk price change must move the
             // remaining batches' retail price in the same transaction
             // or old stock keeps selling at the old price while the
-            // screen says "updated". A batch wholesale price that was
-            // only mirroring the old retail price (equal or unset)
-            // follows the new retail price; a real wholesale price is
-            // left alone. Depleted batches keep their historical price.
-            $batchUpdStmt = $pdo->prepare(
+            // screen says "updated".
+            //
+            // L-13 batch-price flattening fix: batches are no
+            // longer all flattened to the new catalog price. A
+            // percentage change scales each batch's own retail
+            // price by the same factor, a fixed-amount change adds
+            // the same delta to each batch, and RECALCULATE_FROM_COST
+            // only moves batches that were mirroring the old
+            // catalog price (equal or unset). A batch deliberately
+            // priced differently keeps its differential. A batch
+            // wholesale price that was only mirroring the old
+            // retail price (equal or unset) follows the new catalog
+            // price; a real wholesale price is left alone.
+            // Depleted batches keep their historical price.
+            $batchScaleStmt = $pdo->prepare(
                 "UPDATE inventory_batches
-                 SET retail_selling_price = ?,
+                 SET retail_selling_price = CASE
+                         WHEN retail_selling_price > 0
+                         THEN ROUND(retail_selling_price * ?, 2)
+                         ELSE ? END,
                      wholesale_selling_price = CASE
                          WHEN wholesale_selling_price <= 0
                            OR ABS(wholesale_selling_price - ?) < 0.005
                          THEN ? ELSE wholesale_selling_price END
-                 WHERE product_id = ? AND remaining_quantity > 0
-                   AND (ABS(retail_selling_price - ?) >= 0.005
-                        OR wholesale_selling_price <= 0
-                        OR ABS(wholesale_selling_price - ?) < 0.005)"
+                 WHERE product_id = ? AND remaining_quantity > 0"
+            );
+            $batchDeltaStmt = $pdo->prepare(
+                "UPDATE inventory_batches
+                 SET retail_selling_price = CASE
+                         WHEN retail_selling_price > 0
+                         THEN GREATEST(0, ROUND(retail_selling_price + ?, 2))
+                         ELSE ? END,
+                     wholesale_selling_price = CASE
+                         WHEN wholesale_selling_price <= 0
+                           OR ABS(wholesale_selling_price - ?) < 0.005
+                         THEN ? ELSE wholesale_selling_price END
+                 WHERE product_id = ? AND remaining_quantity > 0"
+            );
+            $batchMirrorStmt = $pdo->prepare(
+                "UPDATE inventory_batches
+                 SET retail_selling_price = CASE
+                         WHEN retail_selling_price <= 0
+                           OR ABS(retail_selling_price - ?) < 0.005
+                         THEN ? ELSE retail_selling_price END,
+                     wholesale_selling_price = CASE
+                         WHEN wholesale_selling_price <= 0
+                           OR ABS(wholesale_selling_price - ?) < 0.005
+                         THEN ? ELSE wholesale_selling_price END
+                 WHERE product_id = ? AND remaining_quantity > 0"
             );
             $histStmt = $pdo->prepare("
                 INSERT INTO product_price_history (
@@ -1397,13 +1854,28 @@ class ProductsController
                 }
 
                 if ($newPrice > 0) {
-                    // Sync remaining batches even when the catalog price
-                    // itself did not move (stale batch prices from
-                    // before this fix get corrected by re-running).
-                    $batchUpdStmt->execute([
-                        $newPrice, $oldPrice, $newPrice, $p['id'], $newPrice, $oldPrice,
-                    ]);
-                    $batchesUpdated += $batchUpdStmt->rowCount();
+                    if (in_array($actionType, ['PERCENTAGE_INCREASE', 'PERCENTAGE_DECREASE', 'PERCENT'], true)
+                        && $oldPrice > 0) {
+                        $batchScaleStmt->execute([
+                            $newPrice / $oldPrice, $newPrice,
+                            $oldPrice, $newPrice, $p['id'],
+                        ]);
+                        $batchesUpdated += $batchScaleStmt->rowCount();
+                    } elseif (in_array($actionType, ['FIXED_AMOUNT_ADD', 'FIXED_AMOUNT'], true)) {
+                        $batchDeltaStmt->execute([
+                            round($newPrice - $oldPrice, 2), $newPrice,
+                            $oldPrice, $newPrice, $p['id'],
+                        ]);
+                        $batchesUpdated += $batchDeltaStmt->rowCount();
+                    } else {
+                        // RECALCULATE_FROM_COST (or a percentage on
+                        // a zero catalog price): only mirroring
+                        // batches follow the recalculated price.
+                        $batchMirrorStmt->execute([
+                            $oldPrice, $newPrice, $oldPrice, $newPrice, $p['id'],
+                        ]);
+                        $batchesUpdated += $batchMirrorStmt->rowCount();
+                    }
                 }
                 if (abs($newPrice - $oldPrice) > 0.001 && $newPrice > 0) {
                     $updStmt->execute([$newPrice, $p['id']]);

@@ -38,6 +38,7 @@ import { CashDrawerModal } from '../components/pos/CashDrawerModal';
 import { useAuth } from '../context/AuthContext';
 import { useSettings } from '../context/SettingsContext';
 import { CASHIER_DISCOUNT_CAP_PERCENT, cashierDiscountCapRs } from '../utils/policy';
+import { formatMoney } from '../utils/format';
 
 // Cashier discount cap comes from utils/policy (FE-09, mirrors backend
 // Policy.php); re-exported for any existing importers.
@@ -72,12 +73,12 @@ function newIdempotencyKey(): string {
   return `pos-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}-${Math.random().toString(36).slice(2, 12)}`;
 }
 
-// Fractional-quantity input (e.g. 0.5 trolley of sand). Keeps the raw
-// text while typing so "0", "0." and "" are not forced back to 1 the
-// way Math.max(1, Number(...)) did; only a valid positive number is
-// committed to the cart, and an invalid/empty entry reverts on blur
-// instead of deleting the line. step 0.5 makes the spinner arrows
-// move in half units; typing any fraction (0.25) still works.
+// Fractional-quantity input (e.g. 0.5 trolley of sand, 1.250 kg).
+// Keeps the raw text while typing so "0", "0." and "" are not forced
+// back to 1 the way Math.max(1, Number(...)) did; only a valid number
+// (committed rounded to 3 decimal places, L-17) reaches the cart, and
+// an invalid/empty entry shows a message and reverts on blur instead
+// of deleting the line or silently doing nothing.
 const QuantityInput: React.FC<{
   value: number;
   onCommit: (qty: number) => void;
@@ -87,38 +88,54 @@ const QuantityInput: React.FC<{
 }> = ({ value, onCommit, className, ariaLabel, allowZero = false }) => {
   const [text, setText] = useState(String(value));
   const [focused, setFocused] = useState(false);
+  const [qtyError, setQtyError] = useState('');
   useEffect(() => {
     if (!focused) setText(String(value));
   }, [value, focused]);
   return (
-    <input
-      type="number"
-      inputMode="decimal"
-      step="0.5"
-      min="0"
-      aria-label={ariaLabel}
-      value={text}
-      onFocus={(e) => {
-        setFocused(true);
-        e.target.select();
-      }}
-      onChange={(e) => {
-        const raw = e.target.value;
-        setText(raw);
-        const n = Number(raw);
-        if (raw.trim() !== '' && Number.isFinite(n) && (allowZero ? n >= 0 : n > 0)) {
-          onCommit(Math.round(n * 1000) / 1000);
-        }
-      }}
-      onBlur={() => {
-        setFocused(false);
-        const n = Number(text);
-        if (text.trim() === '' || !Number.isFinite(n) || (allowZero ? n < 0 : n <= 0)) {
-          setText(String(value));
-        }
-      }}
-      className={className}
-    />
+    <span className="inline-flex flex-col items-stretch flex-1 min-w-0">
+      <input
+        type="number"
+        inputMode="decimal"
+        step="0.001"
+        min="0"
+        aria-label={ariaLabel}
+        aria-invalid={!!qtyError}
+        value={text}
+        onFocus={(e) => {
+          setFocused(true);
+          e.target.select();
+        }}
+        onChange={(e) => {
+          const raw = e.target.value;
+          setText(raw);
+          const n = Number(raw);
+          if (raw.trim() !== '' && Number.isFinite(n) && (allowZero ? n >= 0 : n > 0)) {
+            setQtyError('');
+            onCommit(Math.round(n * 1000) / 1000);
+          } else if (raw.trim() !== '') {
+            setQtyError(allowZero ? 'Enter 0 or more (up to 3 decimals).' : 'Enter a quantity above 0 (up to 3 decimals).');
+          } else {
+            setQtyError('');
+          }
+        }}
+        onBlur={() => {
+          setFocused(false);
+          const n = Number(text);
+          if (text.trim() === '' || !Number.isFinite(n) || (allowZero ? n < 0 : n <= 0)) {
+            setText(String(value));
+            setQtyError('');
+          } else {
+            // Show exactly what was committed (3dp), e.g. 1.2345 -> 1.235.
+            setText(String(Math.round(n * 1000) / 1000));
+          }
+        }}
+        className={qtyError ? `${className || ''} border-rose-500 ring-1 ring-rose-300` : className}
+      />
+      {qtyError && (
+        <span role="alert" className="mt-0.5 text-[10px] font-bold text-rose-700">{qtyError}</span>
+      )}
+    </span>
   );
 };
 
@@ -130,6 +147,12 @@ export const PosTerminal: React.FC = () => {
   const { user, branches, currentBranch, switchBranch } = useAuth();
   const { settings } = useSettings();
   const isAdmin = user?.role === 'ADMIN';
+  // L-17: one reading of the negative-stock setting for add-to-cart,
+  // the product cards and the over-stock warning.
+  const allowNegativeStock = (() => {
+    const v = (settings as any)?.allow_negative_stock;
+    return v === true || v === 'true' || v === 1 || v === '1';
+  })();
 
   // Products & Categories
   const [products, setProducts] = useState<Product[]>([]);
@@ -192,6 +215,9 @@ export const PosTerminal: React.FC = () => {
   // the first manual edit (reset on new bill / clear / branch switch /
   // explicit payment-method change).
   const [paidAmountTouched, setPaidAmountTouched] = useState(false);
+  // L-17: invalid checkout amounts (negative / not a number / huge)
+  // show inline instead of silently clamping to 0 or showing NaN/∞.
+  const [checkoutInputError, setCheckoutInputError] = useState('');
   // Audit item 19: batch quote-price refresh state. A failed refresh
   // means on-screen prices may be stale: warn visibly and block
   // checkout/estimate until a refresh succeeds.
@@ -539,7 +565,7 @@ export const PosTerminal: React.FC = () => {
         setErrorMsg(null);
         return true;
       }
-      setErrorMsg(`'${product.name}' is out of stock and was not added to the cart.`);
+      // addToCart already set the clear out-of-stock message.
       return true; // recognised product; do not fall through to invoice
     };
 
@@ -599,9 +625,8 @@ export const PosTerminal: React.FC = () => {
     if (addToCart(exact)) {
       setScanNotice(`Added to cart: ${exact.name}`);
       setErrorMsg(null);
-    } else {
-      setErrorMsg(`'${exact.name}' is out of stock and was not added to the cart.`);
     }
+    // else: addToCart already set the clear out-of-stock message.
   };
 
   // Keyboard-wedge scanner: a gun "types" the code in a burst ending
@@ -759,8 +784,17 @@ export const PosTerminal: React.FC = () => {
   // Add product to cart. Returns false when out of stock so scan
   // handlers can tell the cashier instead of silently doing nothing.
   const addToCart = (product: Product): boolean => {
-    if (product.current_stock <= 0) {
+    if (product.current_stock <= 0 && !allowNegativeStock) {
+      setErrorMsg(
+        `'${product.name}' is out of stock (${Math.max(0, Number(product.current_stock) || 0)} ${product.unit} available) and was not added to the cart. ` +
+        'To bill without stock, an ADMIN must turn on "Allow Negative Stock" in Store Settings.'
+      );
       return false;
+    }
+    if (product.current_stock <= 0 && allowNegativeStock) {
+      setScanNotice(
+        `'${product.name}' has no stock — added anyway because negative stock is allowed. Stock will go below zero after this bill.`
+      );
     }
 
     setCart((prev) => {
@@ -1043,8 +1077,10 @@ export const PosTerminal: React.FC = () => {
   // larger than the goods subtotal (or negative) would silently make
   // the bill free/negative; the server cap is the backstop, not the UX.
   const discountValidationError = (): string | null => {
-    const discount = Number(orderDiscount) || 0;
-    if (!Number.isFinite(discount) || discount < 0) return 'Discount cannot be negative.';
+    const discount = Number(orderDiscount);
+    if (!Number.isFinite(discount) || discount < 0) return 'Discount must be a valid amount of Rs. 0 or more.';
+    const fee = Number(loadingFee);
+    if (!Number.isFinite(fee) || fee < 0) return 'Loading / unloading fee must be a valid amount of Rs. 0 or more.';
     if (discount > cartSubtotal + 0.005)
       return `Discount (Rs. ${discount.toLocaleString()}) cannot exceed the goods subtotal (Rs. ${cartSubtotal.toLocaleString()}).`;
     if (cart.some((item) => !(item.quantity > 0) || !(item.unitPrice >= 0) || item.discount < 0))
@@ -1085,9 +1121,8 @@ export const PosTerminal: React.FC = () => {
   // inline as soon as quantity passes stock, long before checkout
   // (checkout still blocks with the same figures via aggregateStockError).
   const overStockByProduct = useMemo(() => {
-    const allowNegative = (settings as any)?.allow_negative_stock;
     const map = new Map<number, { name: string; qty: number; stock: number; unit: string }>();
-    if (allowNegative === true || allowNegative === 'true' || allowNegative === 1 || allowNegative === '1') return map;
+    if (allowNegativeStock) return map;
     const qtyByProduct = new Map<number, { name: string; qty: number; stock: number; unit: string }>();
     for (const item of cart) {
       const cur = qtyByProduct.get(item.product.id) || {
@@ -1100,7 +1135,7 @@ export const PosTerminal: React.FC = () => {
       if (entry.qty > entry.stock) map.set(productId, entry);
     }
     return map;
-  }, [cart, settings]);
+  }, [cart, allowNegativeStock]);
 
   const aggregateStockError = (): string | null => {
     for (const entry of overStockByProduct.values()) {
@@ -1237,6 +1272,23 @@ export const PosTerminal: React.FC = () => {
     setPaidAmount(value);
   };
 
+  // Discount / loading-fee inputs keep numeric state, but an invalid
+  // entry is reported and never committed (no NaN/Infinity totals).
+  const handleMoneyInput = (
+    raw: string,
+    label: string,
+    commit: (n: number) => void
+  ) => {
+    if (raw.trim() === '') { setCheckoutInputError(''); commit(0); return; }
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n < 0) {
+      setCheckoutInputError(`${label} must be a valid amount of Rs. 0 or more.`);
+      return;
+    }
+    setCheckoutInputError('');
+    commit(Math.round(n * 100) / 100);
+  };
+
   // Explicit payment-method change re-arms auto-fill for the new method
   // (e.g. Khata/Credit goes back to 0, Cash to the grand total).
   const handlePaymentMethodChange = (method: 'Cash' | 'Credit' | 'Bank Transfer' | 'Card') => {
@@ -1274,7 +1326,9 @@ export const PosTerminal: React.FC = () => {
   // paidAmount input is the cash tendered by the customer. The bill is
   // paid only up to the grand total; the rest is change returned and
   // never enters the drawer count.
-  const numPaid = Number(paidAmount) || 0;
+  const paidAmountInvalid =
+    paidAmount.trim() !== '' && (!Number.isFinite(Number(paidAmount)) || Number(paidAmount) < 0);
+  const numPaid = paidAmountInvalid ? 0 : Number(paidAmount) || 0;
   const paidForBill = Math.min(numPaid, grandTotal);
   const changeToReturn = paymentMethod === 'Cash' ? Math.max(0, Math.round((numPaid - grandTotal) * 100) / 100) : 0;
   const remainingDue = Math.max(0, Math.round((grandTotal - paidForBill) * 100) / 100);
@@ -1390,8 +1444,12 @@ export const PosTerminal: React.FC = () => {
       setErrorMsg(discountError);
       return;
     }
-    if (!Number.isFinite(numPaid) || numPaid < 0) {
-      setErrorMsg('Paid amount cannot be negative.');
+    if (paidAmountInvalid) {
+      setErrorMsg('Cash received must be a valid amount of Rs. 0 or more. Please correct it and try again.');
+      return;
+    }
+    if (checkoutInputError) {
+      setErrorMsg(checkoutInputError);
       return;
     }
     if (discountOverCashierCap) {
@@ -1614,6 +1672,10 @@ export const PosTerminal: React.FC = () => {
     const discountError = discountValidationError();
     if (discountError) {
       setErrorMsg(discountError);
+      return;
+    }
+    if (checkoutInputError) {
+      setErrorMsg(checkoutInputError);
       return;
     }
     if (discountOverCashierCap) {
@@ -2113,16 +2175,18 @@ export const PosTerminal: React.FC = () => {
               {filteredProducts.map((product) => {
                 const inCart = cart.find((i) => i.product.id === product.id);
                 const isOutOfStock = product.current_stock <= 0;
+                const blockedOutOfStock = isOutOfStock && !allowNegativeStock;
                 const isLowStock = !isOutOfStock && product.current_stock <= product.minimum_stock;
 
                 return (
                   <button
                     key={product.id}
                     type="button"
-                    disabled={isOutOfStock}
+                    disabled={blockedOutOfStock}
+                    title={blockedOutOfStock ? 'Out of stock — negative stock is off in Store Settings' : isOutOfStock ? 'No stock — can still be billed, stock will go negative' : undefined}
                     onClick={() => addToCart(product)}
                     className={`relative p-3 rounded-xl border text-left flex flex-col justify-between transition-all duration-150 ${
-                      isOutOfStock
+                      blockedOutOfStock
                         ? 'bg-stone-100 border-stone-200 opacity-60 cursor-not-allowed'
                         : inCart
                         ? 'bg-amber-50/50 border-amber-400 shadow-sm ring-1 ring-amber-400'
@@ -2177,7 +2241,7 @@ export const PosTerminal: React.FC = () => {
                               : 'bg-emerald-50 text-emerald-700'
                           }`}
                         >
-                          {isOutOfStock ? '0 Left' : `${product.current_stock} ${product.unit}`}
+                          {isOutOfStock ? (allowNegativeStock ? '0 Left — bill anyway' : '0 Left') : `${product.current_stock} ${product.unit}`}
                         </span>
                       </div>
                     </div>
@@ -2717,7 +2781,7 @@ export const PosTerminal: React.FC = () => {
             <div className="space-y-2 text-xs text-stone-600 bg-stone-50 p-3 rounded-xl border border-stone-200">
               <div className="flex justify-between">
                 <span>Subtotal ({cart.length} items):</span>
-                <span className="font-semibold text-stone-900">Rs. {cartSubtotal.toLocaleString()}</span>
+                <span className="font-semibold text-stone-900">Rs. {formatMoney(cartSubtotal)}</span>
               </div>
 
               <div className="flex items-center justify-between">
@@ -2725,10 +2789,14 @@ export const PosTerminal: React.FC = () => {
                 <input
                   type="number"
                   min="0"
+                  step="0.01"
+                  inputMode="decimal"
+                  aria-label="Order discount (Rs.)"
+                  aria-invalid={!!checkoutInputError}
                   max={isAdmin ? undefined : cashierDiscountCap}
                   placeholder="0"
                   value={orderDiscount || ''}
-                  onChange={(e) => setOrderDiscount(Math.max(0, Number(e.target.value)))}
+                  onChange={(e) => handleMoneyInput(e.target.value, 'Order discount', setOrderDiscount)}
                   className={`w-28 text-right px-2.5 py-1 text-xs font-bold border rounded-lg focus:ring-1 focus:ring-amber-500 bg-white ${discountOverCashierCap ? 'border-rose-400 text-rose-700' : 'border-stone-300'}`}
                 />
               </div>
@@ -2750,11 +2818,15 @@ export const PosTerminal: React.FC = () => {
                   <input
                     type="number"
                     min="0"
+                    step="0.01"
+                    inputMode="decimal"
+                    aria-label="Loading / unloading fee (Rs.)"
+                    aria-invalid={!!checkoutInputError}
                     placeholder="0"
                     disabled={!isAdmin}
                     title={isAdmin ? undefined : 'Only an ADMIN can add a loading fee'}
                     value={effectiveLoadingFee || ''}
-                    onChange={(e) => { if (isAdmin) setLoadingFee(Math.max(0, Number(e.target.value))); }}
+                    onChange={(e) => { if (isAdmin) handleMoneyInput(e.target.value, 'Loading / unloading fee', setLoadingFee); }}
                     className="w-28 text-right pl-7 pr-2.5 py-1 text-xs font-bold border border-stone-300 rounded-lg focus:ring-1 focus:ring-amber-500 bg-white disabled:bg-stone-100 disabled:text-stone-400 disabled:cursor-not-allowed"
                   />
                 </div>
@@ -2767,8 +2839,13 @@ export const PosTerminal: React.FC = () => {
 
               <div className="flex justify-between text-sm font-black text-stone-900 pt-2 border-t border-stone-200">
                 <span>Grand Total:</span>
-                <span className="text-stone-900 text-lg tracking-tight">Rs. {grandTotal.toLocaleString()}</span>
+                <span className="text-stone-900 text-lg tracking-tight">Rs. {formatMoney(grandTotal)}</span>
               </div>
+              {(checkoutInputError || paidAmountInvalid) && (
+                <p role="alert" className="text-[11px] font-bold text-rose-700">
+                  {checkoutInputError || 'Cash received must be a valid amount of Rs. 0 or more.'}
+                </p>
+              )}
             </div>
 
             {includedTax > 0 && (
@@ -2840,6 +2917,9 @@ export const PosTerminal: React.FC = () => {
                 <input
                   type="number"
                   min="0"
+                  step="0.01"
+                  inputMode="decimal"
+                  aria-invalid={paidAmountInvalid}
                   value={paidAmount}
                   onChange={(e) => handlePaidAmountChange(e.target.value)}
                   placeholder="0"
@@ -2853,11 +2933,11 @@ export const PosTerminal: React.FC = () => {
                 </label>
                 {changeToReturn > 0 ? (
                   <div className="py-2.5 px-2.5 bg-emerald-50 border border-emerald-200 rounded-lg text-emerald-800 text-center">
-                    <span className="text-xs font-black">Rs. {changeToReturn.toLocaleString()}</span>
+                    <span className="text-xs font-black">Rs. {formatMoney(changeToReturn)}</span>
                   </div>
                 ) : (
                   <div className="py-2.5 px-2.5 bg-amber-50 border border-amber-200 rounded-lg text-amber-900 text-center">
-                    <span className="text-xs font-black">Rs. {remainingDue.toLocaleString()}</span>
+                    <span className="text-xs font-black">Rs. {formatMoney(remainingDue)}</span>
                   </div>
                 )}
               </div>
@@ -3252,16 +3332,20 @@ export const PosTerminal: React.FC = () => {
                 <div className="space-y-1.5 text-xs text-stone-600 bg-stone-50 p-3 rounded-xl border border-stone-200">
                   <div className="flex justify-between">
                     <span>Subtotal:</span>
-                    <span className="font-bold text-stone-900">Rs. {cartSubtotal.toLocaleString()}</span>
+                    <span className="font-bold text-stone-900">Rs. {formatMoney(cartSubtotal)}</span>
                   </div>
                   <div className="flex items-center justify-between">
                     <span>Discount:</span>
                     <input
                       type="number"
                       min="0"
+                      step="0.01"
+                      inputMode="decimal"
+                      aria-label="Order discount (Rs.)"
+                      aria-invalid={!!checkoutInputError}
                       max={isAdmin ? undefined : cashierDiscountCap}
                       value={orderDiscount || ''}
-                      onChange={(e) => setOrderDiscount(Math.max(0, Number(e.target.value)))}
+                      onChange={(e) => handleMoneyInput(e.target.value, 'Order discount', setOrderDiscount)}
                       className={`w-24 text-right px-2 py-0.5 border rounded bg-white text-xs font-bold ${discountOverCashierCap ? 'border-rose-400 text-rose-700' : ''}`}
                     />
                   </div>
@@ -3282,11 +3366,15 @@ export const PosTerminal: React.FC = () => {
                       <input
                         type="number"
                         min="0"
+                        step="0.01"
+                        inputMode="decimal"
+                        aria-label="Loading / unloading fee (Rs.)"
+                        aria-invalid={!!checkoutInputError}
                         placeholder="0"
                         disabled={!isAdmin}
                         title={isAdmin ? undefined : 'Only an ADMIN can add a loading fee'}
                         value={effectiveLoadingFee || ''}
-                        onChange={(e) => { if (isAdmin) setLoadingFee(Math.max(0, Number(e.target.value))); }}
+                        onChange={(e) => { if (isAdmin) handleMoneyInput(e.target.value, 'Loading / unloading fee', setLoadingFee); }}
                         className="w-24 text-right pl-6 pr-2 py-0.5 border rounded bg-white text-xs font-bold disabled:bg-stone-100 disabled:text-stone-400 disabled:cursor-not-allowed"
                       />
                     </div>
@@ -3298,8 +3386,13 @@ export const PosTerminal: React.FC = () => {
                   )}
                   <div className="flex justify-between text-sm font-black text-stone-900 pt-1 border-t border-stone-200">
                     <span>Grand Total:</span>
-                    <span className="text-stone-900 text-base tracking-tight">Rs. {grandTotal.toLocaleString()}</span>
+                    <span className="text-stone-900 text-base tracking-tight">Rs. {formatMoney(grandTotal)}</span>
                   </div>
+                  {(checkoutInputError || paidAmountInvalid) && (
+                    <p role="alert" className="text-[11px] font-bold text-rose-700">
+                      {checkoutInputError || 'Cash received must be a valid amount of Rs. 0 or more.'}
+                    </p>
+                  )}
                 </div>
 
                 {includedTax > 0 && (
@@ -3354,9 +3447,14 @@ export const PosTerminal: React.FC = () => {
                     <label className="block text-[11px] font-bold text-stone-500 mb-0.5">Cash Received (Rs.)</label>
                     <input
                       type="number"
+                      min="0"
+                      step="0.01"
+                      inputMode="decimal"
+                      aria-label="Cash received (Rs.)"
+                      aria-invalid={paidAmountInvalid}
                       value={paidAmount}
                       onChange={(e) => handlePaidAmountChange(e.target.value)}
-                      className="w-full px-2 py-1.5 font-bold border rounded-lg"
+                      className={`w-full px-2 py-1.5 font-bold border rounded-lg ${paidAmountInvalid ? 'border-rose-500 ring-1 ring-rose-300' : ''}`}
                     />
                   </div>
                   <div>
@@ -3364,7 +3462,7 @@ export const PosTerminal: React.FC = () => {
                       {changeToReturn > 0 ? 'Change' : 'Khata Due'}
                     </label>
                     <div className="py-1.5 px-2 bg-stone-100 font-black rounded-lg text-center">
-                      Rs. {(changeToReturn > 0 ? changeToReturn : remainingDue).toLocaleString()}
+                      Rs. {formatMoney(changeToReturn > 0 ? changeToReturn : remainingDue)}
                     </div>
                   </div>
                 </div>

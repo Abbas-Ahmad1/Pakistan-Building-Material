@@ -18,6 +18,7 @@ import { useSettings } from '../context/SettingsContext';
 import { idempotencyKeyFor, IdempotencyRef } from '../utils/idempotency';
 import { amountInWords } from '../utils/format';
 import { HawalaFormAdmin } from './HawalaFormAdmin';
+import { RiyalSection } from './RiyalSection';
 
 // Hawala Hundi: a person in Saudi Arabia sends money through the
 // client (hawala operator); the shop pays the receiver here from
@@ -105,6 +106,9 @@ interface HawalaSummary {
   order_receivers_paid_count: number;
   pending_receivers_amount: number;
   pending_receivers_count: number;
+  date_from?: string | null;
+  date_to?: string | null;
+  range_paid_out?: number;
 }
 
 const rs = (n: number) => `Rs. ${Number(n || 0).toLocaleString()}`;
@@ -139,14 +143,30 @@ interface HawalaReceipt {
   amount: number;
   date_time: string;
   paid_by?: string | null;
+  branch_id?: number | null;
   branch_name?: string | null;
   note?: string | null;
 }
 const todayLocal = () => new Date().toLocaleDateString('en-CA');
 const currentMonth = () => todayLocal().slice(0, 7);
+const toLocalDate = (d: Date) => d.toLocaleDateString('en-CA');
+// Date-range presets (Abbas 2026-12-31). Week starts Monday.
+const presetRange = (preset: string): { from: string; to: string } => {
+  const now = new Date();
+  const today = todayLocal();
+  if (preset === 'today') return { from: today, to: today };
+  if (preset === 'week') {
+    const monday = new Date(now);
+    const day = (now.getDay() + 6) % 7;
+    monday.setDate(now.getDate() - day);
+    return { from: toLocalDate(monday), to: today };
+  }
+  if (preset === 'month') return { from: `${currentMonth()}-01`, to: today };
+  return { from: '', to: '' };
+};
 
 export const HawalaView: React.FC = () => {
-  const { user } = useAuth();
+  const { user, branches } = useAuth();
   const { settings } = useSettings();
   const [receipt, setReceipt] = useState<HawalaReceipt | null>(null);
   const isAdmin = user?.role === 'ADMIN';
@@ -196,7 +216,26 @@ export const HawalaView: React.FC = () => {
 
   // Filters
   const [filterStatus, setFilterStatus] = useState('ACTIVE');
-  const [filterMonth, setFilterMonth] = useState(currentMonth());
+  const [datePreset, setDatePreset] = useState<'all' | 'today' | 'week' | 'month' | 'custom'>('all');
+  const [dateFrom, setDateFrom] = useState('');
+  const [dateTo, setDateTo] = useState('');
+  const applyPreset = (preset: 'all' | 'today' | 'week' | 'month' | 'custom') => {
+    setDatePreset(preset);
+    if (preset !== 'custom') {
+      const r = presetRange(preset);
+      setDateFrom(r.from);
+      setDateTo(r.to);
+    } else if (!dateFrom && !dateTo) {
+      setDateFrom(todayLocal());
+      setDateTo(todayLocal());
+    }
+  };
+  const periodLabel = datePreset === 'all'
+    ? 'All Time'
+    : datePreset === 'today' ? 'Today'
+    : datePreset === 'week' ? 'This Week'
+    : datePreset === 'month' ? 'This Month'
+    : 'Selected Dates';
 
   // Payment modal
   const [showPaymentModal, setShowPaymentModal] = useState(false);
@@ -256,7 +295,7 @@ export const HawalaView: React.FC = () => {
   const buildParams = useCallback((paymentsOffset: number, ordersOffset: number, fundsOffset: number) => {
     const params = new URLSearchParams({
       status: filterStatus,
-      month: filterMonth,
+      month: currentMonth(),
       limit: String(PAYMENTS_PAGE),
       offset: String(paymentsOffset),
       orders_limit: String(ORDERS_PAGE),
@@ -265,8 +304,10 @@ export const HawalaView: React.FC = () => {
       funds_offset: String(fundsOffset),
     });
     if (debouncedSearch) params.set('search', debouncedSearch);
+    if (dateFrom) params.set('date_from', dateFrom);
+    if (dateTo) params.set('date_to', dateTo);
     return params;
-  }, [filterStatus, filterMonth, debouncedSearch]);
+  }, [filterStatus, debouncedSearch, dateFrom, dateTo]);
 
   // Loaded-row counts, so a refresh after paying a receiver keeps
   // every Load-More page on screen (a pending order found via Load
@@ -289,9 +330,20 @@ export const HawalaView: React.FC = () => {
         setPaymentsTotal(res.total !== undefined && res.total !== null ? Number(res.total) : null);
         setOrdersTotal(res.orders_total !== undefined && res.orders_total !== null ? Number(res.orders_total) : null);
         setFundsTotal(res.funds_total !== undefined && res.funds_total !== null ? Number(res.funds_total) : null);
-        setFunds(res.funds || []);
+        setFunds(Array.isArray(res.funds) ? res.funds : []);
         setOrders(Array.isArray(res.orders) ? res.orders : []);
-        if (res.summary) setSummary(res.summary);
+        if (res.summary && typeof res.summary === 'object') {
+          setSummary((prev) => {
+            const merged: any = { ...prev, ...res.summary };
+            for (const k of Object.keys(merged)) {
+              if (k !== 'month' && k !== 'client_balance_note' && k !== 'date_from' && k !== 'date_to' && merged[k] !== null && merged[k] !== undefined) {
+                const n = Number(merged[k]);
+                merged[k] = Number.isFinite(n) ? n : 0;
+              }
+            }
+            return merged;
+          });
+        }
         setPageError(null);
       } else {
         setPageError(res.message || 'Could not load hawala hundi record. Please try again.');
@@ -324,7 +376,7 @@ export const HawalaView: React.FC = () => {
           setOrders((prev) => [...prev, ...rows.filter((r) => !prev.some((x) => x.id === r.id))]);
           if (res.orders_total !== undefined && res.orders_total !== null) setOrdersTotal(Number(res.orders_total));
         } else {
-          const rows: ClientFund[] = res.funds || [];
+          const rows: ClientFund[] = Array.isArray(res.funds) ? res.funds : [];
           setFunds((prev) => [...prev, ...rows.filter((r) => !prev.some((x) => x.id === r.id))]);
           if (res.funds_total !== undefined && res.funds_total !== null) setFundsTotal(Number(res.funds_total));
         }
@@ -725,7 +777,7 @@ export const HawalaView: React.FC = () => {
   const receivable = (globalBalance ?? 0) < 0;
 
   return (
-    <div className="flex-1 p-3 sm:p-6 lg:p-8 bg-stone-50 overflow-y-auto space-y-4">
+    <div className="flex-1 w-full min-w-0 overflow-x-hidden box-border p-3 sm:p-6 lg:p-8 bg-stone-50 overflow-y-auto space-y-4">
       {/* Header */}
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0">
@@ -786,10 +838,73 @@ export const HawalaView: React.FC = () => {
         </div>
       )}
 
+      {/* Date filter: cards + lists follow it; global balance stays global */}
+      <div className="bg-white border border-stone-200 rounded-xl p-3 space-y-2 min-w-0">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-xs font-black text-stone-700 shrink-0">Date Filter</span>
+          {([
+            ['today', 'Today'],
+            ['week', 'This Week'],
+            ['month', 'This Month'],
+            ['all', 'All'],
+            ['custom', 'Custom Dates'],
+          ] as const).map(([value, label]) => (
+            <button
+              key={value}
+              type="button"
+              onClick={() => applyPreset(value)}
+              className={`shrink-0 whitespace-nowrap px-3 py-1.5 rounded-lg text-xs font-bold border transition-colors ${
+                datePreset === value
+                  ? 'bg-amber-700 text-white border-amber-700'
+                  : 'bg-white text-stone-700 border-stone-300 hover:bg-stone-50'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+          {datePreset !== 'all' && (
+            <span className="text-[11px] font-semibold text-stone-500">
+              Showing {dateFrom || '...'} to {dateTo || '...'} — global client balance below does not change with dates.
+            </span>
+          )}
+        </div>
+        {datePreset === 'custom' && (
+          <div className="flex flex-wrap gap-2">
+            <label className="flex items-center gap-2 text-xs font-bold text-stone-700">
+              From
+              <input
+                type="date"
+                aria-label="Date from"
+                value={dateFrom}
+                max={dateTo || undefined}
+                onChange={(e) => setDateFrom(e.target.value)}
+                className="min-w-0 px-3 py-2 bg-white border border-stone-300 rounded-lg text-xs font-semibold focus:outline-none focus:ring-2 focus:ring-amber-600/30"
+              />
+            </label>
+            <label className="flex items-center gap-2 text-xs font-bold text-stone-700">
+              To
+              <input
+                type="date"
+                aria-label="Date to"
+                value={dateTo}
+                min={dateFrom || undefined}
+                onChange={(e) => setDateTo(e.target.value)}
+                className="min-w-0 px-3 py-2 bg-white border border-stone-300 rounded-lg text-xs font-semibold focus:outline-none focus:ring-2 focus:ring-amber-600/30"
+              />
+            </label>
+            {dateFrom && dateTo && dateFrom > dateTo && (
+              <span role="alert" className="text-[11px] font-bold text-rose-700 self-center">
+                Start date must be on or before end date.
+              </span>
+            )}
+          </div>
+        )}
+      </div>
+
       {/* Summary */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-2 sm:gap-3">
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-2 sm:gap-3 min-w-0">
         <div className="bg-white border border-stone-200 rounded-xl p-3">
-          <span className="block text-[11px] uppercase font-bold text-stone-500">Total Paid Out ({summary.payments_count} payments)</span>
+          <span className="block text-[11px] uppercase font-bold text-stone-500">Paid Out — {periodLabel} ({summary.payments_count} payments)</span>
           <span className="text-lg font-black text-stone-900">{rs(summary.total_paid_out)}</span>
         </div>
         <div className="bg-white border border-stone-200 rounded-xl p-3">
@@ -808,35 +923,37 @@ export const HawalaView: React.FC = () => {
           </span>
         </div>
         <div className="bg-white border border-stone-200 rounded-xl p-3">
-          <span className="block text-[11px] uppercase font-bold text-stone-500">Total Received from Client</span>
+          <span className="block text-[11px] uppercase font-bold text-stone-500">Received from Client — {periodLabel}</span>
           <span className="text-lg font-black text-emerald-700">{rs(summary.total_received_from_client)}</span>
           <span className="block text-[11px] text-stone-500">
             Advance {rs(summary.total_advance)} · Settlement {rs(summary.total_settlement)}
           </span>
         </div>
         <div className="bg-white border border-stone-200 rounded-xl p-3">
-          <span className="block text-[11px] uppercase font-bold text-stone-500">Paid Out (This Month)</span>
-          <span className="text-lg font-black text-stone-900">{rs(summary.month_paid_out)}</span>
+          <span className="block text-[11px] uppercase font-bold text-stone-500">Paid Out — {periodLabel}</span>
+          <span className="text-lg font-black text-stone-900">{rs(summary.range_paid_out ?? summary.total_paid_out)}</span>
         </div>
         <div className="bg-white border border-stone-200 rounded-xl p-3">
-          <span className="block text-[11px] uppercase font-bold text-stone-500">Total Orders</span>
+          <span className="block text-[11px] uppercase font-bold text-stone-500">Orders — {periodLabel}</span>
           <span className="text-lg font-black text-stone-900">{summary.total_orders_count}</span>
         </div>
         <div className="bg-white border border-stone-200 rounded-xl p-3">
-          <span className="block text-[11px] uppercase font-bold text-stone-500">Total Order Amount</span>
+          <span className="block text-[11px] uppercase font-bold text-stone-500">Order Amount — {periodLabel}</span>
           <span className="text-lg font-black text-stone-900">{rs(summary.total_orders_amount)}</span>
         </div>
         <div className="bg-white border border-stone-200 rounded-xl p-3">
-          <span className="block text-[11px] uppercase font-bold text-stone-500">Paid to Receivers ({summary.order_receivers_paid_count})</span>
+          <span className="block text-[11px] uppercase font-bold text-stone-500">Paid to Receivers — {periodLabel} ({summary.order_receivers_paid_count})</span>
           <span className="text-lg font-black text-emerald-700">{rs(summary.order_paid_out)}</span>
         </div>
         <div className="bg-white border border-stone-200 rounded-xl p-3">
-          <span className="block text-[11px] uppercase font-bold text-stone-500">Pending Receivers ({summary.pending_receivers_count})</span>
+          <span className="block text-[11px] uppercase font-bold text-stone-500">Pending Receivers — {periodLabel} ({summary.pending_receivers_count})</span>
           <span className="text-lg font-black text-amber-700">{rs(summary.pending_receivers_amount)}</span>
         </div>
       </div>
 
       {isAdmin && <HawalaFormAdmin onChanged={() => fetchData(true)} />}
+
+      {isAdmin && <RiyalSection dateFrom={dateFrom} dateTo={dateTo} />}
 
       {/* Filters */}
       <div className="flex flex-wrap gap-2">
@@ -858,13 +975,6 @@ export const HawalaView: React.FC = () => {
           <option value="VOID">Void</option>
           <option value="ALL">All</option>
         </select>
-        <input
-          type="month"
-          aria-label="Summary month"
-          value={filterMonth}
-          onChange={(e) => setFilterMonth(e.target.value || currentMonth())}
-          className="shrink-0 px-3 py-2 bg-white border border-stone-300 rounded-lg text-xs font-semibold focus:outline-none focus:ring-2 focus:ring-amber-600/30"
-        />
       </div>
 
 
@@ -922,7 +1032,7 @@ export const HawalaView: React.FC = () => {
                   )}
                 </div>
                 <ul className="space-y-1.5">
-                  {order.receivers.map((r) => {
+                  {(Array.isArray(order.receivers) ? order.receivers : []).map((r) => {
                     const paid = r.status === 'PAID';
                     const disabled =
                       togglingReceiverId !== null ||
@@ -980,6 +1090,7 @@ export const HawalaView: React.FC = () => {
                                 amount: r.amount,
                                 date_time: r.paid_at || order.order_date,
                                 paid_by: r.paid_by_name,
+                                branch_id: order.branch_id,
                                 branch_name: order.branch_name,
                                 note: order.note,
                               })}
@@ -1072,6 +1183,7 @@ export const HawalaView: React.FC = () => {
                               amount: p.amount,
                               date_time: p.created_at || p.payment_date,
                               paid_by: p.created_by_name,
+                              branch_id: p.branch_id,
                               branch_name: p.branch_name,
                               note: p.note,
                             })}
@@ -1504,8 +1616,20 @@ export const HawalaView: React.FC = () => {
           <div className="bg-white rounded-xl shadow-2xl max-w-sm w-full max-h-[90dvh] overflow-y-auto p-5 space-y-4">
             <div data-print-area className="text-stone-900">
               <div className="text-center border-b border-dashed border-stone-300 pb-3">
-                <h3 className="text-base font-black">{settings.store_name || 'Store'}</h3>
-                {settings.address && <p className="text-[11px] text-stone-500">{settings.address}</p>}
+                <h3 className="text-base font-black">{settings?.store_name || 'Store'}</h3>
+                {(() => {
+                  // L-15: branch's own address/phone when known, else
+                  // the global store settings.
+                  const receiptBranch = (Array.isArray(branches) ? branches : []).find((b) => b.id === Number(receipt.branch_id));
+                  const addr = receiptBranch?.address || settings?.address;
+                  const phone = receiptBranch?.phone || settings?.phone;
+                  return (
+                    <>
+                      {addr && <p className="text-[11px] text-stone-500">{addr}</p>}
+                      {phone && <p className="text-[11px] text-stone-500">Phone: {phone}</p>}
+                    </>
+                  );
+                })()}
                 <p className="text-xs font-bold mt-1">{receipt.title}</p>
                 <p className="text-[11px] font-semibold text-stone-600">
                   Receipt No: {receipt.receipt_no} · Status: {receipt.status}
@@ -1525,9 +1649,6 @@ export const HawalaView: React.FC = () => {
                 )}
                 {receipt.paid_by && (
                   <div className="flex justify-between gap-3"><dt className="text-stone-500">Paid by</dt><dd className="font-semibold text-right">{receipt.paid_by}</dd></div>
-                )}
-                {receipt.note && (
-                  <div className="flex justify-between gap-3"><dt className="text-stone-500">Note / Token</dt><dd className="font-semibold text-right">{receipt.note}</dd></div>
                 )}
               </dl>
               <div className="border-t border-dashed border-stone-300 pt-3 flex justify-between items-center">

@@ -689,6 +689,24 @@ class QuotationsController
                 );
                 $reservedByProduct[$pId] = round($reservedQty + $qty, 2);
                 $price = round((float)$quote['weighted_unit_price'], 2);
+                // L-17: mirror the sale path. A cashier who also
+                // sends a unit_price must match the server batch
+                // price (or catalog retail) to the exact paisa;
+                // silently ignoring a 1-paisa-below-retail price
+                // let a custom cashier price pass as a tier line.
+                // ADMIN custom prices stay on edited_unit_price /
+                // the non-tier path below.
+                if (!Policy::isAdmin($session)
+                    && isset($it['unit_price']) && $it['unit_price'] !== ''
+                    && is_numeric($it['unit_price'])) {
+                    $clientPrice = round((float)$it['unit_price'], 2);
+                    $retailPrice = round((float)$product['selling_price'], 2);
+                    if (abs($clientPrice - $price) >= 0.005
+                        && abs($clientPrice - $retailPrice) >= 0.005) {
+                        Response::error('Custom price sirf ADMIN de sakta hai. Cashier selling price par quotation banayega. (Custom quotation prices are ADMIN-only.)', 403);
+                        return;
+                    }
+                }
                 $lineTotal = round((float)$quote['revenue'], 2);
                 $linesTotal = round($linesTotal + $lineTotal, 2);
                 $itemDiscountTotal = round($itemDiscountTotal
@@ -709,8 +727,10 @@ class QuotationsController
                 $price = round((float)$it['unit_price'], 2);
                 // Custom quotation price is ADMIN-only (major 1): a
                 // cashier quotes at the catalog selling price.
+                // L-17: exact paisa match -- a 1-paisa-per-unit
+                // tolerance is Rs. 10 at qty 1000.
                 if (!$isPublic && !Policy::isAdmin($session)
-                    && abs($price - round((float)$product['selling_price'], 2)) > 0.01) {
+                    && abs($price - round((float)$product['selling_price'], 2)) >= 0.005) {
                     Response::error('Custom price sirf ADMIN de sakta hai. Cashier selling price par quotation banayega. (Custom quotation prices are ADMIN-only.)', 403);
                     return;
                 }
@@ -1128,7 +1148,7 @@ class QuotationsController
                         // Cashier: catalog selling price, or the
                         // line's existing rate kept unchanged.
                         if (!Policy::isAdmin($session)
-                            && abs($price - $retailPrice) > 0.01
+                            && abs($price - $retailPrice) >= 0.005
                             && !in_array($price, $existingRates[$pId] ?? [], true)) {
                             $fail('Custom quotation prices are ADMIN-only. A cashier quotes at the selling price (an existing line rate may be kept unchanged).', 403);
                         }
@@ -1652,7 +1672,7 @@ class QuotationsController
                     // raised udhaar rate a cashier may convert; only
                     // below-retail prices (wholesale/custom) need the
                     // batch-price check / ADMIN below.
-                    if ($linePrice < round((float)$policyItem['selling_price'], 2) - 0.01) {
+                    if ($linePrice < round((float)$policyItem['selling_price'], 2) - 0.005) {
                         $pId = (int)$policyItem['product_id'];
                         $reservedQty = $reservedByProduct[$pId] ?? 0.0;
                         $batchQuote = InventoryBatchHelper::quoteBatchPricing(
@@ -1662,7 +1682,7 @@ class QuotationsController
                             $reservedQty, false
                         );
                         $reservedByProduct[$pId] = round($reservedQty + (float)$policyItem['quantity'], 2);
-                        if (abs($linePrice - round((float)$batchQuote['weighted_unit_price'], 2)) > 0.01) {
+                        if (abs($linePrice - round((float)$batchQuote['weighted_unit_price'], 2)) >= 0.005) {
                             throw new \Exception('CASHIER_POLICY: Wholesale/custom price wali quotation cashier convert nahi kar sakta; ADMIN se convert karwayein. (Wholesale/custom quotation prices are ADMIN-only; ask an ADMIN to convert this quotation.)');
                         }
                     }

@@ -26,6 +26,7 @@ import {
   SupplierPaymentReversalResult,
 } from '../types';
 import { useAuth } from '../context/AuthContext';
+import { formatMoney } from '../utils/format';
 
 export const SuppliersView: React.FC = () => {
   const { user, currentBranch } = useAuth();
@@ -46,6 +47,11 @@ export const SuppliersView: React.FC = () => {
     address: '',
   });
   const [createError, setCreateError] = useState('');
+  // L-11: double-submit guard (ref, so two rapid submits cannot both
+  // pass before the busy state renders) + per-field required errors.
+  const [isCreatingSupplier, setIsCreatingSupplier] = useState(false);
+  const creatingSupplierRef = useRef(false);
+  const [createFieldErrors, setCreateFieldErrors] = useState<Record<string, string>>({});
 
   // Edit / Delete Supplier (ADMIN only; backend PUT/DELETE /api/suppliers/{id}).
   // Delete is refused by the backend (409) when the supplier has any
@@ -103,7 +109,7 @@ export const SuppliersView: React.FC = () => {
   const [voidOpeningResult, setVoidOpeningResult] = useState('');
   const [isVoidingOpening, setIsVoidingOpening] = useState(false);
 
-  const fmt = (v: number | string | null | undefined) => Number(v || 0).toLocaleString();
+  const fmt = (v: number | string | null | undefined) => formatMoney(v);
 
   // Payload-bound idempotency keys for every money POST below: a retry
   // with the same payload reuses the key (no duplicate payment), an
@@ -157,8 +163,18 @@ export const SuppliersView: React.FC = () => {
 
   const handleCreateSupplier = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newSupplier.name.trim()) return;
-
+    if (creatingSupplierRef.current) return; // double-submit guard
+    // Backend rule (same as edit): contact person OR company name.
+    if (!newSupplier.name.trim() && !newSupplier.company.trim()) {
+      const msg = 'Company name or contact person name is required.';
+      setCreateFieldErrors({ 'supplier-company': msg });
+      setCreateError(msg);
+      requestAnimationFrame(() => document.getElementById('supplier-company')?.focus());
+      return;
+    }
+    creatingSupplierRef.current = true;
+    setIsCreatingSupplier(true);
+    setCreateFieldErrors({});
     setCreateError('');
     try {
       const res = await apiRequest<{ success: boolean; data: Supplier }>('/api/suppliers', {
@@ -189,6 +205,9 @@ export const SuppliersView: React.FC = () => {
     } catch (err) {
       console.error('Error adding supplier:', err);
       setCreateError('Failed to add supplier. Please try again.');
+    } finally {
+      creatingSupplierRef.current = false;
+      setIsCreatingSupplier(false);
     }
   };
 
@@ -585,7 +604,7 @@ export const SuppliersView: React.FC = () => {
 
         <button
           type="button"
-          onClick={() => setShowAddModal(true)}
+          onClick={() => { setCreateError(''); setCreateFieldErrors({}); setShowAddModal(true); }}
           className="inline-flex items-center space-x-1.5 px-3.5 py-2 bg-amber-700 hover:bg-amber-800 text-white rounded-lg text-xs font-bold shadow-xs transition-colors"
         >
           <Plus className="w-4 h-4" />
@@ -927,27 +946,34 @@ export const SuppliersView: React.FC = () => {
               </button>
             </div>
 
-            <form onSubmit={handleCreateSupplier} className="space-y-3">
+            <form onSubmit={handleCreateSupplier} noValidate className="space-y-3">
+              <p className="text-[11px] font-semibold text-stone-500">
+                Company name or contact person name is required <span className="text-rose-600 font-black">*</span> — fill at least one.
+              </p>
               <div>
-                <label className="block text-xs font-semibold text-stone-700 mb-1">Company / Factory Name *</label>
+                <label htmlFor="supplier-company" className="block text-xs font-semibold text-stone-700 mb-1">Company / Factory Name <span className="text-rose-600 font-black">*</span></label>
                 <input
+                  id="supplier-company"
                   type="text"
-                  required
+                  aria-invalid={!!createFieldErrors['supplier-company']}
                   placeholder="e.g. Berger Paints Pakistan Ltd"
                   value={newSupplier.company}
-                  onChange={(e) => setNewSupplier({ ...newSupplier, company: e.target.value })}
-                  className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs"
+                  onChange={(e) => { setCreateFieldErrors({}); setNewSupplier({ ...newSupplier, company: e.target.value }); }}
+                  className={`w-full px-3 py-2 border rounded-lg text-xs ${createFieldErrors['supplier-company'] ? 'border-rose-500 ring-2 ring-rose-200' : 'border-stone-300'}`}
                 />
+                {createFieldErrors['supplier-company'] && (
+                  <p role="alert" className="mt-1 text-xs font-bold text-rose-700">{createFieldErrors['supplier-company']}</p>
+                )}
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-stone-700 mb-1">Contact Person Name *</label>
+                <label htmlFor="supplier-contact-name" className="block text-xs font-semibold text-stone-700 mb-1">Contact Person Name <span className="text-rose-600 font-black">*</span></label>
                 <input
+                  id="supplier-contact-name"
                   type="text"
-                  required
                   placeholder="e.g. Tariq Mehmood (Area Manager)"
                   value={newSupplier.name}
-                  onChange={(e) => setNewSupplier({ ...newSupplier, name: e.target.value })}
+                  onChange={(e) => { setCreateFieldErrors({}); setNewSupplier({ ...newSupplier, name: e.target.value }); }}
                   className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs"
                 />
               </div>
@@ -994,7 +1020,7 @@ export const SuppliersView: React.FC = () => {
                 se branch ke saath add karega.
               </p>
               {createError && (
-                <div className="p-3 bg-rose-50 rounded-lg border border-rose-200 text-xs text-rose-800">
+                <div role="alert" className="p-3 bg-rose-50 rounded-lg border border-rose-200 text-xs font-semibold text-rose-800">
                   {createError}
                 </div>
               )}
@@ -1002,16 +1028,18 @@ export const SuppliersView: React.FC = () => {
               <div className="flex justify-end space-x-2 pt-3 border-t border-stone-100">
                 <button
                   type="button"
+                  disabled={isCreatingSupplier}
                   onClick={() => setShowAddModal(false)}
-                  className="px-4 py-2 border border-stone-300 text-stone-700 rounded-lg text-xs font-semibold hover:bg-stone-50"
+                  className="px-4 py-2 border border-stone-300 text-stone-700 rounded-lg text-xs font-semibold hover:bg-stone-50 disabled:opacity-40"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="px-4 py-2 bg-amber-700 hover:bg-amber-800 text-white rounded-lg text-xs font-bold"
+                  disabled={isCreatingSupplier}
+                  className="px-4 py-2 bg-amber-700 hover:bg-amber-800 disabled:opacity-50 text-white rounded-lg text-xs font-bold"
                 >
-                  Save Supplier
+                  {isCreatingSupplier ? 'Saving...' : 'Save Supplier'}
                 </button>
               </div>
             </form>

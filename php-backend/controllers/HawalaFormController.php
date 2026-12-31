@@ -448,7 +448,24 @@ class HawalaFormController
         $stmt->bindValue($pos, $offset, PDO::PARAM_INT);
         $stmt->execute();
         $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
-        $recv = $pdo->prepare("SELECT * FROM hawala_request_receivers WHERE request_id = ? ORDER BY id");
+        // L-16: one receivers query for the whole page (was one
+        // per request: up to 101 queries at the default limit).
+        $receiversByRequest = [];
+        if ($rows !== []) {
+            $requestIds = array_map(fn($r) => (int)$r['id'], $rows);
+            $placeholders = implode(',', array_fill(0, count($requestIds), '?'));
+            $recv = $pdo->prepare(
+                "SELECT * FROM hawala_request_receivers WHERE request_id IN ({$placeholders}) ORDER BY id"
+            );
+            $recv->execute($requestIds);
+            foreach ($recv->fetchAll(PDO::FETCH_ASSOC) as $x) {
+                $receiversByRequest[(int)$x['request_id']][] = [
+                    'id'=>(int)$x['id'],'receiver_name'=>$x['receiver_name'],
+                    'mobile'=>$x['mobile'],'address'=>$x['address'],'amount'=>(float)$x['amount'],
+                    'riyal_amount'=>isset($x['riyal_amount']) && $x['riyal_amount'] !== null ? (float)$x['riyal_amount'] : null,
+                ];
+            }
+        }
         foreach ($rows as &$r) {
             $r['id']=(int)$r['id']; $r['total_amount']=(float)$r['total_amount'];
             $r['riyal_rate'] = isset($r['riyal_rate']) && $r['riyal_rate'] !== null ? (float)$r['riyal_rate'] : null;
@@ -457,11 +474,7 @@ class HawalaFormController
             // Never echo the client's idempotency key back (Response
             // also strips it centrally; belt and braces).
             unset($r['idempotency_key']);
-            $recv->execute([(int)$r['id']]);
-            $r['receivers'] = array_map(fn($x)=>['id'=>(int)$x['id'],'receiver_name'=>$x['receiver_name'],
-                'mobile'=>$x['mobile'],'address'=>$x['address'],'amount'=>(float)$x['amount'],
-                'riyal_amount'=>isset($x['riyal_amount']) && $x['riyal_amount'] !== null ? (float)$x['riyal_amount'] : null],
-                $recv->fetchAll(PDO::FETCH_ASSOC));
+            $r['receivers'] = $receiversByRequest[$r['id']] ?? [];
         }
         unset($r);
         $pending = (int)$pdo->query("SELECT COUNT(*) FROM hawala_requests WHERE status = 'PENDING' COLLATE utf8mb4_unicode_ci")->fetchColumn();
@@ -501,8 +514,15 @@ class HawalaFormController
             $os = $pdo->prepare("INSERT INTO hawala_orders (branch_id, sender_name, sender_mobile, total_amount, order_date, note, created_by) VALUES (?, ?, ?, ?, CURDATE(), ?, ?)");
             $os->execute([(int)$req['branch_id'], $req['sender_name'], ($req['sender_mobile'] ?? '') !== '' ? $req['sender_mobile'] : null, $total, $note, (int)$session['userId']]);
             $orderId = (int)$pdo->lastInsertId();
-            $ins = $pdo->prepare("INSERT INTO hawala_order_receivers (order_id, branch_id, receiver_name, receiver_mobile, receiver_address, amount, created_by) VALUES (?, ?, ?, ?, ?, ?, ?)");
-            foreach ($receivers as $r) $ins->execute([$orderId, (int)$req['branch_id'], $r['receiver_name'], $r['mobile'], $r['address'], (float)$r['amount'], (int)$session['userId']]);
+            // L-16: one multi-row insert for all receivers (was
+            // one INSERT per receiver, up to 100 per approval).
+            $tuples = implode(', ', array_fill(0, count($receivers), '(?, ?, ?, ?, ?, ?, ?)'));
+            $ins = $pdo->prepare("INSERT INTO hawala_order_receivers (order_id, branch_id, receiver_name, receiver_mobile, receiver_address, amount, created_by) VALUES {$tuples}");
+            $insValues = [];
+            foreach ($receivers as $r) {
+                array_push($insValues, $orderId, (int)$req['branch_id'], $r['receiver_name'], $r['mobile'], $r['address'], (float)$r['amount'], (int)$session['userId']);
+            }
+            $ins->execute($insValues);
             $pdo->prepare("UPDATE hawala_requests SET status='APPROVED', reviewed_by=?, reviewed_at=NOW(), approved_order_id=? WHERE id=?")
                 ->execute([(int)$session['userId'], $orderId, $id]);
             // Audit inside the transaction (M-06): logAudit rethrows

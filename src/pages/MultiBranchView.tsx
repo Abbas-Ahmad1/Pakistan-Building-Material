@@ -324,7 +324,7 @@ export const MultiBranchView: React.FC = () => {
             <div className="flex items-center w-full sm:w-auto min-w-0 bg-stone-50 border border-stone-300 rounded-lg px-2.5 py-1.5 text-xs">
               <span className="shrink-0 whitespace-nowrap text-[11px] font-bold text-stone-500 mr-2">Operating Branch:</span>
               <select
-                value={user?.branch_id || currentBranch?.id || 1}
+                value={user?.branch_id || currentBranch?.id || branches[0]?.id || ''}
                 onChange={async (e) => {
                   const bId = Number(e.target.value);
                   const ok = await switchBranch(bId);
@@ -974,12 +974,12 @@ export const MultiBranchView: React.FC = () => {
                         loadAll();
                       }}
                       className={`px-3 py-1.5 rounded text-xs font-bold transition-colors ${
-                        (user?.branch_id || 1) === b.id
+                        (user?.branch_id || currentBranch?.id) === b.id
                           ? 'bg-emerald-100 text-emerald-800'
                           : 'bg-stone-100 hover:bg-stone-200 text-stone-700'
                       }`}
                     >
-                      {(user?.branch_id || 1) === b.id ? '✓ Current Terminal' : 'Set as Current'}
+                      {(user?.branch_id || currentBranch?.id) === b.id ? '✓ Current Terminal' : 'Set as Current'}
                     </button>
 
                     <button

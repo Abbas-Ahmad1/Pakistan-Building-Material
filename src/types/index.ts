@@ -358,6 +358,7 @@ export interface StoreSettings {
   zakat_rate: number;
   silver_rate_per_gram?: number;
   allow_negative_stock?: boolean | string;
+  inventory_costing_method?: 'FIFO' | 'WEIGHTED_AVERAGE' | 'AVCO' | string;
   invoice_footer: string;
 }
 

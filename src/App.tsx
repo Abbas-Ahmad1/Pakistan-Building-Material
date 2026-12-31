@@ -467,11 +467,23 @@ const MainLayout: React.FC = () => {
   );
 };
 
+const hawalaFormToken = (): string | null => {
+  const m = window.location.hash.match(/^#\/hawala-form\/([A-Za-z0-9_-]+)/);
+  return m ? m[1] : null;
+};
+
 export default function App() {
   // Public hawala form: #/hawala-form/<token> opens without login,
-  // before any auth/settings loading.
-  const formMatch = window.location.hash.match(/^#\/hawala-form\/([A-Za-z0-9_-]+)/);
-  if (formMatch) return <HawalaPublicForm token={formMatch[1]} />;
+  // before any auth/settings loading. L-11: react to hash changes too —
+  // opening the form link while the app is already open (or leaving it
+  // via Back) previously kept showing the old screen until a reload.
+  const [formToken, setFormToken] = useState<string | null>(hawalaFormToken);
+  useEffect(() => {
+    const onHashChange = () => setFormToken(hawalaFormToken());
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, []);
+  if (formToken) return <HawalaPublicForm key={formToken} token={formToken} />;
   return (
     <AuthProvider>
       <SettingsProvider>

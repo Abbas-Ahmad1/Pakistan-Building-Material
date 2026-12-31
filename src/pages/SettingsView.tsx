@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { useSettings } from '../context/SettingsContext';
+import { useAuth } from '../context/AuthContext';
 import { apiRequest } from '../services/api';
 import {
   BranchOption,
@@ -43,6 +44,8 @@ interface UserEditState {
 
 export const SettingsView: React.FC<SettingsViewProps> = ({ onBack }) => {
   const { refreshSettings } = useSettings();
+  const { user, currentBranch } = useAuth();
+  const defaultBranchId = user?.branch_id || currentBranch?.id || 1;
   // Audit item 14: the form is NEVER seeded from context defaults. It
   // starts empty and disabled, and is initialized only from the settings
   // actually loaded from the database below — so Save can never overwrite
@@ -61,6 +64,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack }) => {
     tax_rate: '',
     default_discount: '',
     allow_negative_stock: 'false',
+    inventory_costing_method: '',
     invoice_prefix: '',
     low_stock_threshold: '',
     zakat_rate: '',
@@ -92,7 +96,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack }) => {
           email: u.email || '',
           role: u.role,
           role_id: roleIdForUser(u),
-          branch_id: Number(u.branch_id) || 1,
+          branch_id: Number(u.branch_id) || defaultBranchId,
           status: u.status || 'active',
           newPassword: '',
           confirmPassword: '',
@@ -265,6 +269,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack }) => {
     const payload: Record<string, any> = {};
     for (const key of WHITELIST) {
       if (formData[key] !== undefined) payload[key] = formData[key];
+    }
+    if (!['FIFO', 'WEIGHTED_AVERAGE', 'AVCO'].includes(String(payload.inventory_costing_method || ''))) {
+      delete payload.inventory_costing_method;
     }
     payload.allow_negative_stock =
       formData.allow_negative_stock === true ||
@@ -617,6 +624,27 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack }) => {
                   register is ahead of the system stock.
                 </p>
               )}
+            </div>
+
+            <div className="md:col-span-2">
+              <label className="block text-xs font-semibold text-stone-700 uppercase tracking-wider mb-1">
+                Inventory Costing Method
+              </label>
+              <select
+                name="inventory_costing_method"
+                value={['FIFO', 'WEIGHTED_AVERAGE', 'AVCO'].includes(formData.inventory_costing_method) ? formData.inventory_costing_method : ''}
+                onChange={handleChange}
+                className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs bg-white focus:ring-2 focus:ring-amber-600 focus:outline-none"
+              >
+                <option value="">Not set — keep current server setting</option>
+                <option value="FIFO">FIFO — oldest stock batch cost first</option>
+                <option value="WEIGHTED_AVERAGE">Weighted Average — average cost of stock on hand</option>
+                <option value="AVCO">AVCO — average cost (same calculation as Weighted Average)</option>
+              </select>
+              <p className="text-[11px] text-stone-500 mt-1">
+                Decides how cost of goods sold is worked out on new bills. Changing it does not
+                rewrite old bills. If unsure, keep FIFO.
+              </p>
             </div>
 
             <div className="md:col-span-2">

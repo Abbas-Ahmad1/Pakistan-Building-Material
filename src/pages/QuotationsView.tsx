@@ -46,7 +46,7 @@ const cleanQuotationNotes = (value?: string | null): string =>
 
 export const QuotationsView: React.FC = () => {
   const { settings } = useSettings();
-  const { user } = useAuth();
+  const { user, branches } = useAuth();
   const isAdmin = user?.role === 'ADMIN';
   const createIdempotencyRef = useRef<IdempotencyRef>(null);
   const convertIdempotencyRef = useRef<IdempotencyRef>(null);
@@ -169,11 +169,20 @@ export const QuotationsView: React.FC = () => {
 
   const fetchCatalog = async () => {
     try {
-      const custRes = await apiRequest<Customer[]>('/api/customers');
+      // L-11 bounded load (backend max 1000) with a visible warning
+      // if the directory is larger, never silent truncation.
+      const custRes = await apiRequest<Customer[]>('/api/customers?limit=1000');
       // Item 22: catalog failures must not look like an empty catalog
       // inside the create-quotation form.
-      if (custRes.success && custRes.data) setCustomers(custRes.data);
-      else setPageError(custRes.message || 'Customers could not be loaded for the quotation form.');
+      if (custRes.success && custRes.data) {
+        setCustomers(custRes.data);
+        const custTotal = custRes.total !== undefined && custRes.total !== null ? Number(custRes.total) : null;
+        if (custTotal !== null && custTotal > custRes.data.length) {
+          setPageError(
+            `Customer list for the quotation form shows the first ${custRes.data.length} of ${custTotal} customers — type the name and mobile manually for anyone beyond that.`
+          );
+        }
+      } else setPageError(custRes.message || 'Customers could not be loaded for the quotation form.');
     } catch (err) {
       console.error('Error loading catalog:', err);
       setPageError('Customers could not be loaded for the quotation form. Please refresh.');
@@ -505,6 +514,14 @@ export const QuotationsView: React.FC = () => {
       hour: '2-digit', minute: '2-digit', hour12: true,
     });
     const loadingFee = Number(q.loading_fee || 0);
+    // L-15: print the quotation branch's own address/phone when known
+    // (payload branch_address/branch_phone if present, else the branch
+    // list), falling back to the global store settings.
+    const quoteBranch = branches.find((b) => b.id === Number(q.branch_id));
+    const branchAddress = q.branch_address || quoteBranch?.address || '';
+    const branchPhone = q.branch_phone || quoteBranch?.phone || '';
+    const printAddress = branchAddress || settings.address;
+    const printPhone = branchPhone || settings.phone;
     const printNotes = cleanQuotationNotes(q.notes);
     const printFooter = cleanInvoiceFooter(settings.invoice_footer) || 'Rates are subject to market fluctuations.';
 
@@ -609,8 +626,9 @@ export const QuotationsView: React.FC = () => {
         <div class="store-title">${escapeHtml(settings.store_name)}</div>
         ${settings.owner_name ? `<div><strong>Proprietor:</strong> ${escapeHtml(settings.owner_name)}</div>` : ''}
         <div>Hardware, Sanitary, Pipes, Paints & Building Materials</div>
-        <div>${escapeHtml(settings.address)}</div>
-        <div>Phone: ${escapeHtml(settings.phone)} ${settings.email ? `| Email: ${escapeHtml(settings.email)}` : ''}</div>
+        ${q.branch_name ? `<div><strong>Branch:</strong> ${escapeHtml(q.branch_name)}</div>` : ''}
+        <div>${escapeHtml(printAddress)}</div>
+        <div>Phone: ${escapeHtml(printPhone)} ${settings.email ? `| Email: ${escapeHtml(settings.email)}` : ''}</div>
       </td>
       <td style="text-align: right;">
         <div style="display: inline-block; background: #b45309; color: #fff; padding: 4px 10px; font-weight: bold; font-size: 11px; text-transform: uppercase; margin-bottom: 4px;">
@@ -675,7 +693,7 @@ export const QuotationsView: React.FC = () => {
 
   <div class="footer">
     ${escapeHtml(printFooter)}<br>
-    Store Helpline: ${escapeHtml(settings.phone)} • Printed on: ${escapeHtml(printedOn)}
+    Store Helpline: ${escapeHtml(printPhone)} • Printed on: ${escapeHtml(printedOn)}
     <div style="font-size: 9.5px; color: #6b7280; margin-top: 4px;">Official Quotation Estimate</div>
   </div>
 </body>

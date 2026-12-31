@@ -263,12 +263,31 @@ class UploadController
         return $image;
     }
 
+    // L-15: orphan cleanup is opportunistic housekeeping on the
+    // upload request, so its work is bounded per run: at most
+    // this many directory entries examined, this many orphan
+    // candidates collected, and this many files deleted. A large
+    // backlog drains over subsequent uploads instead of making
+    // one upload scan/delete the whole directory.
+    private const ORPHAN_SCAN_LIMIT = 1000;
+    private const ORPHAN_CANDIDATE_LIMIT = 200;
+    private const ORPHAN_DELETE_LIMIT = 50;
+
     private function cleanupOrphans(string $uploadDir): void
     {
         try {
             $cutoff = time() - 30 * 86400;
             $candidates = [];
-            foreach (scandir($uploadDir) ?: [] as $entry) {
+            $handle = @opendir($uploadDir);
+            if ($handle === false) {
+                return;
+            }
+            $examined = 0;
+            while (($entry = readdir($handle)) !== false) {
+                if (++$examined > self::ORPHAN_SCAN_LIMIT
+                    || count($candidates) >= self::ORPHAN_CANDIDATE_LIMIT) {
+                    break;
+                }
                 if (!preg_match('/^prod_\d{8}_\d{6}_[0-9a-f]+\.(?:jpg|png|webp|gif)$/', $entry)) {
                     continue;
                 }
@@ -278,6 +297,7 @@ class UploadController
                     $candidates[$entry] = $full;
                 }
             }
+            closedir($handle);
             if ($candidates === []) {
                 return;
             }
@@ -298,9 +318,13 @@ class UploadController
                     $referenced[$base] = true;
                 }
             }
+            $deleted = 0;
             foreach ($candidates as $entry => $full) {
-                if (!isset($referenced[$entry])) {
-                    @unlink($full);
+                if ($deleted >= self::ORPHAN_DELETE_LIMIT) {
+                    break;
+                }
+                if (!isset($referenced[$entry]) && @unlink($full)) {
+                    $deleted++;
                 }
             }
         } catch (\Throwable $e) {

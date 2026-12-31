@@ -148,7 +148,7 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
         selling_price: productToEdit.selling_price?.toString() || '',
         wholesale_price: productToEdit.wholesale_price?.toString() || '',
         current_stock: productToEdit.current_stock?.toString() || '0',
-        minimum_stock: productToEdit.minimum_stock?.toString() || '5',
+        minimum_stock: productToEdit.minimum_stock != null ? String(productToEdit.minimum_stock) : '5',
         supplier_id: productToEdit.supplier_id || '',
         image_url: productToEdit.image_url || '',
         show_on_storefront: productToEdit.show_on_storefront === undefined ? true : Boolean(Number(productToEdit.show_on_storefront)),
@@ -298,7 +298,7 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
         : branches
             .map((b) => ({ branch_id: b.id, quantity: Number(openingStock[b.id]) || 0 }))
             .filter((row) => row.quantity > 0),
-      minimum_stock: Number(formData.minimum_stock) || 5,
+      minimum_stock: formData.minimum_stock === '' ? 5 : Number(formData.minimum_stock),
       pricing_mode: formData.pricing_mode,
       markup_percentage: formData.markup_percentage ? Number(formData.markup_percentage) : null,
       margin_percentage: formData.margin_percentage ? Number(formData.margin_percentage) : null,

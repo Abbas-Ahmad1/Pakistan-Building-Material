@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useAuth } from '../context/AuthContext';
 import { apiRequest } from '../services/api';
 import { Category, Subcategory } from '../types';
@@ -30,11 +30,27 @@ export const Categories: React.FC<CategoriesProps> = ({ onBack }) => {
   const [isCatModalOpen, setIsCatModalOpen] = useState(false);
   const [editingCat, setEditingCat] = useState<Category | null>(null);
   const [catForm, setCatForm] = useState({ name: '', code: '', description: '' });
+  // L-11: double-submit guards + errors INSIDE the modal (the page-level
+  // alert sits behind the modal overlay, so a failed save looked silent).
+  const [isSavingCat, setIsSavingCat] = useState(false);
+  const [catModalError, setCatModalError] = useState('');
+  const [catFieldErrors, setCatFieldErrors] = useState<Record<string, string>>({});
+  const savingCatRef = useRef(false);
 
   // Subcategory Modal
   const [isSubModalOpen, setIsSubModalOpen] = useState(false);
   const [parentCatId, setParentCatId] = useState<number | null>(null);
   const [subName, setSubName] = useState('');
+  const [isSavingSub, setIsSavingSub] = useState(false);
+  const [subModalError, setSubModalError] = useState('');
+  const [subFieldError, setSubFieldError] = useState('');
+  const savingSubRef = useRef(false);
+
+  const failCatField = (id: string, message: string) => {
+    setCatFieldErrors({ [id]: message });
+    setCatModalError(message);
+    requestAnimationFrame(() => document.getElementById(id)?.focus());
+  };
 
   const fetchCategories = async () => {
     setIsLoading(true);
@@ -66,29 +82,49 @@ export const Categories: React.FC<CategoriesProps> = ({ onBack }) => {
       setEditingCat(null);
       setCatForm({ name: '', code: '', description: '' });
     }
+    setCatModalError('');
+    setCatFieldErrors({});
     setIsCatModalOpen(true);
     setAlert(null);
   };
 
   const handleSaveCategory = async (e: React.FormEvent) => {
     e.preventDefault();
-    const endpoint = editingCat ? `/api/categories/${editingCat.id}` : '/api/categories';
-    const method = editingCat ? 'PUT' : 'POST';
-
-    const res = await apiRequest(endpoint, {
-      method,
-      body: JSON.stringify(catForm),
-    });
-
-    if (res.success) {
-      setAlert({
-        type: 'success',
-        text: editingCat ? 'Category updated successfully.' : 'Category created successfully.',
+    if (savingCatRef.current) return; // double-submit guard
+    if (!catForm.name.trim()) { failCatField('category-name', 'Category name is required.'); return; }
+    if (!catForm.code.trim()) { failCatField('category-code', 'Category code is required.'); return; }
+    savingCatRef.current = true;
+    setIsSavingCat(true);
+    setCatModalError('');
+    setCatFieldErrors({});
+    try {
+      const endpoint = editingCat ? `/api/categories/${editingCat.id}` : '/api/categories';
+      const method = editingCat ? 'PUT' : 'POST';
+      const res = await apiRequest(endpoint, {
+        method,
+        body: JSON.stringify({
+          name: catForm.name.trim(),
+          code: catForm.code.trim().toUpperCase(),
+          description: catForm.description.trim(),
+        }),
       });
-      setIsCatModalOpen(false);
-      fetchCategories();
-    } else {
-      setAlert({ type: 'error', text: res.message || 'Failed to save category.' });
+      if (res.success) {
+        setAlert({
+          type: 'success',
+          text: editingCat ? 'Category updated successfully.' : 'Category created successfully.',
+        });
+        setIsCatModalOpen(false);
+        fetchCategories();
+      } else {
+        // Inline in the modal, where the user is looking.
+        setCatModalError(res.message || 'Failed to save category.');
+      }
+    } catch (err) {
+      console.error('Error saving category:', err);
+      setCatModalError('Failed to save category. Please try again.');
+    } finally {
+      savingCatRef.current = false;
+      setIsSavingCat(false);
     }
   };
 
@@ -107,25 +143,44 @@ export const Categories: React.FC<CategoriesProps> = ({ onBack }) => {
   const handleOpenSubModal = (categoryId: number) => {
     setParentCatId(categoryId);
     setSubName('');
+    setSubModalError('');
+    setSubFieldError('');
     setIsSubModalOpen(true);
     setAlert(null);
   };
 
   const handleSaveSubcategory = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!parentCatId || !subName.trim()) return;
-
-    const res = await apiRequest(`/api/categories/${parentCatId}/subcategories`, {
-      method: 'POST',
-      body: JSON.stringify({ name: subName.trim() }),
-    });
-
-    if (res.success) {
-      setAlert({ type: 'success', text: 'Subcategory added successfully.' });
-      setIsSubModalOpen(false);
-      fetchCategories();
-    } else {
-      setAlert({ type: 'error', text: res.message || 'Failed to add subcategory.' });
+    if (savingSubRef.current) return; // double-submit guard
+    if (!parentCatId) { setSubModalError('No category selected. Close this and try again.'); return; }
+    if (!subName.trim()) {
+      setSubFieldError('Subcategory name is required.');
+      setSubModalError('Subcategory name is required.');
+      requestAnimationFrame(() => document.getElementById('subcategory-name')?.focus());
+      return;
+    }
+    savingSubRef.current = true;
+    setIsSavingSub(true);
+    setSubModalError('');
+    setSubFieldError('');
+    try {
+      const res = await apiRequest(`/api/categories/${parentCatId}/subcategories`, {
+        method: 'POST',
+        body: JSON.stringify({ name: subName.trim() }),
+      });
+      if (res.success) {
+        setAlert({ type: 'success', text: 'Subcategory added successfully.' });
+        setIsSubModalOpen(false);
+        fetchCategories();
+      } else {
+        setSubModalError(res.message || 'Failed to add subcategory.');
+      }
+    } catch (err) {
+      console.error('Error adding subcategory:', err);
+      setSubModalError('Failed to add subcategory. Please try again.');
+    } finally {
+      savingSubRef.current = false;
+      setIsSavingSub(false);
     }
   };
 
@@ -336,40 +391,57 @@ export const Categories: React.FC<CategoriesProps> = ({ onBack }) => {
               </h2>
               <button
                 type="button"
+                disabled={isSavingCat}
                 onClick={() => setIsCatModalOpen(false)}
-                className="text-stone-400 hover:text-stone-600"
+                className="text-stone-400 hover:text-stone-600 disabled:opacity-40"
+                aria-label="Close"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
-            <form onSubmit={handleSaveCategory} className="p-6 space-y-4">
+            <form onSubmit={handleSaveCategory} noValidate className="p-6 space-y-4">
+              {catModalError && (
+                <div role="alert" className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs font-semibold text-red-800">
+                  {catModalError}
+                </div>
+              )}
               <div>
-                <label className="block text-xs font-semibold text-stone-700 uppercase tracking-wider mb-1">
-                  Category Name *
+                <label htmlFor="category-name" className="block text-xs font-semibold text-stone-700 uppercase tracking-wider mb-1">
+                  Category Name <span className="text-rose-600 font-black">*</span>
                 </label>
                 <input
+                  id="category-name"
                   type="text"
                   required
+                  aria-invalid={!!catFieldErrors['category-name']}
                   value={catForm.name}
-                  onChange={(e) => setCatForm({ ...catForm, name: e.target.value })}
+                  onChange={(e) => { setCatFieldErrors({}); setCatForm({ ...catForm, name: e.target.value }); }}
                   placeholder="e.g. Sanitary & Ceramic"
-                  className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs focus:ring-2 focus:ring-amber-600 focus:outline-none"
+                  className={`w-full px-3 py-2 border rounded-lg text-xs focus:ring-2 focus:ring-amber-600 focus:outline-none ${catFieldErrors['category-name'] ? 'border-rose-500 ring-2 ring-rose-200' : 'border-stone-300'}`}
                 />
+                {catFieldErrors['category-name'] && (
+                  <p role="alert" className="mt-1 text-xs font-bold text-rose-700">{catFieldErrors['category-name']}</p>
+                )}
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-stone-700 uppercase tracking-wider mb-1">
-                  Unique Code / Prefix (3-6 Chars) *
+                <label htmlFor="category-code" className="block text-xs font-semibold text-stone-700 uppercase tracking-wider mb-1">
+                  Unique Code / Prefix (3-6 Chars) <span className="text-rose-600 font-black">*</span>
                 </label>
                 <input
+                  id="category-code"
                   type="text"
                   required
+                  aria-invalid={!!catFieldErrors['category-code']}
                   value={catForm.code}
-                  onChange={(e) => setCatForm({ ...catForm, code: e.target.value.toUpperCase() })}
+                  onChange={(e) => { setCatFieldErrors({}); setCatForm({ ...catForm, code: e.target.value.toUpperCase() }); }}
                   placeholder="e.g. SNT or PPR"
-                  className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs font-mono uppercase focus:ring-2 focus:ring-amber-600 focus:outline-none"
+                  className={`w-full px-3 py-2 border rounded-lg text-xs font-mono uppercase focus:ring-2 focus:ring-amber-600 focus:outline-none ${catFieldErrors['category-code'] ? 'border-rose-500 ring-2 ring-rose-200' : 'border-stone-300'}`}
                 />
+                {catFieldErrors['category-code'] && (
+                  <p role="alert" className="mt-1 text-xs font-bold text-rose-700">{catFieldErrors['category-code']}</p>
+                )}
               </div>
 
               <div>
@@ -389,16 +461,18 @@ export const Categories: React.FC<CategoriesProps> = ({ onBack }) => {
               <div className="pt-3 border-t border-stone-200 flex items-center justify-end space-x-2">
                 <button
                   type="button"
+                  disabled={isSavingCat}
                   onClick={() => setIsCatModalOpen(false)}
-                  className="px-4 py-2 border border-stone-300 rounded-lg text-xs font-semibold text-stone-700 hover:bg-stone-50"
+                  className="px-4 py-2 border border-stone-300 rounded-lg text-xs font-semibold text-stone-700 hover:bg-stone-50 disabled:opacity-40"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="px-4 py-2 bg-amber-800 hover:bg-amber-900 text-white rounded-lg text-xs font-semibold shadow-xs"
+                  disabled={isSavingCat}
+                  className="px-4 py-2 bg-amber-800 hover:bg-amber-900 disabled:opacity-50 text-white rounded-lg text-xs font-semibold shadow-xs"
                 >
-                  Save Category
+                  {isSavingCat ? 'Saving...' : 'Save Category'}
                 </button>
               </div>
             </form>
@@ -414,41 +488,55 @@ export const Categories: React.FC<CategoriesProps> = ({ onBack }) => {
               <h2 className="text-sm font-bold text-stone-900">Add Subcategory</h2>
               <button
                 type="button"
+                disabled={isSavingSub}
                 onClick={() => setIsSubModalOpen(false)}
-                className="text-stone-400 hover:text-stone-600"
+                className="text-stone-400 hover:text-stone-600 disabled:opacity-40"
+                aria-label="Close"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
-            <form onSubmit={handleSaveSubcategory} className="p-6 space-y-4">
+            <form onSubmit={handleSaveSubcategory} noValidate className="p-6 space-y-4">
+              {subModalError && (
+                <div role="alert" className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs font-semibold text-red-800">
+                  {subModalError}
+                </div>
+              )}
               <div>
-                <label className="block text-xs font-semibold text-stone-700 uppercase tracking-wider mb-1">
-                  Subcategory Name *
+                <label htmlFor="subcategory-name" className="block text-xs font-semibold text-stone-700 uppercase tracking-wider mb-1">
+                  Subcategory Name <span className="text-rose-600 font-black">*</span>
                 </label>
                 <input
+                  id="subcategory-name"
                   type="text"
                   required
+                  aria-invalid={!!subFieldError}
                   value={subName}
-                  onChange={(e) => setSubName(e.target.value)}
+                  onChange={(e) => { setSubFieldError(''); setSubName(e.target.value); }}
                   placeholder="e.g. Elbows & Tees, Brass Bib Cocks"
-                  className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs focus:ring-2 focus:ring-amber-600 focus:outline-none"
+                  className={`w-full px-3 py-2 border rounded-lg text-xs focus:ring-2 focus:ring-amber-600 focus:outline-none ${subFieldError ? 'border-rose-500 ring-2 ring-rose-200' : 'border-stone-300'}`}
                 />
+                {subFieldError && (
+                  <p role="alert" className="mt-1 text-xs font-bold text-rose-700">{subFieldError}</p>
+                )}
               </div>
 
               <div className="pt-3 border-t border-stone-200 flex items-center justify-end space-x-2">
                 <button
                   type="button"
+                  disabled={isSavingSub}
                   onClick={() => setIsSubModalOpen(false)}
-                  className="px-4 py-2 border border-stone-300 rounded-lg text-xs font-semibold text-stone-700 hover:bg-stone-50"
+                  className="px-4 py-2 border border-stone-300 rounded-lg text-xs font-semibold text-stone-700 hover:bg-stone-50 disabled:opacity-40"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="px-4 py-2 bg-amber-800 hover:bg-amber-900 text-white rounded-lg text-xs font-semibold shadow-xs"
+                  disabled={isSavingSub}
+                  className="px-4 py-2 bg-amber-800 hover:bg-amber-900 disabled:opacity-50 text-white rounded-lg text-xs font-semibold shadow-xs"
                 >
-                  Add Subcategory
+                  {isSavingSub ? 'Adding...' : 'Add Subcategory'}
                 </button>
               </div>
             </form>
