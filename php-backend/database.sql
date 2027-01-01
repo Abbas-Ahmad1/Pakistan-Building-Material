@@ -145,6 +145,36 @@ CREATE TABLE `user_sessions` (
   CONSTRAINT `fk_sessions_branch` FOREIGN KEY (`branch_id`) REFERENCES `branches` (`id`) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+-- 4b. ADMIN PASSKEY (FINGERPRINT) CREDENTIALS & CHALLENGES (migration 048)
+-- ADMIN-only WebAuthn login; cashiers can never register/use one.
+DROP TABLE IF EXISTS `passkey_challenges`;
+DROP TABLE IF EXISTS `passkey_credentials`;
+CREATE TABLE `passkey_credentials` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `user_id` INT NOT NULL,
+  `credential_id` VARCHAR(512) NOT NULL,
+  `public_key_pem` TEXT NOT NULL,
+  `sign_count` BIGINT UNSIGNED NOT NULL DEFAULT 0,
+  `device_name` VARCHAR(100) NOT NULL DEFAULT 'This device',
+  `transports` VARCHAR(100) DEFAULT NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `last_used_at` DATETIME DEFAULT NULL,
+  UNIQUE INDEX `uq_passkey_credential` (`credential_id`),
+  INDEX `idx_passkey_user` (`user_id`),
+  CONSTRAINT `fk_passkey_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE `passkey_challenges` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `challenge_hash` CHAR(64) NOT NULL,
+  `purpose` ENUM('register','login') NOT NULL,
+  `user_id` INT DEFAULT NULL,
+  `expires_at` DATETIME NOT NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE INDEX `uq_passkey_challenge` (`challenge_hash`),
+  INDEX `idx_passkey_challenge_expires` (`expires_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 -- 5. CATEGORIES
 DROP TABLE IF EXISTS `categories`;
 CREATE TABLE `categories` (
@@ -1687,7 +1717,7 @@ CREATE TABLE `rate_limit_buckets` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- 33. SCHEMA MIGRATIONS (Migration tracking)
--- NOTE: Migrations 001-046 are pre-applied in fresh installs: their schema changes
+-- NOTE: Migrations 001-048 are pre-applied in fresh installs: their schema changes
 -- are already reflected in the table definitions above and their data changes in
 -- seed.sql, so they are recorded here as applied to keep the migrator in sync.
 -- DB-03 parity: migration 003's opening-batch INSERT only converts stock that
@@ -1757,7 +1787,8 @@ INSERT INTO `schema_migrations` (`migration`) VALUES
   ('044_hawala_form_riyal_amount.sql'),
   ('045_riyal_auto_form_request.sql'),
   ('046_hawala_payment_method.sql'),
-  ('047_hawala_proof_picture.sql')
+  ('047_hawala_proof_picture.sql'),
+  ('048_admin_passkey_login.sql')
 ON DUPLICATE KEY UPDATE `migration` = `migration`;
 
 SET FOREIGN_KEY_CHECKS = 1;

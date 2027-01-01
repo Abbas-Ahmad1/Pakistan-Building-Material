@@ -60,6 +60,7 @@ use App\Core\Request;
 use App\Core\Response;
 use App\Core\Router;
 use App\Controllers\AuthController;
+use App\Controllers\PasskeyController;
 use App\Controllers\ProductsController;
 use App\Controllers\SalesController;
 use App\Controllers\CustomersController;
@@ -164,6 +165,13 @@ $router->post('/api/auth/change-password', [AuthController::class, 'changePasswo
 $router->get('/api/auth/me', [AuthController::class, 'me']);
 $router->post('/api/auth/logout', [AuthController::class, 'logout']);
 $router->post('/api/auth/switch-branch', [AuthController::class, 'switchBranch']);
+// Fingerprint / passkey login: ADMIN only (enforced in controller).
+$router->post('/api/auth/passkey/register/options', [PasskeyController::class, 'registerOptions']);
+$router->post('/api/auth/passkey/register/verify', [PasskeyController::class, 'registerVerify']);
+$router->get('/api/auth/passkey/credentials', [PasskeyController::class, 'listCredentials']);
+$router->delete('/api/auth/passkey/credentials/{id}', [PasskeyController::class, 'deleteCredential']);
+$router->post('/api/auth/passkey/login/options', [PasskeyController::class, 'loginOptions']);
+$router->post('/api/auth/passkey/login/verify', [PasskeyController::class, 'loginVerify']);
 
 // Products Catalog Routes
 $router->get('/api/products/search', [ProductsController::class, 'search']);

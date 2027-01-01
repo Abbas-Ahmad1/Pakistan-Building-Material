@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { useSettings } from '../context/SettingsContext';
 import { useAuth } from '../context/AuthContext';
 import { apiRequest } from '../services/api';
+import { FingerprintLoginSection } from '../components/common/FingerprintLoginSection';
 import {
   BranchOption,
   fetchManagedUsers,
@@ -674,6 +675,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack }) => {
             </button>
           </div>
         </form>
+
+        {/* Fingerprint login: ADMIN own device only, never cashiers */}
+        {user?.role === 'ADMIN' && <FingerprintLoginSection />}
 
         {/* SECTION 2: User Passwords & Credentials Management (Admin & Cashier) */}
         <div className="bg-white rounded-xl border border-stone-200 p-6 shadow-xs space-y-6">

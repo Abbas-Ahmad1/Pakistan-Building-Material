@@ -2,14 +2,15 @@ import React, { useEffect, useState } from 'react';
 import { useAuth } from '../context/AuthContext';
 import { useSettings } from '../context/SettingsContext';
 import { apiRequest } from '../services/api';
-import { Store, ShieldCheck, User as UserIcon, Lock, ArrowRight, AlertCircle, CheckCircle, Eye, EyeOff, RefreshCw, Mail } from 'lucide-react';
+import { Store, ShieldCheck, User as UserIcon, Lock, ArrowRight, AlertCircle, CheckCircle, Eye, EyeOff, RefreshCw, Mail, Fingerprint } from 'lucide-react';
+import { passkeySupported } from '../services/passkey';
 
 interface LoginProps {
   onBackToWebsite?: () => void;
 }
 
 export const Login: React.FC<LoginProps> = ({ onBackToWebsite }) => {
-  const { login } = useAuth();
+  const { login, loginWithFingerprint } = useAuth();
   const { settings } = useSettings();
 
   const [setupRequired, setSetupRequired] = useState<boolean | null>(null);
@@ -35,6 +36,8 @@ export const Login: React.FC<LoginProps> = ({ onBackToWebsite }) => {
   const [showPassword, setShowPassword] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'error' | 'success'; text: string } | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [isFingerprintSubmitting, setIsFingerprintSubmitting] = useState(false);
+  const fingerprintAvailable = passkeySupported();
 
   const checkSetupStatus = async () => {
     setIsCheckingSetup(true);
@@ -129,6 +132,30 @@ export const Login: React.FC<LoginProps> = ({ onBackToWebsite }) => {
     } catch {
       setFeedback({ type: 'error', text: 'Unable to connect to the server. Please try again.' });
       setIsSubmitting(false);
+    }
+  };
+
+
+  // ADMIN fingerprint login (passkey). Password stays the fallback;
+  // the server refuses cashier accounts even if a credential exists.
+  const handleFingerprintLogin = async () => {
+    if (isSubmitting || isFingerprintSubmitting) return;
+    setFeedback(null);
+    setIsFingerprintSubmitting(true);
+    try {
+      const res = await loginWithFingerprint();
+      if (res.success) {
+        setFeedback({ type: 'success', text: res.message || 'Login successful. Welcome back!' });
+      } else {
+        setFeedback({
+          type: 'error',
+          text: res.message || 'Fingerprint login failed. Please use your password.',
+        });
+        setIsFingerprintSubmitting(false);
+      }
+    } catch {
+      setFeedback({ type: 'error', text: 'Fingerprint login failed. Please use your password.' });
+      setIsFingerprintSubmitting(false);
     }
   };
 
@@ -356,6 +383,27 @@ export const Login: React.FC<LoginProps> = ({ onBackToWebsite }) => {
                   </span>
                 )}
               </button>
+
+              {!setupRequired && fingerprintAvailable && (
+                <button
+                  type="button"
+                  onClick={handleFingerprintLogin}
+                  disabled={isSubmitting || isFingerprintSubmitting}
+                  className="w-full flex justify-center items-center py-2.5 px-4 border border-amber-800 rounded-lg shadow-xs text-sm font-semibold text-amber-900 bg-amber-50 hover:bg-amber-100 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-amber-700 disabled:opacity-50 transition-colors"
+                >
+                  {isFingerprintSubmitting ? (
+                    <span className="flex items-center space-x-2">
+                      <RefreshCw className="w-4 h-4 animate-spin" />
+                      <span>Waiting for fingerprint...</span>
+                    </span>
+                  ) : (
+                    <span className="flex items-center space-x-2">
+                      <Fingerprint className="w-4 h-4" />
+                      <span>Login with Fingerprint (Admin)</span>
+                    </span>
+                  )}
+                </button>
+              )}
 
               {!setupRequired && (
                 <p className="text-center text-[11px] text-stone-500">

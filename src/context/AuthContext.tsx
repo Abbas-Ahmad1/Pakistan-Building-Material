@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useState, useEffect, useRef, useCallback } from 'react';
 import { User, Branch } from '../types';
 import { apiRequest, TOKEN_KEY, SESSION_EXPIRED_EVENT, SESSION_EXPIRED_KEY } from '../services/api';
+import { loginWithPasskey } from '../services/passkey';
 
 interface AuthContextType {
   user: User | null;
@@ -13,6 +14,7 @@ interface AuthContextType {
   isAuthenticated: boolean;
   isLoading: boolean;
   login: (username: string, password: string) => Promise<{ success: boolean; message?: string; http_status?: number }>;
+  loginWithFingerprint: () => Promise<{ success: boolean; message?: string; http_status?: number }>;
   logout: () => Promise<void>;
   switchBranch: (branchId: number) => Promise<boolean>;
   refreshBranches: () => Promise<void>;
@@ -107,16 +109,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     verifyUserSession();
   }, []);
 
-  const login = async (username: string, password: string) => {
-    // Do NOT set global isLoading here: App.tsx swaps the whole screen for a
-    // spinner while isLoading, which unmounts the Login form and wipes its
-    // error message state before the user can see why sign-in failed.
-    // isLoading is only for the initial session check on mount.
-    const res = await apiRequest<{ token: string; user: User }>('/api/auth/login', {
-      method: 'POST',
-      body: JSON.stringify({ username, password }),
-    });
-
+  // Shared by password and fingerprint login: both endpoints return
+  // the same token+user payload.
+  const applyLoginResponse = (res: {
+    success: boolean;
+    message?: string;
+    http_status?: number;
+    data?: { token: string; user: User };
+  }) => {
     if (res.success && res.data) {
       try {
         sessionStorage.removeItem(SESSION_EXPIRED_KEY);
@@ -129,8 +129,25 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       fetchBranches();
       return { success: true, message: res.message || 'Login successful. Welcome back!', http_status: res.http_status };
     }
-
     return { success: false, message: res.message, http_status: res.http_status };
+  };
+
+  const login = async (username: string, password: string) => {
+    // Do NOT set global isLoading here: App.tsx swaps the whole screen for a
+    // spinner while isLoading, which unmounts the Login form and wipes its
+    // error message state before the user can see why sign-in failed.
+    // isLoading is only for the initial session check on mount.
+    const res = await apiRequest<{ token: string; user: User }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ username, password }),
+    });
+    return applyLoginResponse(res);
+  };
+
+  // ADMIN fingerprint (passkey) login; server refuses cashiers.
+  const loginWithFingerprint = async () => {
+    const res = await loginWithPasskey();
+    return applyLoginResponse(res);
   };
 
   const clearSession = () => {
@@ -242,6 +259,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         isAuthenticated: !!user,
         isLoading,
         login,
+        loginWithFingerprint,
         logout,
         switchBranch,
         refreshBranches: fetchBranches,
