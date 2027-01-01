@@ -86,7 +86,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     { id: 'sales', label: 'Sales & Invoices', icon: Receipt, role: 'ALL' },
     { id: 'expenses', label: 'Expenses', icon: Wallet, role: 'ALL' },
     { id: 'paint-cards', label: 'Paint Card Claims', icon: Ticket, role: 'ALL' },
-    { id: 'hawala-hundi', label: 'Hawala Hundi', icon: ArrowLeftRight, role: 'ALL' },
+    { id: 'hawala-hundi', label: 'Wadi-AL-Maidan Group', icon: ArrowLeftRight, role: 'ALL' },
     { id: 'loading-fees', label: 'Loading / Unloading', icon: Truck, role: 'ALL' },
     { id: 'general-udhaar', label: 'General Udhaar', icon: HandCoins, role: 'ADMIN' },
     { id: 'profit-loss', label: 'Profit & Loss', icon: TrendingUp, role: 'ADMIN' },

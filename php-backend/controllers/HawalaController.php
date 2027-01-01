@@ -80,7 +80,7 @@ class HawalaController
         $lockStmt = $pdo->prepare('SELECT GET_LOCK(?, 10)');
         $lockStmt->execute(['hawala_client_balance']);
         if ((int)$lockStmt->fetchColumn() !== 1) {
-            throw new \RuntimeException('Hawala balance is busy with another entry. Please retry.');
+            throw new \RuntimeException('Wadi-AL-Maidan Group balance is busy with another entry. Please retry.');
         }
     }
 
@@ -749,7 +749,7 @@ class HawalaController
                 'available_to_pay' => round(max(0.0, $globalClientBalance), 2),
                 'client_balance_scope' => $isAdmin ? 'GLOBAL_SINGLE_CLIENT' : 'AVAILABLE_TO_PAY_ONLY',
                 'client_balance_note' => $isAdmin
-                    ? 'One hawala client for the whole shop: the client balance is global across all branches. Branch figures show that branch activity only.'
+                    ? 'One Wadi-AL-Maidan Group client for the whole shop: the client balance is global across all branches. Branch figures show that branch activity only.'
                     : 'Available to pay is the client balance you may pay out from. Above it, an ADMIN must pay.',
                 'pending_receivable' => round(max(0, $allPaidOut - $allAdvanceSettlement), 2),
                 'payments_count' => (int)$paid['payments_count'],
@@ -773,7 +773,7 @@ class HawalaController
     {
         $session = Auth::requireAuth($request);
         $isAdmin = ($session['role'] ?? '') === 'ADMIN';
-        $idempotencyKey = Idempotency::requireKey($request, 'record a hawala payment');
+        $idempotencyKey = Idempotency::requireKey($request, 'record a Wadi-AL-Maidan Group payment');
         $idempotencyHash = Idempotency::requestHash(
             ['scope' => 'hawala_payment', 'user_id' => (int)$session['userId']],
             $request->body()
@@ -784,7 +784,7 @@ class HawalaController
             $existing = self::findByIdempotencyKey($pdo, 'hawala_payments', $idempotencyKey);
             if ($existing) {
                 Idempotency::assertHashMatches($existing['idempotency_request_hash'] ?? null, $idempotencyHash);
-                Response::success(self::paymentPayload($existing, true, $isAdmin), 'Hawala payment already recorded. Returning the original entry.', 200);
+                Response::success(self::paymentPayload($existing, true, $isAdmin), 'Wadi-AL-Maidan Group payment already recorded. Returning the original entry.', 200);
                 return;
             }
         }
@@ -804,7 +804,7 @@ class HawalaController
         $branchId = self::writeBranch($request, $session, $isAdmin);
 
         if ($branchId === null) {
-            Response::error('Hawala payment branch must be your session branch. Switch branch first.', 422);
+            Response::error('Wadi-AL-Maidan Group payment branch must be your session branch. Switch branch first.', 422);
             return;
         }
         if ($senderName === '') {
@@ -824,7 +824,7 @@ class HawalaController
             return;
         }
         if ($receiverCnic !== null && !self::paymentCnicColumnExists($pdo)) {
-            Response::error('Hawala payment CNIC is not set up on this server yet. Please run migration 030 first.', 409);
+            Response::error('Wadi-AL-Maidan Group payment CNIC is not set up on this server yet. Please run migration 030 first.', 409);
             return;
         }
         if ($receiverCnic !== null) {
@@ -843,7 +843,7 @@ class HawalaController
             return;
         }
         if ($paymentDate === null || $paymentDate !== $today) {
-            Response::error('Hawala payout is cash from today\'s drawer, so the date must be today.', 422);
+            Response::error('Wadi-AL-Maidan Group payout is cash from today\'s drawer, so the date must be today.', 422);
             return;
         }
 
@@ -859,7 +859,7 @@ class HawalaController
             $shiftId = self::lockOpenShift($pdo, (int)$session['userId'], $branchId);
             if ($shiftId === null) {
                 Database::rollBack();
-                Response::error('No open cash drawer shift found for your branch. Please open a shift before paying hawala money.', 409);
+                Response::error('No open cash drawer shift found for your branch. Please open a shift before paying Wadi-AL-Maidan Group money.', 409);
                 return;
             }
 
@@ -910,9 +910,9 @@ class HawalaController
             Auth::logAudit(
                 (int)$session['userId'],
                 'CREATE_HAWALA_PAYMENT',
-                'Hawala',
+                'Wadi-AL-Maidan Group',
                 $id,
-                "Paid hawala Rs. " . number_format($amount, 2) . " to {$receiverName} ({$receiverMobile}" . ($receiverCnic !== null ? ", CNIC " . self::cnicForRole($receiverCnic, false) : "") . "), sent by {$senderName}, drawer shift #{$shiftId}",
+                "Paid Wadi-AL-Maidan Group Rs. " . number_format($amount, 2) . " to {$receiverName} ({$receiverMobile}" . ($receiverCnic !== null ? ", CNIC " . self::cnicForRole($receiverCnic, false) : "") . "), sent by {$senderName}, drawer shift #{$shiftId}",
                 $request->getClientIp()
             );
 
@@ -924,7 +924,7 @@ class HawalaController
                 $existing = self::findByIdempotencyKey($pdo, 'hawala_payments', $idempotencyKey);
                 if ($existing) {
                     Idempotency::assertHashMatches($existing['idempotency_request_hash'] ?? null, $idempotencyHash);
-                    Response::success(self::paymentPayload($existing, true, $isAdmin), 'Hawala payment already recorded. Returning the original entry.', 200);
+                    Response::success(self::paymentPayload($existing, true, $isAdmin), 'Wadi-AL-Maidan Group payment already recorded. Returning the original entry.', 200);
                     return;
                 }
             }
@@ -945,7 +945,7 @@ class HawalaController
             'amount' => $amount,
             'payment_date' => $paymentDate,
             'status' => 'ACTIVE',
-        ], 'Hawala payment recorded. The amount is now receivable from the client until settled.', 201);
+        ], 'Wadi-AL-Maidan Group payment recorded. The amount is now receivable from the client until settled.', 201);
     }
 
     /**
@@ -959,7 +959,7 @@ class HawalaController
     {
         $session = Auth::requireAuth($request);
         $isAdmin = ($session['role'] ?? '') === 'ADMIN';
-        $idempotencyKey = Idempotency::requireKey($request, 'record hawala client funds');
+        $idempotencyKey = Idempotency::requireKey($request, 'record Wadi-AL-Maidan Group client funds');
         $idempotencyHash = Idempotency::requestHash(
             ['scope' => 'hawala_fund', 'user_id' => (int)$session['userId']],
             $request->body()
@@ -1055,9 +1055,9 @@ class HawalaController
             Auth::logAudit(
                 (int)$session['userId'],
                 'CREATE_HAWALA_FUND',
-                'Hawala',
+                'Wadi-AL-Maidan Group',
                 $id,
-                "Received hawala client {$type} Rs. " . number_format($amount, 2) . " via {$method}"
+                "Received Wadi-AL-Maidan Group client {$type} Rs. " . number_format($amount, 2) . " via {$method}"
                     . ($shiftId !== null ? ", drawer shift #{$shiftId}" : ''),
                 $request->getClientIp()
             );
@@ -1112,12 +1112,12 @@ class HawalaController
             $row = $stmt->fetch(PDO::FETCH_ASSOC);
             if (!$row) {
                 Database::rollBack();
-                Response::error('Hawala payment entry not found.', 404);
+                Response::error('Wadi-AL-Maidan Group payment entry not found.', 404);
                 return;
             }
             if ($row['status'] === 'VOID') {
                 Database::rollBack();
-                Response::error('This hawala payment is already void.', 409);
+                Response::error('This Wadi-AL-Maidan Group payment is already void.', 409);
                 return;
             }
 
@@ -1128,7 +1128,7 @@ class HawalaController
                 $shiftStmt->execute([(int)$row['shift_id']]);
                 if ($shiftStmt->fetchColumn() !== 'OPEN') {
                     Database::rollBack();
-                    Response::error('This hawala payment was paid from a closed drawer shift; its Z-report cannot be rewritten. Record a correcting entry instead of voiding.', 409);
+                    Response::error('This Wadi-AL-Maidan Group payment was paid from a closed drawer shift; its Z-report cannot be rewritten. Record a correcting entry instead of voiding.', 409);
                     return;
                 }
             }
@@ -1142,9 +1142,9 @@ class HawalaController
             Auth::logAudit(
                 (int)$session['userId'],
                 'VOID_HAWALA_PAYMENT',
-                'Hawala',
+                'Wadi-AL-Maidan Group',
                 $id,
-                "Voided hawala payment #{$id} (Rs. " . number_format((float)$row['amount'], 2) . " to {$row['receiver_name']})"
+                "Voided Wadi-AL-Maidan Group payment #{$id} (Rs. " . number_format((float)$row['amount'], 2) . " to {$row['receiver_name']})"
                     . ($reason !== null ? ": {$reason}" : ''),
                 $request->getClientIp()
             );
@@ -1155,7 +1155,7 @@ class HawalaController
             throw $e;
         }
 
-        Response::success(['id' => $id, 'status' => 'VOID'], 'Hawala payment voided. Drawer cash and client balance are reversed.');
+        Response::success(['id' => $id, 'status' => 'VOID'], 'Wadi-AL-Maidan Group payment voided. Drawer cash and client balance are reversed.');
     }
 
     /**
@@ -1169,7 +1169,7 @@ class HawalaController
     {
         $session = Auth::requireAuth($request);
         $isAdmin = ($session['role'] ?? '') === 'ADMIN';
-        $idempotencyKey = Idempotency::requireKey($request, 'create a hawala order');
+        $idempotencyKey = Idempotency::requireKey($request, 'create a Wadi-AL-Maidan Group order');
         $idempotencyHash = Idempotency::requestHash(
             ['scope' => 'hawala_order', 'user_id' => (int)$session['userId']],
             $request->body()
@@ -1177,7 +1177,7 @@ class HawalaController
         $pdo = Database::getConnection();
 
         if (!self::ordersTablesExist($pdo)) {
-            Response::error('Hawala orders are not set up on this server yet. Please run migration 028 first.', 409);
+            Response::error('Wadi-AL-Maidan Group orders are not set up on this server yet. Please run migration 028 first.', 409);
             return;
         }
         if ($idempotencyKey !== null) {
@@ -1186,7 +1186,7 @@ class HawalaController
                 Idempotency::assertHashMatches($existing['idempotency_request_hash'] ?? null, $idempotencyHash);
                 Response::success(
                     self::orderPayload($existing, self::receiversForOrder($pdo, (int)$existing['id'], $isAdmin), $isAdmin),
-                    'Hawala order already recorded. Returning the original entry.',
+                    'Wadi-AL-Maidan Group order already recorded. Returning the original entry.',
                     200
                 );
                 return;
@@ -1201,7 +1201,7 @@ class HawalaController
         $rawReceivers = $request->body('receivers');
 
         if ($branchId === null) {
-            Response::error('Hawala order branch must be your session branch. Switch branch first.', 422);
+            Response::error('Wadi-AL-Maidan Group order branch must be your session branch. Switch branch first.', 422);
             return;
         }
         if ($senderName === '') {
@@ -1334,9 +1334,9 @@ class HawalaController
             Auth::logAudit(
                 (int)$session['userId'],
                 'CREATE_HAWALA_ORDER',
-                'Hawala',
+                'Wadi-AL-Maidan Group',
                 $orderId,
-                "Created hawala order #{$orderId} Rs. " . number_format($totalAmount, 2)
+                "Created Wadi-AL-Maidan Group order #{$orderId} Rs. " . number_format($totalAmount, 2)
                     . " from {$senderName} for " . count($receivers) . ' receiver(s)',
                 $request->getClientIp()
             );
@@ -1351,7 +1351,7 @@ class HawalaController
                     Idempotency::assertHashMatches($existing['idempotency_request_hash'] ?? null, $idempotencyHash);
                     Response::success(
                         self::orderPayload($existing, self::receiversForOrder($pdo, (int)$existing['id'], $isAdmin), $isAdmin),
-                        'Hawala order already recorded. Returning the original entry.',
+                        'Wadi-AL-Maidan Group order already recorded. Returning the original entry.',
                         200
                     );
                     return;
@@ -1367,7 +1367,7 @@ class HawalaController
         $rowStmt->execute([$orderId]);
         Response::success(
             self::orderPayload($rowStmt->fetch(PDO::FETCH_ASSOC), self::receiversForOrder($pdo, $orderId, $isAdmin), $isAdmin),
-            'Hawala order recorded. Tick each receiver when you hand over the cash.',
+            'Wadi-AL-Maidan Group order recorded. Tick each receiver when you hand over the cash.',
             201
         );
     }
@@ -1385,7 +1385,7 @@ class HawalaController
         $pdo = Database::getConnection();
 
         if (!self::ordersTablesExist($pdo)) {
-            Response::error('Hawala orders are not set up on this server yet. Please run migration 028 first.', 409);
+            Response::error('Wadi-AL-Maidan Group orders are not set up on this server yet. Please run migration 028 first.', 409);
             return;
         }
 
@@ -1394,7 +1394,7 @@ class HawalaController
         // result instead of a bare already-Paid 409. The CNIC in the
         // body is part of the request hash, never stored in the
         // replay payload beyond the role-masked form.
-        $idempotencyKey = Idempotency::requireKey($request, 'pay a hawala receiver');
+        $idempotencyKey = Idempotency::requireKey($request, 'pay a Wadi-AL-Maidan Group receiver');
         $idempotencyHash = Idempotency::requestHash(
             ['scope' => 'hawala_receiver_pay', 'user_id' => (int)$session['userId'],
              'receiver_id' => $id],
@@ -1421,7 +1421,7 @@ class HawalaController
             $row = $stmt->fetch(PDO::FETCH_ASSOC);
             if (!$row) {
                 Database::rollBack();
-                Response::error('Hawala receiver not found.', 404);
+                Response::error('Wadi-AL-Maidan Group receiver not found.', 404);
                 return;
             }
             if (!$isAdmin && (int)$row['branch_id'] !== (int)$session['branchId']) {
@@ -1431,7 +1431,7 @@ class HawalaController
             }
             if ($row['order_status'] === 'VOID' || $row['status'] === 'VOID') {
                 Database::rollBack();
-                Response::error('This hawala order is void, so its receivers cannot be paid.', 409);
+                Response::error('This Wadi-AL-Maidan Group order is void, so its receivers cannot be paid.', 409);
                 return;
             }
             if ($row['status'] === 'PAID') {
@@ -1520,7 +1520,7 @@ class HawalaController
             $shiftId = self::lockOpenShift($pdo, (int)$session['userId'], (int)$row['branch_id']);
             if ($shiftId === null) {
                 Database::rollBack();
-                Response::error('No open cash drawer shift found for your branch. Please open a shift before paying hawala money.', 409);
+                Response::error('No open cash drawer shift found for your branch. Please open a shift before paying Wadi-AL-Maidan Group money.', 409);
                 return;
             }
 
@@ -1548,9 +1548,9 @@ class HawalaController
             Auth::logAudit(
                 (int)$session['userId'],
                 'PAY_HAWALA_RECEIVER',
-                'Hawala',
+                'Wadi-AL-Maidan Group',
                 $id,
-                "Paid hawala order receiver Rs. " . number_format((float)$row['amount'], 2)
+                "Paid Wadi-AL-Maidan Group order receiver Rs. " . number_format((float)$row['amount'], 2)
                     . " to {$row['receiver_name']} ({$row['receiver_mobile']}, CNIC " . self::cnicForRole($cnic, false) . ($cnicChanged ? ", CNIC changed from {$storedCnicMasked} (confirmed)" : '') . "), sent by {$row['sender_name']}, drawer shift #{$shiftId}",
                 $request->getClientIp()
             );
@@ -1591,7 +1591,7 @@ class HawalaController
         $pdo = Database::getConnection();
 
         if (!self::ordersTablesExist($pdo)) {
-            Response::error('Hawala orders are not set up on this server yet. Please run migration 028 first.', 409);
+            Response::error('Wadi-AL-Maidan Group orders are not set up on this server yet. Please run migration 028 first.', 409);
             return;
         }
 
@@ -1602,7 +1602,7 @@ class HawalaController
             $row = $stmt->fetch(PDO::FETCH_ASSOC);
             if (!$row) {
                 Database::rollBack();
-                Response::error('Hawala receiver not found.', 404);
+                Response::error('Wadi-AL-Maidan Group receiver not found.', 404);
                 return;
             }
             if ($row['status'] !== 'PAID') {
@@ -1631,9 +1631,9 @@ class HawalaController
             Auth::logAudit(
                 (int)$session['userId'],
                 'UNPAY_HAWALA_RECEIVER',
-                'Hawala',
+                'Wadi-AL-Maidan Group',
                 $id,
-                "Unticked hawala order receiver #{$id} (Rs. " . number_format((float)$row['amount'], 2)
+                "Unticked Wadi-AL-Maidan Group order receiver #{$id} (Rs. " . number_format((float)$row['amount'], 2)
                     . " to {$row['receiver_name']}); back to Pending, drawer cash reversed",
                 $request->getClientIp()
             );
@@ -1661,7 +1661,7 @@ class HawalaController
         $pdo = Database::getConnection();
 
         if (!self::ordersTablesExist($pdo)) {
-            Response::error('Hawala orders are not set up on this server yet. Please run migration 028 first.', 409);
+            Response::error('Wadi-AL-Maidan Group orders are not set up on this server yet. Please run migration 028 first.', 409);
             return;
         }
 
@@ -1672,12 +1672,12 @@ class HawalaController
             $row = $stmt->fetch(PDO::FETCH_ASSOC);
             if (!$row) {
                 Database::rollBack();
-                Response::error('Hawala order not found.', 404);
+                Response::error('Wadi-AL-Maidan Group order not found.', 404);
                 return;
             }
             if ($row['status'] === 'VOID') {
                 Database::rollBack();
-                Response::error('This hawala order is already void.', 409);
+                Response::error('This Wadi-AL-Maidan Group order is already void.', 409);
                 return;
             }
 
@@ -1780,17 +1780,17 @@ class HawalaController
                      SET status = 'VOID', void_reason = ?, voided_by = ?, voided_at = NOW()
                      WHERE id = ? AND status = 'ACTIVE'"
                 )->execute([
-                    'Hawala order #' . $id . ' voided' . ($reason !== null ? ": {$reason}" : ''),
+                    'Wadi-AL-Maidan Group order #' . $id . ' voided' . ($reason !== null ? ": {$reason}" : ''),
                     (int)$session['userId'],
                     (int)$autoRiyal['id'],
                 ]);
                 Auth::logAudit(
                     (int)$session['userId'],
                     'VOID_RIYAL_TRANSACTION',
-                    'Hawala',
+                    'Wadi-AL-Maidan Group',
                     (int)$autoRiyal['id'],
                     'Auto Riyal receipt of ' . number_format((float)$autoRiyal['riyal_amount'], 2)
-                        . ' Riyal voided with hawala order #' . $id,
+                        . ' Riyal voided with Wadi-AL-Maidan Group order #' . $id,
                     $request->getClientIp()
                 );
             }
@@ -1798,9 +1798,9 @@ class HawalaController
             Auth::logAudit(
                 (int)$session['userId'],
                 'VOID_HAWALA_ORDER',
-                'Hawala',
+                'Wadi-AL-Maidan Group',
                 $id,
-                "Voided hawala order #{$id} (Rs. " . number_format((float)$row['total_amount'], 2)
+                "Voided Wadi-AL-Maidan Group order #{$id} (Rs. " . number_format((float)$row['total_amount'], 2)
                     . " from {$row['sender_name']})"
                     . ($reason !== null ? ": {$reason}" : ''),
                 $request->getClientIp()
@@ -1812,7 +1812,7 @@ class HawalaController
             throw $e;
         }
 
-        Response::success(['id' => $id, 'status' => 'VOID'], 'Hawala order voided. Its pending receivers are removed from the checklist totals.');
+        Response::success(['id' => $id, 'status' => 'VOID'], 'Wadi-AL-Maidan Group order voided. Its pending receivers are removed from the checklist totals.');
     }
 
     private static function ordersTablesExist(PDO $pdo): bool
@@ -1992,9 +1992,9 @@ class HawalaController
             Auth::logAudit(
                 (int)$session['userId'],
                 'REVERSE_HAWALA_FUND',
-                'Hawala',
+                'Wadi-AL-Maidan Group',
                 $id,
-                "Reversed hawala client {$row['type']} #{$id} (Rs. "
+                "Reversed Wadi-AL-Maidan Group client {$row['type']} #{$id} (Rs. "
                     . number_format((float)$row['amount'], 2)
                     . " via {$row['method']}): {$reason}"
                     . ($reversalShiftId !== null

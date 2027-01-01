@@ -21,7 +21,7 @@ import { HawalaFormAdmin } from './HawalaFormAdmin';
 import { ProofPicture } from '../components/common/ProofPicture';
 import { RiyalSection } from './RiyalSection';
 
-// Hawala Hundi: a person in Saudi Arabia sends money through the
+// Wadi-AL-Maidan Group: a person in Saudi Arabia sends money through the
 // client (hawala operator); the shop pays the receiver here from
 // shop cash. The client settles later or keeps advance money with
 // the shop. Client balance = advance + settlement - paid out.
@@ -356,10 +356,10 @@ export const HawalaView: React.FC = () => {
         }
         setPageError(null);
       } else {
-        setPageError(res.message || 'Could not load hawala hundi record. Please try again.');
+        setPageError(res.message || 'Could not load Wadi-AL-Maidan Group record. Please try again.');
       }
     } catch (err: any) {
-      setPageError(err?.message || 'Could not load hawala hundi record. Please try again.');
+      setPageError(err?.message || 'Could not load Wadi-AL-Maidan Group record. Please try again.');
     } finally {
       setIsLoading(false);
     }
@@ -464,13 +464,13 @@ export const HawalaView: React.FC = () => {
         paymentIdempotencyRef.current = null;
         setShowPaymentModal(false);
         setPaymentForm({ sender_name: '', receiver_name: '', receiver_mobile: '', receiver_cnic: '', amount: '', note: '' });
-        setSuccessMessage(res.message || 'Hawala payment recorded.');
+        setSuccessMessage(res.message || 'Wadi-AL-Maidan Group payment recorded.');
         fetchData(true);
       } else {
-        setPaymentError(res.message || 'Could not record the hawala payment. Please check the details and try again.');
+        setPaymentError(res.message || 'Could not record the Wadi-AL-Maidan Group payment. Please check the details and try again.');
       }
     } catch (err: any) {
-      setPaymentError(err?.message || 'Could not record the hawala payment. Please try again.');
+      setPaymentError(err?.message || 'Could not record the Wadi-AL-Maidan Group payment. Please try again.');
     } finally {
       setIsSavingPayment(false);
     }
@@ -600,13 +600,13 @@ export const HawalaView: React.FC = () => {
         orderIdempotencyRef.current = null;
         setShowOrderModal(false);
         setOrderForm({ sender_name: '', order_date: todayLocal(), note: '', receivers: [emptyReceiverRow()] });
-        setSuccessMessage(res.message || 'Hawala order recorded.');
+        setSuccessMessage(res.message || 'Wadi-AL-Maidan Group order recorded.');
         fetchData(true);
       } else {
-        setOrderError(res.message || 'Could not record the hawala order. Please check the details and try again.');
+        setOrderError(res.message || 'Could not record the Wadi-AL-Maidan Group order. Please check the details and try again.');
       }
     } catch (err: any) {
-      setOrderError(err?.message || 'Could not record the hawala order. Please try again.');
+      setOrderError(err?.message || 'Could not record the Wadi-AL-Maidan Group order. Please try again.');
     } finally {
       setIsSavingOrder(false);
     }
@@ -713,15 +713,15 @@ export const HawalaView: React.FC = () => {
       });
       if (res.success) {
         setVoidOrderTarget(null);
-        setSuccessMessage(res.message || 'Hawala order voided.');
+        setSuccessMessage(res.message || 'Wadi-AL-Maidan Group order voided.');
         fetchData(true);
       } else {
         setVoidOrderTarget(null);
-        setOrdersError(res.message || 'Could not void this hawala order.');
+        setOrdersError(res.message || 'Could not void this Wadi-AL-Maidan Group order.');
       }
     } catch (err: any) {
       setVoidOrderTarget(null);
-      setOrdersError(err?.message || 'Could not void this hawala order.');
+      setOrdersError(err?.message || 'Could not void this Wadi-AL-Maidan Group order.');
     } finally {
       setIsVoidingOrder(false);
     }
@@ -739,13 +739,13 @@ export const HawalaView: React.FC = () => {
       });
       if (res.success) {
         setVoidTarget(null);
-        setSuccessMessage(res.message || 'Hawala payment voided.');
+        setSuccessMessage(res.message || 'Wadi-AL-Maidan Group payment voided.');
         fetchData(true);
       } else {
-        setVoidError(res.message || 'Could not void this hawala payment.');
+        setVoidError(res.message || 'Could not void this Wadi-AL-Maidan Group payment.');
       }
     } catch (err: any) {
-      setVoidError(err?.message || 'Could not void this hawala payment.');
+      setVoidError(err?.message || 'Could not void this Wadi-AL-Maidan Group payment.');
     } finally {
       setIsVoiding(false);
     }
@@ -793,7 +793,7 @@ export const HawalaView: React.FC = () => {
         <div className="min-w-0">
           <h1 className="text-xl lg:text-2xl font-black text-stone-900 tracking-tight flex items-center gap-2">
             <ArrowLeftRight className="w-6 h-6 text-amber-600 shrink-0" />
-            <span>Hawala Hundi</span>
+            <span>Wadi-AL-Maidan Group</span>
           </h1>
           <p className="text-xs text-stone-600 mt-0.5">
             Money sent from Saudi Arabia is paid to the receiver here from shop cash. The client settles later, or keeps advance money with the shop.
@@ -991,7 +991,7 @@ export const HawalaView: React.FC = () => {
       {/* Orders with receiver checklist */}
       <div className="bg-white rounded-xl border border-stone-200 shadow-xs overflow-hidden">
         <div className="p-4 bg-[#ead9bd] border-b border-amber-300/70 border-l-4 border-l-amber-700 text-stone-900">
-          <h2 className="font-bold text-sm">Hawala Orders</h2>
+          <h2 className="font-bold text-sm">Wadi-AL-Maidan Group Orders</h2>
           <p className="text-[11px] text-stone-500">
             One order, many receivers. Tick the checkbox when you hand a person the cash and enter their CNIC as proof — it goes out of your open drawer shift.
           </p>
@@ -1005,8 +1005,8 @@ export const HawalaView: React.FC = () => {
         {orders.length === 0 ? (
           <div className="py-10 text-center text-stone-400 text-xs px-4">
             {debouncedSearch
-              ? `No hawala orders match "${debouncedSearch}". Clear the search to see all orders.`
-              : 'No hawala orders yet. Use the New Order button when one order has money for several people.'}
+              ? `No Wadi-AL-Maidan Group orders match "${debouncedSearch}". Clear the search to see all orders.`
+              : 'No Wadi-AL-Maidan Group orders yet. Use the New Order button when one order has money for several people.'}
           </div>
         ) : (
           <div className="divide-y divide-stone-200">
@@ -1101,7 +1101,7 @@ export const HawalaView: React.FC = () => {
                               onClick={() => setReceipt({
                                 receipt_no: `HWL-O${order.id}-R${r.id}`,
                                 status: r.status,
-                                title: 'Hawala Payment Receipt',
+                                title: 'Wadi-AL-Maidan Group Payment Receipt',
                                 sender_name: order.sender_name,
                                 sender_mobile: order.sender_mobile,
                                 payment_method: order.payment_method,
@@ -1145,18 +1145,18 @@ export const HawalaView: React.FC = () => {
       <div className="bg-white rounded-xl border border-stone-200 shadow-xs overflow-hidden">
         <div className="p-4 bg-[#ead9bd] border-b border-amber-300/70 border-l-4 border-l-amber-700 text-stone-900">
           <h2 className="font-bold text-sm">Payments to Receivers</h2>
-          <p className="text-[11px] text-stone-500">Every hawala payout from shop cash, newest first.</p>
+          <p className="text-[11px] text-stone-500">Every Wadi-AL-Maidan Group payout from shop cash, newest first.</p>
         </div>
         {isLoading && payments.length === 0 ? (
           <div className="py-12 text-center text-stone-400 text-xs">
             <RefreshCw className="w-6 h-6 animate-spin mx-auto mb-2 text-amber-600" />
-            Loading hawala hundi record...
+            Loading Wadi-AL-Maidan Group record...
           </div>
         ) : payments.length === 0 ? (
           <div className="py-10 text-center text-stone-400 text-xs px-4">
             {debouncedSearch
-              ? `No hawala payments match "${debouncedSearch}". Clear the search to see all payments.`
-              : 'No hawala payments yet. When money arrives from Saudi Arabia, record the payout with the Pay Receiver button.'}
+              ? `No Wadi-AL-Maidan Group payments match "${debouncedSearch}". Clear the search to see all payments.`
+              : 'No Wadi-AL-Maidan Group payments yet. When money arrives from Saudi Arabia, record the payout with the Pay Receiver button.'}
           </div>
         ) : (
           <div className="overflow-x-auto">
@@ -1197,7 +1197,7 @@ export const HawalaView: React.FC = () => {
                             onClick={() => setReceipt({
                               receipt_no: `HWL-P${p.id}`,
                               status: p.status === 'ACTIVE' ? 'PAID' : p.status,
-                              title: 'Hawala Payment Receipt',
+                              title: 'Wadi-AL-Maidan Group Payment Receipt',
                               sender_name: p.sender_name,
                               receiver_name: p.receiver_name,
                               receiver_mobile: p.receiver_mobile,
@@ -1317,7 +1317,7 @@ export const HawalaView: React.FC = () => {
           <div className="bg-white rounded-xl shadow-2xl max-w-lg w-full max-h-[90dvh] overflow-y-auto p-5 space-y-4">
             <div className="flex items-start justify-between gap-3">
               <div>
-                <h3 className="text-base font-bold text-stone-900">New Hawala Order</h3>
+                <h3 className="text-base font-bold text-stone-900">New Wadi-AL-Maidan Group Order</h3>
                 <p className="text-[11px] text-stone-500">
                   Add every receiver with name, mobile, address and amount. CNIC is optional now but required when you pay them. No cash moves now — tick each receiver later when you pay them.
                 </p>
@@ -1605,7 +1605,7 @@ export const HawalaView: React.FC = () => {
       {voidOrderTarget && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/60 backdrop-blur-xs p-4">
           <div className="bg-white rounded-xl shadow-2xl max-w-md w-full p-5 space-y-4">
-            <h3 className="text-base font-bold text-stone-900">Void this hawala order?</h3>
+            <h3 className="text-base font-bold text-stone-900">Void this Wadi-AL-Maidan Group order?</h3>
             <p className="text-xs text-stone-600">
               Order from {voidOrderTarget.sender_name}, {rs(voidOrderTarget.total_amount)} for {voidOrderTarget.receivers_count} receiver(s).
               No receiver has been paid yet, so voiding only removes the checklist and its pending totals.
@@ -1716,7 +1716,7 @@ export const HawalaView: React.FC = () => {
           <div className="bg-white rounded-xl shadow-2xl max-w-md w-full max-h-[90dvh] overflow-y-auto p-5 space-y-4">
             <div className="flex items-start justify-between gap-3">
               <div>
-                <h3 className="text-base font-bold text-stone-900">Pay Receiver — Hawala Payment</h3>
+                <h3 className="text-base font-bold text-stone-900">Pay Receiver — Wadi-AL-Maidan Group Payment</h3>
                 <p className="text-[11px] text-stone-500">
                   Cash is paid from your open drawer shift and becomes receivable from the client until settled.
                 </p>
@@ -1991,7 +1991,7 @@ export const HawalaView: React.FC = () => {
       {voidTarget && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/60 backdrop-blur-xs p-4">
           <div className="bg-white rounded-xl shadow-2xl max-w-md w-full p-5 space-y-4">
-            <h3 className="text-base font-bold text-stone-900">Void this hawala payment?</h3>
+            <h3 className="text-base font-bold text-stone-900">Void this Wadi-AL-Maidan Group payment?</h3>
             <p className="text-xs text-stone-600">
               {rs(voidTarget.amount)} paid to {voidTarget.receiver_name} (sent by {voidTarget.sender_name}) on {voidTarget.payment_date}.
               Voiding puts the cash back into the drawer count and removes it from the client receivable.

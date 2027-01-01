@@ -309,7 +309,7 @@ class RiyalController
             Auth::logAudit(
                 (int)$session['userId'],
                 $type === 'RECEIVED' ? 'CREATE_RIYAL_RECEIVED' : 'CREATE_RIYAL_SOLD',
-                'Hawala',
+                'Wadi-AL-Maidan Group',
                 $id,
                 ($type === 'RECEIVED' ? 'Received ' : 'Sold ')
                 . number_format($riyalAmount, 2) . ' Riyal at Rs. '
@@ -401,7 +401,7 @@ class RiyalController
             Auth::logAudit(
                 (int)$session['userId'],
                 'VOID_RIYAL_TRANSACTION',
-                'Hawala',
+                'Wadi-AL-Maidan Group',
                 $id,
                 'Voided Riyal ' . $row['type'] . ' entry of '
                 . number_format((float)$row['riyal_amount'], 2) . ' Riyal'

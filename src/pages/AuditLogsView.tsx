@@ -43,6 +43,9 @@ const MODULE_LABELS: Record<string, string> = {
   Zakat: 'Zakat Assessments',
   Auth: 'Login & Security',
   System: 'System & Migrations',
+  Hawala: 'Wadi-AL-Maidan Group',
+  'Wadi-AL-Maidan Group': 'Wadi-AL-Maidan Group',
+  hawala_form_link: 'Wadi-AL-Maidan Group Form Link',
 };
 
 // hawala_form_link -> "Hawala Form Link", CashDrawer -> "Cash Drawer".
@@ -269,7 +272,7 @@ export const AuditLogsView: React.FC = () => {
 
                     <td className="py-3 px-4">
                       <span className="font-mono text-[11px] font-bold text-stone-800">
-                        {log.action}
+                        {String(log.action || '').replace(/HAWALA/g, 'WADI-AL-MAIDAN')}
                       </span>
                     </td>
 

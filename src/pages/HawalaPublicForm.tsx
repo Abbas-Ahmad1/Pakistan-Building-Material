@@ -182,7 +182,7 @@ export const HawalaPublicForm: React.FC<{ token: string }> = ({ token }) => {
       <div className="w-full max-w-xl mx-auto min-w-0 space-y-4">
         <div className="bg-white rounded-xl border border-stone-200 shadow-xs overflow-hidden">
           <div className="p-4 bg-[#ead9bd] border-b border-amber-300/70 border-l-4 border-l-amber-700">
-            <h1 className="font-black text-lg text-stone-900">Hawala Payment Request</h1>
+            <h1 className="font-black text-lg text-stone-900">Wadi-AL-Maidan Group Payment Request</h1>
             <p className="text-xs text-stone-600">
               {linkLabel ? `For: ${linkLabel}. ` : ''}Fill the receivers below. The shop will check and approve before payment.
             </p>

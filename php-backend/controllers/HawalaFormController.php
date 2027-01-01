@@ -24,7 +24,7 @@ class HawalaFormController
     private static function guard(PDO $pdo): bool
     {
         if (!self::tablesExist($pdo)) {
-            Response::error('Hawala form is not set up on this server yet. Please run migration 037 first.', 409);
+            Response::error('Wadi-AL-Maidan Group form is not set up on this server yet. Please run migration 037 first.', 409);
             return false;
         }
         return true;
@@ -188,7 +188,7 @@ class HawalaFormController
         }
         if (!is_file($dir . '.htaccess')) {
             @file_put_contents($dir . '.htaccess',
-                "# Hawala proof pictures (migration 047): never served directly.\n"
+                "# Wadi-AL-Maidan Group proof pictures (migration 047): never served directly.\n"
                 . "# Only the ADMIN-only /api/hawala/.../proof endpoint reads these.\n"
                 . "Options -ExecCGI -Indexes\nRequire all denied\n");
         }
@@ -964,7 +964,7 @@ class HawalaFormController
                         'source_order_id' => $orderId,
                     ];
                     if ($autoStmt->rowCount() > 0) {
-                        Auth::logAudit((int)$session['userId'], 'CREATE_RIYAL_RECEIVED', 'Hawala', (int)$autoRow['id'],
+                        Auth::logAudit((int)$session['userId'], 'CREATE_RIYAL_RECEIVED', 'Wadi-AL-Maidan Group', (int)$autoRow['id'],
                             'Auto received ' . number_format($riyalTotal, 2) . ' Riyal at Rs. '
                             . number_format($riyalRate, 4) . ' per Riyal = Rs. ' . number_format($total, 2)
                             . ' (form request #' . $id . ', order #' . $orderId . ')',
@@ -984,8 +984,8 @@ class HawalaFormController
              'payment_account_number'=>$orderPaymentAccount ?? null,
              'has_proof'=>$orderHasProof ?? false],
             $riyalAuto
-                ? 'Request approved. Hawala order created and ' . number_format($riyalAuto['riyal_amount'], 2) . ' Riyal recorded as received.'
-                : 'Request approved. Hawala order created.'
+                ? 'Request approved. Wadi-AL-Maidan Group order created and ' . number_format($riyalAuto['riyal_amount'], 2) . ' Riyal recorded as received.'
+                : 'Request approved. Wadi-AL-Maidan Group order created.'
         );
     }
 

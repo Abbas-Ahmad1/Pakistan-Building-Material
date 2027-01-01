@@ -101,7 +101,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ onNavigate }) => {
         `Sales ${formatCurrency(metrics?.todaySalesActual || 0)}`,
         ...cutTerm('General Udhaar', udhaarGivenToday),
         ...addTerm('Repaid', udhaarRepaidToday),
-        ...cutTerm('Hawala paid', hawalaPaidToday),
+        ...cutTerm('Wadi-AL-Maidan paid', hawalaPaidToday),
         ...addTerm('Client funds', hawalaClientFundsToday),
         `${metrics?.todayOrdersCount || 0} invoices`,
       ].join(' · ')

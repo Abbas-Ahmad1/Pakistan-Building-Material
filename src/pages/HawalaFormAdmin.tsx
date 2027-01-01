@@ -107,7 +107,7 @@ export const HawalaFormAdmin: React.FC<{ onChanged: () => void }> = ({ onChanged
       const answer = window.prompt('Reason for rejecting this request (optional):');
       if (answer === null) return;
       reason = answer;
-    } else if (!window.confirm('Approve this request? A hawala order will be created.')) return;
+    } else if (!window.confirm('Approve this request? A Wadi-AL-Maidan Group order will be created.')) return;
     setBusyId(id); setError(null);
     try {
       const res = await apiRequest(`/api/hawala/requests/${id}/${kind}`, {
@@ -152,7 +152,7 @@ export const HawalaFormAdmin: React.FC<{ onChanged: () => void }> = ({ onChanged
       <div className="bg-white rounded-xl border border-stone-200 shadow-xs overflow-hidden">
         <div className="p-4 bg-[#ead9bd] border-b border-amber-300/70 border-l-4 border-l-amber-700">
           <h2 className="font-bold text-sm">Pending Requests (Online Form) — {requestsTotal ?? requests.length}</h2>
-          <p className="text-[11px] text-stone-600">Approve creates the normal hawala order with receiver checklist. Only ADMIN can approve or reject.</p>
+          <p className="text-[11px] text-stone-600">Approve creates the normal Wadi-AL-Maidan Group order with receiver checklist. Only ADMIN can approve or reject.</p>
         </div>
         <div className="p-4 space-y-3">
           {error && <div role="alert" className="p-3 rounded-lg bg-red-50 border border-red-200 text-red-800 text-xs font-semibold">{error}</div>}
