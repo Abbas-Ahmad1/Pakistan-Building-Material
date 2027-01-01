@@ -92,6 +92,10 @@ export interface Product {
   subcategory_id?: number | null;
   subcategory_name?: string | null;
   brand: string;
+  variant_group?: string | null;
+  color_name?: string | null;
+  color_code?: string | null;
+  packing?: string | null;
   description: string;
   unit: ProductUnit;
   purchase_price: number;

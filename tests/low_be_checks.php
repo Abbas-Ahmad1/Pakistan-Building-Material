@@ -1,6 +1,17 @@
 <?php
 declare(strict_types=1);
 
+// PHP 8 polyfills so checks also run on older PHP (CI run3 hit PHP 7.4).
+if (!function_exists('str_contains')) {
+    function str_contains($haystack, $needle) { return $needle === '' || strpos($haystack, $needle) !== false; }
+}
+if (!function_exists('str_starts_with')) {
+    function str_starts_with($haystack, $needle) { return $needle === '' || strpos($haystack, $needle) === 0; }
+}
+if (!function_exists('str_ends_with')) {
+    function str_ends_with($haystack, $needle) { return $needle === '' || substr($haystack, -strlen($needle)) === $needle; }
+}
+
 /**
  * LOW backend regression checks (BE-07..BE-13, DB-05..DB-08).
  * No packages, no database, no network: static assertions over the

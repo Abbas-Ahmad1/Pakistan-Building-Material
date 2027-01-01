@@ -1,6 +1,17 @@
 <?php
 declare(strict_types=1);
 
+// PHP 8 polyfills so checks also run on older PHP (CI run3 hit PHP 7.4).
+if (!function_exists('str_contains')) {
+    function str_contains($haystack, $needle) { return $needle === '' || strpos($haystack, $needle) !== false; }
+}
+if (!function_exists('str_starts_with')) {
+    function str_starts_with($haystack, $needle) { return $needle === '' || strpos($haystack, $needle) === 0; }
+}
+if (!function_exists('str_ends_with')) {
+    function str_ends_with($haystack, $needle) { return $needle === '' || substr($haystack, -strlen($needle)) === $needle; }
+}
+
 /**
  * HIGH-9 regression checks (OPS-07): SEC-01 setup-token fail-closed
  * logic and DB-01 fresh-install guard, plus the docs that describe

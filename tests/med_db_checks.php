@@ -1,6 +1,17 @@
 <?php
 declare(strict_types=1);
 
+// PHP 8 polyfills so checks also run on older PHP (CI run3 hit PHP 7.4).
+if (!function_exists('str_contains')) {
+    function str_contains($haystack, $needle) { return $needle === '' || strpos($haystack, $needle) !== false; }
+}
+if (!function_exists('str_starts_with')) {
+    function str_starts_with($haystack, $needle) { return $needle === '' || strpos($haystack, $needle) === 0; }
+}
+if (!function_exists('str_ends_with')) {
+    function str_ends_with($haystack, $needle) { return $needle === '' || substr($haystack, -strlen($needle)) === $needle; }
+}
+
 /**
  * MEDIUM DB/CNIC regression checks (DB-02, DB-03, DB-04, SEC-03).
  * No packages, no database, no network: unit checks of
