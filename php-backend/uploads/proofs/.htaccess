@@ -1,0 +1,27 @@
+# Hawala proof pictures (migration 047): never served directly.
+# Unlike the public product images one level up, these are private
+# payment screenshots. Everything in this directory is denied;
+# the only way to view a proof is the ADMIN-only authenticated
+# endpoints GET /api/hawala/requests/{id}/proof and
+# GET /api/hawala/orders/{id}/proof, which read the file from disk
+# after checking the session. Filenames are random as a second
+# layer, never a public URL.
+
+Options -ExecCGI -Indexes
+
+Require all denied
+
+<FilesMatch ".">
+    SetHandler default-handler
+</FilesMatch>
+RemoveHandler .php .phtml .phps .cgi .pl .py .sh
+RemoveType .php .phtml .phps .cgi .pl .py .sh
+
+<IfModule mod_php.c>
+    php_flag engine off
+</IfModule>
+
+<IfModule mod_headers.c>
+    Header set X-Content-Type-Options "nosniff"
+    Header set Content-Security-Policy "default-src 'none'; sandbox"
+</IfModule>

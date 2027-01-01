@@ -138,6 +138,181 @@ class HawalaFormController
         return $exists;
     }
 
+    /** Whether migration 047 has run (optional proof picture
+     *  columns on requests and orders). Until it has, submits
+     *  without a picture work exactly as before; a submit WITH
+     *  a picture is refused with a clear 409 rather than
+     *  silently dropping the proof the assistant sent. */
+    private static function proofColumnsExist(PDO $pdo): bool
+    {
+        static $exists = null;
+        if ($exists === null) {
+            try {
+                $exists = (bool)$pdo->query(
+                    "SHOW COLUMNS FROM hawala_requests LIKE 'proof_filename'"
+                )->fetchColumn() && (bool)$pdo->query(
+                    "SHOW COLUMNS FROM hawala_requests LIKE 'proof_mime'"
+                )->fetchColumn() && (bool)$pdo->query(
+                    "SHOW COLUMNS FROM hawala_orders LIKE 'proof_filename'"
+                )->fetchColumn() && (bool)$pdo->query(
+                    "SHOW COLUMNS FROM hawala_orders LIKE 'proof_mime'"
+                )->fetchColumn();
+            } catch (\Throwable $e) { $exists = false; }
+        }
+        return $exists;
+    }
+
+    private const PROOF_MAX_BYTES = 5 * 1024 * 1024;
+    private const PROOF_MIMES = [
+        'image/jpeg' => 'jpg',
+        'image/png' => 'png',
+        'image/webp' => 'webp',
+    ];
+
+    /** Directory proof pictures live in: uploads/proofs/, next
+     *  to the public product images but NOT public itself. The
+     *  directory carries a deny-all .htaccess (shipped in the
+     *  repo/zip and rewritten here if missing, e.g. a fresh
+     *  server where only code was extracted), filenames are
+     *  random, and the only way in is the ADMIN-only proof
+     *  endpoint below. Returns the dir with trailing slash, or
+     *  null when it cannot be created. */
+    private static function proofDir(): ?string
+    {
+        $config = require __DIR__ . '/../config/config.php';
+        $uploadDir = rtrim((string)($config['upload_dir'] ?? (__DIR__ . '/../uploads')), '/\\');
+        $dir = $uploadDir . '/proofs/';
+        if (!is_dir($dir) && !@mkdir($dir, 0755, true) && !is_dir($dir)) {
+            error_log('Proof picture refused: uploads/proofs directory could not be created.');
+            return null;
+        }
+        if (!is_file($dir . '.htaccess')) {
+            @file_put_contents($dir . '.htaccess',
+                "# Hawala proof pictures (migration 047): never served directly.\n"
+                . "# Only the ADMIN-only /api/hawala/.../proof endpoint reads these.\n"
+                . "Options -ExecCGI -Indexes\nRequire all denied\n");
+        }
+        if (!is_file($dir . 'index.html')) {
+            @file_put_contents($dir . 'index.html', '');
+        }
+        return $dir;
+    }
+
+    /** Validate the OPTIONAL proof picture in $_FILES['proof'].
+     *  Returns [file|null, mime|null, ext|null, error|null]:
+     *  no file sent is [null, null, null, null] (picture is
+     *  optional, never required). A sent file must be a real
+     *  JPG/PNG/WEBP (finfo MIME cross-checked against the image
+     *  header, same as product uploads) of at most 5MB; anything
+     *  else is a visible 422 and nothing is stored. */
+    private static function validateProofFile(): array
+    {
+        if (empty($_FILES['proof']) || !is_array($_FILES['proof'])) {
+            return [null, null, null, null];
+        }
+        $file = $_FILES['proof'];
+        $uploadError = (int)($file['error'] ?? UPLOAD_ERR_NO_FILE);
+        if ($uploadError === UPLOAD_ERR_NO_FILE) {
+            return [null, null, null, null];
+        }
+        if (in_array($uploadError, [UPLOAD_ERR_INI_SIZE, UPLOAD_ERR_FORM_SIZE], true)) {
+            return [null, null, null, 'Proof picture is too large. Maximum size is 5MB.'];
+        }
+        if ($uploadError !== UPLOAD_ERR_OK
+            || empty($file['tmp_name']) || !is_uploaded_file($file['tmp_name'])) {
+            return [null, null, null, 'Proof picture upload was interrupted. Please try again.'];
+        }
+        if ((int)($file['size'] ?? 0) > self::PROOF_MAX_BYTES) {
+            return [null, null, null, 'Proof picture is too large. Maximum size is 5MB.'];
+        }
+        $finfo = finfo_open(FILEINFO_MIME_TYPE);
+        $mime = $finfo ? finfo_file($finfo, $file['tmp_name']) : false;
+        if ($finfo) {
+            finfo_close($finfo);
+        }
+        $imageInfo = @getimagesize($file['tmp_name']);
+        if (!is_string($mime) || !isset(self::PROOF_MIMES[$mime])
+            || $imageInfo === false
+            || ($imageInfo['mime'] ?? '') !== $mime) {
+            return [null, null, null, 'Proof picture must be a JPG, PNG or WEBP image.'];
+        }
+        $width = (int)$imageInfo[0];
+        $height = (int)$imageInfo[1];
+        if ($width <= 0 || $height <= 0 || $width > 12000 || $height > 12000
+            || $width * $height > 40000000) {
+            return [null, null, null, 'Proof picture dimensions are too large. Please resize it and try again.'];
+        }
+        return [$file, $mime, self::PROOF_MIMES[$mime], null];
+    }
+
+    /** Store a validated proof picture under a random name,
+     *  re-encoded through GD so EXIF/GPS and any embedded
+     *  payload are stripped (fail-closed, same rule as product
+     *  uploads: if it cannot be re-encoded it is not stored).
+     *  Returns the stored filename, or null on failure. */
+    private static function storeProofFile(array $file, string $mime, string $ext): ?string
+    {
+        $dir = self::proofDir();
+        if ($dir === null) return null;
+        if (!is_writable($dir)) {
+            error_log('Proof picture refused: uploads/proofs directory is not writable.');
+            return null;
+        }
+        $filename = 'proof_' . bin2hex(random_bytes(16)) . '.' . $ext;
+        $tmpDestination = $dir . '.tmp_' . bin2hex(random_bytes(8)) . '.' . $ext;
+        if (!UploadController::stripMetadata($file['tmp_name'], $tmpDestination, $mime)) {
+            // stripMetadata logs the exact reason (GD missing,
+            // decode failure, write failure). Fail-closed: the
+            // original is never stored unstripped.
+            error_log('Proof picture refused: metadata strip failed for ' . $mime . '.');
+            if (is_file($tmpDestination)) @unlink($tmpDestination);
+            return null;
+        }
+        if (!rename($tmpDestination, $dir . $filename)) {
+            error_log('Proof picture refused: could not move stored file into uploads/proofs.');
+            @unlink($tmpDestination);
+            return null;
+        }
+        @chmod($dir . $filename, 0644);
+        return $filename;
+    }
+
+    private static function deleteProofFile(?string $filename): void
+    {
+        if ($filename === null || $filename === '') return;
+        $dir = self::proofDir();
+        if ($dir !== null && preg_match('/^proof_[0-9a-f]{32}\.(?:jpg|png|webp)$/', $filename)) {
+            @unlink($dir . $filename);
+        }
+    }
+
+    /** Stream a stored proof picture to an ADMIN. The filename
+     *  comes from the DB row (never from the URL) and must match
+     *  the exact random-name shape before it touches the disk. */
+    private static function serveProof(?string $filename, ?string $mime): void
+    {
+        if ($filename === null || $filename === ''
+            || !preg_match('/^proof_[0-9a-f]{32}\.(?:jpg|png|webp)$/', $filename)
+            || $mime === null || !isset(self::PROOF_MIMES[$mime])) {
+            Response::error('No proof picture attached.', 404);
+            return;
+        }
+        $dir = self::proofDir();
+        $path = $dir === null ? null : $dir . $filename;
+        if ($path === null || !is_file($path)) {
+            Response::error('Proof picture file is missing on the server.', 404);
+            return;
+        }
+        if (!headers_sent()) {
+            header('Content-Type: ' . $mime);
+            header('Content-Length: ' . filesize($path));
+            header('Content-Disposition: inline; filename="proof.' . self::PROOF_MIMES[$mime] . '"');
+            header('X-Content-Type-Options: nosniff');
+            header('Cache-Control: no-store');
+        }
+        readfile($path);
+    }
+
     /** Canonical payment method for the whole request. Missing
      *  (old cached form) defaults to CASH; labels from the form
      *  dropdown are accepted. Null = invalid value. */
@@ -312,6 +487,23 @@ class HawalaFormController
     public function publicSubmit(Request $request, array $params = []): void
     {
         $pdo = Database::getConnection(); if (!self::guard($pdo)) return;
+        // Optional proof picture (migration 047): with a picture
+        // the form submits multipart, fields as one JSON `payload`
+        // next to the `proof` file. Swap the decoded payload in
+        // as the body so every validation below sees exactly the
+        // same shape as the plain JSON submit (which is unchanged
+        // when no picture is attached).
+        $payloadRaw = $request->body('payload');
+        if (is_string($payloadRaw) && trim($payloadRaw) !== '') {
+            if (strlen($payloadRaw) > 1048576) {
+                Response::error('Form data is too large. Please try again.', 422); return;
+            }
+            $payload = json_decode($payloadRaw, true);
+            if (!is_array($payload)) {
+                Response::error('Form data could not be read. Please try again.', 422); return;
+            }
+            $request->setBodyParams($payload);
+        }
         $token = (string)($params['token'] ?? '');
         $ip = $request->getClientIp();
         // Idempotency key (M-06): body field or Idempotency-Key
@@ -453,6 +645,15 @@ class HawalaFormController
         }
         $total = $totalCents / 100;
         $totalRiyal = $totalRiyalCents / 100;
+        // Optional proof picture: validated only after the PIN
+        // and every field passed, so a wrong PIN or invalid entry
+        // never stores a file. No picture = exactly as before.
+        [$proofFile, $proofMime, $proofExt, $proofError] = self::validateProofFile();
+        if ($proofError !== null) { Response::error($proofError, 422); return; }
+        $hasProofColumns = self::proofColumnsExist($pdo);
+        if ($proofFile !== null && !$hasProofColumns) {
+            Response::error('Proof picture is not set up on this server yet. Please run migration 047 first, or send without a picture.', 409); return;
+        }
         // Dedupe only when a key was sent AND migration 040 has run;
         // without the column the submit still works, just without
         // dedupe. A duplicate replays the original answer even if
@@ -464,6 +665,7 @@ class HawalaFormController
             if ($existing) { self::duplicateResponse($existing); return; }
         }
         $reqId = 0;
+        $storedProofFilename = null;
         Database::beginTransaction();
         try {
             // Lock the link row: serializes submits for this link so
@@ -514,6 +716,21 @@ class HawalaFormController
                 $cols[] = 'payment_method'; $vals[] = $paymentMethod;
                 $cols[] = 'payment_account_number'; $vals[] = $paymentAccount;
             }
+            // Proof picture file is stored inside the transaction
+            // window below; the row carries its random filename.
+            // If storing fails the whole submit rolls back, so a
+            // pending request never claims a proof that is not
+            // there, and a stored file never outlives a failed
+            // submit (deleted on rollback paths).
+            if ($proofFile !== null) {
+                $storedProofFilename = self::storeProofFile($proofFile, (string)$proofMime, (string)$proofExt);
+                if ($storedProofFilename === null) {
+                    Database::rollBack();
+                    Response::error('Proof picture could not be saved on the server. Please try a different JPG, PNG or WEBP image, or send without a picture.', 422); return;
+                }
+                $cols[] = 'proof_filename'; $vals[] = $storedProofFilename;
+                $cols[] = 'proof_mime'; $vals[] = $proofMime;
+            }
             $stmt = $pdo->prepare("INSERT INTO hawala_requests (" . implode(', ', $cols) . ") VALUES (" . implode(', ', array_fill(0, count($cols), '?')) . ")");
             $stmt->execute($vals);
             $reqId = (int)$pdo->lastInsertId();
@@ -527,6 +744,8 @@ class HawalaFormController
             Database::commit();
         } catch (\Throwable $e) {
             if ($pdo->inTransaction()) Database::rollBack();
+            // A stored proof file must not outlive a failed submit.
+            self::deleteProofFile($storedProofFilename);
             // Concurrent duplicate race backstop: the unique index
             // (link_id, idempotency_key) rejected our insert because
             // the winner committed first; replay the winner.
@@ -537,7 +756,8 @@ class HawalaFormController
             throw $e;
         }
         Response::success(['request_id'=>$reqId,'total_amount'=>$total,'total_riyal'=>$totalRiyal,'riyal_rate'=>$riyalRate,'duplicate'=>false,
-            'payment_method'=>$paymentMethod,'payment_account_number'=>$paymentAccount],
+            'payment_method'=>$paymentMethod,'payment_account_number'=>$paymentAccount,
+            'has_proof'=>$storedProofFilename !== null],
             'Request received. The shop will check and approve it before payment.', 201);
     }
 
@@ -602,6 +822,12 @@ class HawalaFormController
             $r['payment_method'] = self::normalizePaymentMethod($r['payment_method'] ?? null) ?? 'CASH';
             $r['payment_account_number'] = ($r['payment_account_number'] ?? '') !== ''
                 ? $r['payment_account_number'] : null;
+            // Proof picture (migration 047): ADMIN sees only that
+            // one is attached; the stored filename never leaves
+            // the API (Response also strips it centrally) and the
+            // picture itself comes from the ADMIN-only endpoint.
+            $r['has_proof'] = !empty($r['proof_filename']);
+            unset($r['proof_filename'], $r['proof_mime']);
             // Never echo the client's idempotency key back (Response
             // also strips it centrally; belt and braces).
             unset($r['idempotency_key']);
@@ -649,13 +875,25 @@ class HawalaFormController
             $orderPaymentMethod = self::normalizePaymentMethod($req['payment_method'] ?? null) ?? 'CASH';
             $orderPaymentAccount = ($req['payment_account_number'] ?? '') !== ''
                 ? (string)$req['payment_account_number'] : null;
+            $orderCols = ['branch_id', 'sender_name', 'sender_mobile', 'total_amount', 'order_date', 'note', 'created_by'];
+            $orderVals = [(int)$req['branch_id'], $req['sender_name'], ($req['sender_mobile'] ?? '') !== '' ? $req['sender_mobile'] : null, $total, $note, (int)$session['userId']];
+            // order_date is CURDATE() in SQL, not a bound value:
+            // keep the placeholder list aligned by building it
+            // alongside the columns.
+            $orderMarks = ['?', '?', '?', '?', 'CURDATE()', '?', '?'];
             if (self::paymentMethodColumnsExist($pdo)) {
-                $os = $pdo->prepare("INSERT INTO hawala_orders (branch_id, sender_name, sender_mobile, total_amount, order_date, note, created_by, payment_method, payment_account_number) VALUES (?, ?, ?, ?, CURDATE(), ?, ?, ?, ?)");
-                $os->execute([(int)$req['branch_id'], $req['sender_name'], ($req['sender_mobile'] ?? '') !== '' ? $req['sender_mobile'] : null, $total, $note, (int)$session['userId'], $orderPaymentMethod, $orderPaymentAccount]);
-            } else {
-                $os = $pdo->prepare("INSERT INTO hawala_orders (branch_id, sender_name, sender_mobile, total_amount, order_date, note, created_by) VALUES (?, ?, ?, ?, CURDATE(), ?, ?)");
-                $os->execute([(int)$req['branch_id'], $req['sender_name'], ($req['sender_mobile'] ?? '') !== '' ? $req['sender_mobile'] : null, $total, $note, (int)$session['userId']]);
+                $orderCols[] = 'payment_method'; $orderVals[] = $orderPaymentMethod; $orderMarks[] = '?';
+                $orderCols[] = 'payment_account_number'; $orderVals[] = $orderPaymentAccount; $orderMarks[] = '?';
             }
+            // Approval also copies the optional proof picture
+            // (migration 047) so it stays viewable on the order.
+            $orderHasProof = self::proofColumnsExist($pdo) && !empty($req['proof_filename']);
+            if (self::proofColumnsExist($pdo)) {
+                $orderCols[] = 'proof_filename'; $orderVals[] = $orderHasProof ? (string)$req['proof_filename'] : null; $orderMarks[] = '?';
+                $orderCols[] = 'proof_mime'; $orderVals[] = $orderHasProof ? ($req['proof_mime'] ?? null) : null; $orderMarks[] = '?';
+            }
+            $os = $pdo->prepare("INSERT INTO hawala_orders (" . implode(', ', $orderCols) . ") VALUES (" . implode(', ', $orderMarks) . ")");
+            $os->execute($orderVals);
             $orderId = (int)$pdo->lastInsertId();
             // L-16: one multi-row insert for all receivers (was
             // one INSERT per receiver, up to 100 per approval).
@@ -743,11 +981,46 @@ class HawalaFormController
         Response::success(
             ['request_id'=>$id,'order_id'=>$orderId,'riyal_auto'=>$riyalAuto,
              'payment_method'=>$orderPaymentMethod ?? 'CASH',
-             'payment_account_number'=>$orderPaymentAccount ?? null],
+             'payment_account_number'=>$orderPaymentAccount ?? null,
+             'has_proof'=>$orderHasProof ?? false],
             $riyalAuto
                 ? 'Request approved. Hawala order created and ' . number_format($riyalAuto['riyal_amount'], 2) . ' Riyal recorded as received.'
                 : 'Request approved. Hawala order created.'
         );
+    }
+
+    /** GET /api/hawala/requests/{id}/proof — ADMIN only.
+     *  Cashiers cannot view proof pictures at all (403), and
+     *  there is no public/guessable URL: the stored filename
+     *  never leaves the server. */
+    public function requestProof(Request $request, array $params = []): void
+    {
+        $session = Auth::requireAuth($request); Auth::requireAdmin($session);
+        $pdo = Database::getConnection(); if (!self::guard($pdo)) return;
+        if (!self::proofColumnsExist($pdo)) {
+            Response::error('No proof picture attached.', 404); return;
+        }
+        $stmt = $pdo->prepare("SELECT proof_filename, proof_mime FROM hawala_requests WHERE id = ? LIMIT 1");
+        $stmt->execute([(int)($params['id'] ?? 0)]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        if (!$row) { Response::error('Request not found.', 404); return; }
+        self::serveProof($row['proof_filename'] ?? null, $row['proof_mime'] ?? null);
+    }
+
+    /** GET /api/hawala/orders/{id}/proof — ADMIN only, same
+     *  rule as the request proof above. */
+    public function orderProof(Request $request, array $params = []): void
+    {
+        $session = Auth::requireAuth($request); Auth::requireAdmin($session);
+        $pdo = Database::getConnection(); if (!self::guard($pdo)) return;
+        if (!self::proofColumnsExist($pdo)) {
+            Response::error('No proof picture attached.', 404); return;
+        }
+        $stmt = $pdo->prepare("SELECT proof_filename, proof_mime FROM hawala_orders WHERE id = ? LIMIT 1");
+        $stmt->execute([(int)($params['id'] ?? 0)]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        if (!$row) { Response::error('Order not found.', 404); return; }
+        self::serveProof($row['proof_filename'] ?? null, $row['proof_mime'] ?? null);
     }
 
     public function rejectRequest(Request $request, array $params = []): void

@@ -24,6 +24,10 @@ class Response
         // Generated uniqueness markers (migration 023), not API fields.
         'main_marker' => true,
         'open_cashier_id' => true,
+        // Hawala proof picture storage name (migration 047): the
+        // file is served only by the ADMIN-only proof endpoint,
+        // keyed by request/order id, never by filename.
+        'proof_filename' => true,
     ];
 
     private static function stripSensitive(mixed $data): mixed

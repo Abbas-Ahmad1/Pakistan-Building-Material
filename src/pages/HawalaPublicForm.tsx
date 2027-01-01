@@ -32,6 +32,11 @@ export const HawalaPublicForm: React.FC<{ token: string }> = ({ token }) => {
   // Cash needs no number; Bank/JazzCash/Easypaisa require one.
   const [paymentMethod, setPaymentMethod] = useState('CASH');
   const [paymentAccount, setPaymentAccount] = useState('');
+  // Optional proof picture (Abbas, 2027-01-01): a screenshot of
+  // the payment may be attached as proof. Never required; the
+  // shop ADMIN sees it on the pending request and the order.
+  const [proofFile, setProofFile] = useState<File | null>(null);
+  const [proofPreview, setProofPreview] = useState<string | null>(null);
   const [rows, setRows] = useState([emptyRow()]);
   const [error, setError] = useState<string | null>(null);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
@@ -79,6 +84,30 @@ export const HawalaPublicForm: React.FC<{ token: string }> = ({ token }) => {
     });
   };
 
+  const clearProof = () => {
+    if (proofPreview) URL.revokeObjectURL(proofPreview);
+    setProofFile(null); setProofPreview(null);
+    const el = document.getElementById('hf-proof') as HTMLInputElement | null;
+    if (el) el.value = '';
+  };
+  const onProofChange = (file: File | null) => {
+    clearFieldError('hf-proof');
+    if (!file) { clearProof(); return; }
+    if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
+      clearProof();
+      failField('hf-proof', 'Proof picture must be a JPG, PNG or WEBP image.');
+      return;
+    }
+    if (file.size > 5 * 1024 * 1024) {
+      clearProof();
+      failField('hf-proof', 'Proof picture is too large. Maximum size is 5MB.');
+      return;
+    }
+    if (proofPreview) URL.revokeObjectURL(proofPreview);
+    setProofFile(file);
+    setProofPreview(URL.createObjectURL(file));
+  };
+
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (savingRef.current) return; // double-tap while sending
@@ -109,14 +138,24 @@ export const HawalaPublicForm: React.FC<{ token: string }> = ({ token }) => {
     }
     savingRef.current = true; setSaving(true);
     try {
+      const payload = { pin: pin.trim(), sender_name: sender.trim(), sender_mobile: senderMobile.trim(), riyal_rate: rate, note: note.trim(),
+        payment_method: paymentMethod,
+        payment_account_number: paymentMethod === 'CASH' ? '' : paymentAccount.trim(),
+        idempotency_key: idempotencyKeyRef.current,
+        receivers: rows.map((r) => ({ receiver_name: r.name.trim(), mobile: r.mobile.trim(),
+          address: r.address.trim(), riyal_amount: Number(r.amount) })) };
+      // With a proof picture: multipart, fields as one JSON
+      // payload next to the file. Without: plain JSON, exactly
+      // as before.
+      let body: BodyInit = JSON.stringify(payload);
+      if (proofFile) {
+        const form = new FormData();
+        form.append('payload', JSON.stringify(payload));
+        form.append('proof', proofFile);
+        body = form;
+      }
       const res = await apiRequest(`/api/public/hawala-form/${encodeURIComponent(token)}`, {
-        method: 'POST', skipAuth: true,
-        body: JSON.stringify({ pin: pin.trim(), sender_name: sender.trim(), sender_mobile: senderMobile.trim(), riyal_rate: rate, note: note.trim(),
-          payment_method: paymentMethod,
-          payment_account_number: paymentMethod === 'CASH' ? '' : paymentAccount.trim(),
-          idempotency_key: idempotencyKeyRef.current,
-          receivers: rows.map((r) => ({ receiver_name: r.name.trim(), mobile: r.mobile.trim(),
-            address: r.address.trim(), riyal_amount: Number(r.amount) })) }),
+        method: 'POST', skipAuth: true, body,
       });
       if (res.success) {
         // Entry recorded (or already recorded as a duplicate):
@@ -124,7 +163,7 @@ export const HawalaPublicForm: React.FC<{ token: string }> = ({ token }) => {
         idempotencyKeyRef.current = newIdempotencyKey();
         setSuccess(res.message || 'Request received. The shop will check and approve it before payment.');
         setRows([emptyRow()]); setNote(''); setPin(''); setSender(''); setSenderMobile(''); setRiyalRate('');
-        setPaymentMethod('CASH'); setPaymentAccount('');
+        setPaymentMethod('CASH'); setPaymentAccount(''); clearProof();
       } else setError(res.message || 'Could not send. Please try again.');
     } catch (err: any) { setError(err?.message || 'Could not send. Please try again.'); }
     finally { savingRef.current = false; setSaving(false); }
@@ -203,6 +242,28 @@ export const HawalaPublicForm: React.FC<{ token: string }> = ({ token }) => {
                 </div>
                 {paymentMethod === 'CASH' && (
                   <p className="text-[11px] text-stone-500">Cash payment: no account number needed.</p>
+                )}
+              </div>
+              <div className="border border-stone-200 rounded-xl p-3 space-y-3">
+                <span className="text-xs font-black text-stone-700">Proof Picture (optional)</span>
+                <div>
+                  <label className={label} htmlFor="hf-proof">Attach a screenshot or photo of the payment as proof</label>
+                  <input id="hf-proof" type="file" accept="image/jpeg,image/png,image/webp"
+                    className={inputFor('hf-proof')} aria-invalid={!!fieldErrors['hf-proof']}
+                    onChange={(e) => onProofChange(e.target.files?.[0] ?? null)} />
+                  {fieldError('hf-proof')}
+                  <p className="mt-1 text-[11px] text-stone-500">Optional — you can send without a picture. JPG, PNG or WEBP, maximum 5MB. Only the shop admin can see it.</p>
+                </div>
+                {proofFile && proofPreview && (
+                  <div className="flex items-center gap-3">
+                    <img src={proofPreview} alt="Proof picture preview"
+                      className="h-16 w-16 rounded-lg border border-stone-300 object-cover bg-stone-50" />
+                    <div className="min-w-0">
+                      <p className="text-xs font-semibold text-stone-700 break-all">{proofFile.name}</p>
+                      <button type="button" onClick={clearProof}
+                        className="text-xs font-bold text-rose-700 underline">Remove picture</button>
+                    </div>
+                  </div>
                 )}
               </div>
               {rows.map((r, i) => (

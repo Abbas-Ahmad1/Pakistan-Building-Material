@@ -146,7 +146,7 @@ Then open **phpMyAdmin**, select the new database, *Import* tab, and
 import from your computer, in this order:
 
 1. `php-backend/database.sql` — all tables. A fresh install already
-   includes and records **migrations 001-046** in `schema_migrations`;
+   includes and records **migrations 001-047** in `schema_migrations`;
    do **not** import the individual files in `php-backend/migrations/`
    on a fresh install.
 2. `php-backend/seed.sql` — clean fresh-start seed: roles, one main
@@ -410,7 +410,7 @@ if you see the POS login/storefront instead, the URL prefix or an
 ## 8. Migrations and updates (CLI preferred; ADMIN API route exists)
 
 - **Fresh install:** nothing to run; `database.sql` already records
-  migrations **001-046**. If you have shell access, confirm:
+  migrations **001-047**. If you have shell access, confirm:
   `cd ~/public_html/php-backend && php migrate_schema.php --status`
   → `Pending Migrations: 0`.
 - **Migration 023 pre-flight (existing databases):** it adds foreign
@@ -664,7 +664,7 @@ screen shows a one-time **Create Administrator Account** form.
       number (not a built-in fallback); test inquiry submitted
       successfully
 - [ ] Page refresh on an inner route (e.g. `/sales`) does not 404
-- [ ] `php migrate_schema.php --status` → 0 pending (001-046 applied)
+- [ ] `php migrate_schema.php --status` → 0 pending (001-047 applied)
       and `Schema Shape Check: OK` (DB-02; any `[SCHEMA]` line means
       stop and fix the named table/column manually, backup first)
 - [ ] CNIC encryption (SEC-03/M-05b): `CNIC_ENCRYPTION_KEY`

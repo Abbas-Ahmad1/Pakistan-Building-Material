@@ -48,6 +48,12 @@
     RewriteCond %{REQUEST_URI} !/index\.php$
     RewriteRule ^[^/]+\.php$ - [F,L]
 
+    # Hawala proof pictures (migration 047) are private payment
+    # screenshots, never public files: deny the whole directory
+    # before the product-image pass-through below can match it.
+    # Only the ADMIN-only proof API endpoints read them from disk.
+    RewriteRule ^uploads/proofs(?:/|$) - [F,L]
+
     # --- Uploaded product images: static, image extensions only ---
     # UploadController only ever writes jpg/png/webp/gif. Serve those
     # files directly (relative, so the subfolder prefix is preserved);

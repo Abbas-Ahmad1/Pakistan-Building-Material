@@ -1398,6 +1398,11 @@ CREATE TABLE `hawala_orders` (
   -- request; manual/pre-046 orders are Cash with no number.
   `payment_method` ENUM('CASH','BANK','JAZZCASH','EASYPAISA') NOT NULL DEFAULT 'CASH',
   `payment_account_number` VARCHAR(64) DEFAULT NULL,
+  -- Migration 047: optional proof picture copied from the
+  -- approved form request; file in uploads/proofs/ (deny-all),
+  -- served only via the ADMIN-only proof endpoint.
+  `proof_filename` VARCHAR(128) DEFAULT NULL,
+  `proof_mime` VARCHAR(32) DEFAULT NULL,
   `total_amount` DECIMAL(14,2) NOT NULL,
   `order_date` DATE NOT NULL,
   `note` VARCHAR(255) DEFAULT NULL,
@@ -1522,6 +1527,11 @@ CREATE TABLE `hawala_requests` (
   -- Cash stores no number, others require one (server-validated).
   `payment_method` ENUM('CASH','BANK','JAZZCASH','EASYPAISA') NOT NULL DEFAULT 'CASH',
   `payment_account_number` VARCHAR(64) DEFAULT NULL,
+  -- Migration 047: OPTIONAL proof picture (screenshot) attached
+  -- by the assistant; NULL when none was sent. File lives in
+  -- uploads/proofs/ (deny-all), ADMIN-only endpoint serves it.
+  `proof_filename` VARCHAR(128) DEFAULT NULL,
+  `proof_mime` VARCHAR(32) DEFAULT NULL,
   `note` VARCHAR(255) DEFAULT NULL,
   -- Migration 040: public-form submit idempotency (per link).
   `idempotency_key` VARCHAR(64) DEFAULT NULL,
@@ -1746,7 +1756,8 @@ INSERT INTO `schema_migrations` (`migration`) VALUES
   ('043_riyal_transactions.sql'),
   ('044_hawala_form_riyal_amount.sql'),
   ('045_riyal_auto_form_request.sql'),
-  ('046_hawala_payment_method.sql')
+  ('046_hawala_payment_method.sql'),
+  ('047_hawala_proof_picture.sql')
 ON DUPLICATE KEY UPDATE `migration` = `migration`;
 
 SET FOREIGN_KEY_CHECKS = 1;

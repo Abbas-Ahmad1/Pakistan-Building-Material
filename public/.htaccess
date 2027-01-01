@@ -61,6 +61,11 @@
     # No redirect, so POST bodies (login, inquiry, sales) survive.
     RewriteRule ^api/(.*)$ php-backend/index.php [QSA,L]
 
+    # Hawala proof pictures (migration 047) are private payment
+    # screenshots, never public files: deny before the product
+    # image pass-through below. ADMIN-only API endpoints only.
+    RewriteRule ^php-backend/uploads/proofs(?:/|$) - [F,L]
+
     # --- Uploaded product images: static files, image types only ---
     # The API returns /php-backend/uploads/<file> URLs; serve the real
     # file here. A missing or non-image upload is a plain 404, never

@@ -299,6 +299,9 @@ $router->post('/api/hawala/form-links/{id}/deactivate', [HawalaFormController::c
 $router->get('/api/hawala/requests', [HawalaFormController::class, 'listRequests']);
 $router->post('/api/hawala/requests/{id}/approve', [HawalaFormController::class, 'approveRequest']);
 $router->post('/api/hawala/requests/{id}/reject', [HawalaFormController::class, 'rejectRequest']);
+// Optional proof picture (migration 047): ADMIN-only, no public URL
+$router->get('/api/hawala/requests/{id}/proof', [HawalaFormController::class, 'requestProof']);
+$router->get('/api/hawala/orders/{id}/proof', [HawalaFormController::class, 'orderProof']);
 $router->get('/api/public/hawala-form/{token}', [HawalaFormController::class, 'publicInfo']);
 $router->post('/api/public/hawala-form/{token}', [HawalaFormController::class, 'publicSubmit']);
 // Riyal received/sold + profit (migration 043, ADMIN only, no drawer)

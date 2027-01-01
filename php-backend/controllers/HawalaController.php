@@ -1906,6 +1906,10 @@ class HawalaController
             'payment_method' => in_array(strtoupper((string)($row['payment_method'] ?? 'CASH')), ['CASH','BANK','JAZZCASH','EASYPAISA'], true)
                 ? strtoupper((string)($row['payment_method'] ?? 'CASH')) : 'CASH',
             'payment_account_number' => self::paymentAccountForRole($row['payment_account_number'] ?? null, $isAdmin),
+            // Migration 047: optional proof picture. ADMIN sees
+            // that one is attached (viewed via the ADMIN-only
+            // proof endpoint); cashiers are not even told.
+            'has_proof' => $isAdmin && !empty($row['proof_filename']),
             'total_amount' => (float)$row['total_amount'],
             'order_date' => $row['order_date'],
             'note' => $row['note'] ?? null,

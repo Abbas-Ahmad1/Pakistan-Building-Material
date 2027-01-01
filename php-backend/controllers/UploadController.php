@@ -123,7 +123,7 @@ class UploadController
         // not a valid image of the same type) the upload is refused
         // instead of keeping a file that may carry GPS coordinates.
         $tmpDestination = $uploadDir . '.tmp_' . bin2hex(random_bytes(8)) . '.' . $ext;
-        if (!$this->stripMetadata($file['tmp_name'], $tmpDestination, $mime)) {
+        if (!self::stripMetadata($file['tmp_name'], $tmpDestination, $mime)) {
             if (is_file($tmpDestination)) {
                 @unlink($tmpDestination);
             }
@@ -178,8 +178,10 @@ class UploadController
      * fail-closed price is that an animated GIF becomes a static
      * first frame. WebP needs GD WebP support; without it the
      * upload is refused rather than stored unstripped.
+     * Public static so the Hawala proof-picture upload
+     * (migration 047) reuses the exact same fail-closed strip.
      */
-    private function stripMetadata(string $source, string $destination, string $mime): bool
+    public static function stripMetadata(string $source, string $destination, string $mime): bool
     {
         if (!extension_loaded('gd')) {
             error_log('Upload refused: GD extension unavailable, metadata cannot be stripped.');
@@ -201,7 +203,7 @@ class UploadController
             if ($mime === 'image/jpeg' && function_exists('exif_read_data')) {
                 $exif = @exif_read_data($source);
                 $orientation = (int)($exif['Orientation'] ?? 1);
-                $image = $this->applyOrientation($image, $orientation);
+                $image = self::applyOrientation($image, $orientation);
             }
             if ($mime === 'image/png' || $mime === 'image/webp' || $mime === 'image/gif') {
                 imagealphablending($image, false);
@@ -232,7 +234,7 @@ class UploadController
         }
     }
 
-    private function applyOrientation(\GdImage $image, int $orientation): \GdImage
+    private static function applyOrientation(\GdImage $image, int $orientation): \GdImage
     {
         // Standard EXIF orientation correction (imagerotate is CCW).
         switch ($orientation) {

@@ -52,7 +52,7 @@ php-backend/
 │   ├── CustomerPaymentException.php
 │   ├── SupplierPaymentService.php   # Supplier payment allocation/reversal
 │   └── SupplierPaymentException.php
-├── migrations/             # Numbered schema migrations (001-046 pre-applied on fresh install)
+├── migrations/             # Numbered schema migrations (001-047 pre-applied on fresh install)
 ├── uploads/                # Product images; .htaccess serves jpg/png/webp/gif only, scripts denied
 ├── .htaccess               # Apache 2.4/LiteSpeed rewrite rules & security headers
 ├── .env.example            # Copy to .env (never commit .env); CORS_ORIGINS stays commented for single-domain
@@ -73,7 +73,7 @@ php-backend/
    rows — if it aborts, stop: use migrations for updates and backups
    for restores, never edit out the guard or import with `--force`.
 2. Import `seed.sql` (clean fresh-start seed). For disposable test databases only, additionally import `seed-demo.sql` for demo products/customers.
-3. Verify the fresh install: `cd php-backend && php migrate_schema.php --status` — migrations 001–046 are pre-applied by `database.sql` and should show as applied with 0 pending.
+3. Verify the fresh install: `cd php-backend && php migrate_schema.php --status` — migrations 001–047 are pre-applied by `database.sql` and should show as applied with 0 pending.
 4. Configure database credentials in `.env` (see `.env.example`); with
    `APP_ENV=production`, `DB_NAME`, `DB_USER` and `DB_PASS` are required.
 5. Set a random `SETUP_TOKEN` of at least 32 characters in `.env` first

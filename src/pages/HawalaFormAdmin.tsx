@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { apiRequest } from '../services/api';
+import { ProofPicture } from '../components/common/ProofPicture';
 
 // ADMIN-only: pending online-form requests + form link management
 // (migration 037). Approve creates the normal hawala order.
@@ -11,7 +12,7 @@ const paymentMethodLabel = (m?: string | null) =>
 interface ReqReceiver { id: number; receiver_name: string; mobile: string; address: string | null; amount: number; riyal_amount?: number | null }
 interface HawalaRequest {
   id: number; sender_name: string; sender_mobile?: string | null; riyal_rate?: number | null; riyal_total?: number | null;
-  payment_method?: string | null; payment_account_number?: string | null; label: string; total_amount: number;
+  payment_method?: string | null; payment_account_number?: string | null; has_proof?: boolean; label: string; total_amount: number;
   note: string | null; status: string; created_at: string; receivers: ReqReceiver[];
 }
 interface FormLink { id: number; label: string; branch_name?: string; is_active: number; pending_count: number; created_at: string }
@@ -177,6 +178,9 @@ export const HawalaFormAdmin: React.FC<{ onChanged: () => void }> = ({ onChanged
                   Riyal Rate: Rs. {Number(r.riyal_rate).toLocaleString(undefined, { maximumFractionDigits: 4 })} per Riyal
                   {' · '}{r.riyal_total ? fmtRiyal(r.riyal_total) : `approx. ${(Number(r.total_amount) / Number(r.riyal_rate)).toLocaleString(undefined, { maximumFractionDigits: 2 })} Riyal`}
                 </p>
+              )}
+              {r.has_proof && (
+                <ProofPicture endpoint={`/api/hawala/requests/${r.id}/proof`} label={`Proof picture for request #${r.id}`} />
               )}
               <div className="overflow-x-auto max-w-full">
                 <table className="w-full min-w-[560px] text-xs">

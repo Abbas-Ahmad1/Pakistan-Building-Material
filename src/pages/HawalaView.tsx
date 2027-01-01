@@ -18,6 +18,7 @@ import { useSettings } from '../context/SettingsContext';
 import { idempotencyKeyFor, IdempotencyRef } from '../utils/idempotency';
 import { amountInWords } from '../utils/format';
 import { HawalaFormAdmin } from './HawalaFormAdmin';
+import { ProofPicture } from '../components/common/ProofPicture';
 import { RiyalSection } from './RiyalSection';
 
 // Hawala Hundi: a person in Saudi Arabia sends money through the
@@ -78,6 +79,7 @@ interface HawalaOrder {
   sender_mobile?: string | null;
   payment_method?: string | null;
   payment_account_number?: string | null;
+  has_proof?: boolean;
   total_amount: number;
   order_date: string;
   note: string | null;
@@ -1032,6 +1034,11 @@ export const HawalaView: React.FC = () => {
                       {order.payment_method && order.payment_method !== 'CASH' && order.payment_account_number
                         ? ` · ${order.payment_account_number}` : ''}
                     </p>
+                    {isAdmin && order.has_proof && (
+                      <div className="mt-1.5">
+                        <ProofPicture endpoint={`/api/hawala/orders/${order.id}/proof`} label={`Proof picture for order #${order.id}`} />
+                      </div>
+                    )}
                   </div>
                   {isAdmin && order.status === 'ACTIVE' && order.paid_count === 0 && (
                     <button

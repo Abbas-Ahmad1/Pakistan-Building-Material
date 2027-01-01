@@ -43,6 +43,19 @@ class Request
         return $this->bodyParams[$key] ?? $default;
     }
 
+    /**
+     * Replace the parsed body. Used by the public Hawala form
+     * when the submit is multipart (optional proof picture): the
+     * form fields travel as one JSON `payload` field next to the
+     * file, and the controller swaps them in so every existing
+     * body()/InputValidation read sees the same shape as the
+     * plain JSON submit.
+     */
+    public function setBodyParams(array $params): void
+    {
+        $this->bodyParams = $params;
+    }
+
     /** True when a JSON body was sent but could not be parsed. */
     public function hasInvalidJson(): bool
     {
