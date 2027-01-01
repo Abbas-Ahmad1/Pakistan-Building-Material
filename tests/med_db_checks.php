@@ -64,31 +64,54 @@ require_once $root . '/php-backend/core/Migrator.php';
 
 $plain = '35202-1234567-1';
 
-echo "== SEC-03: no key = legacy plaintext behaviour (demo must not break) ==\n";
+echo "== SEC-03: no key = fail-closed unless explicit plaintext opt-out ==\n";
 
 putenv('CNIC_ENCRYPTION_KEY');
+putenv('ALLOW_PLAINTEXT_CNIC');
 putenv('APP_ENV=production');
-check(!CnicCrypto::keyConfigured() && !CnicCrypto::encryptionEnabled(),
-    'no key: encryption disabled');
-check(CnicCrypto::encryptForStorage($plain) === $plain,
-    'no key: CNIC stored as plaintext exactly as before');
+check(!CnicCrypto::keyConfigured() && !CnicCrypto::encryptionEnabled()
+    && !CnicCrypto::plaintextAllowed(),
+    'no key + no opt-out: encryption and plaintext storage both disabled');
+$threw = false;
+try {
+    CnicCrypto::encryptForStorage($plain);
+} catch (RuntimeException $e) {
+    $threw = str_contains($e->getMessage(), 'CNIC_ENCRYPTION_KEY is not set')
+        && str_contains($e->getMessage(), 'ALLOW_PLAINTEXT_CNIC=1');
+}
+check($threw,
+    'no key + no opt-out: encrypt throws instead of storing plaintext');
 check(CnicCrypto::lookupHash($plain) === null,
     'no key: no lookup hash stored (a plain SHA-256 of 13 digits would be brute-forceable)');
 check(CnicCrypto::decryptFromStorage($plain) === $plain,
-    'no key: legacy plaintext readable');
+    'no key: legacy plaintext remains readable');
 check(CnicCrypto::encryptForStorage(null) === null
     && CnicCrypto::decryptFromStorage(null) === null
     && CnicCrypto::lookupHash(null) === null,
     'null CNIC stays null in every direction');
 $warning = CnicCrypto::configurationWarning() ?? '';
 check(str_contains($warning, 'CNIC_ENCRYPTION_KEY')
+    && str_contains($warning, 'refused')
     && str_contains($warning, 'plaintext')
-    && str_contains($warning, 'unrecoverable'),
-    'production + no key warns (plaintext + key-loss consequence)', $warning);
+    && str_contains($warning, 'unrecoverable')
+    && str_contains($warning, 'ALLOW_PLAINTEXT_CNIC=1'),
+    'production + no key warns (writes refused + key-loss consequence)', $warning);
 putenv('APP_ENV=local');
-check(CnicCrypto::configurationWarning() === null,
-    'explicit local env + no key: no warning');
+check(CnicCrypto::configurationWarning() !== null,
+    'local env alone does not bypass fail-closed warning');
 putenv('APP_ENV');
+
+putenv('ALLOW_PLAINTEXT_CNIC=1');
+check(CnicCrypto::plaintextAllowed()
+    && CnicCrypto::encryptForStorage($plain) === $plain,
+    'explicit ALLOW_PLAINTEXT_CNIC=1: plaintext storage allowed for local/demo');
+check(CnicCrypto::lookupHash($plain) === null,
+    'plaintext opt-out: still no unkeyed lookup hash stored');
+$warning = CnicCrypto::configurationWarning() ?? '';
+check(str_contains($warning, 'ALLOW_PLAINTEXT_CNIC=1')
+    && str_contains($warning, 'PLAINTEXT'),
+    'plaintext opt-out: configuration warning remains visible', $warning);
+putenv('ALLOW_PLAINTEXT_CNIC');
 
 echo "\n== SEC-03: base64 key encrypts, decrypts, hashes ==\n";
 
