@@ -3,11 +3,15 @@ import { apiRequest } from '../services/api';
 
 // ADMIN-only: pending online-form requests + form link management
 // (migration 037). Approve creates the normal hawala order.
-const rs = (n: number) => `Rs. ${Number(n || 0).toLocaleString()}`;
+const rs = (n: number) => `Rs. ${Number(n || 0).toLocaleString(undefined, { maximumFractionDigits: 2 })}`;
+const fmtRiyal = (n: number) => `${Number(n || 0).toLocaleString(undefined, { maximumFractionDigits: 2 })} Riyal`;
+const paymentMethodLabel = (m?: string | null) =>
+  m === 'BANK' ? 'Bank Account' : m === 'JAZZCASH' ? 'JazzCash' : m === 'EASYPAISA' ? 'Easypaisa' : 'Cash';
 
-interface ReqReceiver { id: number; receiver_name: string; mobile: string; address: string | null; amount: number }
+interface ReqReceiver { id: number; receiver_name: string; mobile: string; address: string | null; amount: number; riyal_amount?: number | null }
 interface HawalaRequest {
-  id: number; sender_name: string; sender_mobile?: string; label: string; total_amount: number;
+  id: number; sender_name: string; sender_mobile?: string | null; riyal_rate?: number | null; riyal_total?: number | null;
+  payment_method?: string | null; payment_account_number?: string | null; label: string; total_amount: number;
   note: string | null; status: string; created_at: string; receivers: ReqReceiver[];
 }
 interface FormLink { id: number; label: string; branch_name?: string; is_active: number; pending_count: number; created_at: string }
@@ -163,14 +167,26 @@ export const HawalaFormAdmin: React.FC<{ onChanged: () => void }> = ({ onChanged
                 <span className="text-sm font-black text-amber-800">{rs(r.total_amount)}</span>
               </div>
               <p className="text-[11px] text-stone-500">{r.created_at}{r.note ? ` · ${r.note}` : ''}</p>
+              <p className="text-[11px] font-semibold text-stone-700">
+                Payment: {paymentMethodLabel(r.payment_method)}
+                {r.payment_method && r.payment_method !== 'CASH' && r.payment_account_number
+                  ? ` · ${r.payment_account_number}` : ''}
+              </p>
+              {!!r.riyal_rate && Number(r.riyal_rate) > 0 && (
+                <p className="text-[11px] font-semibold text-stone-600">
+                  Riyal Rate: Rs. {Number(r.riyal_rate).toLocaleString(undefined, { maximumFractionDigits: 4 })} per Riyal
+                  {' · '}{r.riyal_total ? fmtRiyal(r.riyal_total) : `approx. ${(Number(r.total_amount) / Number(r.riyal_rate)).toLocaleString(undefined, { maximumFractionDigits: 2 })} Riyal`}
+                </p>
+              )}
               <div className="overflow-x-auto max-w-full">
-                <table className="w-full min-w-[480px] text-xs">
+                <table className="w-full min-w-[560px] text-xs">
                   <tbody>
-                    {r.receivers.map((x) => (
+                    {(Array.isArray(r.receivers) ? r.receivers : []).map((x) => (
                       <tr key={x.id} className="border-t border-stone-100">
                         <td className="py-1.5 pr-3 font-semibold">{x.receiver_name}</td>
                         <td className="py-1.5 pr-3 whitespace-nowrap">{x.mobile}</td>
                         <td className="py-1.5 pr-3 text-stone-500">{x.address || '—'}</td>
+                        <td className="py-1.5 pr-3 text-right font-semibold whitespace-nowrap">{x.riyal_amount ? fmtRiyal(x.riyal_amount) : '—'}</td>
                         <td className="py-1.5 text-right font-bold whitespace-nowrap">{rs(x.amount)}</td>
                       </tr>
                     ))}

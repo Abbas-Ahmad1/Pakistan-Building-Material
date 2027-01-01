@@ -681,7 +681,7 @@ class HawalaController
                     $receiversByOrder[(int)$r['order_id']][] = self::receiverPayload($r, $isAdmin);
                 }
                 foreach ($orderRows as $o) {
-                    $orders[] = self::orderPayload($o, $receiversByOrder[(int)$o['id']] ?? []);
+                    $orders[] = self::orderPayload($o, $receiversByOrder[(int)$o['id']] ?? [], $isAdmin);
                 }
             }
         }
@@ -1185,7 +1185,7 @@ class HawalaController
             if ($existing) {
                 Idempotency::assertHashMatches($existing['idempotency_request_hash'] ?? null, $idempotencyHash);
                 Response::success(
-                    self::orderPayload($existing, self::receiversForOrder($pdo, (int)$existing['id'], $isAdmin)),
+                    self::orderPayload($existing, self::receiversForOrder($pdo, (int)$existing['id'], $isAdmin), $isAdmin),
                     'Hawala order already recorded. Returning the original entry.',
                     200
                 );
@@ -1350,7 +1350,7 @@ class HawalaController
                 if ($existing) {
                     Idempotency::assertHashMatches($existing['idempotency_request_hash'] ?? null, $idempotencyHash);
                     Response::success(
-                        self::orderPayload($existing, self::receiversForOrder($pdo, (int)$existing['id'], $isAdmin)),
+                        self::orderPayload($existing, self::receiversForOrder($pdo, (int)$existing['id'], $isAdmin), $isAdmin),
                         'Hawala order already recorded. Returning the original entry.',
                         200
                     );
@@ -1366,7 +1366,7 @@ class HawalaController
         $rowStmt = $pdo->prepare("SELECT * FROM hawala_orders WHERE id = ?");
         $rowStmt->execute([$orderId]);
         Response::success(
-            self::orderPayload($rowStmt->fetch(PDO::FETCH_ASSOC), self::receiversForOrder($pdo, $orderId, $isAdmin)),
+            self::orderPayload($rowStmt->fetch(PDO::FETCH_ASSOC), self::receiversForOrder($pdo, $orderId, $isAdmin), $isAdmin),
             'Hawala order recorded. Tick each receiver when you hand over the cash.',
             201
         );
@@ -1865,7 +1865,19 @@ class HawalaController
         ];
     }
 
-    private static function orderPayload(array $row, array $receivers): array
+    /** Payment account for the viewer's role (migration 046):
+     *  ADMIN sees the full number to pay into; cashier sees only
+     *  the last 4 digits. */
+    private static function paymentAccountForRole($account, bool $isAdmin): ?string
+    {
+        if ($account === null || $account === '') return null;
+        $account = (string)$account;
+        if ($isAdmin) return $account;
+        $compact = preg_replace('/\s+/', '', $account) ?? $account;
+        return strlen($compact) <= 4 ? '****' : '****' . substr($compact, -4);
+    }
+
+    private static function orderPayload(array $row, array $receivers, bool $isAdmin = true): array
     {
         $paidCount = 0;
         $paidAmount = 0.0;
@@ -1889,6 +1901,11 @@ class HawalaController
             // mobile (migration 037); surface it in payload/UI/receipt.
             // A phone number, shown like receiver/customer mobiles.
             'sender_mobile' => $row['sender_mobile'] ?? null,
+            // Migration 046: request-level payment method copied
+            // on approval; pre-046/manual orders default to Cash.
+            'payment_method' => in_array(strtoupper((string)($row['payment_method'] ?? 'CASH')), ['CASH','BANK','JAZZCASH','EASYPAISA'], true)
+                ? strtoupper((string)($row['payment_method'] ?? 'CASH')) : 'CASH',
+            'payment_account_number' => self::paymentAccountForRole($row['payment_account_number'] ?? null, $isAdmin),
             'total_amount' => (float)$row['total_amount'],
             'order_date' => $row['order_date'],
             'note' => $row['note'] ?? null,

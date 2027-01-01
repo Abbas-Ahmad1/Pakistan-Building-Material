@@ -3,7 +3,8 @@ import { apiRequest } from '../services/api';
 
 // Public hawala form (migration 037): private link + PIN, no login.
 // Entry goes to Pending Requests; shop ADMIN approves before payment.
-const rs = (n: number) => `Rs. ${Number(n || 0).toLocaleString()}`;
+const rs = (n: number) => `Rs. ${Number(n || 0).toLocaleString(undefined, { maximumFractionDigits: 2 })}`;
+const riyal = (n: number) => `${Number(n || 0).toLocaleString(undefined, { maximumFractionDigits: 2 })} Riyal`;
 const emptyRow = () => ({ name: '', mobile: '', address: '', amount: '' });
 // Idempotency key (M-06): one per form mount/entry so a double-tap
 // or retry returns the original request instead of a duplicate
@@ -25,7 +26,12 @@ export const HawalaPublicForm: React.FC<{ token: string }> = ({ token }) => {
   const [pin, setPin] = useState('');
   const [sender, setSender] = useState('');
   const [senderMobile, setSenderMobile] = useState('');
+  const [riyalRate, setRiyalRate] = useState('');
   const [note, setNote] = useState('');
+  // One payment method for the whole request (Abbas, 2027-01-01):
+  // Cash needs no number; Bank/JazzCash/Easypaisa require one.
+  const [paymentMethod, setPaymentMethod] = useState('CASH');
+  const [paymentAccount, setPaymentAccount] = useState('');
   const [rows, setRows] = useState([emptyRow()]);
   const [error, setError] = useState<string | null>(null);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
@@ -49,7 +55,13 @@ export const HawalaPublicForm: React.FC<{ token: string }> = ({ token }) => {
       .catch(() => setLoadError('Could not load this form. Please try again.'));
   }, [token]);
 
-  const total = rows.reduce((s, r) => s + (Number(r.amount) || 0), 0);
+  // Riyal-first (Abbas, 2026-12-31): receiver amount is entered
+  // in Riyal; Rs. = Riyal x rate, rounded to 2dp per receiver
+  // (same rounding the server applies).
+  const rate = Number(riyalRate) || 0;
+  const rowRs = (r: { amount: string }) => Math.round((Number(r.amount) || 0) * rate * 100) / 100;
+  const totalRiyal = rows.reduce((s, r) => s + (Number(r.amount) || 0), 0);
+  const total = rows.reduce((s, r) => s + rowRs(r), 0);
   const clearFieldError = (id: string) =>
     setFieldErrors((prev) => { if (!prev[id]) return prev; const next = { ...prev }; delete next[id]; return next; });
   const setRow = (i: number, k: string, v: string) => {
@@ -73,28 +85,46 @@ export const HawalaPublicForm: React.FC<{ token: string }> = ({ token }) => {
     setError(null); setSuccess(null); setFieldErrors({});
     if (!/^\d{4,6}$/.test(pin.trim())) { failField('hf-pin', 'Enter your 4 to 6 digit PIN.'); return; }
     if (!sender.trim()) { failField('hf-sender', 'Enter the sender name.'); return; }
-    if (senderMobile.replace(/\D/g, '').length < 7) { failField('hf-sender-mobile', 'Enter a valid sender mobile number.'); return; }
+    // Sender mobile is optional (Abbas, 2026-12-31); validate only if given.
+    if (senderMobile.trim() && senderMobile.replace(/\D/g, '').length < 7) { failField('hf-sender-mobile', 'Enter a valid sender mobile number, or leave it empty.'); return; }
+    if (!(rate > 0) || rate > 1000) { failField('hf-riyal-rate', 'Enter the current Riyal rate (Rs. per Riyal), e.g. 74.50.'); return; }
+    if (paymentMethod !== 'CASH') {
+      const label = paymentMethod === 'BANK' ? 'Bank Account' : paymentMethod === 'JAZZCASH' ? 'JazzCash' : 'Easypaisa';
+      const account = paymentAccount.trim();
+      if (!account) { failField('hf-payment-account', `Enter the ${label} account number.`); return; }
+      if (paymentMethod === 'BANK') {
+        const compact = account.replace(/[\s-]+/g, '').toUpperCase();
+        if (!/^PK\d{2}[A-Z]{4}[A-Z0-9]{16}$/.test(compact) && !/^\d{8,24}$/.test(compact)) {
+          failField('hf-payment-account', 'Enter a valid Bank Account number or IBAN (e.g. PK36SCBL0000001123456702).'); return;
+        }
+      } else if (!/^03\d{9}$/.test(account.replace(/\D/g, '').replace(/^92(?=\d{10}$)/, '0'))) {
+        failField('hf-payment-account', `Enter a valid ${label} number, e.g. 03001234567.`); return;
+      }
+    }
     for (let i = 0; i < rows.length; i++) {
       const r = rows[i];
       if (!r.name.trim()) { failField(`hf-receiver-${i}-name`, `Enter receiver ${i + 1} name.`); return; }
       if (r.mobile.replace(/\D/g, '').length < 10) { failField(`hf-receiver-${i}-mobile`, `Enter a valid mobile number for receiver ${i + 1}.`); return; }
-      if (!(Number(r.amount) > 0)) { failField(`hf-receiver-${i}-amount`, `Enter the amount for receiver ${i + 1}.`); return; }
+      if (!(Number(r.amount) > 0)) { failField(`hf-receiver-${i}-amount`, `Enter the Riyal amount for receiver ${i + 1}.`); return; }
     }
     savingRef.current = true; setSaving(true);
     try {
       const res = await apiRequest(`/api/public/hawala-form/${encodeURIComponent(token)}`, {
         method: 'POST', skipAuth: true,
-        body: JSON.stringify({ pin: pin.trim(), sender_name: sender.trim(), sender_mobile: senderMobile.trim(), note: note.trim(),
+        body: JSON.stringify({ pin: pin.trim(), sender_name: sender.trim(), sender_mobile: senderMobile.trim(), riyal_rate: rate, note: note.trim(),
+          payment_method: paymentMethod,
+          payment_account_number: paymentMethod === 'CASH' ? '' : paymentAccount.trim(),
           idempotency_key: idempotencyKeyRef.current,
           receivers: rows.map((r) => ({ receiver_name: r.name.trim(), mobile: r.mobile.trim(),
-            address: r.address.trim(), amount: Number(r.amount) })) }),
+            address: r.address.trim(), riyal_amount: Number(r.amount) })) }),
       });
       if (res.success) {
         // Entry recorded (or already recorded as a duplicate):
         // the next entry is a new one and needs a fresh key.
         idempotencyKeyRef.current = newIdempotencyKey();
         setSuccess(res.message || 'Request received. The shop will check and approve it before payment.');
-        setRows([emptyRow()]); setNote(''); setPin(''); setSender(''); setSenderMobile('');
+        setRows([emptyRow()]); setNote(''); setPin(''); setSender(''); setSenderMobile(''); setRiyalRate('');
+        setPaymentMethod('CASH'); setPaymentAccount('');
       } else setError(res.message || 'Could not send. Please try again.');
     } catch (err: any) { setError(err?.message || 'Could not send. Please try again.'); }
     finally { savingRef.current = false; setSaving(false); }
@@ -135,9 +165,45 @@ export const HawalaPublicForm: React.FC<{ token: string }> = ({ token }) => {
                   <input id="hf-sender" className={inputFor('hf-sender')} aria-invalid={!!fieldErrors['hf-sender']} value={sender} onChange={(e) => { clearFieldError('hf-sender'); setSender(e.target.value); }} />{fieldError('hf-sender')}
                 </div>
                 <div>
-                  <label className={label} htmlFor="hf-sender-mobile">Sender Mobile <span className="text-rose-600">*</span></label>
+                  <label className={label} htmlFor="hf-sender-mobile">Sender Mobile (optional)</label>
                   <input id="hf-sender-mobile" type="tel" inputMode="tel" className={inputFor('hf-sender-mobile')} aria-invalid={!!fieldErrors['hf-sender-mobile']} value={senderMobile} onChange={(e) => { clearFieldError('hf-sender-mobile'); setSenderMobile(e.target.value); }} placeholder="e.g. +9665xxxxxxxx" />{fieldError('hf-sender-mobile')}
                 </div>
+                <div>
+                  <label className={label} htmlFor="hf-riyal-rate">Current Riyal Rate (Rs. per Riyal) <span className="text-rose-600">*</span></label>
+                  <input id="hf-riyal-rate" type="number" min="0" step="any" inputMode="decimal" className={inputFor('hf-riyal-rate')} aria-invalid={!!fieldErrors['hf-riyal-rate']} value={riyalRate} onChange={(e) => { clearFieldError('hf-riyal-rate'); setRiyalRate(e.target.value); }} placeholder="e.g. 74.50" />{fieldError('hf-riyal-rate')}
+                  <p className="mt-1 text-[11px] text-stone-500">Receiver amounts are entered in Riyal and converted to Rs. at this rate.</p>
+                </div>
+              </div>
+              <div className="border border-stone-200 rounded-xl p-3 space-y-3">
+                <span className="text-xs font-black text-stone-700">Payment Method</span>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className={label} htmlFor="hf-payment-method">Payment Method <span className="text-rose-600">*</span></label>
+                    <select id="hf-payment-method" className={input} value={paymentMethod}
+                      onChange={(e) => { clearFieldError('hf-payment-account'); setPaymentMethod(e.target.value); if (e.target.value === 'CASH') setPaymentAccount(''); }}>
+                      <option value="CASH">Cash</option>
+                      <option value="BANK">Bank Account</option>
+                      <option value="JAZZCASH">JazzCash</option>
+                      <option value="EASYPAISA">Easypaisa</option>
+                    </select>
+                  </div>
+                  {paymentMethod !== 'CASH' && (
+                    <div>
+                      <label className={label} htmlFor="hf-payment-account">
+                        {paymentMethod === 'BANK' ? 'Bank Account Number / IBAN' : paymentMethod === 'JAZZCASH' ? 'JazzCash Number' : 'Easypaisa Number'}
+                        {' '}<span className="text-rose-600">*</span>
+                      </label>
+                      <input id="hf-payment-account" className={inputFor('hf-payment-account')} aria-invalid={!!fieldErrors['hf-payment-account']}
+                        inputMode={paymentMethod === 'BANK' ? 'text' : 'tel'} autoComplete="off"
+                        placeholder={paymentMethod === 'BANK' ? 'e.g. PK36SCBL0000001123456702' : '03001234567'}
+                        value={paymentAccount} onChange={(e) => { clearFieldError('hf-payment-account'); setPaymentAccount(e.target.value); }} />
+                      {fieldError('hf-payment-account')}
+                    </div>
+                  )}
+                </div>
+                {paymentMethod === 'CASH' && (
+                  <p className="text-[11px] text-stone-500">Cash payment: no account number needed.</p>
+                )}
               </div>
               {rows.map((r, i) => (
                 <div key={i} className="border border-stone-200 rounded-xl p-3 space-y-3">
@@ -159,9 +225,11 @@ export const HawalaPublicForm: React.FC<{ token: string }> = ({ token }) => {
                         value={r.mobile} onChange={(e) => setRow(i, 'mobile', e.target.value)} />{fieldError(`hf-receiver-${i}-mobile`)}
                     </div>
                     <div>
-                      <label className={label} htmlFor={`hf-receiver-${i}-amount`}>Amount (Rs.) <span className="text-rose-600">*</span></label>
-                      <input id={`hf-receiver-${i}-amount`} className={inputFor(`hf-receiver-${i}-amount`)} aria-invalid={!!fieldErrors[`hf-receiver-${i}-amount`]} type="number" min="0" step="any" inputMode="decimal"
+                      <label className={label} htmlFor={`hf-receiver-${i}-amount`}>Amount (Riyal) <span className="text-rose-600">*</span></label>
+                      <input id={`hf-receiver-${i}-amount`} className={inputFor(`hf-receiver-${i}-amount`)} aria-invalid={!!fieldErrors[`hf-receiver-${i}-amount`]} type="number" min="0" step="any" inputMode="decimal" placeholder="e.g. 1000"
                         value={r.amount} onChange={(e) => setRow(i, 'amount', e.target.value)} />{fieldError(`hf-receiver-${i}-amount`)}
+                      {Number(r.amount) > 0 && rate > 0 && <p className="mt-1 text-[11px] font-semibold text-stone-600">= {rs(rowRs(r))}</p>}
+                      {Number(r.amount) > 0 && !(rate > 0) && <p className="mt-1 text-[11px] text-stone-500">Enter the Riyal rate above to see Rs.</p>}
                     </div>
                   </div>
                   <div>
@@ -178,9 +246,15 @@ export const HawalaPublicForm: React.FC<{ token: string }> = ({ token }) => {
                 <label className={label} htmlFor="hf-note">Note (optional)</label>
                 <input id="hf-note" className={input} value={note} onChange={(e) => setNote(e.target.value)} />
               </div>
-              <div className="flex items-center justify-between bg-stone-50 border border-stone-200 rounded-lg px-3 py-2.5">
-                <span className="text-xs font-bold text-stone-600">Total Amount</span>
-                <span className="text-base font-black text-stone-900">{rs(total)}</span>
+              <div className="bg-stone-50 border border-stone-200 rounded-lg px-3 py-2.5 space-y-1">
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-xs font-bold text-stone-600">Total Riyal</span>
+                  <span className="text-base font-black text-stone-900">{riyal(totalRiyal)}</span>
+                </div>
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-xs font-bold text-stone-600">Total Amount (Rs.)</span>
+                  <span className="text-base font-black text-stone-900">{rate > 0 ? rs(total) : '—'}</span>
+                </div>
               </div>
               <button type="submit" disabled={saving}
                 className="w-full px-5 py-3 bg-amber-700 hover:bg-amber-800 disabled:opacity-50 text-white rounded-lg text-sm font-bold">

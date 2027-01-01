@@ -114,6 +114,87 @@ class HawalaFormController
         } catch (\Throwable $e) { return false; }
     }
 
+    /** Whether migration 046 has run (request-level payment
+     *  method + account number on requests and orders). Until it
+     *  has, Cash submits still work; a non-cash method is refused
+     *  with a clear 409 rather than silently losing the account
+     *  number the shop needs to pay into. */
+    private static function paymentMethodColumnsExist(PDO $pdo): bool
+    {
+        static $exists = null;
+        if ($exists === null) {
+            try {
+                $exists = (bool)$pdo->query(
+                    "SHOW COLUMNS FROM hawala_requests LIKE 'payment_method'"
+                )->fetchColumn() && (bool)$pdo->query(
+                    "SHOW COLUMNS FROM hawala_requests LIKE 'payment_account_number'"
+                )->fetchColumn() && (bool)$pdo->query(
+                    "SHOW COLUMNS FROM hawala_orders LIKE 'payment_method'"
+                )->fetchColumn() && (bool)$pdo->query(
+                    "SHOW COLUMNS FROM hawala_orders LIKE 'payment_account_number'"
+                )->fetchColumn();
+            } catch (\Throwable $e) { $exists = false; }
+        }
+        return $exists;
+    }
+
+    /** Canonical payment method for the whole request. Missing
+     *  (old cached form) defaults to CASH; labels from the form
+     *  dropdown are accepted. Null = invalid value. */
+    private static function normalizePaymentMethod($raw): ?string
+    {
+        if ($raw === null || $raw === '') return 'CASH';
+        if (!is_string($raw) && !is_int($raw)) return null;
+        $key = strtoupper(preg_replace('/[^A-Za-z]/', '', (string)$raw) ?? '');
+        return match ($key) {
+            'CASH' => 'CASH',
+            'BANK', 'BANKACCOUNT' => 'BANK',
+            'JAZZCASH' => 'JAZZCASH',
+            'EASYPAISA' => 'EASYPAISA',
+            default => null,
+        };
+    }
+
+    private static function paymentMethodLabel(string $method): string
+    {
+        return match ($method) {
+            'BANK' => 'Bank Account',
+            'JAZZCASH' => 'JazzCash',
+            'EASYPAISA' => 'Easypaisa',
+            default => 'Cash',
+        };
+    }
+
+    /** Validate/normalize the account number for a non-cash
+     *  method. Returns [normalized|null, error|null]. Bank:
+     *  Pakistani IBAN (PK + 22) or 8-24 digit account number,
+     *  spaces/hyphens ignored. JazzCash/Easypaisa: PK mobile
+     *  03xxxxxxxxx. Cash needs no number and stores none. */
+    private static function normalizePaymentAccount(string $method, $raw): array
+    {
+        if ($method === 'CASH') return [null, null];
+        $label = self::paymentMethodLabel($method);
+        if (!is_string($raw) && !is_int($raw)) {
+            return [null, "Enter the {$label} account number."];
+        }
+        $value = trim((string)$raw);
+        if ($value === '') return [null, "Enter the {$label} account number."];
+        if (strlen($value) > 64) return [null, "Enter a valid {$label} account number."];
+        if ($method === 'BANK') {
+            $compact = strtoupper(preg_replace('/[\s-]+/', '', $value) ?? '');
+            if (preg_match('/^PK\d{2}[A-Z]{4}[A-Z0-9]{16}$/', $compact)
+                || preg_match('/^\d{8,24}$/', $compact)) {
+                return [$compact, null];
+            }
+            return [null, 'Enter a valid Bank Account number or IBAN (e.g. PK36SCBL0000001123456702).'];
+        }
+        $mobile = PhoneNumber::normalizePkMobile($value);
+        if ($mobile === null) {
+            return [null, "Enter a valid {$label} number, e.g. 03001234567."];
+        }
+        return [$mobile, null];
+    }
+
     /** Original request for (link, idempotency key), or null.
      *  $forUpdate makes it a current read inside the submit
      *  transaction so a just-committed concurrent winner is seen. */
@@ -310,6 +391,18 @@ class HawalaFormController
         $note = InputValidation::text($request, 'note', 255);
         if ($note === null) { Response::error('Note must be text of at most 255 characters.', 422); return; }
         $note = $note ?: null;
+        // Payment method for the WHOLE request (Abbas, 2027-01-01):
+        // Cash needs no number; Bank/JazzCash/Easypaisa require a
+        // valid account number, checked here so a blank/invalid
+        // number is a visible 422 and never a pending request the
+        // shop cannot pay.
+        $paymentMethod = self::normalizePaymentMethod($request->body('payment_method'));
+        if ($paymentMethod === null) {
+            Response::error('Select a payment method: Cash, Bank Account, JazzCash or Easypaisa.', 422); return;
+        }
+        [$paymentAccount, $paymentAccountError] = self::normalizePaymentAccount(
+            $paymentMethod, $request->body('payment_account_number'));
+        if ($paymentAccountError !== null) { Response::error($paymentAccountError, 422); return; }
         $raw = $request->body('receivers');
         if (!is_array($raw) || count($raw) === 0) { Response::error('Add at least one receiver.', 422); return; }
         if (count($raw) > 100) { Response::error('At most 100 receivers per request.', 422); return; }
@@ -412,6 +505,15 @@ class HawalaFormController
             $hasRiyalAmountColumns = self::riyalAmountColumnsExist($pdo);
             if ($hasRiyalAmountColumns) { $cols[] = 'riyal_total'; $vals[] = sprintf('%d.%02d', intdiv($totalRiyalCents, 100), $totalRiyalCents % 100); }
             if ($hasIdempotencyColumn) { $cols[] = 'idempotency_key'; $vals[] = $idempotencyKey; }
+            $hasPaymentMethodColumns = self::paymentMethodColumnsExist($pdo);
+            if (!$hasPaymentMethodColumns && $paymentMethod !== 'CASH') {
+                Database::rollBack();
+                Response::error('Bank/JazzCash/Easypaisa payment is not set up on this server yet. Please run migration 046 first, or select Cash.', 409); return;
+            }
+            if ($hasPaymentMethodColumns) {
+                $cols[] = 'payment_method'; $vals[] = $paymentMethod;
+                $cols[] = 'payment_account_number'; $vals[] = $paymentAccount;
+            }
             $stmt = $pdo->prepare("INSERT INTO hawala_requests (" . implode(', ', $cols) . ") VALUES (" . implode(', ', array_fill(0, count($cols), '?')) . ")");
             $stmt->execute($vals);
             $reqId = (int)$pdo->lastInsertId();
@@ -434,7 +536,8 @@ class HawalaFormController
             }
             throw $e;
         }
-        Response::success(['request_id'=>$reqId,'total_amount'=>$total,'total_riyal'=>$totalRiyal,'riyal_rate'=>$riyalRate,'duplicate'=>false],
+        Response::success(['request_id'=>$reqId,'total_amount'=>$total,'total_riyal'=>$totalRiyal,'riyal_rate'=>$riyalRate,'duplicate'=>false,
+            'payment_method'=>$paymentMethod,'payment_account_number'=>$paymentAccount],
             'Request received. The shop will check and approve it before payment.', 201);
     }
 
@@ -495,6 +598,10 @@ class HawalaFormController
             $r['riyal_rate'] = isset($r['riyal_rate']) && $r['riyal_rate'] !== null ? (float)$r['riyal_rate'] : null;
             $r['riyal_total'] = isset($r['riyal_total']) && $r['riyal_total'] !== null ? (float)$r['riyal_total'] : null;
             if (($r['sender_mobile'] ?? '') === '') $r['sender_mobile'] = null;
+            // Pre-046 requests have no columns: they are Cash.
+            $r['payment_method'] = self::normalizePaymentMethod($r['payment_method'] ?? null) ?? 'CASH';
+            $r['payment_account_number'] = ($r['payment_account_number'] ?? '') !== ''
+                ? $r['payment_account_number'] : null;
             // Never echo the client's idempotency key back (Response
             // also strips it centrally; belt and braces).
             unset($r['idempotency_key']);
@@ -537,8 +644,18 @@ class HawalaFormController
                         . number_format($total / (float)$req['riyal_rate'], 2) . ' Riyal)';
             }
             $note = trim('Online form request #' . $id . ($req['note'] ? ' — ' . $req['note'] : '') . $rateNote);
-            $os = $pdo->prepare("INSERT INTO hawala_orders (branch_id, sender_name, sender_mobile, total_amount, order_date, note, created_by) VALUES (?, ?, ?, ?, CURDATE(), ?, ?)");
-            $os->execute([(int)$req['branch_id'], $req['sender_name'], ($req['sender_mobile'] ?? '') !== '' ? $req['sender_mobile'] : null, $total, $note, (int)$session['userId']]);
+            // Approval copies the request-level payment method +
+            // account number onto the order (migration 046).
+            $orderPaymentMethod = self::normalizePaymentMethod($req['payment_method'] ?? null) ?? 'CASH';
+            $orderPaymentAccount = ($req['payment_account_number'] ?? '') !== ''
+                ? (string)$req['payment_account_number'] : null;
+            if (self::paymentMethodColumnsExist($pdo)) {
+                $os = $pdo->prepare("INSERT INTO hawala_orders (branch_id, sender_name, sender_mobile, total_amount, order_date, note, created_by, payment_method, payment_account_number) VALUES (?, ?, ?, ?, CURDATE(), ?, ?, ?, ?)");
+                $os->execute([(int)$req['branch_id'], $req['sender_name'], ($req['sender_mobile'] ?? '') !== '' ? $req['sender_mobile'] : null, $total, $note, (int)$session['userId'], $orderPaymentMethod, $orderPaymentAccount]);
+            } else {
+                $os = $pdo->prepare("INSERT INTO hawala_orders (branch_id, sender_name, sender_mobile, total_amount, order_date, note, created_by) VALUES (?, ?, ?, ?, CURDATE(), ?, ?)");
+                $os->execute([(int)$req['branch_id'], $req['sender_name'], ($req['sender_mobile'] ?? '') !== '' ? $req['sender_mobile'] : null, $total, $note, (int)$session['userId']]);
+            }
             $orderId = (int)$pdo->lastInsertId();
             // L-16: one multi-row insert for all receivers (was
             // one INSERT per receiver, up to 100 per approval).
@@ -624,7 +741,9 @@ class HawalaFormController
             Database::commit();
         } catch (\Throwable $e) { if ($pdo->inTransaction()) Database::rollBack(); throw $e; }
         Response::success(
-            ['request_id'=>$id,'order_id'=>$orderId,'riyal_auto'=>$riyalAuto],
+            ['request_id'=>$id,'order_id'=>$orderId,'riyal_auto'=>$riyalAuto,
+             'payment_method'=>$orderPaymentMethod ?? 'CASH',
+             'payment_account_number'=>$orderPaymentAccount ?? null],
             $riyalAuto
                 ? 'Request approved. Hawala order created and ' . number_format($riyalAuto['riyal_amount'], 2) . ' Riyal recorded as received.'
                 : 'Request approved. Hawala order created.'

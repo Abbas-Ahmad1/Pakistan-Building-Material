@@ -31,6 +31,8 @@ interface HawalaPayment {
   branch_name?: string;
   sender_name: string;
   sender_mobile?: string | null;
+  payment_method?: string | null;
+  payment_account_number?: string | null;
   receiver_name: string;
   receiver_mobile: string;
   receiver_cnic?: string | null;
@@ -74,6 +76,8 @@ interface HawalaOrder {
   branch_id: number;
   sender_name: string;
   sender_mobile?: string | null;
+  payment_method?: string | null;
+  payment_account_number?: string | null;
   total_amount: number;
   order_date: string;
   note: string | null;
@@ -128,6 +132,8 @@ const maskCnic = (v?: string | null) => {
   const d = cnicDigits(v);
   return d.length === 13 ? `${d.slice(0, 5)}-*******-${d.slice(12)}` : v;
 };
+const paymentMethodLabel = (m?: string | null) =>
+  m === 'BANK' ? 'Bank Account' : m === 'JAZZCASH' ? 'JazzCash' : m === 'EASYPAISA' ? 'Easypaisa' : 'Cash';
 interface HawalaReceipt {
   // SEC-14/BIZ-22: every printed receipt carries a unique reference
   // (direct payment id, or order+receiver id) and its status, so a
@@ -137,6 +143,8 @@ interface HawalaReceipt {
   title: string;
   sender_name: string;
   sender_mobile?: string | null;
+  payment_method?: string | null;
+  payment_account_number?: string | null;
   receiver_name: string;
   receiver_mobile: string;
   receiver_cnic?: string | null;
@@ -1019,6 +1027,11 @@ export const HawalaView: React.FC = () => {
                       {order.pending_count > 0 && <> · Pending {order.pending_count} ({rs(order.pending_amount)})</>}
                       {order.note && <> · {order.note}</>}
                     </p>
+                    <p className="text-[11px] font-semibold text-stone-600">
+                      Payment: {paymentMethodLabel(order.payment_method)}
+                      {order.payment_method && order.payment_method !== 'CASH' && order.payment_account_number
+                        ? ` · ${order.payment_account_number}` : ''}
+                    </p>
                   </div>
                   {isAdmin && order.status === 'ACTIVE' && order.paid_count === 0 && (
                     <button
@@ -1084,6 +1097,8 @@ export const HawalaView: React.FC = () => {
                                 title: 'Hawala Payment Receipt',
                                 sender_name: order.sender_name,
                                 sender_mobile: order.sender_mobile,
+                                payment_method: order.payment_method,
+                                payment_account_number: order.payment_account_number,
                                 receiver_name: r.receiver_name,
                                 receiver_mobile: r.receiver_mobile,
                                 receiver_cnic: r.receiver_cnic,
@@ -1639,6 +1654,9 @@ export const HawalaView: React.FC = () => {
                 <div className="flex justify-between gap-3"><dt className="text-stone-500">Sender</dt><dd className="font-semibold text-right">{receipt.sender_name}</dd></div>
                 {receipt.sender_mobile && (
                   <div className="flex justify-between gap-3"><dt className="text-stone-500">Sender Mobile</dt><dd className="font-semibold text-right">{receipt.sender_mobile}</dd></div>
+                )}
+                {receipt.payment_method && (
+                  <div className="flex justify-between gap-3"><dt className="text-stone-500">Payment Method</dt><dd className="font-semibold text-right">{paymentMethodLabel(receipt.payment_method)}{receipt.payment_method !== 'CASH' && receipt.payment_account_number ? ` · ${receipt.payment_account_number}` : ''}</dd></div>
                 )}
                 <div className="flex justify-between gap-3"><dt className="text-stone-500">Receiver</dt><dd className="font-semibold text-right">{receipt.receiver_name}</dd></div>
                 <div className="flex justify-between gap-3"><dt className="text-stone-500">Mobile</dt><dd className="font-semibold text-right">{receipt.receiver_mobile}</dd></div>

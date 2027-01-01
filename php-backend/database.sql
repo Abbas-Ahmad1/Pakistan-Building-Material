@@ -1394,6 +1394,10 @@ CREATE TABLE `hawala_orders` (
   `branch_id` INT NOT NULL,
   `sender_name` VARCHAR(150) NOT NULL,
   `sender_mobile` VARCHAR(20) DEFAULT NULL,
+  -- Migration 046: payment method copied from the approved form
+  -- request; manual/pre-046 orders are Cash with no number.
+  `payment_method` ENUM('CASH','BANK','JAZZCASH','EASYPAISA') NOT NULL DEFAULT 'CASH',
+  `payment_account_number` VARCHAR(64) DEFAULT NULL,
   `total_amount` DECIMAL(14,2) NOT NULL,
   `order_date` DATE NOT NULL,
   `note` VARCHAR(255) DEFAULT NULL,
@@ -1412,7 +1416,11 @@ CREATE TABLE `hawala_orders` (
   CONSTRAINT `fk_hawala_orders_branch` FOREIGN KEY (`branch_id`) REFERENCES `branches` (`id`),
   CONSTRAINT `fk_hawala_orders_creator` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`),
   CONSTRAINT `fk_hawala_orders_voider` FOREIGN KEY (`voided_by`) REFERENCES `users` (`id`) ON DELETE SET NULL,
-  CONSTRAINT `chk_hawala_orders_total` CHECK (`total_amount` > 0)
+  CONSTRAINT `chk_hawala_orders_total` CHECK (`total_amount` > 0),
+  CONSTRAINT `chk_hawala_orders_payment_account` CHECK (
+    (`payment_method` = 'CASH' AND `payment_account_number` IS NULL)
+    OR (`payment_method` <> 'CASH' AND `payment_account_number` IS NOT NULL AND `payment_account_number` <> '')
+  )
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 DROP TABLE IF EXISTS `hawala_order_receivers`;
@@ -1510,6 +1518,10 @@ CREATE TABLE `hawala_requests` (
   `riyal_rate` DECIMAL(10,4) DEFAULT NULL,
   -- Migration 044: total Riyal entered on the Riyal-first form.
   `riyal_total` DECIMAL(14,2) DEFAULT NULL,
+  -- Migration 046: one payment method for the whole request;
+  -- Cash stores no number, others require one (server-validated).
+  `payment_method` ENUM('CASH','BANK','JAZZCASH','EASYPAISA') NOT NULL DEFAULT 'CASH',
+  `payment_account_number` VARCHAR(64) DEFAULT NULL,
   `note` VARCHAR(255) DEFAULT NULL,
   -- Migration 040: public-form submit idempotency (per link).
   `idempotency_key` VARCHAR(64) DEFAULT NULL,
@@ -1529,7 +1541,11 @@ CREATE TABLE `hawala_requests` (
   CONSTRAINT `fk_hawala_req_order` FOREIGN KEY (`approved_order_id`) REFERENCES `hawala_orders` (`id`) ON DELETE SET NULL,
   CONSTRAINT `chk_hawala_req_total` CHECK (`total_amount` > 0),
   CONSTRAINT `chk_hawala_req_riyal_rate` CHECK (`riyal_rate` IS NULL OR (`riyal_rate` > 0 AND `riyal_rate` <= 1000)),
-  CONSTRAINT `chk_hawala_req_riyal_total` CHECK (`riyal_total` IS NULL OR `riyal_total` > 0)
+  CONSTRAINT `chk_hawala_req_riyal_total` CHECK (`riyal_total` IS NULL OR `riyal_total` > 0),
+  CONSTRAINT `chk_hawala_req_payment_account` CHECK (
+    (`payment_method` = 'CASH' AND `payment_account_number` IS NULL)
+    OR (`payment_method` <> 'CASH' AND `payment_account_number` IS NOT NULL AND `payment_account_number` <> '')
+  )
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE `hawala_request_receivers` (
@@ -1661,7 +1677,7 @@ CREATE TABLE `rate_limit_buckets` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- 33. SCHEMA MIGRATIONS (Migration tracking)
--- NOTE: Migrations 001-045 are pre-applied in fresh installs: their schema changes
+-- NOTE: Migrations 001-046 are pre-applied in fresh installs: their schema changes
 -- are already reflected in the table definitions above and their data changes in
 -- seed.sql, so they are recorded here as applied to keep the migrator in sync.
 -- DB-03 parity: migration 003's opening-batch INSERT only converts stock that
@@ -1729,7 +1745,8 @@ INSERT INTO `schema_migrations` (`migration`) VALUES
   ('042_hawala_riyal_rate.sql'),
   ('043_riyal_transactions.sql'),
   ('044_hawala_form_riyal_amount.sql'),
-  ('045_riyal_auto_form_request.sql')
+  ('045_riyal_auto_form_request.sql'),
+  ('046_hawala_payment_method.sql')
 ON DUPLICATE KEY UPDATE `migration` = `migration`;
 
 SET FOREIGN_KEY_CHECKS = 1;
