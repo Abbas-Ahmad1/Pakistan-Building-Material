@@ -1,0 +1,74 @@
+name: CI
+
+# Grand Audit P-11: executable proof for the current tree on every push/PR.
+# Jobs: frontend build, PHP lint + static checks, fresh MariaDB install.
+# NOTE: created 2027-01-01; first run happens on GitHub after push.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  frontend-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci || npm install
+      - run: npm run build
+
+  php-checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          extensions: pdo_mysql, openssl, gd, mbstring, fileinfo
+      - name: PHP lint (all backend + tests)
+        run: |
+          find php-backend tests -name '*.php' -print0 | xargs -0 -n1 php -l > /tmp/lint.log 2>&1 || { cat /tmp/lint.log; exit 1; }
+          grep -v 'No syntax errors' /tmp/lint.log || true
+          echo "PHP lint OK: $(grep -c 'No syntax errors' /tmp/lint.log) files"
+      - name: Static PHP checks
+        run: |
+          for f in tests/*_checks.php; do echo "== $f"; php "$f"; done
+
+  fresh-db:
+    runs-on: ubuntu-latest
+    services:
+      mariadb:
+        image: mariadb:10.11
+        env:
+          MARIADB_ROOT_PASSWORD: ci_root_pw
+          MARIADB_DATABASE: pos_ci_fresh
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="healthcheck.sh --connect --innodb_initialized"
+          --health-interval=5s --health-timeout=3s --health-retries=20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fresh install (database.sql + seed.sql)
+        env:
+          MYSQL_PWD: ci_root_pw
+        run: |
+          mysql -h 127.0.0.1 -u root pos_ci_fresh < php-backend/database.sql
+          mysql -h 127.0.0.1 -u root pos_ci_fresh < php-backend/seed.sql
+          TABLES=$(mysql -h 127.0.0.1 -u root -N -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='pos_ci_fresh'")
+          MIGRATIONS=$(mysql -h 127.0.0.1 -u root -N -e "SELECT COUNT(*) FROM pos_ci_fresh.schema_migrations")
+          FILES=$(ls php-backend/migrations/*.sql | wc -l)
+          echo "tables=$TABLES migrations_recorded=$MIGRATIONS migration_files=$FILES"
+          test "$MIGRATIONS" -eq "$FILES"
+      - name: Guard blocks re-import over seeded data
+        env:
+          MYSQL_PWD: ci_root_pw
+        run: |
+          if mysql -h 127.0.0.1 -u root pos_ci_fresh < php-backend/database.sql; then
+            echo "ERROR: re-import over seeded data should have aborted"; exit 1
+          fi
+          echo "Fresh-install guard correctly aborted re-import"
