@@ -17,11 +17,20 @@ use PDO;
  * Taken at Rs. 73 and sold at Rs. 74, the difference is profit that
  * was recorded nowhere before.
  *
- * Profit method: weighted average cost of all ACTIVE received
- * Riyal (total received Rs. / total received Riyal). Each sale's
- * profit = sold Rs. - sold Riyal x average cost rate. Selling more
- * Riyal than the ACTIVE balance is blocked. ADMIN only on every
- * endpoint (profit position is the owner's, like General Udhaar).
+ * Profit method (R-03, migration 049): moving-average cost pool
+ * per branch. Receipts add Riyal + Rs. to the pool, sales remove
+ * Riyal at the pool average just before the sale, so the average
+ * only moves on a receipt. Each SOLD row stores that average, its
+ * cost and its profit as a snapshot at sale time; totals, cards
+ * and the list read the snapshot, so a later receipt can never
+ * restate a past sale's profit (receive 100 @ 73, sell 100 @ 74
+ * = +Rs. 100 forever, even after receiving 100 @ 80). Legacy
+ * sales without a snapshot are backfilled by migration 049 with
+ * the same replay; until then the replay below derives their
+ * profit from the pool as it stood at their turn, never from
+ * later receipts. Selling more Riyal than the ACTIVE balance is
+ * blocked. ADMIN only on every endpoint (profit position is the
+ * owner's, like General Udhaar).
  *
  * The cash drawer is deliberately NOT touched: how Riyal sale cash
  * enters the drawer is an owner decision not yet made.
@@ -57,51 +66,197 @@ class RiyalController
         return $row ?: null;
     }
 
-    /** ACTIVE totals for a branch scope (null = all branches). */
-    private static function totals(PDO $pdo, ?int $branchScope): array
+    /** Whether migration 049 has run (sale snapshot columns). */
+    private static function snapshotColumnsExist(PDO $pdo): bool
     {
+        try {
+            return (bool)$pdo->query(
+                "SHOW COLUMNS FROM riyal_transactions LIKE 'profit_rs_snapshot'"
+            )->fetchColumn();
+        } catch (\Throwable $e) {
+            return false;
+        }
+    }
+
+    /**
+     * ACTIVE position for a branch scope (null = all branches),
+     * replayed per branch in id (recording) order through the
+     * moving-average cost pool (R-03):
+     *
+     *  - RECEIVED adds Riyal + Rs. to the pool. A receipt first
+     *    covers a negative-pool deficit (only possible when a
+     *    covering receipt was voided after a sale); the covered
+     *    part creates no cost, only the surplus carries this
+     *    receipt's rate.
+     *  - SOLD removes Riyal at the pool average just before it.
+     *    Its profit is the stored snapshot when present; a legacy
+     *    sale without one derives cost/profit from the pool at
+     *    its own turn in the replay (migration 049 backfills the
+     *    same figures), so later receipts never restate it. A
+     *    sale whose pool is empty/negative at its turn (covering
+     *    receipt voided later) falls back to the branch's
+     *    all-time ACTIVE received average, then to its own rate.
+     *  - A pool landing on exactly zero Riyal carries zero cost,
+     *    so rounding or void residue cannot distort the next
+     *    receipt's average.
+     *
+     * Returns the summary plus internal '_pools' (per-branch pool
+     * balance/cost, for pricing a new sale) and '_snapshot_by_id'
+     * (derived snapshot per ACTIVE sale, for legacy rows).
+     */
+    private static function poolState(PDO $pdo, ?int $branchScope): array
+    {
+        $hasSnapshot = self::snapshotColumnsExist($pdo);
+        $snapshotSql = $hasSnapshot
+            ? 'avg_cost_rate_snapshot, cost_rs_snapshot, profit_rs_snapshot'
+            : 'NULL AS avg_cost_rate_snapshot, NULL AS cost_rs_snapshot,'
+              . ' NULL AS profit_rs_snapshot';
         $scopeSql = $branchScope !== null ? ' AND branch_id = ?' : '';
         $bindings = $branchScope !== null ? [$branchScope] : [];
         $stmt = $pdo->prepare(
-            "SELECT type,
-                    COALESCE(SUM(riyal_amount), 0) AS riyal_total,
-                    COALESCE(SUM(rs_amount), 0) AS rs_total,
-                    COUNT(*) AS cnt
-             FROM riyal_transactions
-             WHERE status = 'ACTIVE'" . $scopeSql . "
-             GROUP BY type"
+            "SELECT id, branch_id, type, riyal_amount, rate, rs_amount, "
+            . $snapshotSql
+            . " FROM riyal_transactions
+                WHERE status = 'ACTIVE'" . $scopeSql . "
+                ORDER BY branch_id ASC, id ASC"
         );
         $stmt->execute($bindings);
+        $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+
+        // Fallback average per branch (all-time ACTIVE received),
+        // needed before the replay for sales whose pool is empty
+        // at their turn.
+        $fallbackAvg = [];
+        $receivedByBranch = [];
+        foreach ($rows as $row) {
+            if ($row['type'] === 'RECEIVED') {
+                $b = (int)$row['branch_id'];
+                $receivedByBranch[$b]['riyal'] = ($receivedByBranch[$b]['riyal'] ?? 0.0)
+                    + (float)$row['riyal_amount'];
+                $receivedByBranch[$b]['rs'] = ($receivedByBranch[$b]['rs'] ?? 0.0)
+                    + (float)$row['rs_amount'];
+            }
+        }
+        foreach ($receivedByBranch as $b => $totals) {
+            $fallbackAvg[$b] = $totals['riyal'] > 0
+                ? round($totals['rs'] / $totals['riyal'], 4)
+                : 0.0;
+        }
+
         $out = [
             'received_riyal' => 0.0, 'received_rs' => 0.0, 'received_count' => 0,
             'sold_riyal' => 0.0, 'sold_rs' => 0.0, 'sold_count' => 0,
+            'sold_cost_rs' => 0.0, 'total_profit' => 0.0,
         ];
-        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+        $pools = [];
+        $snapshotById = [];
+        foreach ($rows as $row) {
+            $branchId = (int)$row['branch_id'];
+            $pools[$branchId] ??= ['balance_riyal' => 0.0, 'pool_cost_rs' => 0.0];
+            $riyal = round((float)$row['riyal_amount'], 2);
+            $rs = round((float)$row['rs_amount'], 2);
             if ($row['type'] === 'RECEIVED') {
-                $out['received_riyal'] = round((float)$row['riyal_total'], 2);
-                $out['received_rs'] = round((float)$row['rs_total'], 2);
-                $out['received_count'] = (int)$row['cnt'];
-            } elseif ($row['type'] === 'SOLD') {
-                $out['sold_riyal'] = round((float)$row['riyal_total'], 2);
-                $out['sold_rs'] = round((float)$row['rs_total'], 2);
-                $out['sold_count'] = (int)$row['cnt'];
+                $out['received_riyal'] = round($out['received_riyal'] + $riyal, 2);
+                $out['received_rs'] = round($out['received_rs'] + $rs, 2);
+                $out['received_count']++;
+                if ($pools[$branchId]['balance_riyal'] < 0) {
+                    $pools[$branchId]['balance_riyal'] = round(
+                        $pools[$branchId]['balance_riyal'] + $riyal, 2
+                    );
+                    $pools[$branchId]['pool_cost_rs'] =
+                        $pools[$branchId]['balance_riyal'] == 0.0
+                            ? 0.0
+                            : round($pools[$branchId]['balance_riyal']
+                                * (float)$row['rate'], 2);
+                } else {
+                    $pools[$branchId]['balance_riyal'] = round(
+                        $pools[$branchId]['balance_riyal'] + $riyal, 2
+                    );
+                    $pools[$branchId]['pool_cost_rs'] = round(
+                        $pools[$branchId]['pool_cost_rs'] + $rs, 2
+                    );
+                }
+                continue;
             }
+            // SOLD: snapshot wins; legacy rows derive from the pool
+            // as it stands at this sale's turn.
+            $out['sold_riyal'] = round($out['sold_riyal'] + $riyal, 2);
+            $out['sold_rs'] = round($out['sold_rs'] + $rs, 2);
+            $out['sold_count']++;
+            if (($row['profit_rs_snapshot'] ?? null) !== null) {
+                $rateSnapshot = round((float)$row['avg_cost_rate_snapshot'], 4);
+                $costSnapshot = round((float)$row['cost_rs_snapshot'], 2);
+                $profitSnapshot = round((float)$row['profit_rs_snapshot'], 2);
+            } else {
+                $poolBalance = $pools[$branchId]['balance_riyal'];
+                $poolCost = $pools[$branchId]['pool_cost_rs'];
+                $rateSnapshot = ($poolBalance > 0 && $poolCost > 0)
+                    ? round($poolCost / $poolBalance, 4)
+                    : (($fallbackAvg[$branchId] ?? 0.0) > 0
+                        ? $fallbackAvg[$branchId]
+                        : round((float)$row['rate'], 4));
+                $costSnapshot = round($riyal * $rateSnapshot, 2);
+                $profitSnapshot = round($rs - $costSnapshot, 2);
+            }
+            $snapshotById[(int)$row['id']] = [
+                'avg_cost_rate_snapshot' => $rateSnapshot,
+                'cost_rs_snapshot' => $costSnapshot,
+                'profit_rs_snapshot' => $profitSnapshot,
+            ];
+            $out['sold_cost_rs'] = round($out['sold_cost_rs'] + $costSnapshot, 2);
+            $out['total_profit'] = round($out['total_profit'] + $profitSnapshot, 2);
+            $pools[$branchId]['balance_riyal'] = round(
+                $pools[$branchId]['balance_riyal'] - $riyal, 2
+            );
+            $pools[$branchId]['pool_cost_rs'] =
+                $pools[$branchId]['balance_riyal'] == 0.0
+                    ? 0.0
+                    : round($pools[$branchId]['pool_cost_rs'] - $costSnapshot, 2);
         }
+
         $out['balance_riyal'] = round($out['received_riyal'] - $out['sold_riyal'], 2);
-        $out['avg_cost_rate'] = $out['received_riyal'] > 0
+        $out['balance_cost_rs'] = 0.0;
+        foreach ($pools as $pool) {
+            $out['balance_cost_rs'] = round(
+                $out['balance_cost_rs'] + $pool['pool_cost_rs'], 2
+            );
+        }
+        // Current pool average cost (what the next sale will be
+        // costed at), not the all-time received average.
+        $out['avg_cost_rate'] = ($out['balance_riyal'] > 0 && $out['balance_cost_rs'] > 0)
+            ? round($out['balance_cost_rs'] / $out['balance_riyal'], 4)
+            : 0.0;
+        $out['received_avg_rate'] = $out['received_riyal'] > 0
             ? round($out['received_rs'] / $out['received_riyal'], 4)
             : 0.0;
-        $out['total_profit'] = round(
-            $out['sold_rs'] - $out['sold_riyal'] * $out['avg_cost_rate'],
-            2
-        );
+        $out['_pools'] = $pools;
+        $out['_snapshot_by_id'] = $snapshotById;
         return $out;
     }
 
-    private static function payload(array $row, float $avgCostRate, bool $replay = false): array
+    /** Summary only (poolState without its internal replay maps). */
+    private static function totals(PDO $pdo, ?int $branchScope): array
+    {
+        $state = self::poolState($pdo, $branchScope);
+        unset($state['_pools'], $state['_snapshot_by_id']);
+        return $state;
+    }
+
+    private static function payload(array $row, ?array $snapshot = null, bool $replay = false): array
     {
         $riyal = (float)$row['riyal_amount'];
         $rs = (float)$row['rs_amount'];
+        // Stored snapshot first; $snapshot is the replay-derived
+        // figure for a legacy sale migration 049 has not filled.
+        $rateSnapshot = ($row['avg_cost_rate_snapshot'] ?? null) !== null
+            ? round((float)$row['avg_cost_rate_snapshot'], 4)
+            : ($snapshot['avg_cost_rate_snapshot'] ?? null);
+        $costSnapshot = ($row['cost_rs_snapshot'] ?? null) !== null
+            ? round((float)$row['cost_rs_snapshot'], 2)
+            : ($snapshot['cost_rs_snapshot'] ?? null);
+        $profitSnapshot = ($row['profit_rs_snapshot'] ?? null) !== null
+            ? round((float)$row['profit_rs_snapshot'], 2)
+            : ($snapshot['profit_rs_snapshot'] ?? null);
         return [
             'id' => (int)$row['id'],
             'branch_id' => (int)$row['branch_id'],
@@ -110,10 +265,14 @@ class RiyalController
             'riyal_amount' => $riyal,
             'rate' => (float)$row['rate'],
             'rs_amount' => $rs,
-            // Per-sale profit at the current weighted average cost.
+            // Per-sale profit locked at sale time (R-03); a VOID
+            // sale keeps its snapshot fields but shows no profit.
             'profit' => $row['type'] === 'SOLD' && $row['status'] === 'ACTIVE'
-                ? round($rs - $riyal * $avgCostRate, 2)
+                ? $profitSnapshot
                 : null,
+            'avg_cost_rate_snapshot' => $row['type'] === 'SOLD' ? $rateSnapshot : null,
+            'cost_rs_snapshot' => $row['type'] === 'SOLD' ? $costSnapshot : null,
+            'profit_rs_snapshot' => $row['type'] === 'SOLD' ? $profitSnapshot : null,
             'txn_date' => $row['txn_date'],
             'note' => $row['note'],
             // Auto rows (migration 045) link back to the approved
@@ -199,9 +358,12 @@ class RiyalController
         // Summary is all-time for the branch scope (balance/profit
         // are positions, not range activity); the list above is
         // date-filtered when the page filter is set.
-        $summary = self::totals($pdo, $branchScope);
+        $state = self::poolState($pdo, $branchScope);
+        $snapshotById = $state['_snapshot_by_id'];
+        unset($state['_pools'], $state['_snapshot_by_id']);
+        $summary = $state;
         $rows = array_map(
-            static fn($r) => self::payload($r, $summary['avg_cost_rate']),
+            static fn($r) => self::payload($r, $snapshotById[(int)$r['id']] ?? null),
             $stmt->fetchAll(PDO::FETCH_ASSOC)
         );
 
@@ -233,8 +395,8 @@ class RiyalController
             $existing = self::findByKey($pdo, $idempotencyKey);
             if ($existing) {
                 Idempotency::assertHashMatches($existing['idempotency_request_hash'] ?? null, $idempotencyHash);
-                $avg = self::totals($pdo, null)['avg_cost_rate'];
-                Response::success(self::payload($existing, $avg, true), 'Riyal entry already recorded. Returning the original entry.', 200);
+                $snapshot = self::poolState($pdo, null)['_snapshot_by_id'][(int)$existing['id']] ?? null;
+                Response::success(self::payload($existing, $snapshot, true), 'Riyal entry already recorded. Returning the original entry.', 200);
                 return;
             }
         }
@@ -279,8 +441,12 @@ class RiyalController
                 throw new \RuntimeException('Riyal record is busy with another entry. Please retry.');
             }
 
+            $rateSnapshot = null;
+            $costSnapshot = null;
+            $profitSnapshot = null;
             if ($type === 'SOLD') {
-                $balance = self::totals($pdo, $branchId)['balance_riyal'];
+                $state = self::poolState($pdo, $branchId);
+                $balance = $state['balance_riyal'];
                 if ($riyalAmount > $balance + 0.004) {
                     Database::rollBack();
                     Response::error(
@@ -291,19 +457,51 @@ class RiyalController
                     );
                     return;
                 }
+                // R-03: lock this sale's cost/profit at the pool
+                // moving average as it stands now, under the same
+                // lock as the balance check. Later receipts move
+                // the pool for future sales only.
+                $pool = $state['_pools'][$branchId]
+                    ?? ['balance_riyal' => 0.0, 'pool_cost_rs' => 0.0];
+                $rateSnapshot = ($pool['balance_riyal'] > 0 && $pool['pool_cost_rs'] > 0)
+                    ? round($pool['pool_cost_rs'] / $pool['balance_riyal'], 4)
+                    : ($state['received_avg_rate'] > 0
+                        ? $state['received_avg_rate']
+                        : $rate);
+                $costSnapshot = round($riyalAmount * $rateSnapshot, 2);
+                $profitSnapshot = round($rsAmount - $costSnapshot, 2);
             }
 
-            $stmt = $pdo->prepare(
-                "INSERT INTO riyal_transactions
-                    (branch_id, type, riyal_amount, rate, rs_amount, txn_date, note,
-                     created_by, idempotency_key, idempotency_request_hash)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-            );
-            $stmt->execute([
-                $branchId, $type, $riyalAmount, $rate, $rsAmount, $txnDate, $note,
-                (int)$session['userId'],
-                $idempotencyKey, $idempotencyKey !== null ? $idempotencyHash : null,
-            ]);
+            if (self::snapshotColumnsExist($pdo)) {
+                $stmt = $pdo->prepare(
+                    "INSERT INTO riyal_transactions
+                        (branch_id, type, riyal_amount, rate, rs_amount,
+                         avg_cost_rate_snapshot, cost_rs_snapshot, profit_rs_snapshot,
+                         txn_date, note, created_by, idempotency_key,
+                         idempotency_request_hash)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                );
+                $stmt->execute([
+                    $branchId, $type, $riyalAmount, $rate, $rsAmount,
+                    $rateSnapshot, $costSnapshot, $profitSnapshot,
+                    $txnDate, $note, (int)$session['userId'],
+                    $idempotencyKey, $idempotencyKey !== null ? $idempotencyHash : null,
+                ]);
+            } else {
+                // Code deployed before migration 049: record as
+                // before; the migration backfill locks the profit.
+                $stmt = $pdo->prepare(
+                    "INSERT INTO riyal_transactions
+                        (branch_id, type, riyal_amount, rate, rs_amount, txn_date, note,
+                         created_by, idempotency_key, idempotency_request_hash)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                );
+                $stmt->execute([
+                    $branchId, $type, $riyalAmount, $rate, $rsAmount, $txnDate, $note,
+                    (int)$session['userId'],
+                    $idempotencyKey, $idempotencyKey !== null ? $idempotencyHash : null,
+                ]);
+            }
             $id = (int)$pdo->lastInsertId();
 
             Auth::logAudit(
@@ -314,7 +512,12 @@ class RiyalController
                 ($type === 'RECEIVED' ? 'Received ' : 'Sold ')
                 . number_format($riyalAmount, 2) . ' Riyal at Rs. '
                 . number_format($rate, 4) . ' per Riyal = Rs. '
-                . number_format($rsAmount, 2),
+                . number_format($rsAmount, 2)
+                . ($type === 'SOLD'
+                    ? ' (cost Rs. ' . number_format((float)$costSnapshot, 2)
+                      . ' at pool average Rs. ' . number_format((float)$rateSnapshot, 4)
+                      . ', locked profit Rs. ' . number_format((float)$profitSnapshot, 2) . ')'
+                    : ''),
                 $request->getClientIp()
             );
             Database::commit();
@@ -325,8 +528,8 @@ class RiyalController
                 $existing = self::findByKey($pdo, $idempotencyKey);
                 if ($existing) {
                     Idempotency::assertHashMatches($existing['idempotency_request_hash'] ?? null, $idempotencyHash);
-                    $avg = self::totals($pdo, null)['avg_cost_rate'];
-                    Response::success(self::payload($existing, $avg, true), 'Riyal entry already recorded. Returning the original entry.', 200);
+                    $snapshot = self::poolState($pdo, null)['_snapshot_by_id'][(int)$existing['id']] ?? null;
+                    Response::success(self::payload($existing, $snapshot, true), 'Riyal entry already recorded. Returning the original entry.', 200);
                     return;
                 }
             }
@@ -336,9 +539,11 @@ class RiyalController
         $rowStmt = $pdo->prepare("SELECT * FROM riyal_transactions WHERE id = ?");
         $rowStmt->execute([$id]);
         $row = $rowStmt->fetch(PDO::FETCH_ASSOC);
-        $avg = self::totals($pdo, $branchId)['avg_cost_rate'];
+        $snapshot = ($type === 'SOLD' && ($row['profit_rs_snapshot'] ?? null) === null)
+            ? (self::poolState($pdo, $branchId)['_snapshot_by_id'][(int)$row['id']] ?? null)
+            : null;
         Response::success(
-            self::payload($row, $avg),
+            self::payload($row, $snapshot),
             $type === 'RECEIVED' ? 'Riyal received recorded.' : 'Riyal sale recorded.',
             201
         );

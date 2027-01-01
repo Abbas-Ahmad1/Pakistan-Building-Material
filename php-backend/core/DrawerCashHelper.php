@@ -245,15 +245,26 @@ class DrawerCashHelper
             $paintOutStmt->execute([$shiftId]);
             $paintCardOutCents = self::decimalToCents((string)$paintOutStmt->fetchColumn());
 
-            // BIZ-16: a settlement reversed in this same shift nets
-            // to zero here; reversed in a later shift it still counts
-            // here (closed report unchanged) and leaves via the
-            // reversal cash-out term in that later shift.
+            // BIZ-16/R-02: a settlement reversed in this same shift
+            // nets to zero here (reversal_shift_id = this shift);
+            // reversed in a later shift it still counts here
+            // (closed report unchanged) and leaves via the reversal
+            // cash-out term in that later shift. Legacy rows
+            // reversed while the original shift was OPEN before
+            // R-02 carry reversal_shift_id NULL — for a Cash row
+            // with a shift_id that is unambiguously a same-shift
+            // reversal (the closed-shift path always records the
+            // cash-out shift), so REVERSED + NULL is also excluded
+            // here instead of counting cash that was handed back.
+            // A closed shift's stored expected-cash snapshot is
+            // untouched; only a still-open shift's live expected
+            // cash (and the recomputed detail term) corrects.
             if ($reversalColumnsExist) {
                 $paintInStmt = $pdo->prepare(
                     "SELECT COALESCE(SUM(amount), 0) FROM paint_card_claim_settlements
                      WHERE shift_id = ? AND method = 'Cash'
-                       AND (status = 'ACTIVE' OR reversal_shift_id IS NULL OR reversal_shift_id <> ?)"
+                       AND (status = 'ACTIVE'
+                            OR (reversal_shift_id IS NOT NULL AND reversal_shift_id <> ?))"
                 );
                 $paintInStmt->execute([$shiftId, $shiftId]);
                 $paintCardInCents = self::decimalToCents((string)$paintInStmt->fetchColumn());
@@ -302,12 +313,15 @@ class DrawerCashHelper
             $hawalaOutStmt->execute([$shiftId]);
             $hawalaOutCents = self::decimalToCents((string)$hawalaOutStmt->fetchColumn());
 
-            // BIZ-16: same reversal rule as paint settlements above.
+            // BIZ-16/R-02: same reversal rule as paint settlements
+            // above, including legacy REVERSED + NULL (same-shift
+            // reversal recorded before R-02) netting to zero.
             if ($reversalColumnsExist) {
                 $hawalaInStmt = $pdo->prepare(
                     "SELECT COALESCE(SUM(amount), 0) FROM hawala_client_funds
                      WHERE shift_id = ? AND method = 'Cash'
-                       AND (status = 'ACTIVE' OR reversal_shift_id IS NULL OR reversal_shift_id <> ?)"
+                       AND (status = 'ACTIVE'
+                            OR (reversal_shift_id IS NOT NULL AND reversal_shift_id <> ?))"
                 );
                 $hawalaInStmt->execute([$shiftId, $shiftId]);
                 $hawalaInCents = self::decimalToCents((string)$hawalaInStmt->fetchColumn());
@@ -330,11 +344,16 @@ class DrawerCashHelper
             }
         }
 
-        // Hawala orders (migration 028): ticking a receiver pays cash
-        // out of this drawer, exactly like a direct hawala payment,
-        // so PAID receivers keyed to the shift add to hawala cash
-        // out. Unticking (ADMIN, shift OPEN) flips back to PENDING
-        // and the term drops out. Guarded until migration 028 runs.
+        // Hawala orders (migration 028): ticking a CASH receiver
+        // pays cash out of this drawer, exactly like a direct
+        // hawala payment, so PAID receivers keyed to the shift add
+        // to hawala cash out. Unticking (ADMIN, shift OPEN) flips
+        // back to PENDING and the term drops out. R-01: a non-cash
+        // order (BANK/JAZZCASH/EASYPAISA, migration 046) never
+        // touches the drawer — new payouts record shift_id NULL,
+        // and the method filter below also keeps legacy non-cash
+        // payouts (forced onto a shift before R-01) out of
+        // expected cash. Guarded until migration 028 runs.
         static $hawalaOrderTablesExist = null;
         if ($hawalaOrderTablesExist === null) {
             try {
@@ -346,10 +365,31 @@ class DrawerCashHelper
             }
         }
         if ($hawalaOrderTablesExist) {
-            $hawalaOrderOutStmt = $pdo->prepare(
-                "SELECT COALESCE(SUM(amount), 0) FROM hawala_order_receivers
-                 WHERE shift_id = ? AND status = 'PAID'"
-            );
+            static $hawalaOrderMethodExists = null;
+            if ($hawalaOrderMethodExists === null) {
+                try {
+                    $hawalaOrderMethodExists = (bool)$pdo->query(
+                        "SHOW COLUMNS FROM hawala_orders LIKE 'payment_method'"
+                    )->fetchColumn();
+                } catch (\Throwable $e) {
+                    $hawalaOrderMethodExists = false;
+                }
+            }
+            if ($hawalaOrderMethodExists) {
+                $hawalaOrderOutStmt = $pdo->prepare(
+                    "SELECT COALESCE(SUM(r.amount), 0)
+                     FROM hawala_order_receivers r
+                     INNER JOIN hawala_orders o ON o.id = r.order_id
+                     WHERE r.shift_id = ? AND r.status = 'PAID'
+                       AND COALESCE(o.payment_method, 'CASH') = 'CASH'"
+                );
+            } else {
+                // Pre-046: every order payout was drawer cash.
+                $hawalaOrderOutStmt = $pdo->prepare(
+                    "SELECT COALESCE(SUM(amount), 0) FROM hawala_order_receivers
+                     WHERE shift_id = ? AND status = 'PAID'"
+                );
+            }
             $hawalaOrderOutStmt->execute([$shiftId]);
             $hawalaOutCents += self::decimalToCents((string)$hawalaOrderOutStmt->fetchColumn());
         }

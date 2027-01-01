@@ -3,10 +3,11 @@ import { AlertCircle, Ban, Coins } from 'lucide-react';
 import { apiRequest } from '../services/api';
 import { idempotencyKeyFor, IdempotencyRef } from '../utils/idempotency';
 
-// Riyal received / sold + profit (migration 043, ADMIN only).
-// Taken at Rs. 73, sold at Rs. 74: profit is the difference, at
-// weighted average cost of received Riyal. List follows the page
-// date filter; balance/profit cards are all-time positions.
+// Riyal received / sold + profit (migrations 043 + 049, ADMIN only).
+// Taken at Rs. 73, sold at Rs. 74: profit is the difference, locked
+// on the sale row at the pool moving-average cost when it was sold
+// (R-03), so a later receipt never restates it. List follows the
+// page date filter; balance/profit cards are all-time positions.
 const rs = (n: number) => `Rs. ${Number(n || 0).toLocaleString()}`;
 const sar = (n: number) => `${Number(n || 0).toLocaleString()} Riyal`;
 const todayLocal = () => new Date().toLocaleDateString('en-CA');
@@ -18,6 +19,9 @@ interface RiyalTxn {
   rate: number;
   rs_amount: number;
   profit: number | null;
+  avg_cost_rate_snapshot?: number | null;
+  cost_rs_snapshot?: number | null;
+  profit_rs_snapshot?: number | null;
   txn_date: string;
   note: string | null;
   source_request_id?: number | null;
@@ -35,6 +39,9 @@ interface RiyalSummary {
   sold_rs: number;
   balance_riyal: number;
   avg_cost_rate: number;
+  received_avg_rate?: number;
+  balance_cost_rs?: number;
+  sold_cost_rs?: number;
   total_profit: number;
 }
 
@@ -192,7 +199,7 @@ export const RiyalSection: React.FC<{ dateFrom: string; dateTo: string }> = ({ d
           <Coins className="w-4 h-4" /> Riyal Received / Sold — Profit
         </h2>
         <p className="text-[11px] text-stone-600">
-          Approved form requests add Riyal Received automatically at the entered rate. Record Riyal sold here when you sell it. Profit is worked out at the average cost of received Riyal. Cards are all-time; the list follows the date filter above.
+          Approved form requests add Riyal Received automatically at the entered rate. Record Riyal sold here when you sell it. Each sale's profit is locked at the average cost of the Riyal pool when it was sold, so later receipts never change it. Cards are all-time; the list follows the date filter above.
         </p>
       </div>
 
@@ -211,7 +218,7 @@ export const RiyalSection: React.FC<{ dateFrom: string; dateTo: string }> = ({ d
           <div className="border border-stone-200 rounded-xl p-3 min-w-0">
             <span className="block text-[11px] uppercase font-bold text-stone-500">Riyal Received</span>
             <span className="text-base sm:text-lg font-black text-stone-900">{sar(summary.received_riyal)}</span>
-            <span className="block text-[11px] text-stone-500">{rs(summary.received_rs)}{summary.avg_cost_rate > 0 ? ` · avg Rs. ${summary.avg_cost_rate} / Riyal` : ''}</span>
+            <span className="block text-[11px] text-stone-500">{rs(summary.received_rs)}{summary.balance_riyal > 0 && summary.avg_cost_rate > 0 ? ` · pool avg Rs. ${summary.avg_cost_rate} / Riyal` : summary.received_avg_rate ? ` · avg Rs. ${summary.received_avg_rate} / Riyal` : ''}</span>
           </div>
           <div className="border border-stone-200 rounded-xl p-3 min-w-0">
             <span className="block text-[11px] uppercase font-bold text-stone-500">Riyal Sold</span>
@@ -226,7 +233,7 @@ export const RiyalSection: React.FC<{ dateFrom: string; dateTo: string }> = ({ d
           <div className="border border-stone-200 rounded-xl p-3 min-w-0">
             <span className="block text-[11px] uppercase font-bold text-stone-500">Total Riyal Profit</span>
             <span className={`text-base sm:text-lg font-black ${summary.total_profit >= 0 ? 'text-emerald-700' : 'text-rose-700'}`}>{rs(summary.total_profit)}</span>
-            <span className="block text-[11px] text-stone-500">At average cost rate</span>
+            <span className="block text-[11px] text-stone-500">Locked at sale-time average cost</span>
           </div>
         </div>
 
@@ -368,6 +375,9 @@ export const RiyalSection: React.FC<{ dateFrom: string; dateTo: string }> = ({ d
                     <td className="py-2.5 px-3 text-right font-bold whitespace-nowrap">{rs(r.rs_amount)}</td>
                     <td className={`py-2.5 px-3 text-right font-bold whitespace-nowrap ${r.profit !== null && r.profit < 0 ? 'text-rose-700' : 'text-emerald-700'}`}>
                       {r.profit !== null ? rs(r.profit) : '—'}
+                      {r.profit !== null && r.avg_cost_rate_snapshot ? (
+                        <span className="block text-[10px] font-semibold text-stone-500">cost Rs. {r.avg_cost_rate_snapshot} / Riyal</span>
+                      ) : null}
                     </td>
                     <td className="py-2.5 px-3 text-stone-500">{r.note || '—'}</td>
                     <td className="py-2.5 px-3 text-right">

@@ -29,14 +29,20 @@ use PDO;
  *
  * Drawer rules mirror paint card claims: a cash payout or cash
  * client-money receipt needs the signed-in user's own OPEN shift in
- * the branch, and CashDrawerController::drawerCashMetrics counts
- * these rows keyed to that shift. Voiding a payment is ADMIN-only
- * and refused once the shift is closed.
+ * the branch, and DrawerCashHelper counts these rows keyed to that
+ * shift. Voiding a cash payment is ADMIN-only and refused once the
+ * shift is closed.
  *
  * Orders (migration 028): an order lists several receivers (name,
- * mobile, address, amount), each PENDING until ticked. Ticking pays
- * that receiver from the open shift (PAID + paid_at/paid_by/shift);
- * unticking is ADMIN-only while that shift is still OPEN. Summary
+ * mobile, address, amount), each PENDING until ticked. Ticking a
+ * CASH order pays that receiver from the open shift (PAID +
+ * paid_at/paid_by/shift); unticking is ADMIN-only while that shift
+ * is still OPEN. A non-cash order (migration 046: BANK /
+ * JAZZCASH / EASYPAISA) is paid outside the drawer: ticking needs
+ * NO open shift, records shift_id NULL, and must never cut drawer
+ * cash, the dashboard Today's Sales cash cut or the daily report's
+ * hawala_cash_out / net cash movement (R-01). Unticking a non-cash
+ * receiver is ADMIN-only but has no shift restriction. Summary
  * total_paid_out includes PAID order receivers, so the client
  * balance/receivable covers both direct payments and orders.
  *
@@ -1374,8 +1380,11 @@ class HawalaController
 
     /**
      * POST /api/hawala/receivers/{id}/pay — tick the checkbox.
-     * Cash leaves the signed-in user's OPEN shift in the receiver's
-     * branch; receiver becomes PAID with paid_at/paid_by/shift_id.
+     * CASH order: cash leaves the signed-in user's OPEN shift in
+     * the receiver's branch. Non-cash order (BANK / JAZZCASH /
+     * EASYPAISA, migration 046): paid outside the drawer, so no
+     * open shift is required and shift_id stays NULL (R-01).
+     * Either way the receiver becomes PAID with paid_at/paid_by.
      */
     public function payReceiver(Request $request, array $params = []): void
     {
@@ -1411,8 +1420,18 @@ class HawalaController
             $idempotencyRecordId = Idempotency::claim(
                 $pdo, 'hawala_receiver_pay', $idempotencyKey, $idempotencyHash, (int)$session['userId']
             );
+            // R-01: the order-level payment method (migration 046)
+            // decides whether drawer cash moves. Probe the columns
+            // so a pre-046 database keeps the old all-Cash behaviour
+            // instead of erroring on a missing column.
+            $methodExpr = self::hawalaColumnExists($pdo, 'hawala_orders', 'payment_method')
+                ? 'o.payment_method' : "'CASH'";
+            $accountExpr = self::hawalaColumnExists($pdo, 'hawala_orders', 'payment_account_number')
+                ? 'o.payment_account_number' : 'NULL';
             $stmt = $pdo->prepare(
-                "SELECT r.*, o.status AS order_status, o.sender_name
+                "SELECT r.*, o.status AS order_status, o.sender_name,
+                        {$methodExpr} AS order_payment_method,
+                        {$accountExpr} AS order_payment_account_number
                  FROM hawala_order_receivers r
                  INNER JOIN hawala_orders o ON o.id = r.order_id
                  WHERE r.id = ? FOR UPDATE"
@@ -1439,7 +1458,13 @@ class HawalaController
                 Response::error("{$row['receiver_name']} is already marked Paid. Refresh the list to see the latest status.", 409);
                 return;
             }
-            // H-02: cashier pays only up to the client balance.
+            $paymentMethod = strtoupper((string)($row['order_payment_method'] ?? 'CASH'));
+            if (!in_array($paymentMethod, ['CASH', 'BANK', 'JAZZCASH', 'EASYPAISA'], true)) {
+                $paymentMethod = 'CASH';
+            }
+            $isCashPayout = $paymentMethod === 'CASH';
+            // H-02: cashier pays only up to the client balance
+            // (every method: the money leaves the shop either way).
             $blocker = self::cashierPayoutBlocker($pdo, $isAdmin, round((float)$row['amount'], 2));
             if ($blocker !== null) {
                 Database::rollBack();
@@ -1506,7 +1531,7 @@ class HawalaController
                 $cnic = self::normalizeCnic($storedPlain);
                 if ($cnic === null) {
                     Database::rollBack();
-                    Response::error("Enter the receiver CNIC for {$row['receiver_name']} before paying, e.g. 35202-1234567-1. The CNIC is the proof this person received the cash.", 422);
+                    Response::error("Enter the receiver CNIC for {$row['receiver_name']} before paying, e.g. 35202-1234567-1. The CNIC is the proof this person received the money.", 422);
                     return;
                 }
             }
@@ -1517,11 +1542,18 @@ class HawalaController
                 return;
             }
 
-            $shiftId = self::lockOpenShift($pdo, (int)$session['userId'], (int)$row['branch_id']);
-            if ($shiftId === null) {
-                Database::rollBack();
-                Response::error('No open cash drawer shift found for your branch. Please open a shift before paying Wadi-AL-Maidan Group money.', 409);
-                return;
+            // R-01: only a CASH payout needs (and cuts) the open
+            // drawer shift. Bank/JazzCash/Easypaisa money never
+            // sits in the drawer, so requiring a shift blocked the
+            // payout and keying it to a shift cut expected cash.
+            $shiftId = null;
+            if ($isCashPayout) {
+                $shiftId = self::lockOpenShift($pdo, (int)$session['userId'], (int)$row['branch_id']);
+                if ($shiftId === null) {
+                    Database::rollBack();
+                    Response::error('No open cash drawer shift found for your branch. Please open a shift before paying Wadi-AL-Maidan Group cash.', 409);
+                    return;
+                }
             }
 
             // Re-store on every pay: a legacy plaintext CNIC becomes
@@ -1551,11 +1583,15 @@ class HawalaController
                 'Wadi-AL-Maidan Group',
                 $id,
                 "Paid Wadi-AL-Maidan Group order receiver Rs. " . number_format((float)$row['amount'], 2)
-                    . " to {$row['receiver_name']} ({$row['receiver_mobile']}, CNIC " . self::cnicForRole($cnic, false) . ($cnicChanged ? ", CNIC changed from {$storedCnicMasked} (confirmed)" : '') . "), sent by {$row['sender_name']}, drawer shift #{$shiftId}",
+                    . " to {$row['receiver_name']} ({$row['receiver_mobile']}, CNIC " . self::cnicForRole($cnic, false) . ($cnicChanged ? ", CNIC changed from {$storedCnicMasked} (confirmed)" : '') . "), sent by {$row['sender_name']}"
+                    . ($isCashPayout ? ", drawer shift #{$shiftId}" : ", via {$paymentMethod} (no drawer cash)"),
                 $request->getClientIp()
             );
 
             $resultPayload = ['id' => $id, 'status' => 'PAID', 'shift_id' => $shiftId,
+             'payment_method' => $paymentMethod,
+             'payment_account_number' => self::paymentAccountForRole(
+                 $row['order_payment_account_number'] ?? null, $isAdmin),
              'receiver_cnic' => self::cnicForRole($cnic, $isAdmin),
              'cnic_changed' => $cnicChanged];
             Idempotency::complete($pdo, $idempotencyRecordId, 'hawala_order_receiver', $id, $resultPayload);
@@ -1574,14 +1610,19 @@ class HawalaController
         $resultPayload['idempotent_replay'] = false;
         Response::success(
             $resultPayload,
-            'Receiver marked Paid. The cash is out of your drawer and receivable from the client until settled.'
+            ($resultPayload['payment_method'] ?? 'CASH') === 'CASH'
+                ? 'Receiver marked Paid. The cash is out of your drawer and receivable from the client until settled.'
+                : 'Receiver marked Paid via ' . $resultPayload['payment_method']
+                    . '. No drawer cash moved; the amount is receivable from the client until settled.'
         );
     }
 
     /**
      * POST /api/hawala/receivers/{id}/unpay (ADMIN only) — untick.
-     * Reverses to PENDING (CNIC kept as known identity); refused
-     * once the payout shift is closed.
+     * Reverses to PENDING (CNIC kept as known identity). A CASH
+     * payout is refused once its payout shift is closed; a
+     * non-cash payout (shift_id NULL, R-01) has no drawer shift
+     * to protect, so it can be unticked any time.
      */
     public function unpayReceiver(Request $request, array $params = []): void
     {
@@ -1597,7 +1638,14 @@ class HawalaController
 
         Database::beginTransaction();
         try {
-            $stmt = $pdo->prepare("SELECT * FROM hawala_order_receivers WHERE id = ? FOR UPDATE");
+            $methodExpr = self::hawalaColumnExists($pdo, 'hawala_orders', 'payment_method')
+                ? 'o.payment_method' : "'CASH'";
+            $stmt = $pdo->prepare(
+                "SELECT r.*, {$methodExpr} AS order_payment_method
+                 FROM hawala_order_receivers r
+                 INNER JOIN hawala_orders o ON o.id = r.order_id
+                 WHERE r.id = ? FOR UPDATE"
+            );
             $stmt->execute([$id]);
             $row = $stmt->fetch(PDO::FETCH_ASSOC);
             if (!$row) {
@@ -1610,7 +1658,12 @@ class HawalaController
                 Response::error('This receiver is not marked Paid, so there is nothing to untick.', 409);
                 return;
             }
-            if (!empty($row['shift_id'])) {
+            // Only CASH protects a drawer shift. A legacy non-cash
+            // payout forced onto a shift before R-01 never moved
+            // drawer cash (DrawerCashHelper excludes it by method),
+            // so its untick is not blocked by that shift closing.
+            $isCashPayout = strtoupper((string)($row['order_payment_method'] ?? 'CASH')) === 'CASH';
+            if ($isCashPayout && !empty($row['shift_id'])) {
                 $shiftStmt = $pdo->prepare(
                     "SELECT status FROM cash_drawer_shifts WHERE id = ? FOR UPDATE"
                 );
@@ -1634,7 +1687,8 @@ class HawalaController
                 'Wadi-AL-Maidan Group',
                 $id,
                 "Unticked Wadi-AL-Maidan Group order receiver #{$id} (Rs. " . number_format((float)$row['amount'], 2)
-                    . " to {$row['receiver_name']}); back to Pending, drawer cash reversed",
+                    . " to {$row['receiver_name']}); back to Pending, "
+                    . ($isCashPayout && !empty($row['shift_id']) ? 'drawer cash reversed' : 'client balance reversed (no drawer cash)'),
                 $request->getClientIp()
             );
 
@@ -1644,7 +1698,14 @@ class HawalaController
             throw $e;
         }
 
-        Response::success(['id' => $id, 'status' => 'PENDING'], 'Receiver is Pending again. Drawer cash and client balance are reversed.');
+        Response::success(
+            ['id' => $id, 'status' => 'PENDING',
+             'payment_method' => strtoupper((string)($row['order_payment_method'] ?? 'CASH'))],
+            'Receiver is Pending again. Client balance is reversed'
+                . (($row['order_payment_method'] ?? 'CASH') === 'CASH' && !empty($row['shift_id'])
+                    ? ' and drawer cash is back in the open shift.'
+                    : ' (no drawer cash was involved).')
+        );
     }
 
     /**
@@ -1929,10 +1990,12 @@ class HawalaController
      * A wrong client advance/settlement used to be permanent. The
      * row flips to REVERSED with reason/audit and stops counting
      * in the client balance. Cash: receiving shift still OPEN ->
-     * drawer term drops there; closed -> cash handed back from
-     * the ADMIN's current OPEN shift in the branch
+     * reversal_shift_id is that same shift, so DrawerCashHelper
+     * nets the cash-in to zero there (R-02; leaving it NULL kept
+     * counting the reversed cash-in). Closed -> cash handed back
+     * from the ADMIN's current OPEN shift in the branch
      * (reversal_shift_id), closed Z-report untouched. Bank funds
-     * never touched the drawer.
+     * never touched the drawer (reversal_shift_id NULL).
      */
     public function reverseFund(Request $request, array $params = []): void
     {
@@ -1969,7 +2032,13 @@ class HawalaController
                     "SELECT status FROM cash_drawer_shifts WHERE id = ? FOR UPDATE"
                 );
                 $shiftStmt->execute([(int)$row['shift_id']]);
-                if ($shiftStmt->fetchColumn() !== 'OPEN') {
+                if ($shiftStmt->fetchColumn() === 'OPEN') {
+                    // R-02: same-shift reversal nets in the
+                    // original shift (mirrors the customer/supplier
+                    // reversal_shift_id convention DrawerCashHelper
+                    // counts). NULL here left the cash-in counted.
+                    $reversalShiftId = (int)$row['shift_id'];
+                } else {
                     $reversalShiftId = self::lockOpenShift(
                         $pdo, (int)$session['userId'], (int)$row['branch_id']);
                     if ($reversalShiftId === null) {
@@ -1997,8 +2066,10 @@ class HawalaController
                 "Reversed Wadi-AL-Maidan Group client {$row['type']} #{$id} (Rs. "
                     . number_format((float)$row['amount'], 2)
                     . " via {$row['method']}): {$reason}"
-                    . ($reversalShiftId !== null
-                        ? ", cash out of drawer shift #{$reversalShiftId}" : ''),
+                    . ($reversalShiftId === null ? ''
+                        : (!empty($row['shift_id']) && $reversalShiftId === (int)$row['shift_id']
+                            ? ", drawer cash netted in original open shift #{$reversalShiftId}"
+                            : ", cash out of drawer shift #{$reversalShiftId}")),
                 $request->getClientIp()
             );
             Database::commit();

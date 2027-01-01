@@ -221,8 +221,8 @@ $deployment = slurp($root . '/DEPLOYMENT_CPANEL.md');
 check(str_contains($deployment, 'CNIC_ENCRYPTION_KEY')
     && str_contains($deployment, 'unrecoverable')
     && str_contains($deployment, 'encrypt-cnic.php')
-    && str_contains($deployment, '001-035'),
-    'DEPLOYMENT_CPANEL.md documents key generation/backup/loss, backfill, 001-035');
+    && preg_match('/001-0\d\d/', $deployment) === 1,
+    'DEPLOYMENT_CPANEL.md documents key generation/backup/loss, backfill, migration range');
 $backendEnv = slurp($root . '/php-backend/.env.example');
 check(str_contains($backendEnv, 'CNIC_ENCRYPTION_KEY')
     && str_contains($backendEnv, 'unrecoverable'),

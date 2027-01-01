@@ -640,9 +640,12 @@ class QuotationsController
             }
             // Cart price edit (Abbas, 2026-12-31): a staff estimate
             // line may carry edited_unit_price for this bill only.
-            // Same rule as checkout: ADMIN any non-negative price,
-            // cashier only at/above retail. Public inquiries can
-            // never set it (ignored, priced from catalog below).
+            // Same rule as checkout (S-07): ADMIN any non-negative
+            // price; cashier floor is max(catalog retail, this
+            // line's batch-quoted weighted price), so a batch priced
+            // above catalog cannot be undercut to catalog. Public
+            // inquiries can never set it (ignored, priced from
+            // catalog below).
             if (!$isPublic && isset($it['edited_unit_price'])
                 && $it['edited_unit_price'] !== null && $it['edited_unit_price'] !== '') {
                 if (!is_numeric($it['edited_unit_price'])) {
@@ -655,15 +658,33 @@ class QuotationsController
                     Response::error('Edited price cannot be negative.', 422);
                     return;
                 }
-                if (!Policy::isAdmin($session) && $editedPrice < $retailPrice - 0.005) {
-                    Response::error(
-                        'Cashier price retail Rs. ' . number_format($retailPrice, 2)
-                        . ' se kam nahi kar sakta; sirf zyada kar sakta hai. '
-                        . '(A cashier can only raise the cart price at or above retail.)',
-                        422
+                if (!Policy::isAdmin($session)) {
+                    $reservedQty = $reservedByProduct[$pId] ?? 0.0;
+                    $batchQuote = InventoryBatchHelper::quoteBatchPricing(
+                        $pdo, $pId, $branchId, $qty, 'retail',
+                        $retailPrice,
+                        round((float)($product['wholesale_price'] ?? 0), 2),
+                        $reservedQty, false
                     );
-                    return;
+                    $batchPrice = round((float)$batchQuote['weighted_unit_price'], 2);
+                    $cashierPriceFloor = max($retailPrice, $batchPrice);
+                    if ($editedPrice < $cashierPriceFloor - 0.005) {
+                        Response::error(
+                            'Cashier price Rs. ' . number_format($cashierPriceFloor, 2)
+                            . ' se kam nahi kar sakta (retail Rs. '
+                            . number_format($retailPrice, 2)
+                            . ', batch price Rs. ' . number_format($batchPrice, 2)
+                            . '); sirf zyada kar sakta hai. '
+                            . '(A cashier can only raise the cart price at or above the higher of retail and the batch price.)',
+                            403
+                        );
+                        return;
+                    }
                 }
+                // Reserve this line's quantity so a duplicate line
+                // for the same product quotes the NEXT batches,
+                // exactly like checkout.
+                $reservedByProduct[$pId] = round(($reservedByProduct[$pId] ?? 0.0) + $qty, 2);
                 $lineTotal = round($qty * $editedPrice, 2);
                 $linesTotal = round($linesTotal + $lineTotal, 2);
                 $itemDiscountTotal = round($itemDiscountTotal
@@ -1096,6 +1117,12 @@ class QuotationsController
                 $productStmt = $pdo->prepare(
                     'SELECT id, selling_price, wholesale_price, status FROM products WHERE id = ?'
                 );
+                // S-07: batch prices are per branch; a legacy NULL
+                // branch quotation prices in the session branch,
+                // matching conversion.
+                $quoteBranchId = !empty($quote['branch_id'])
+                    ? (int)$quote['branch_id'] : (int)$session['branchId'];
+                $reservedByProduct = [];
                 foreach ($items as $it) {
                     if (!is_array($it)) {
                         $fail('Each quotation item must be an object.', 422);
@@ -1127,10 +1154,30 @@ class QuotationsController
                         if ($price < 0) {
                             $fail('Edited price cannot be negative.', 422);
                         }
-                        if (!Policy::isAdmin($session) && $price < $retailPrice - 0.005) {
-                            $fail('A cashier can only raise the price at or above retail (Rs. '
-                                . number_format($retailPrice, 2) . ').', 422);
+                        // S-07 parity with checkout/quotation create:
+                        // ADMIN any non-negative price; cashier floor
+                        // is max(catalog retail, batch-quoted price).
+                        if (!Policy::isAdmin($session)) {
+                            $batchQuote = InventoryBatchHelper::quoteBatchPricing(
+                                $pdo, $pId, $quoteBranchId, $qty, 'retail',
+                                $retailPrice,
+                                round((float)($product['wholesale_price'] ?? 0), 2),
+                                $reservedByProduct[$pId] ?? 0.0, false
+                            );
+                            $batchPrice = round((float)$batchQuote['weighted_unit_price'], 2);
+                            $cashierPriceFloor = max($retailPrice, $batchPrice);
+                            if ($price < $cashierPriceFloor - 0.005) {
+                                $fail('Cashier price Rs. '
+                                    . number_format($cashierPriceFloor, 2)
+                                    . ' se kam nahi kar sakta (retail Rs. '
+                                    . number_format($retailPrice, 2)
+                                    . ', batch price Rs. '
+                                    . number_format($batchPrice, 2)
+                                    . '); sirf zyada kar sakta hai. '
+                                    . '(A cashier can only raise the price at or above the higher of retail and the batch price.)', 403);
+                            }
                         }
+                        $reservedByProduct[$pId] = round(($reservedByProduct[$pId] ?? 0.0) + $qty, 2);
                     } elseif (!isset($it['unit_price']) || $it['unit_price'] === ''
                         || (is_numeric($it['unit_price']) && (float)$it['unit_price'] <= 0)) {
                         $price = ($tier === 'wholesale'
@@ -1668,23 +1715,36 @@ class QuotationsController
                     // this branch/quantity, exactly what checkout
                     // would charge now.
                     $linePrice = round((float)$policyItem['unit_price'], 2);
-                    // Cart price edit: a line at/above retail is a
-                    // raised udhaar rate a cashier may convert; only
-                    // below-retail prices (wholesale/custom) need the
-                    // batch-price check / ADMIN below.
-                    if ($linePrice < round((float)$policyItem['selling_price'], 2) - 0.005) {
-                        $pId = (int)$policyItem['product_id'];
-                        $reservedQty = $reservedByProduct[$pId] ?? 0.0;
-                        $batchQuote = InventoryBatchHelper::quoteBatchPricing(
-                            $pdo, $pId, $branchId, (float)$policyItem['quantity'], 'retail',
-                            round((float)$policyItem['selling_price'], 2),
-                            round((float)($policyItem['wholesale_price'] ?? 0), 2),
-                            $reservedQty, false
+                    $retailPrice = round((float)$policyItem['selling_price'], 2);
+                    $pId = (int)$policyItem['product_id'];
+                    $reservedQty = $reservedByProduct[$pId] ?? 0.0;
+                    $batchQuote = InventoryBatchHelper::quoteBatchPricing(
+                        $pdo, $pId, $branchId, (float)$policyItem['quantity'], 'retail',
+                        $retailPrice,
+                        round((float)($policyItem['wholesale_price'] ?? 0), 2),
+                        $reservedQty, false
+                    );
+                    $reservedByProduct[$pId] = round($reservedQty + (float)$policyItem['quantity'], 2);
+                    $batchPrice = round((float)$batchQuote['weighted_unit_price'], 2);
+                    // S-07 parity: a cashier may convert a line priced
+                    // at the server batch price itself (even when that
+                    // batch price is below catalog retail), or at/above
+                    // the floor max(retail, batch price) — a raised
+                    // udhaar rate. Anything between retail and a dearer
+                    // batch price, or below both, is a wholesale/custom
+                    // price and needs an ADMIN.
+                    $cashierPriceFloor = max($retailPrice, $batchPrice);
+                    if ($linePrice < $cashierPriceFloor - 0.005
+                        && abs($linePrice - $batchPrice) >= 0.005) {
+                        throw new \Exception(
+                            'CASHIER_POLICY: Is quotation ki ek line price Rs. '
+                            . number_format($linePrice, 2)
+                            . ' allowed floor Rs. ' . number_format($cashierPriceFloor, 2)
+                            . ' (retail Rs. ' . number_format($retailPrice, 2)
+                            . ', batch price Rs. ' . number_format($batchPrice, 2)
+                            . ') se kam hai; cashier convert nahi kar sakta, ADMIN se convert karwayein. '
+                            . '(Wholesale/custom quotation prices below the higher of retail and the batch price are ADMIN-only; ask an ADMIN to convert this quotation.)'
                         );
-                        $reservedByProduct[$pId] = round($reservedQty + (float)$policyItem['quantity'], 2);
-                        if (abs($linePrice - round((float)$batchQuote['weighted_unit_price'], 2)) >= 0.005) {
-                            throw new \Exception('CASHIER_POLICY: Wholesale/custom price wali quotation cashier convert nahi kar sakta; ADMIN se convert karwayein. (Wholesale/custom quotation prices are ADMIN-only; ask an ADMIN to convert this quotation.)');
-                        }
                     }
                 }
             }

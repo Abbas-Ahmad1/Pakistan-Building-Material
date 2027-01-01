@@ -62,6 +62,10 @@ interface ClientFund {
 interface OrderReceiver {
   id: number;
   order_id: number;
+  // Order-level payment method (migration 046), attached when the
+  // pay modal opens so it can say whether drawer cash moves (R-01).
+  payment_method?: string | null;
+  payment_account_number?: string | null;
   receiver_name: string;
   receiver_mobile: string;
   receiver_cnic: string | null;
@@ -616,7 +620,7 @@ export const HawalaView: React.FC = () => {
   // the cash); confirming pays from the open shift. Untick (ADMIN)
   // reverses directly. On failure the checkbox stays as it was
   // (state comes from the server list).
-  const toggleReceiver = async (receiver: OrderReceiver) => {
+  const toggleReceiver = async (receiver: OrderReceiver, order?: HawalaOrder) => {
     if (togglingReceiverId !== null || isPayingReceiver) return;
     if (receiver.status === 'PENDING') {
       setOrdersError(null);
@@ -628,7 +632,11 @@ export const HawalaView: React.FC = () => {
         ? receiver.receiver_cnic
         : '');
       setPayCnicChangeConfirmed(false);
-      setPayTarget(receiver);
+      setPayTarget({
+        ...receiver,
+        payment_method: order?.payment_method ?? 'CASH',
+        payment_account_number: order?.payment_account_number ?? null,
+      });
       return;
     }
     if (!isAdmin) return;
@@ -658,7 +666,7 @@ export const HawalaView: React.FC = () => {
     if (!payTarget) return;
     const recordedMasked = !!payTarget.receiver_cnic?.includes('*');
     if (!payCnic.trim() && !recordedMasked) {
-      setPayError(`Enter the receiver CNIC for ${payTarget.receiver_name} before paying, e.g. 35202-1234567-1. The CNIC is the proof this person received the cash.`);
+      setPayError(`Enter the receiver CNIC for ${payTarget.receiver_name} before paying, e.g. 35202-1234567-1. The CNIC is the proof this person received the money.`);
       focusField('hawala-pay-cnic');
       return;
     }
@@ -993,7 +1001,7 @@ export const HawalaView: React.FC = () => {
         <div className="p-4 bg-[#ead9bd] border-b border-amber-300/70 border-l-4 border-l-amber-700 text-stone-900">
           <h2 className="font-bold text-sm">Wadi-AL-Maidan Group Orders</h2>
           <p className="text-[11px] text-stone-500">
-            One order, many receivers. Tick the checkbox when you hand a person the cash and enter their CNIC as proof — it goes out of your open drawer shift.
+            One order, many receivers. Tick the checkbox when the person is paid and enter their CNIC as proof — Cash orders go out of your open drawer shift; Bank/JazzCash/Easypaisa orders need no shift and move no drawer cash.
           </p>
         </div>
         {ordersError && (
@@ -1070,7 +1078,7 @@ export const HawalaView: React.FC = () => {
                           type="checkbox"
                           checked={paid}
                           disabled={disabled}
-                          onChange={() => toggleReceiver(r)}
+                          onChange={() => toggleReceiver(r, order)}
                           aria-label={`Mark ${r.receiver_name} as paid`}
                           className="mt-0.5 h-5 w-5 shrink-0 accent-emerald-700"
                         />
@@ -1526,7 +1534,12 @@ export const HawalaView: React.FC = () => {
               <div>
                 <h3 className="text-base font-bold text-stone-900">Pay {payTarget.receiver_name} — {rs(payTarget.amount)}</h3>
                 <p className="text-[11px] text-stone-500">
-                  Cash goes out of your open drawer shift. Enter the receiver CNIC as proof this person received the money.
+                  {payTarget.payment_method && payTarget.payment_method !== 'CASH'
+                    ? <>Pay via {paymentMethodLabel(payTarget.payment_method)}
+                        {payTarget.payment_account_number ? ` · ${payTarget.payment_account_number}` : ''}.
+                        No open drawer shift is needed and no drawer cash moves.
+                        Enter the receiver CNIC as proof this person received the money.</>
+                    : 'Cash goes out of your open drawer shift. Enter the receiver CNIC as proof this person received the money.'}
                 </p>
               </div>
               <button

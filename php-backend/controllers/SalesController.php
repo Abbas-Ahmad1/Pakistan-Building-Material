@@ -884,9 +884,12 @@ class SalesController
                 // Cart price edit (Abbas, 2026-12-31): edited_unit_price
                 // overrides this bill's line price only; the catalog
                 // price is untouched. ADMIN may set any non-negative
-                // price. A cashier may only raise the price at/above
-                // the retail selling price (udhaar rate); reducing
-                // below retail stays on the 5% discount-cap path.
+                // price. A cashier may only raise the price (udhaar
+                // rate); reducing stays on the 5% discount-cap path.
+                // S-07: the cashier floor is max(catalog retail, this
+                // line's batch-quoted weighted price). A batch
+                // deliberately priced above catalog must not be
+                // undercut down to catalog by an edit.
                 $editedPrice = null;
                 if (isset($item['edited_unit_price']) && $item['edited_unit_price'] !== null && $item['edited_unit_price'] !== '') {
                     if (!is_numeric($item['edited_unit_price'])) {
@@ -896,12 +899,20 @@ class SalesController
                     if ($editedPrice < 0) {
                         throw new \Exception("EDITED_PRICE: '{$prod['name']}' ki edited price negative nahi ho sakti. (Edited price cannot be negative.)");
                     }
-                    if (!Policy::isAdmin($session) && $editedPrice < $sellingPrice - 0.005) {
+                    $cashierPriceFloor = max(
+                        $sellingPrice,
+                        round((float)$quote['weighted_unit_price'], 2)
+                    );
+                    if (!Policy::isAdmin($session) && $editedPrice < $cashierPriceFloor - 0.005) {
                         throw new \Exception(
-                            "EDITED_PRICE: Cashier '{$prod['name']}' ki price retail Rs. "
+                            "EDITED_PRICE_FORBIDDEN: Cashier '{$prod['name']}' ki price Rs. "
+                            . number_format($cashierPriceFloor, 2)
+                            . " se kam nahi kar sakta (retail Rs. "
                             . number_format($sellingPrice, 2)
-                            . " se kam nahi kar sakta; sirf zyada kar sakta hai. Kam karne ke liye discount (max 5%) ya ADMIN se kahein. "
-                            . '(A cashier can only raise the cart price at or above retail.)'
+                            . ', batch price Rs. '
+                            . number_format(round((float)$quote['weighted_unit_price'], 2), 2)
+                            . '); sirf zyada kar sakta hai. Kam karne ke liye discount (max 5%) ya ADMIN se kahein. '
+                            . '(A cashier can only raise the cart price at or above the higher of retail and the batch price.)'
                         );
                     }
                     $unitPrice = $editedPrice;
@@ -1519,7 +1530,10 @@ class SalesController
                 Response::error(trim(str_replace('CREDIT_OVERRIDE_FORBIDDEN:', '', $msg)), 403);
                 return;
             }
-            foreach (['WHOLESALE_FORBIDDEN:', 'DISCOUNT_CAP:'] as $prefix) {
+            // S-07: cashier edited-price floor breach is a 403
+            // (permission), unlike a non-numeric/negative edited
+            // price above, which stays 422.
+            foreach (['WHOLESALE_FORBIDDEN:', 'DISCOUNT_CAP:', 'EDITED_PRICE_FORBIDDEN:'] as $prefix) {
                 if (str_contains($msg, $prefix)) {
                     Response::error(trim(str_replace($prefix, '', $msg)), 403);
                     return;

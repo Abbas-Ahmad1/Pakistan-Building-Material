@@ -183,6 +183,41 @@ class ProductsController
         return null;
     }
 
+
+    /** Migration 050 variant columns present? (code-first deploy safe) */
+    private static function hasVariantColumns(PDO $pdo): bool
+    {
+        static $cached = null;
+        if ($cached !== null) return $cached;
+        try {
+            $stmt = $pdo->query("SHOW COLUMNS FROM products LIKE 'variant_group'");
+            $cached = $stmt !== false && $stmt->fetch() !== false;
+        } catch (Throwable $e) {
+            $cached = false;
+        }
+        return $cached;
+    }
+
+    /** Parse variant text fields; returns [values|null, error|null]. */
+    private static function variantFields(Request $request, ?array $stored = null): array
+    {
+        $limits = ['variant_group' => 255, 'color_name' => 100, 'color_code' => 50, 'packing' => 50];
+        $values = [];
+        foreach ($limits as $field => $max) {
+            $raw = $request->body($field);
+            if ($raw === null) {
+                $values[$field] = $stored[$field] ?? null;
+                continue;
+            }
+            $parsed = InputValidation::textValue($raw, $max);
+            if ($parsed === null) {
+                return [null, ucfirst(str_replace('_', ' ', $field)) . " must be plain text of {$max} characters or less."];
+            }
+            $values[$field] = $parsed !== '' ? $parsed : null;
+        }
+        return [$values, null];
+    }
+
     /**
      * GET /api/products
      */
@@ -223,6 +258,10 @@ class ProductsController
         $offset = max(0, (int)($request->query('offset', 0)));
 
         $pdo = Database::getConnection();
+        $hasVariants = self::hasVariantColumns($pdo);
+        $variantSelect = $hasVariants
+            ? 'p.variant_group, p.color_name, p.color_code, p.packing,'
+            : 'NULL as variant_group, NULL as color_name, NULL as color_code, NULL as packing,';
 
         $query = "
             SELECT 
@@ -235,6 +274,7 @@ class ProductsController
                 p.subcategory_id,
                 sc.name as subcategory_name,
                 p.brand,
+                {$variantSelect}
                 p.description,
                 p.unit,
                 " . ($isAdmin ? "p.purchase_price, p.previous_cost, p.weighted_avg_cost," : "0 as purchase_price, 0 as previous_cost, 0 as weighted_avg_cost,") . "
@@ -268,11 +308,26 @@ class ProductsController
         $bindings = [':branch_id' => $branchId];
 
         if ($search !== '') {
-            $where .= ' AND (' . SearchHelper::clause('p.name', ':search_1') . ' OR ' . SearchHelper::clause('p.sku', ':search_2') . ' OR ' . SearchHelper::clause('p.barcode', ':search_3') . ' OR ' . SearchHelper::clause('p.brand', ':search_4') . ')';
+            $searchClause = SearchHelper::clause('p.name', ':search_1') . ' OR ' . SearchHelper::clause('p.sku', ':search_2') . ' OR ' . SearchHelper::clause('p.barcode', ':search_3') . ' OR ' . SearchHelper::clause('p.brand', ':search_4');
+            if ($hasVariants) {
+                // Colour name/code + packing + group are searchable
+                // (e.g. cashier types shade code 211 or "Signal Red").
+                $searchClause .= ' OR ' . SearchHelper::clause('p.variant_group', ':search_5')
+                    . ' OR ' . SearchHelper::clause('p.color_name', ':search_6')
+                    . ' OR ' . SearchHelper::clause('p.color_code', ':search_7')
+                    . ' OR ' . SearchHelper::clause('p.packing', ':search_8');
+            }
+            $where .= ' AND (' . $searchClause . ')';
             $bindings[':search_1'] = SearchHelper::contains($search);
             $bindings[':search_2'] = SearchHelper::contains($search);
             $bindings[':search_3'] = SearchHelper::contains($search);
             $bindings[':search_4'] = SearchHelper::contains($search);
+            if ($hasVariants) {
+                $bindings[':search_5'] = SearchHelper::contains($search);
+                $bindings[':search_6'] = SearchHelper::contains($search);
+                $bindings[':search_7'] = SearchHelper::contains($search);
+                $bindings[':search_8'] = SearchHelper::contains($search);
+            }
         }
 
         if ($categoryId && $categoryId !== 'all') {
@@ -685,6 +740,11 @@ class ProductsController
         $barcode = $barcode !== '' ? $barcode : null;
         $brand = $brand !== '' ? $brand : null;
         $description = $description !== '' ? $description : null;
+        [$variant, $variantError] = self::variantFields($request);
+        if ($variantError !== null) {
+            Response::error($variantError, 422);
+            return;
+        }
         $categoryId = InputValidation::positiveId($request->body('category_id'));
         [$subOk, $subcategoryId] = self::optionalId($request->body('subcategory_id'));
         [$supOk, $supplierId] = self::optionalId($request->body('supplier_id'));
@@ -932,23 +992,35 @@ class ProductsController
             $idempotencyRecordId = Idempotency::claim(
                 $pdo, 'product_create', $idempotencyKey, $idempotencyHash, (int)$session['userId']
             );
+            $hasVariants = self::hasVariantColumns($pdo);
+            if (!$hasVariants && array_filter($variant) !== []) {
+                Database::rollBack();
+                Response::error('Variant fields (group/colour/packing) need migration 050 on this server first. Run it, then save again — nothing was saved.', 409);
+                return;
+            }
+            $variantCols = $hasVariants ? ', variant_group, color_name, color_code, packing' : '';
+            $variantMarks = $hasVariants ? ', ?, ?, ?, ?' : '';
             $insert = $pdo->prepare("
                 INSERT INTO products (
                     sku, barcode, name, category_id, subcategory_id, brand, description, unit,
                     purchase_price, previous_cost, cost_change_percent, selling_price, wholesale_price,
                     pricing_mode, markup_percentage, margin_percentage, auto_price_update,
                     last_cost_update, weighted_avg_cost, current_stock, minimum_stock,
-                    supplier_id, image_url, show_on_storefront, status
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.00, ?, ?, ?, ?, ?, ?, NOW(), ?, ?, ?, ?, ?, ?, ?)
+                    supplier_id, image_url, show_on_storefront, status{$variantCols}
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.00, ?, ?, ?, ?, ?, ?, NOW(), ?, ?, ?, ?, ?, ?, ?{$variantMarks})
             ");
 
-            $insert->execute([
+            $insertValues = [
                 $sku, $barcode, $name, $categoryId, $subcategoryId, $brand, $description, $unit,
                 $purchasePrice, $purchasePrice, $sellingPrice, $wholesalePrice,
                 $pricingMode, $markupPercentage, $marginPercentage, $autoPriceUpdate,
                 $openingWac, $initialStock, $minStock,
                 $supplierId, $imageUrl, $showOnStorefront, $status
-            ]);
+            ];
+            if ($hasVariants) {
+                array_push($insertValues, $variant['variant_group'], $variant['color_name'], $variant['color_code'], $variant['packing']);
+            }
+            $insert->execute($insertValues);
 
             $productId = (int)$pdo->lastInsertId();
 
@@ -1065,6 +1137,33 @@ class ProductsController
             return;
         }
 
+        // S-04 lost-update guard (mandatory, no migration needed:
+        // products.updated_at already exists). Every caller of this
+        // full update endpoint must send expected_updated_at exactly
+        // as returned by the product list/detail read it opened the
+        // product from. Missing/blank is a 422, never a silent
+        // overwrite; a stale value is a 409 under the row lock
+        // below. Scoped to this endpoint only: bulk-price-update is
+        // a separate endpoint and is unaffected. Caveat:
+        // updated_at has one-second precision, so two saves in the
+        // same second cannot be told apart.
+        $expectedRaw = $request->body('expected_updated_at');
+        if ($expectedRaw === null || $expectedRaw === '') {
+            Response::error(
+                'expected_updated_at is required to update a product, so a stale edit cannot '
+                . 'overwrite a newer save. Reload the product, check the latest values, then '
+                . 'apply your change again.',
+                422
+            );
+            return;
+        }
+        if (!is_string($expectedRaw)
+            || preg_match('/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}$/', trim($expectedRaw)) !== 1) {
+            Response::error('expected_updated_at must be a timestamp like 2026-12-31 21:00:00, exactly as returned by the product read.', 422);
+            return;
+        }
+        $expectedUpdatedAt = str_replace('T', ' ', trim($expectedRaw));
+
         // L-13: strict field validation with clear English
         // 422s, same rules as store(). Absent/null/'' fields keep
         // the stored value (the edit form always sends the full
@@ -1108,6 +1207,16 @@ class ProductsController
         $barcode = $texts['barcode'] !== '' ? $texts['barcode'] : null;
         $brand = $texts['brand'] !== '' ? $texts['brand'] : null;
         $description = $texts['description'] !== '' ? $texts['description'] : null;
+        [$variant, $variantError] = self::variantFields($request, [
+            'variant_group' => $prod['variant_group'] ?? null,
+            'color_name' => $prod['color_name'] ?? null,
+            'color_code' => $prod['color_code'] ?? null,
+            'packing' => $prod['packing'] ?? null,
+        ]);
+        if ($variantError !== null) {
+            Response::error($variantError, 422);
+            return;
+        }
         if ($name === '' || $sku === '') {
             Response::error('Product name and SKU are required and cannot be blank.', 422);
             return;
@@ -1252,25 +1361,6 @@ class ProductsController
             Response::error('Change reason must be plain text of 1000 characters or less.', 422);
             return;
         }
-        // L-13 lost-update guard (opt-in, no migration needed:
-        // products.updated_at already exists). A client that
-        // read the product sends expected_updated_at back; if
-        // another admin saved in between, the update is a 409
-        // instead of silently overwriting their change. Clients
-        // that send nothing keep the old behaviour. Caveat:
-        // updated_at has one-second precision, so two saves in
-        // the same second cannot be told apart.
-        $expectedUpdatedAt = null;
-        $expectedRaw = $request->body('expected_updated_at');
-        if ($expectedRaw !== null && $expectedRaw !== '') {
-            if (!is_string($expectedRaw)
-                || preg_match('/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}$/', trim($expectedRaw)) !== 1) {
-                Response::error('expected_updated_at must be a timestamp like 2026-12-31 21:00:00, exactly as returned by the product read.', 422);
-                return;
-            }
-            $expectedUpdatedAt = str_replace('T', ' ', trim($expectedRaw));
-        }
-
         // Dynamic formula calculation if selling price is not explicitly set or when using dynamic pricing
         if ($purchasePrice > 0) {
             if ($pricingMode === 'MARKUP' && $markupPercentage > 0) {
@@ -1350,8 +1440,9 @@ class ProductsController
                 Response::error('Product not found.', 404);
                 return;
             }
-            if ($expectedUpdatedAt !== null
-                && (string)$lockedProd['updated_at'] !== $expectedUpdatedAt) {
+            // S-04: compared under the FOR UPDATE row lock, so no
+            // concurrent save can slip between check and UPDATE.
+            if ((string)$lockedProd['updated_at'] !== $expectedUpdatedAt) {
                 Database::rollBack();
                 Response::error(
                     'This product was changed by someone else after you opened it '
@@ -1393,6 +1484,14 @@ class ProductsController
             } else {
                 $unit = $oldUnit;
             }
+            $hasVariants = self::hasVariantColumns($pdo);
+            if (!$hasVariants && array_filter($variant) !== []) {
+                Database::rollBack();
+                Response::error('Variant fields (group/colour/packing) need migration 050 on this server first. Run it, then save again — nothing was saved.', 409);
+                return;
+            }
+            $variantSet = $hasVariants
+                ? ', variant_group = ?, color_name = ?, color_code = ?, packing = ?' : '';
             $update = $pdo->prepare("
                 UPDATE products SET
                     sku = ?, barcode = ?, name = ?, category_id = ?, subcategory_id = ?,
@@ -1400,17 +1499,21 @@ class ProductsController
                     cost_change_percent = ?, selling_price = ?, wholesale_price = ?,
                     pricing_mode = ?, markup_percentage = ?, margin_percentage = ?, auto_price_update = ?,
                     last_cost_update = " . ($costChanged ? "NOW()" : "last_cost_update") . ",
-                    minimum_stock = ?, supplier_id = ?, image_url = ?, show_on_storefront = ?, status = ?
+                    minimum_stock = ?, supplier_id = ?, image_url = ?, show_on_storefront = ?, status = ?{$variantSet}
                 WHERE id = ?
             ");
-            $update->execute([
+            $updateValues = [
                 $sku, $barcode, $name, $categoryId, $subcategoryId,
                 $brand, $description, $unit, $purchasePrice, $previousCost,
                 $costChangePercent, $sellingPrice, $wholesalePrice,
                 $pricingMode, $markupPercentage, $marginPercentage, $autoPriceUpdate,
                 $minStock, $supplierId, $imageUrl, $showOnStorefront, $status,
-                $id
-            ]);
+            ];
+            if ($hasVariants) {
+                array_push($updateValues, $variant['variant_group'], $variant['color_name'], $variant['color_code'], $variant['packing']);
+            }
+            $updateValues[] = $id;
+            $update->execute($updateValues);
 
             // L-13 threshold handling. List/detail read
             // COALESCE(branch_stocks.minimum_stock,

@@ -26,12 +26,12 @@ Requires only PHP 8 CLI. It asserts, and exits non-zero on any failure:
 - **DB-01 (static):** the `database.sql` fresh-install guard sits before
   the first `DROP TABLE`, uses no `DELIMITER` (phpMyAdmin/mysql/PDO
   importers all accept it), and its checked-table list is **exactly** the
-  49 tables the file drops (parsed from the file, so adding a table
+  60 tables the file drops (parsed from the file, so adding a table
   without guarding it fails this script); the 2 migration-bookkeeping
-  tables are neither dropped nor checked; the 51 `CREATE TABLE`s and the
-  recorded migrations match `php-backend/migrations/` on disk (001–035).
+  tables are neither dropped nor checked; the 62 `CREATE TABLE`s and the
+  recorded migrations match `php-backend/migrations/` on disk (001–049).
 - **Docs:** deployment checklist, guard abort name, fail-closed setup,
-  and the 001–035 range are present and not stale.
+  and the 001–049 range are present and not stale.
 
 Not covered here: the live HTTP setup flow and actually executing the
 SQL guard. For the guard, run this against a **disposable** MariaDB/MySQL
@@ -41,7 +41,7 @@ database (never a client database):
 CREATE DATABASE pos_guard_test;
 ```
 ```bash
-mysql pos_guard_test < php-backend/database.sql   # fresh: succeeds, 51 tables
+mysql pos_guard_test < php-backend/database.sql   # fresh: succeeds, 62 tables
 mysql pos_guard_test < php-backend/database.sql   # schema-only retry: succeeds
 mysql pos_guard_test < php-backend/seed.sql       # seed roles/branch/settings
 mysql pos_guard_test < php-backend/database.sql   # MUST abort:
@@ -157,3 +157,15 @@ commits, scripts, or results for PR2-A/B3 are present (checked
 be cited as complete or passing**. If that work is ever recovered,
 land the code and its test script in the repo and replace this note
 with how to run it; until then, treat PR2-A/B3 as not done.
+
+
+## CI (Grand Audit P-11)
+
+`.github/workflows/ci.yml` runs on push to `main` and on pull requests:
+frontend build, PHP lint over `php-backend/` + `tests/`, the static
+`tests/*_checks.php` suites, and a fresh MariaDB install
+(`database.sql` + `seed.sql`, recorded migrations must equal migration
+files on disk, fresh-install guard must abort a re-import over seeded
+data). First run happens on GitHub after the workflow is pushed.
+Combined laptop regression: `tests/run-combined-v1.ps1` (historical
+entry; batch runners in chat are the current per-stage gate).

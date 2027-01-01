@@ -900,9 +900,14 @@ class ReportsController
      *   and never enters cash. 'Adjusted in Purchase Bill' is neither
      *   cash nor bank and stays out of both columns.
      * - hawala_cash_out: ACTIVE direct hawala payouts that date
-     *   (hawala_payments.payment_date) plus PAID order receivers paid
-     *   that date (hawala_order_receivers.paid_at), by branch_id —
-     *   the same cash-out terms the drawer counts per shift.
+     *   (hawala_payments.payment_date; direct payouts are always
+     *   cash) plus PAID CASH order receivers paid that date
+     *   (hawala_order_receivers.paid_at), by branch_id — the same
+     *   cash-out terms the drawer counts per shift.
+     * - hawala_non_cash_paid_out (R-01): PAID BANK/JAZZCASH/
+     *   EASYPAISA order receivers that date. Informational only:
+     *   no drawer cash moved, so it never enters hawala_cash_out
+     *   or net_cash_movement.
      * - hawala_client_cash_received / hawala_client_bank_received:
      *   client advance/settlement funds that date (fund_date,
      *   branch_id) split by method; only Cash enters net movement,
@@ -958,7 +963,8 @@ class ReportsController
             'bypass_cash_expenses',
             'paint_card_cash_out', 'paint_card_claim_cash_received',
             'paint_card_claim_bank_received',
-            'hawala_cash_out', 'hawala_client_cash_received',
+            'hawala_cash_out', 'hawala_non_cash_paid_out',
+            'hawala_client_cash_received',
             'hawala_client_bank_received', 'loading_fee_cash_out',
             'general_udhaar_cash_out', 'general_udhaar_cash_in',
             'opening_cash', 'opening_bank', 'net_cash_movement'];
@@ -1231,15 +1237,37 @@ class ReportsController
             // Pre-027 database: hawala terms simply absent.
         }
         try {
-            foreach ($run("SELECT branch_id, COALESCE(SUM(amount),0) AS t
-                            FROM hawala_order_receivers
-                            WHERE status = 'PAID' AND paid_at IS NOT NULL
-                              AND paid_at >= ? AND paid_at < ?
-                            GROUP BY branch_id") as $r) {
-                $add($r['branch_id'], 'hawala_cash_out', $cents($r['t']));
+            // R-01: split order payouts by the order payment
+            // method (migration 046). Only CASH is drawer cash
+            // out; BANK/JAZZCASH/EASYPAISA is reported separately
+            // and stays out of net_cash_movement.
+            foreach ($run("SELECT r.branch_id AS branch_id,
+                                  COALESCE(SUM(CASE WHEN COALESCE(o.payment_method, 'CASH') = 'CASH'
+                                                    THEN r.amount ELSE 0 END),0) AS cash_t,
+                                  COALESCE(SUM(CASE WHEN COALESCE(o.payment_method, 'CASH') <> 'CASH'
+                                                    THEN r.amount ELSE 0 END),0) AS non_cash_t
+                            FROM hawala_order_receivers r
+                            INNER JOIN hawala_orders o ON o.id = r.order_id
+                            WHERE r.status = 'PAID' AND r.paid_at IS NOT NULL
+                              AND r.paid_at >= ? AND r.paid_at < ?
+                            GROUP BY r.branch_id") as $r) {
+                $add($r['branch_id'], 'hawala_cash_out', $cents($r['cash_t']));
+                $add($r['branch_id'], 'hawala_non_cash_paid_out', $cents($r['non_cash_t']));
             }
         } catch (\Throwable $e) {
-            // Pre-028 database: order-receiver term simply absent.
+            // Pre-046 (no payment_method) or pre-028 database:
+            // every order payout was drawer cash, as before.
+            try {
+                foreach ($run("SELECT branch_id, COALESCE(SUM(amount),0) AS t
+                                FROM hawala_order_receivers
+                                WHERE status = 'PAID' AND paid_at IS NOT NULL
+                                  AND paid_at >= ? AND paid_at < ?
+                                GROUP BY branch_id") as $r) {
+                    $add($r['branch_id'], 'hawala_cash_out', $cents($r['t']));
+                }
+            } catch (\Throwable $e2) {
+                // Pre-028 database: order-receiver term absent.
+            }
         }
 
         // Loading / Unloading (migration 036): ACTIVE mazdoor

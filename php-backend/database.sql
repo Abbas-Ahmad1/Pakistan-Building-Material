@@ -19,7 +19,7 @@
 -- A fresh empty database imports normally; so does a schema-only database
 -- whose tables are all still empty (e.g. retrying a failed first import
 -- before seed.sql ran). The schema_migrations bookkeeping tables are not
--- checked and never dropped: this file records migrations 001-041 there.
+-- checked and never dropped: this file records migrations 001-050 there.
 -- If the guard aborts on a database you truly mean to wipe: take a backup
 -- first, then drop and recreate the whole database yourself and re-import
 -- into the empty database. Do not edit out the guard to force it through.
@@ -227,6 +227,10 @@ CREATE TABLE `products` (
   `category_id` INT NOT NULL,
   `subcategory_id` INT DEFAULT NULL,
   `brand` VARCHAR(100) DEFAULT NULL,
+  `variant_group` VARCHAR(255) DEFAULT NULL,
+  `color_name` VARCHAR(100) DEFAULT NULL,
+  `color_code` VARCHAR(50) DEFAULT NULL,
+  `packing` VARCHAR(50) DEFAULT NULL,
   `description` TEXT DEFAULT NULL,
   `unit` VARCHAR(30) NOT NULL DEFAULT 'Piece',
   `purchase_price` DECIMAL(14,4) NOT NULL DEFAULT 0.0000,
@@ -254,6 +258,8 @@ CREATE TABLE `products` (
   INDEX `idx_products_category` (`category_id`),
   INDEX `idx_products_supplier` (`supplier_id`),
   INDEX `idx_products_status` (`status`),
+  INDEX `idx_products_variant_group` (`variant_group`),
+  INDEX `idx_products_color_code` (`color_code`),
   CONSTRAINT `fk_products_category` FOREIGN KEY (`category_id`) REFERENCES `categories` (`id`),
   CONSTRAINT `fk_products_subcategory` FOREIGN KEY (`subcategory_id`) REFERENCES `subcategories` (`id`) ON DELETE SET NULL,
   CONSTRAINT `fk_products_supplier` FOREIGN KEY (`supplier_id`) REFERENCES `suppliers` (`id`) ON DELETE SET NULL,
@@ -1666,7 +1672,9 @@ CREATE TABLE `general_loan_repayments` (
   CONSTRAINT `chk_general_repayments_amount` CHECK (`amount` > 0)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
--- 32g. RIYAL TRANSACTIONS (migrations 043 + 045 auto form-request link)
+-- 32g. RIYAL TRANSACTIONS (migrations 043 + 045 auto form-request link
+-- + 049 sale cost/profit snapshot, R-03: SOLD rows lock pool
+-- moving-average cost/profit at sale time; RECEIVED rows NULL)
 DROP TABLE IF EXISTS `riyal_transactions`;
 CREATE TABLE `riyal_transactions` (
   `id` INT AUTO_INCREMENT PRIMARY KEY,
@@ -1675,6 +1683,9 @@ CREATE TABLE `riyal_transactions` (
   `riyal_amount` DECIMAL(14,2) NOT NULL,
   `rate` DECIMAL(10,4) NOT NULL,
   `rs_amount` DECIMAL(14,2) NOT NULL,
+  `avg_cost_rate_snapshot` DECIMAL(10,4) DEFAULT NULL,
+  `cost_rs_snapshot` DECIMAL(14,2) DEFAULT NULL,
+  `profit_rs_snapshot` DECIMAL(14,2) DEFAULT NULL,
   `txn_date` DATE NOT NULL,
   `note` VARCHAR(255) DEFAULT NULL,
   `source_request_id` INT DEFAULT NULL,
@@ -1700,7 +1711,20 @@ CREATE TABLE `riyal_transactions` (
   CONSTRAINT `fk_riyal_source_order` FOREIGN KEY (`source_order_id`) REFERENCES `hawala_orders` (`id`) ON DELETE SET NULL,
   CONSTRAINT `chk_riyal_amount` CHECK (`riyal_amount` > 0),
   CONSTRAINT `chk_riyal_rate` CHECK (`rate` > 0 AND `rate` <= 1000),
-  CONSTRAINT `chk_riyal_rs` CHECK (`rs_amount` > 0)
+  CONSTRAINT `chk_riyal_rs` CHECK (`rs_amount` > 0),
+  CONSTRAINT `chk_riyal_snapshot_shape` CHECK (
+    (`type` = 'RECEIVED'
+      AND `avg_cost_rate_snapshot` IS NULL
+      AND `cost_rs_snapshot` IS NULL
+      AND `profit_rs_snapshot` IS NULL)
+    OR (`type` = 'SOLD'
+      AND ((`avg_cost_rate_snapshot` IS NULL
+            AND `cost_rs_snapshot` IS NULL
+            AND `profit_rs_snapshot` IS NULL)
+        OR (`avg_cost_rate_snapshot` > 0 AND `avg_cost_rate_snapshot` <= 1000
+            AND `cost_rs_snapshot` >= 0
+            AND `profit_rs_snapshot` IS NOT NULL)))
+  )
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 
@@ -1717,7 +1741,7 @@ CREATE TABLE `rate_limit_buckets` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- 33. SCHEMA MIGRATIONS (Migration tracking)
--- NOTE: Migrations 001-048 are pre-applied in fresh installs: their schema changes
+-- NOTE: Migrations 001-050 are pre-applied in fresh installs: their schema changes
 -- are already reflected in the table definitions above and their data changes in
 -- seed.sql, so they are recorded here as applied to keep the migrator in sync.
 -- DB-03 parity: migration 003's opening-batch INSERT only converts stock that
@@ -1788,7 +1812,9 @@ INSERT INTO `schema_migrations` (`migration`) VALUES
   ('045_riyal_auto_form_request.sql'),
   ('046_hawala_payment_method.sql'),
   ('047_hawala_proof_picture.sql'),
-  ('048_admin_passkey_login.sql')
+  ('048_admin_passkey_login.sql'),
+  ('049_riyal_sale_cost_snapshot.sql'),
+  ('050_product_variants.sql')
 ON DUPLICATE KEY UPDATE `migration` = `migration`;
 
 SET FOREIGN_KEY_CHECKS = 1;

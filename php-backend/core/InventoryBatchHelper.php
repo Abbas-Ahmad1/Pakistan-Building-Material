@@ -772,9 +772,36 @@ class InventoryBatchHelper
      * remaining stock, valuation and profit then stay exact (returning
      * 10 of a 50@A + 20@B sale restores 7.14 to A and 2.86 to B).
      * Legacy sales without allocation records fall back to a fresh
-     * return batch at the original sale line cost/price (never the
+     * return batch at the original line cost/price (never the
      * current purchase price, never the newest batch).
-     * Returns ['cogs_reversed' => float, 'layers' => [...]].
+     *
+     * S-01: a return first covers the branch's negative-stock
+     * deficit, exactly like a purchase inward (F02). The deficit is
+     * how far batch layers already exceed branch stock before the
+     * return (batch total - branch stock, floored at 0): a sale
+     * into negative stock left branch stock at -10 with no batch
+     * layer, so returning those 10 must create NO batch -- the
+     * caller adds the returned quantity to branch stock, landing
+     * at 0 = batch total, instead of the old phantom RET batch of
+     * 10 sitting over branch stock 0. Only the surplus over the
+     * deficit becomes/restores layers, original allocations first,
+     * then the legacy/leftover return batch, so after the caller
+     * restocks, branch stock equals the batch total whenever the
+     * return covers the deficit (a smaller return just shrinks
+     * the deficit). COGS still reverses for the full returned
+     * quantity: the deficit units were expensed when sold.
+     * Allocation audit rows record the full returned quantity
+     * (so the allocation cannot be returned twice) with
+     * remaining_quantity_after showing the layer actually
+     * restored; 'layers' lists only real layer increases.
+     *
+     * Both callers (sales return, sale void) invoke this BEFORE
+     * adding the quantity to branch_stocks/products, which is
+     * what the deficit calculation relies on.
+     * Returns ['cogs_reversed' => float, 'layers' => [...],
+     *          'deficit_covered' => float, 'batch_quantity' => float,
+     *          'branch_stock_before' => float,
+     *          'batch_total_before' => float].
      */
     public static function restoreStockForReturn(
         PDO $pdo,
@@ -790,8 +817,11 @@ class InventoryBatchHelper
         string $sourceLabel = 'Sales Return'
     ): array {
         if ($quantity <= 0) {
-            return ['cogs_reversed' => 0.0, 'layers' => []];
+            return ['cogs_reversed' => 0.0, 'layers' => [],
+                    'deficit_covered' => 0.0, 'batch_quantity' => 0.0,
+                    'branch_stock_before' => 0.0, 'batch_total_before' => 0.0];
         }
+        $quantity = round($quantity, 2);
 
         $allocations = [];
         if ($saleItemId !== null && $saleItemId > 0) {
@@ -828,15 +858,40 @@ class InventoryBatchHelper
             }
         }
 
+        // S-01 deficit, read before the caller restocks branch
+        // stock. Lock the branch row (the caller already holds the
+        // product row, same order as processStockInward) so a
+        // concurrent inward/return cannot move the deficit
+        // mid-restore.
+        $branchStmt = $pdo->prepare(
+            "SELECT current_stock FROM branch_stocks
+             WHERE branch_id = ? AND product_id = ? FOR UPDATE"
+        );
+        $branchStmt->execute([$branchId, $productId]);
+        $branchStockRaw = $branchStmt->fetchColumn();
+        $branchStockBefore = $branchStockRaw === false
+            ? 0.0 : round((float)$branchStockRaw, 2);
+        $batchStmt = $pdo->prepare(
+            "SELECT COALESCE(SUM(remaining_quantity), 0)
+             FROM inventory_batches
+             WHERE product_id = ? AND branch_id = ?"
+        );
+        $batchStmt->execute([$productId, $branchId]);
+        $batchTotalBefore = round((float)$batchStmt->fetchColumn(), 2);
+        $deficit = max(0.0, round($batchTotalBefore - $branchStockBefore, 2));
+        $deficitCovered = round(min($quantity, $deficit), 2);
+        // Total layer quantity this return may create/restore.
+        $surplusQty = round($quantity - $deficitCovered, 2);
+
         $insTx = $pdo->prepare("
             INSERT INTO inventory_batch_transactions (
                 batch_id, transaction_type, reference_type, reference_id, sale_item_id,
                 quantity, unit_cost, cogs_unit_cost, unit_price, remaining_quantity_after
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ");
-
-        if ($allocations === []) {
-            // Legacy fallback: fresh return batch at original line cost/price.
+        $createReturnBatch = function (float $layerQty, string $note) use (
+            $pdo, $productId, $branchId, $unitCost, $unitPrice
+        ): int {
             $batchNum = "RET-" . date('Ymd') . "-P{$productId}-" . strtoupper(substr(uniqid(), -4));
             $pdo->prepare("
                 INSERT INTO inventory_batches (
@@ -846,29 +901,60 @@ class InventoryBatchHelper
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NOW(), ?)
             ")->execute([
                 $productId, $branchId, $batchNum, $unitCost,
-                $unitPrice, $unitPrice, $quantity, $quantity,
-                "Restocked from {$sourceLabel} #{$returnId} (legacy sale, no batch allocation)",
+                $unitPrice, $unitPrice, $layerQty, $layerQty, $note,
             ]);
-            $batchId = (int)$pdo->lastInsertId();
-            // Legacy: $unitCost is the sale line's effective cost.
-            $insTx->execute([$batchId, $transactionType, $referenceType, $returnId, $saleItemId, $quantity, $unitCost, $unitCost, $unitPrice, $quantity]);
-            return [
-                'cogs_reversed' => round($quantity * $unitCost, 2),
-                'layers' => [[
-                    'batch_id' => $batchId, 'quantity' => $quantity,
+            return (int)$pdo->lastInsertId();
+        };
+
+        if ($allocations === []) {
+            // Legacy/unbatched fallback: fresh return batch at
+            // original line cost/price, for the surplus only. A
+            // return that only fills the deficit creates no batch
+            // and no batch audit row (batch_id is NOT NULL; the
+            // caller's inventory_transactions row is the audit).
+            $layers = [];
+            if ($surplusQty > 0.0001) {
+                $batchId = $createReturnBatch(
+                    $surplusQty,
+                    "Restocked from {$sourceLabel} #{$returnId} (legacy sale, no batch allocation"
+                    . ($deficitCovered > 0.0001
+                        ? "; {$deficitCovered} covered negative stock, {$surplusQty} new layer"
+                        : '')
+                    . ')'
+                );
+                // Legacy: $unitCost is the sale line's effective cost.
+                $insTx->execute([$batchId, $transactionType, $referenceType, $returnId, $saleItemId, $surplusQty, $unitCost, $unitCost, $unitPrice, $surplusQty]);
+                $layers[] = [
+                    'batch_id' => $batchId, 'quantity' => $surplusQty,
+                    'returned_quantity' => $quantity,
+                    'deficit_covered' => $deficitCovered,
                     'unit_cost' => $unitCost, 'cogs_unit_cost' => $unitCost,
                     'unit_price' => $unitPrice,
-                ]],
+                ];
+            }
+            return [
+                'cogs_reversed' => round($quantity * $unitCost, 2),
+                'layers' => $layers,
+                'deficit_covered' => $deficitCovered,
+                'batch_quantity' => $surplusQty,
+                'branch_stock_before' => $branchStockBefore,
+                'batch_total_before' => $batchTotalBefore,
             ];
         }
 
         $totalReturnable = array_sum(array_column($allocations, 'returnable'));
         $restoreQty = min($quantity, $totalReturnable);
-        $layers = [];
-        $cogsReversed = 0.0;
+        $leftover = round($quantity - $restoreQty, 2);
+        // Surplus layers go to the original allocations first;
+        // only what is left may form a leftover return batch.
+        $allocLayerTotal = round(min($surplusQty, $restoreQty), 2);
+        $leftoverLayerQty = round($surplusQty - $allocLayerTotal, 2);
+        // Returned quantity per allocation, proportional to its
+        // returnable share; the last piece takes the rounding
+        // residual so the pieces sum to $restoreQty.
+        $pieces = [];
         $assigned = 0.0;
         $lastIndex = count($allocations) - 1;
-
         foreach ($allocations as $i => $alloc) {
             if ($i === $lastIndex) {
                 $qty = round($restoreQty - $assigned, 2);
@@ -880,57 +966,100 @@ class InventoryBatchHelper
                 continue;
             }
             $assigned = round($assigned + $qty, 2);
+            $pieces[] = ['alloc' => $alloc, 'quantity' => $qty];
+        }
+
+        $layers = [];
+        $cogsReversed = 0.0;
+        $assigned = 0.0;
+        $assignedLayer = 0.0;
+        $lastIndex = count($pieces) - 1;
+
+        foreach ($pieces as $i => $piece) {
+            $alloc = $piece['alloc'];
+            $qty = $piece['quantity'];
+            $assigned = round($assigned + $qty, 2);
+            // This allocation's share of the surplus layers,
+            // proportional to its returned quantity (cumulative
+            // rounding so the shares sum to $allocLayerTotal).
+            if ($i === $lastIndex) {
+                $layerQty = round($allocLayerTotal - $assignedLayer, 2);
+            } else {
+                $layerTarget = $restoreQty > 0
+                    ? round($allocLayerTotal * ($assigned / $restoreQty), 2)
+                    : 0.0;
+                $layerQty = min($qty, round($layerTarget - $assignedLayer, 2));
+            }
+            $layerQty = max(0.0, $layerQty);
+            $assignedLayer = round($assignedLayer + $layerQty, 2);
 
             $lock = $pdo->prepare(
                 "SELECT remaining_quantity FROM inventory_batches WHERE id = ? FOR UPDATE"
             );
             $lock->execute([$alloc['batch_id']]);
-            $newRem = round((float)$lock->fetchColumn() + $qty, 2);
-            $pdo->prepare("UPDATE inventory_batches SET remaining_quantity = ? WHERE id = ?")
-                ->execute([$newRem, $alloc['batch_id']]);
+            $newRem = round((float)$lock->fetchColumn() + $layerQty, 2);
+            if ($layerQty > 0.0001) {
+                $pdo->prepare("UPDATE inventory_batches SET remaining_quantity = ? WHERE id = ?")
+                    ->execute([$newRem, $alloc['batch_id']]);
+            }
+            // Audit quantity is the full returned allocation (it
+            // drives returnable tracking) even when part of it
+            // only covered the deficit and restored no layer.
             $insTx->execute([
                 $alloc['batch_id'], $transactionType, $referenceType, $returnId, $saleItemId, $qty,
                 $alloc['unit_cost'], $alloc['cogs_unit_cost'], $alloc['unit_price'], $newRem,
             ]);
 
             // Stock layer restores at batch cost; COGS reverses at the
-            // effective cost charged on the sale (F01).
+            // effective cost charged on the sale (F01), for the full
+            // returned quantity including the deficit-covered part.
             $cogsReversed += round($qty * $alloc['cogs_unit_cost'], 2);
-            $layers[] = [
-                'batch_id' => $alloc['batch_id'], 'quantity' => $qty,
-                'unit_cost' => $alloc['unit_cost'],
-                'cogs_unit_cost' => $alloc['cogs_unit_cost'],
-                'unit_price' => $alloc['unit_price'],
-            ];
+            if ($layerQty > 0.0001) {
+                $layers[] = [
+                    'batch_id' => $alloc['batch_id'], 'quantity' => $layerQty,
+                    'returned_quantity' => $qty,
+                    'deficit_covered' => round($qty - $layerQty, 2),
+                    'unit_cost' => $alloc['unit_cost'],
+                    'cogs_unit_cost' => $alloc['cogs_unit_cost'],
+                    'unit_price' => $alloc['unit_price'],
+                ];
+            }
         }
 
-        // Quantity beyond recorded allocations (should not happen when
-        // the caller caps by sale line quantity) goes to a return batch
-        // at the original line cost/price so stock is never lost.
-        $leftover = round($quantity - $assigned, 2);
+        // Quantity beyond recorded allocations (the unbatched /
+        // negative-stock part of the sale, or a caller over-return)
+        // goes to a return batch at the original line cost/price so
+        // stock is never lost -- but only its surplus over the
+        // deficit; the deficit-covered part creates no layer.
         if ($leftover > 0.0001) {
-            $batchNum = "RET-" . date('Ymd') . "-P{$productId}-" . strtoupper(substr(uniqid(), -4));
-            $pdo->prepare("
-                INSERT INTO inventory_batches (
-                    product_id, branch_id, batch_number, unit_cost,
-                    retail_selling_price, wholesale_selling_price,
-                    initial_quantity, remaining_quantity, received_date, notes
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NOW(), ?)
-            ")->execute([
-                $productId, $branchId, $batchNum, $unitCost,
-                $unitPrice, $unitPrice, $leftover, $leftover,
-                "Restocked from {$sourceLabel} #{$returnId} (beyond recorded allocation)",
-            ]);
-            $batchId = (int)$pdo->lastInsertId();
-            $insTx->execute([$batchId, $transactionType, $referenceType, $returnId, $saleItemId, $leftover, $unitCost, $unitCost, $unitPrice, $leftover]);
             $cogsReversed += round($leftover * $unitCost, 2);
-            $layers[] = [
-                'batch_id' => $batchId, 'quantity' => $leftover,
-                'unit_cost' => $unitCost, 'cogs_unit_cost' => $unitCost,
-                'unit_price' => $unitPrice,
-            ];
+            if ($leftoverLayerQty > 0.0001) {
+                $batchId = $createReturnBatch(
+                    $leftoverLayerQty,
+                    "Restocked from {$sourceLabel} #{$returnId} (beyond recorded allocation"
+                    . ($deficitCovered > 0.0001
+                        ? "; deficit covered first, {$leftoverLayerQty} new layer"
+                        : '')
+                    . ')'
+                );
+                $insTx->execute([$batchId, $transactionType, $referenceType, $returnId, $saleItemId, $leftoverLayerQty, $unitCost, $unitCost, $unitPrice, $leftoverLayerQty]);
+                $layers[] = [
+                    'batch_id' => $batchId, 'quantity' => $leftoverLayerQty,
+                    'returned_quantity' => $leftover,
+                    'deficit_covered' => round($leftover - $leftoverLayerQty, 2),
+                    'unit_cost' => $unitCost, 'cogs_unit_cost' => $unitCost,
+                    'unit_price' => $unitPrice,
+                ];
+            }
         }
 
-        return ['cogs_reversed' => round($cogsReversed, 2), 'layers' => $layers];
+        return [
+            'cogs_reversed' => round($cogsReversed, 2),
+            'layers' => $layers,
+            'deficit_covered' => $deficitCovered,
+            'batch_quantity' => $surplusQty,
+            'branch_stock_before' => $branchStockBefore,
+            'batch_total_before' => $batchTotalBefore,
+        ];
     }
 }

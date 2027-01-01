@@ -10,6 +10,9 @@ interface ProductFormModalProps {
   isOpen: boolean;
   onClose: () => void;
   onSuccess: () => void;
+  // S-04: refresh the list behind the form after a 409 stale-edit
+  // conflict, without claiming the save succeeded.
+  onReload?: () => void;
   productToEdit?: Product | null;
   categories: Category[];
   suppliers: Supplier[];
@@ -45,6 +48,7 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
   isOpen,
   onClose,
   onSuccess,
+  onReload,
   productToEdit,
   categories,
   suppliers,
@@ -60,6 +64,10 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
     category_id: '' as string | number,
     subcategory_id: '' as string | number,
     brand: '',
+    variant_group: '',
+    color_name: '',
+    color_code: '',
+    packing: '',
     description: '',
     unit: 'Piece' as ProductUnit,
     purchase_price: '',
@@ -142,6 +150,10 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
         category_id: productToEdit.category_id || '',
         subcategory_id: productToEdit.subcategory_id || '',
         brand: productToEdit.brand || '',
+        variant_group: productToEdit.variant_group || '',
+        color_name: productToEdit.color_name || '',
+        color_code: productToEdit.color_code || '',
+        packing: productToEdit.packing || '',
         description: productToEdit.description || '',
         unit: productToEdit.unit || 'Piece',
         purchase_price: productToEdit.purchase_price?.toString() || '',
@@ -166,6 +178,10 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
         category_id: categories.length > 0 ? categories[0].id : '',
         subcategory_id: '',
         brand: '',
+        variant_group: '',
+        color_name: '',
+        color_code: '',
+        packing: '',
         description: '',
         unit: 'Piece',
         purchase_price: '',
@@ -279,6 +295,18 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
       return;
     }
 
+    // S-04: the server requires the updated_at this edit was opened
+    // from, so a stale form cannot overwrite a newer save. Without
+    // it there is nothing safe to send — ask for a reload instead
+    // of submitting and failing.
+    if (isEditing && !productToEdit?.updated_at) {
+      setError(
+        'This product was opened without its latest version info, so it cannot be saved safely. ' +
+          'Close this form, refresh the product list, then open the product and apply your change again.'
+      );
+      return;
+    }
+
     setIsSubmitting(true);
 
     const payload = {
@@ -304,6 +332,9 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
       margin_percentage: formData.margin_percentage ? Number(formData.margin_percentage) : null,
       auto_price_update: Boolean(formData.auto_price_update),
       show_on_storefront: Boolean(formData.show_on_storefront),
+      // S-04 lost-update guard: exactly the updated_at returned by
+      // the list/detail read this edit was opened from.
+      expected_updated_at: isEditing ? productToEdit?.updated_at : undefined,
     };
 
     const endpoint = isEditing ? `/api/products/${productToEdit?.id}` : '/api/products';
@@ -323,6 +354,28 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
       createIdempotencyRef.current = null;
       onSuccess();
       onClose();
+    } else if (
+      isEditing &&
+      res.http_status === 409 &&
+      (res.message || '').includes('changed by someone else')
+    ) {
+      // S-04 stale-edit conflict (not e.g. a duplicate-SKU 409):
+      // someone saved this product after the form was opened.
+      // Nothing was saved. Offer to reload the latest values rather
+      // than letting the admin retry the same stale form.
+      const message =
+        res.message ||
+        'This product was changed by someone else after you opened it. Nothing was saved.';
+      setError(message);
+      if (
+        window.confirm(
+          `${message}\n\nReload the product list with the latest values now? ` +
+            'Your unsaved changes in this form will be discarded.'
+        )
+      ) {
+        onReload?.();
+        onClose();
+      }
     } else {
       setError(res.message || 'Operation failed.');
     }
@@ -500,6 +553,24 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
                   <option value="Brighto Paints" />
                   <option value="Diamond Paints" />
                 </datalist>
+              </div>
+
+              <div className="col-span-full bg-stone-50 p-2.5 rounded-lg border border-stone-200">
+                <span className="text-[11px] font-bold text-stone-700 block mb-1">
+                  Variant (optional — paint colour / packing picker)
+                </span>
+                <p className="text-[11px] text-stone-500 mb-2">
+                  Products with the same Variant Group + Brand show as one POS card. Cashier picks colour, then packing. Leave empty for a normal product.
+                </p>
+                <div className="grid grid-cols-2 gap-2">
+                  <input type="text" value={formData.variant_group} onChange={(e) => setFormData({ ...formData, variant_group: e.target.value })} placeholder="Variant Group e.g. Petal Hi Gloss Enamel" aria-label="Variant Group" className="col-span-2 min-w-0 px-3 py-2 border border-stone-300 rounded-lg text-xs focus:ring-2 focus:ring-amber-600 focus:outline-none bg-white" />
+                  <input type="text" value={formData.color_name} onChange={(e) => setFormData({ ...formData, color_name: e.target.value })} placeholder="Colour e.g. Signal Red" aria-label="Colour Name" className="min-w-0 px-3 py-2 border border-stone-300 rounded-lg text-xs focus:ring-2 focus:ring-amber-600 focus:outline-none bg-white" />
+                  <input type="text" value={formData.color_code} onChange={(e) => setFormData({ ...formData, color_code: e.target.value })} placeholder="Colour Code e.g. 211" aria-label="Colour Code" className="min-w-0 px-3 py-2 border border-stone-300 rounded-lg text-xs focus:ring-2 focus:ring-amber-600 focus:outline-none bg-white" />
+                  <input type="text" list="packing-list" value={formData.packing} onChange={(e) => setFormData({ ...formData, packing: e.target.value })} placeholder="Packing e.g. Bucket" aria-label="Packing" className="col-span-2 min-w-0 px-3 py-2 border border-stone-300 rounded-lg text-xs focus:ring-2 focus:ring-amber-600 focus:outline-none bg-white" />
+                  <datalist id="packing-list">
+                    <option value="Bucket" /><option value="Gallon" /><option value="Quarter" /><option value="Tinlet" />
+                  </datalist>
+                </div>
               </div>
 
               <div>

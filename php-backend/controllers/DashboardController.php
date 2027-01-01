@@ -80,9 +80,11 @@ class DashboardController
         $udhaarRepaidByBranch = [];
         // Hawala dashboard cut/add (owner-approved 2026-12-31,
         // mirrors General Udhaar Option 2): ADMIN displayed
-        // Today's Sales also subtracts today's Hawala payouts
+        // Today's Sales also subtracts today's CASH Hawala payouts
         // (shop cash handed to receivers) and adds today's client
         // funds received from the Saudi client. Display-only.
+        // R-01: BANK/JAZZCASH/EASYPAISA order payouts move no shop
+        // cash, so they do NOT cut Today's Sales.
         $hawalaPaidToday = 0.0;
         $hawalaClientFundsToday = 0.0;
         $hawalaPaidByBranch = [];
@@ -153,10 +155,21 @@ class DashboardController
                                       'hawala_orders', 'hawala_order_receivers')"
             )->fetchColumn();
             if ($hawalaTableCount === 4) {
-                // Payouts today = order receivers PAID today
+                // R-01: order payment_method arrives with migration
+                // 046; before it every order payout was cash.
+                $orderMethodColumn = (int)$pdo->query(
+                    "SELECT COUNT(*) FROM information_schema.COLUMNS
+                     WHERE TABLE_SCHEMA = DATABASE()
+                       AND TABLE_NAME = 'hawala_orders'
+                       AND COLUMN_NAME = 'payment_method'"
+                )->fetchColumn() > 0;
+                $orderCashOnly = $orderMethodColumn
+                    ? "AND COALESCE(o.payment_method, 'CASH') = 'CASH'" : '';
+                // Payouts today = CASH order receivers PAID today
                 // (paid_at; untick/unpay erases paid_at so a
                 // same-day untick nets to zero) + direct payments
-                // dated today. Direct-payment voids use M-04
+                // dated today (direct payments are always cash).
+                // Direct-payment voids use M-04
                 // reversal dating: voided later still counts on
                 // payment_date, voided today for an earlier
                 // payment is a reversal today (negative payout,
@@ -168,6 +181,7 @@ class DashboardController
                         JOIN hawala_orders o ON o.id = r.order_id
                         WHERE r.status = 'PAID' AND o.status = 'ACTIVE'
                           AND DATE(r.paid_at) = CURDATE()
+                          {$orderCashOnly}
                         UNION ALL
                         SELECT branch_id, amount AS net FROM hawala_payments
                         WHERE payment_date = CURDATE()

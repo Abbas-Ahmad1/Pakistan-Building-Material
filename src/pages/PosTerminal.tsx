@@ -35,6 +35,7 @@ import { Product, Customer, CartItem, Sale, Category, CashDrawerShift } from '..
 import { ReceiptModal } from '../components/pos/ReceiptModal';
 import { InvoiceLookupModal } from '../components/pos/InvoiceLookupModal';
 import { CashDrawerModal } from '../components/pos/CashDrawerModal';
+import { VariantPickerModal, VariantGroup, isVariantProduct, variantGroupKey, variantGroupTitle } from '../components/pos/VariantPickerModal';
 import { useAuth } from '../context/AuthContext';
 import { useSettings } from '../context/SettingsContext';
 import { CASHIER_DISCOUNT_CAP_PERCENT, cashierDiscountCapRs } from '../utils/policy';
@@ -167,6 +168,7 @@ export const PosTerminal: React.FC = () => {
   const [productsTotal, setProductsTotal] = useState<number | null>(null);
   const [allItemsTotal, setAllItemsTotal] = useState<number | null>(null);
   const [isLoadingMoreProducts, setIsLoadingMoreProducts] = useState(false);
+  const [variantPickerGroup, setVariantPickerGroup] = useState<VariantGroup | null>(null);
 
   // Cart State
   const [cart, setCart] = useState<CartItem[]>([]);
@@ -689,6 +691,32 @@ export const PosTerminal: React.FC = () => {
   // Products arrive already filtered by the server (search/category).
   const filteredProducts = products;
 
+  // Variant grouping (paint colour/packing): variants sharing
+  // variant_group (fallback name) + brand + category collapse into
+  // one card; clicking opens the colour -> packing picker. A lone
+  // variant and plain products render exactly as before.
+  const productCards = useMemo(() => {
+    const groups = new Map<string, VariantGroup>();
+    const order: Array<{ type: 'single'; product: Product } | { type: 'group'; group: VariantGroup }> = [];
+    filteredProducts.forEach((product) => {
+      if (!isVariantProduct(product)) {
+        order.push({ type: 'single', product });
+        return;
+      }
+      const key = variantGroupKey(product);
+      let group = groups.get(key);
+      if (!group) {
+        group = { key, title: variantGroupTitle(product), brand: product.brand || '', variants: [] };
+        groups.set(key, group);
+        order.push({ type: 'group', group });
+      }
+      group.variants.push(product);
+    });
+    // A group with only one loaded variant behaves as a single card
+    // (picker still works from search results with one match).
+    return order;
+  }, [filteredProducts]);
+
   // Mobile identity: typed number normalized, matched against the
   // directory in any stored format (last-10-digit comparison).
   const canonicalMobile = useMemo(() => normalizePkMobile(customerMobile), [customerMobile]);
@@ -915,8 +943,13 @@ export const PosTerminal: React.FC = () => {
 
   // Cart price edit (Abbas, 2026-12-31): change this bill's line
   // price only; catalog price untouched. ADMIN any non-negative
-  // price; cashier only at/above retail (udhaar rate), reducing
-  // below retail stays on the discount path. Server enforces too.
+  // price; cashier only at/above the floor below (udhaar rate),
+  // reducing stays on the discount path. Server enforces too.
+  // S-07: cashier floor is max(catalog retail, batch-quoted price
+  // for this line). The batch quote is the line's original price
+  // (unitPrice before any edit, refreshed by quote-price).
+  const cashierPriceFloor = (item: CartItem) =>
+    Math.max(item.product.selling_price, item.originalUnitPrice ?? item.unitPrice);
   const startPriceEdit = (item: CartItem) => {
     setEditingPriceId(item.product.id);
     setPriceEditInput(String(item.unitPrice));
@@ -933,9 +966,9 @@ export const PosTerminal: React.FC = () => {
       setPriceEditError('Price negative nahi ho sakti. (Price cannot be negative.)');
       return;
     }
-    if (!isAdmin && price < item.product.selling_price - 0.005) {
+    if (!isAdmin && price < cashierPriceFloor(item) - 0.005) {
       setPriceEditError(
-        `Cashier price retail Rs. ${item.product.selling_price.toLocaleString()} se kam nahi kar sakta; sirf zyada kar sakta hai.`
+        `Cashier price Rs. ${cashierPriceFloor(item).toLocaleString()} se kam nahi kar sakta (retail Rs. ${item.product.selling_price.toLocaleString()}, batch price Rs. ${(item.originalUnitPrice ?? item.unitPrice).toLocaleString()}); sirf zyada kar sakta hai.`
       );
       return;
     }
@@ -1041,7 +1074,7 @@ export const PosTerminal: React.FC = () => {
         </span>
         {!isAdmin && (
           <span className="text-[11px] text-stone-400">
-            Cashier sirf retail Rs. {item.product.selling_price.toLocaleString()} ya zyada kar sakta hai.
+            Cashier sirf Rs. {cashierPriceFloor(item).toLocaleString()} ya zyada kar sakta hai (retail/batch price jo zyada ho).
           </span>
         )}
         {priceEditError && (
@@ -1085,8 +1118,8 @@ export const PosTerminal: React.FC = () => {
       return `Discount (Rs. ${discount.toLocaleString()}) cannot exceed the goods subtotal (Rs. ${cartSubtotal.toLocaleString()}).`;
     if (cart.some((item) => !(item.quantity > 0) || !(item.unitPrice >= 0) || item.discount < 0))
       return 'A cart line has an invalid quantity, price or line discount. Please fix the cart.';
-    if (!isAdmin && cart.some((item) => item.editedUnitPrice != null && item.editedUnitPrice < item.product.selling_price - 0.005))
-      return 'Cashier edited price retail se kam nahi kar sakta; sirf zyada kar sakta hai.';
+    if (!isAdmin && cart.some((item) => item.editedUnitPrice != null && item.editedUnitPrice < cashierPriceFloor(item) - 0.005))
+      return 'Cashier edited price retail/batch price (jo zyada ho) se kam nahi kar sakta; sirf zyada kar sakta hai.';
     return null;
   };
 
@@ -2099,8 +2132,8 @@ export const PosTerminal: React.FC = () => {
             <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-stone-400" />
             <input
               type="text"
-              placeholder="Search by product name, SKU, barcode — scan + Enter adds to cart"
-              aria-label="Search by product name, SKU, barcode — scan + Enter adds to cart"
+              placeholder="Search name, SKU, barcode, colour code — scan + Enter adds to cart"
+              aria-label="Search name, SKU, barcode, colour code — scan + Enter adds to cart"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               onKeyDown={(e) => {
@@ -2172,7 +2205,59 @@ export const PosTerminal: React.FC = () => {
             </div>
           ) : (
             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3">
-              {filteredProducts.map((product) => {
+              {productCards.map((card) => {
+                if (card.type === 'group' && card.group.variants.length > 1) {
+                  const group = card.group;
+                  const totalStock = group.variants.reduce((sum, v) => sum + (Number(v.current_stock) || 0), 0);
+                  const prices = group.variants.map((v) => Number(v.selling_price) || 0).filter((n) => n > 0);
+                  const minPrice = prices.length ? Math.min(...prices) : 0;
+                  const colorCount = new Set(group.variants.map((v) => `${(v.color_name || '').toLowerCase()}|${String(v.color_code || '').toLowerCase()}`)).size;
+                  const packingCount = new Set(group.variants.map((v) => (v.packing || '').toLowerCase()).filter(Boolean)).size;
+                  const inCartQty = cart.filter((i) => group.variants.some((v) => v.id === i.product.id)).reduce((sum, i) => sum + i.quantity, 0);
+                  const blocked = totalStock <= 0 && !allowNegativeStock;
+                  return (
+                    <button
+                      key={`group-${group.key}`}
+                      type="button"
+                      disabled={blocked}
+                      title={blocked ? 'All variants out of stock' : 'Choose colour and packing'}
+                      onClick={() => setVariantPickerGroup(group)}
+                      className={`relative p-3 rounded-xl border text-left flex flex-col justify-between transition-all duration-150 min-w-0 ${
+                        blocked
+                          ? 'bg-stone-100 border-stone-200 opacity-60 cursor-not-allowed'
+                          : inCartQty > 0
+                          ? 'bg-amber-50/50 border-amber-400 shadow-sm ring-1 ring-amber-400'
+                          : 'bg-white border-stone-200 hover:border-amber-400 hover:shadow-xs active:scale-[0.99]'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between w-full mb-1.5 gap-2">
+                        <span className="text-[11px] font-semibold text-amber-800 uppercase tracking-wider">
+                          {colorCount > 1 ? `${colorCount} colours` : packingCount > 0 ? `${packingCount} packings` : `${group.variants.length} variants`}
+                        </span>
+                        {inCartQty > 0 && (
+                          <span className="inline-flex items-center px-1.5 py-0.2 bg-amber-700 text-white rounded text-[11px] font-black shrink-0">
+                            {inCartQty} in cart
+                          </span>
+                        )}
+                      </div>
+                      <div className="mb-2 min-w-0">
+                        <h4 className="text-xs font-bold text-stone-900 leading-snug line-clamp-2 break-words">{group.title}</h4>
+                        <p className="text-[11px] text-stone-500 font-medium truncate mt-0.5">
+                          {group.brand ? `${group.brand} | ` : ''}Tap to choose colour & packing
+                        </p>
+                      </div>
+                      <div className="pt-2 border-t border-stone-100 flex items-end justify-between w-full gap-2">
+                        <div className="text-xs font-black text-stone-900">
+                          {minPrice > 0 ? `From Rs. ${minPrice.toLocaleString()}` : '—'}
+                        </div>
+                        <span className={`inline-block px-1.5 py-0.5 rounded text-[11px] font-bold shrink-0 ${totalStock <= 0 ? 'bg-rose-100 text-rose-800' : 'bg-emerald-50 text-emerald-700'}`}>
+                          {totalStock <= 0 ? '0 Left' : `${totalStock} in stock`}
+                        </span>
+                      </div>
+                    </button>
+                  );
+                }
+                const product = card.type === 'group' ? card.group.variants[0] : card.product;
                 const inCart = cart.find((i) => i.product.id === product.id);
                 const isOutOfStock = product.current_stock <= 0;
                 const blockedOutOfStock = isOutOfStock && !allowNegativeStock;
@@ -2184,7 +2269,7 @@ export const PosTerminal: React.FC = () => {
                     type="button"
                     disabled={blockedOutOfStock}
                     title={blockedOutOfStock ? 'Out of stock — negative stock is off in Store Settings' : isOutOfStock ? 'No stock — can still be billed, stock will go negative' : undefined}
-                    onClick={() => addToCart(product)}
+                    onClick={() => (card.type === 'group' ? setVariantPickerGroup(card.group) : addToCart(product))}
                     className={`relative p-3 rounded-xl border text-left flex flex-col justify-between transition-all duration-150 ${
                       blockedOutOfStock
                         ? 'bg-stone-100 border-stone-200 opacity-60 cursor-not-allowed'
@@ -2213,6 +2298,8 @@ export const PosTerminal: React.FC = () => {
                       </h4>
                       <p className="text-[11px] text-stone-500 font-medium truncate mt-0.5">
                         {product.brand} | {product.sku}
+                        {product.color_name ? ` | ${product.color_name}${product.color_code ? ` ${product.color_code}` : ''}` : ''}
+                        {product.packing ? ` | ${product.packing}` : ''}
                       </p>
                     </div>
 
@@ -3670,6 +3757,15 @@ export const PosTerminal: React.FC = () => {
             </form>
           </div>
         </div>
+      )}
+
+      {variantPickerGroup && (
+        <VariantPickerModal
+          group={variantPickerGroup}
+          allowNegativeStock={allowNegativeStock}
+          onClose={() => setVariantPickerGroup(null)}
+          onPick={(product) => addToCart(product)}
+        />
       )}
 
       {/* ================= MODAL: PRINT COMPLETED RECEIPT ================= */}

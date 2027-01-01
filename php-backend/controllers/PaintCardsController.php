@@ -876,11 +876,14 @@ class PaintCardsController
      * POST /api/paint-cards/settlements/{id}/reverse (ADMIN only,
      * BIZ-16). A wrong claim receipt used to be permanent. The row
      * flips to REVERSED with reason/audit and stops settling the
-     * claim. Cash: if the receiving shift is still OPEN the drawer
-     * term drops out there; if it is closed, the cash is handed
-     * back from the ADMIN's current OPEN shift in the branch
-     * (reversal_shift_id) so the closed Z-report never changes.
-     * Bank / Adjusted settlements never touched the drawer.
+     * claim. Cash: if the receiving shift is still OPEN,
+     * reversal_shift_id is that same shift so DrawerCashHelper
+     * nets the cash-in to zero there (R-02; leaving it NULL kept
+     * counting the reversed cash-in). If it is closed, the cash
+     * is handed back from the ADMIN's current OPEN shift in the
+     * branch (reversal_shift_id) so the closed Z-report never
+     * changes. Bank / Adjusted settlements never touched the
+     * drawer (reversal_shift_id NULL).
      */
     public function reverseSettlement(Request $request, array $params = []): void
     {
@@ -916,7 +919,13 @@ class PaintCardsController
                     "SELECT status FROM cash_drawer_shifts WHERE id = ? FOR UPDATE"
                 );
                 $shiftStmt->execute([(int)$row['shift_id']]);
-                if ($shiftStmt->fetchColumn() !== 'OPEN') {
+                if ($shiftStmt->fetchColumn() === 'OPEN') {
+                    // R-02: same-shift reversal nets in the
+                    // original shift (mirrors the customer/supplier
+                    // reversal_shift_id convention DrawerCashHelper
+                    // counts). NULL here left the cash-in counted.
+                    $reversalShiftId = (int)$row['shift_id'];
+                } else {
                     $reversalShiftId = self::lockOpenShift(
                         $pdo, (int)$session['userId'], (int)$row['branch_id']);
                     if ($reversalShiftId === null) {
@@ -953,8 +962,10 @@ class PaintCardsController
                 "Reversed paint card claim settlement #{$id} (Rs. "
                     . number_format((float)$row['amount'], 2)
                     . " via {$row['method']}): {$reason}"
-                    . ($reversalShiftId !== null
-                        ? ", cash out of drawer shift #{$reversalShiftId}" : ''),
+                    . ($reversalShiftId === null ? ''
+                        : (!empty($row['shift_id']) && $reversalShiftId === (int)$row['shift_id']
+                            ? ", drawer cash netted in original open shift #{$reversalShiftId}"
+                            : ", cash out of drawer shift #{$reversalShiftId}")),
                 $request->getClientIp()
             );
             Database::commit();

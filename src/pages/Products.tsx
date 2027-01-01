@@ -137,13 +137,23 @@ export const Products: React.FC = () => {
 
   const handleStorefrontToggle = async (product: Product) => {
     const next = !(product.show_on_storefront === undefined ? true : Boolean(Number(product.show_on_storefront)));
+    // S-04: this partial PUT goes through the same full update
+    // endpoint, so it must carry the updated_at the row was read
+    // with; a stale row gets a 409 instead of overwriting a newer
+    // save. (Bulk price uses its own endpoint and needs no guard.)
     const res = await apiRequest(`/api/products/${product.id}`, {
       method: 'PUT',
-      body: JSON.stringify({ show_on_storefront: next }),
+      body: JSON.stringify({ show_on_storefront: next, expected_updated_at: product.updated_at }),
     });
     if (res.success) {
-      setProducts((prev) => prev.map((x) => x.id === product.id ? { ...x, show_on_storefront: next ? 1 : 0 } : x));
+      // Track the new updated_at so toggling again straight away
+      // does not fail as a stale edit.
+      const newUpdatedAt = res.data?.updated_at as string | undefined;
+      setProducts((prev) => prev.map((x) => x.id === product.id ? { ...x, show_on_storefront: next ? 1 : 0, ...(newUpdatedAt ? { updated_at: newUpdatedAt } : {}) } : x));
       setAlertMessage({ type: 'success', text: next ? `"${product.name}" is now shown on the public storefront.` : `"${product.name}" is now POS only (hidden from storefront).` });
+    } else if (res.http_status === 409) {
+      setAlertMessage({ type: 'error', text: res.message || `"${product.name}" was changed by someone else. The list has been refreshed; please try again.` });
+      fetchProducts();
     } else {
       setAlertMessage({ type: 'error', text: res.message || 'Storefront visibility could not be changed.' });
     }
@@ -628,6 +638,12 @@ export const Products: React.FC = () => {
             type: 'success',
             text: productToEdit ? 'Product updated successfully.' : 'Product created successfully.',
           });
+        }}
+        onReload={() => {
+          // S-04 409 reload: refresh to the latest values; the
+          // save did NOT happen, so no success message.
+          fetchProducts();
+          fetchMetadata();
         }}
         productToEdit={productToEdit}
         categories={categories}
