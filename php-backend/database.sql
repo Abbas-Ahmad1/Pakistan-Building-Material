@@ -49,7 +49,7 @@ SELECT GROUP_CONCAT(CONCAT('(SELECT 1 FROM `', TABLE_NAME, '` LIMIT 1)') SEPARAT
      'purchase_returns', 'purchase_return_items', 'supplier_payment_allocations', 'login_attempts',
      'opening_balances', 'idempotency_records', 'sale_loading_fee_adjustments', 'paint_card_returns',
      'paint_card_claim_settlements', 'hawala_payments', 'hawala_client_funds', 'hawala_orders',
-     'hawala_order_receivers', 'hawala_form_links', 'hawala_requests', 'hawala_request_receivers', 'loading_fee_payments', 'general_loans', 'general_loan_repayments', 'riyal_transactions', 'rate_limit_buckets'
+     'hawala_order_receivers', 'hawala_form_links', 'hawala_requests', 'hawala_request_receivers', 'loading_fee_payments', 'general_loans', 'general_loan_repayments', 'riyal_transactions', 'rate_limit_buckets', 'passkey_credentials', 'passkey_challenges'
    );
 
 -- Guard step 2: count how many guarded tables hold at least one row.

@@ -52,7 +52,7 @@ php-backend/
 │   ├── CustomerPaymentException.php
 │   ├── SupplierPaymentService.php   # Supplier payment allocation/reversal
 │   └── SupplierPaymentException.php
-├── migrations/             # Numbered schema migrations (001-049 pre-applied on fresh install)
+├── migrations/             # Numbered schema migrations (001-050 pre-applied on fresh install)
 ├── uploads/                # Product images; .htaccess serves jpg/png/webp/gif only, scripts denied
 ├── .htaccess               # Apache 2.4/LiteSpeed rewrite rules & security headers
 ├── .env.example            # Copy to .env (never commit .env); CORS_ORIGINS stays commented for single-domain
