@@ -1,11 +1,12 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { apiRequest } from '../services/api';
 import { ProofPicture } from '../components/common/ProofPicture';
+import { formatMoneyTrim, formatRsTrim as rs } from '../utils/format';
+import { ReasonPromptModal } from '../components/common/ReasonPromptModal';
 
 // ADMIN-only: pending online-form requests + form link management
 // (migration 037). Approve creates the normal hawala order.
-const rs = (n: number) => `Rs. ${Number(n || 0).toLocaleString(undefined, { maximumFractionDigits: 2 })}`;
-const fmtRiyal = (n: number) => `${Number(n || 0).toLocaleString(undefined, { maximumFractionDigits: 2 })} Riyal`;
+const fmtRiyal = (n: number) => `${formatMoneyTrim(n)} Riyal`;
 const paymentMethodLabel = (m?: string | null) =>
   m === 'BANK' ? 'Bank Account' : m === 'JAZZCASH' ? 'JazzCash' : m === 'EASYPAISA' ? 'Easypaisa' : 'Cash';
 
@@ -26,6 +27,7 @@ export const HawalaFormAdmin: React.FC<{ onChanged: () => void }> = ({ onChanged
   const [pin, setPin] = useState('');
   const [created, setCreated] = useState<{ link: string; pin: string } | null>(null);
   const [busyId, setBusyId] = useState<number | null>(null);
+  const [rejectTargetId, setRejectTargetId] = useState<number | null>(null);
   const [isInitialLoading, setIsInitialLoading] = useState(true);
   const [linksError, setLinksError] = useState<string | null>(null);
   const [isCreatingLink, setIsCreatingLink] = useState(false);
@@ -99,21 +101,22 @@ export const HawalaFormAdmin: React.FC<{ onChanged: () => void }> = ({ onChanged
     } finally { setIsLoadingMore(false); }
   };
 
-  const act = async (id: number, kind: 'approve' | 'reject') => {
-    let reason = '';
-    if (kind === 'reject') {
-      // Cancel on the prompt returns null and must NOT reject; only an
-      // explicitly confirmed prompt (even left empty) proceeds.
-      const answer = window.prompt('Reason for rejecting this request (optional):');
-      if (answer === null) return;
-      reason = answer;
-    } else if (!window.confirm('Approve this request? A Wadi-AL-Maidan Group order will be created.')) return;
+  const act = async (id: number, kind: 'approve' | 'reject', reason = '') => {
+    // Reject goes through ReasonPromptModal (F-20): Cancel there must
+    // NOT reject; only an explicit confirm (reason may be empty) does.
+    if (kind === 'approve' && !window.confirm('Approve this request? A Wadi-AL-Maidan Group order will be created.')) return;
     setBusyId(id); setError(null);
     try {
       const res = await apiRequest(`/api/hawala/requests/${id}/${kind}`, {
         method: 'POST', body: JSON.stringify({ reason }),
       });
-      if (res.success) { setMessage(res.message || 'Done.'); await load(); onChanged(); }
+      if (res.success) {
+        // R-21: auto-Riyal skip warning must not hide in the
+        // green success box.
+        if ((res.data as any)?.riyal_auto_warning) setError(res.message || (res.data as any).riyal_auto_warning);
+        else setMessage(res.message || 'Done.');
+        await load(); onChanged();
+      }
       else setError(res.message || 'Could not complete. Please try again.');
     } catch (e: any) { setError(e?.message || 'Could not complete. Please try again.'); }
     finally { setBusyId(null); }
@@ -200,7 +203,7 @@ export const HawalaFormAdmin: React.FC<{ onChanged: () => void }> = ({ onChanged
               <div className="flex flex-wrap gap-2">
                 <button type="button" disabled={busyId === r.id} onClick={() => act(r.id, 'approve')}
                   className="px-4 py-2 bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white rounded-lg text-xs font-bold">Approve</button>
-                <button type="button" disabled={busyId === r.id} onClick={() => act(r.id, 'reject')}
+                <button type="button" disabled={busyId === r.id} onClick={() => setRejectTargetId(r.id)}
                   className="px-4 py-2 bg-white border border-rose-300 text-rose-700 rounded-lg text-xs font-bold">Reject</button>
               </div>
             </div>
@@ -276,6 +279,16 @@ export const HawalaFormAdmin: React.FC<{ onChanged: () => void }> = ({ onChanged
           ))}
         </div>
       </div>
+      {rejectTargetId !== null && (
+        <ReasonPromptModal
+          title="Reject this request"
+          message="The request will be rejected and no order will be created. Press Cancel to keep it pending."
+          confirmLabel="Reject"
+          busy={busyId === rejectTargetId}
+          onCancel={() => setRejectTargetId(null)}
+          onConfirm={(reason) => { const id = rejectTargetId; setRejectTargetId(null); act(id, 'reject', reason); }}
+        />
+      )}
     </div>
   );
 };

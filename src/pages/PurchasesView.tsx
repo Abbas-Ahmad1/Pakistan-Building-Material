@@ -17,6 +17,7 @@ import { apiRequest } from '../services/api';
 import { Purchase, PurchaseItem, PurchaseReturnResult, ReturnableBatches, Supplier, Product } from '../types';
 import { useAuth } from '../context/AuthContext';
 import { idempotencyKeyFor, IdempotencyRef } from '../utils/idempotency';
+import { formatMoneyTrim as fmt } from '../utils/format';
 
 
 export const PurchasesView: React.FC = () => {
@@ -99,8 +100,6 @@ export const PurchasesView: React.FC = () => {
   const purchaseIdempotencyRef = useRef<IdempotencyRef>(null);
   const returnIdempotencyRef = useRef<IdempotencyRef>(null);
 
-  const fmt = (v: number | string | null | undefined) => Number(v || 0).toLocaleString();
-
   // Already-returned qty per purchase item: prefer an explicit
   // returned_quantity on the item, else sum the returns history.
   const alreadyReturnedFor = (purchase: Purchase, item: PurchaseItem): number => {
@@ -122,15 +121,18 @@ export const PurchasesView: React.FC = () => {
   };
 
   const purchasesSeqRef = useRef(0);
-  const fetchData = async (append = false) => {
+  const fetchData = async (append = false, keepLoaded = false) => {
     const seq = ++purchasesSeqRef.current;
     if (append) setIsLoadingMore(true); else setIsLoading(true);
     try {
       const [purchRes, supRes, prodRes] = await Promise.all([
         apiRequest<any[]>(
-          `/api/purchases?search=${encodeURIComponent(search)}&limit=${PAGE_SIZE}&offset=${append ? purchases.length : 0}`
+          // F-19: refresh keeps Load-More rows; filter/search resets.
+          `/api/purchases?search=${encodeURIComponent(search)}&limit=${append ? PAGE_SIZE : keepLoaded ? Math.min(500, Math.max(PAGE_SIZE, purchases.length)) : PAGE_SIZE}&offset=${append ? purchases.length : 0}`
         ),
-        apiRequest<Supplier[]>('/api/suppliers'),
+        // F-18: bounded supplier picker load (backend max 1000) with
+        // a visible warning below if the directory is larger.
+        apiRequest<Supplier[]>('/api/suppliers?limit=1000'),
         // L-11 bounded load: backend caps limit at 1000; the warning
         // below fires if the catalog is larger, so truncation is
         // never silent in the inward form.
@@ -153,8 +155,15 @@ export const PurchasesView: React.FC = () => {
       }
       // Item 22: suppliers/products feed the inward form — a silent
       // failure there looks like "no suppliers/products exist".
-      if (supRes.success && Array.isArray(supRes.data)) setSuppliers(supRes.data);
-      else failures.push(supRes.message || 'Suppliers could not be loaded for the purchase form.');
+      if (supRes.success && Array.isArray(supRes.data)) {
+        setSuppliers(supRes.data);
+        const supTotal = supRes.total !== undefined && supRes.total !== null ? Number(supRes.total) : null;
+        if (supTotal !== null && supTotal > supRes.data.length) {
+          failures.push(
+            `Supplier list for the purchase form shows the first ${supRes.data.length} of ${supTotal} suppliers — a supplier beyond that will not appear in the dropdown.`
+          );
+        }
+      } else failures.push(supRes.message || 'Suppliers could not be loaded for the purchase form.');
       if (prodRes.success && Array.isArray(prodRes.data)) {
         setProducts(prodRes.data);
         const prodTotal = prodRes.total !== undefined && prodRes.total !== null ? Number(prodRes.total) : null;
@@ -353,7 +362,7 @@ export const PurchasesView: React.FC = () => {
         setInwardItems([]);
         setSelectedSupplierId('');
         setNotes('');
-        fetchData();
+        fetchData(false, true);
       } else {
         setErrorMessage(res.message || 'Failed to record purchase.');
       }
@@ -406,7 +415,7 @@ export const PurchasesView: React.FC = () => {
         payBillIdempotencyRef.current = null;
         setSuccessMessage(res.message || 'Purchase bill payment recorded successfully!');
         setPayBill(null);
-        fetchData();
+        fetchData(false, true);
       } else {
         setPayBillError(res.message || 'Failed to record purchase payment.');
       }
@@ -569,7 +578,7 @@ export const PurchasesView: React.FC = () => {
         setReturnQty({});
         setBatchReturnQty({});
         setReturnReason('');
-        fetchData();
+        fetchData(false, true);
         // Refresh the detail in the modal (and the details modal if open).
         const batchRefresh = await apiRequest<ReturnableBatches>(
           `/api/purchases/${returnPurchase.id}/returnable-batches`

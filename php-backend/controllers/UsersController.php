@@ -24,6 +24,32 @@ class UsersController
     }
 
     /**
+     * B-15: role ids resolved by NAME from the roles table,
+     * never assumed to be 1=ADMIN / 2=CASHIER (a reseeded or
+     * imported database may number them differently, and the
+     * old literals would then demote/promote the wrong people
+     * or miscount the last admin). Returns
+     * ['ADMIN' => id, 'CASHIER' => id], or null when either
+     * role row is missing (callers fail closed with a clear
+     * 500 instead of guessing an id).
+     *
+     * @return array{ADMIN:int, CASHIER:int}|null
+     */
+    private static function roleIds(PDO $pdo): ?array
+    {
+        $stmt = $pdo->query(
+            "SELECT id, name FROM roles WHERE name IN ('ADMIN', 'CASHIER')"
+        );
+        $ids = [];
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $ids[strtoupper((string)$row['name'])] = (int)$row['id'];
+        }
+        return isset($ids['ADMIN'], $ids['CASHIER'])
+            ? ['ADMIN' => $ids['ADMIN'], 'CASHIER' => $ids['CASHIER']]
+            : null;
+    }
+
+    /**
      * B-03 defence in depth: delete every passkey credential +
      * pending challenge of a user inside the caller's
      * transaction, so an admin password reset / role change /
@@ -119,11 +145,6 @@ class UsersController
             Response::error('Password is too long: maximum 72 bytes (bcrypt limit). Please choose a shorter password.', 422);
             return;
         }
-        if (!in_array($roleId, [1, 2], true)) {
-            Response::error('Invalid role.', 422);
-            return;
-        }
-
         // Login identifiers must stay unambiguous (re-audit major 6):
         // a username may not look like an email, and neither field may
         // equal another account's other identifier.
@@ -133,6 +154,18 @@ class UsersController
         }
 
         $pdo = Database::getConnection();
+
+        // B-15: the submitted role_id must be the ADMIN or
+        // CASHIER role as seeded in THIS database.
+        $roleIds = self::roleIds($pdo);
+        if ($roleIds === null) {
+            Response::error('System roles are not seeded. Import seed.sql first.', 500);
+            return;
+        }
+        if (!in_array($roleId, $roleIds, true)) {
+            Response::error('Invalid role.', 422);
+            return;
+        }
 
         // Check unique username
         $check = $pdo->prepare("SELECT id FROM users WHERE username = ?");
@@ -144,7 +177,9 @@ class UsersController
         $emailCheck = $pdo->prepare("SELECT id FROM users WHERE email = ?");
         $emailCheck->execute([$email]);
         if ($emailCheck->fetch()) {
-            Response::error('A user with this email address already exists.', 422);
+            // B-13: duplicate email is a conflict (409), matching
+            // the duplicate-username and UNIQUE-backstop answers.
+            Response::error('A user with this email address already exists.', 409);
             return;
         }
         $crossCheck = $pdo->prepare(
@@ -211,19 +246,27 @@ class UsersController
         // revocation and audit commit together.
         $pdo->beginTransaction();
         try {
+            // B-15: ADMIN role id by name, not the literal 1.
+            $roleIds = self::roleIds($pdo);
+            if ($roleIds === null) {
+                $pdo->rollBack();
+                Response::error('System roles are not seeded. Import seed.sql first.', 500);
+                return;
+            }
+            $adminRoleId = $roleIds['ADMIN'];
             $lockStmt = $pdo->prepare(
                 "SELECT id, name, username, email, role_id, branch_id, status
-                 FROM users WHERE id = ? OR role_id = 1
+                 FROM users WHERE id = ? OR role_id = ?
                  ORDER BY id ASC FOR UPDATE"
             );
-            $lockStmt->execute([$id]);
+            $lockStmt->execute([$id, $adminRoleId]);
             $existing = null;
             $activeAdmins = 0;
             foreach ($lockStmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
                 if ((int)$row['id'] === $id) {
                     $existing = $row;
                 }
-                if ((int)$row['role_id'] === 1 && $row['status'] === 'active') {
+                if ((int)$row['role_id'] === $adminRoleId && $row['status'] === 'active') {
                     $activeAdmins++;
                 }
             }
@@ -252,7 +295,7 @@ class UsersController
                 return;
             }
             if ($roleId === null || $branchId === null || $branchId <= 0
-                || !in_array($roleId, [1, 2], true)
+                || !in_array($roleId, $roleIds, true)
                 || !in_array($status, ['active', 'inactive'], true)) {
                 $fail('Invalid role, branch or status.', 422);
                 return;
@@ -267,7 +310,7 @@ class UsersController
             $emailCheck = $pdo->prepare("SELECT id FROM users WHERE email = ? AND id != ?");
             $emailCheck->execute([$email, $id]);
             if ($emailCheck->fetch()) {
-                $fail('Another user with this email address already exists.', 422);
+                $fail('Another user with this email address already exists.', 409);
                 return;
             }
             // New email must not equal any username (including this
@@ -296,7 +339,7 @@ class UsersController
             // and the last active admin cannot be demoted or deactivated.
             // $activeAdmins was counted on locked rows above.
             $isSelf = $id === (int)$session['userId'];
-            $losesAdmin = (int)$existing['role_id'] === 1 && ($roleId !== 1 || $status !== 'active');
+            $losesAdmin = (int)$existing['role_id'] === $adminRoleId && ($roleId !== $adminRoleId || $status !== 'active');
             if ($isSelf && $losesAdmin) {
                 $fail('You cannot demote or deactivate your own administrator account.', 422);
                 return;
@@ -368,21 +411,29 @@ class UsersController
         $pdo = Database::getConnection();
         Database::beginTransaction();
         try {
+            // B-15: ADMIN role id by name, not the literal 1.
+            $roleIds = self::roleIds($pdo);
+            if ($roleIds === null) {
+                Database::rollBack();
+                Response::error('System roles are not seeded. Import seed.sql first.', 500);
+                return;
+            }
+            $adminRoleId = $roleIds['ADMIN'];
             // Lock target + ADMIN rows in id order so the last-admin
             // check cannot race a concurrent demote/deactivate.
             $lockStmt = $pdo->prepare(
                 "SELECT id, role_id, status FROM users
-                 WHERE id = ? OR role_id = 1
+                 WHERE id = ? OR role_id = ?
                  ORDER BY id ASC FOR UPDATE"
             );
-            $lockStmt->execute([$id]);
+            $lockStmt->execute([$id, $adminRoleId]);
             $existing = null;
             $activeAdmins = 0;
             foreach ($lockStmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
                 if ((int)$row['id'] === $id) {
                     $existing = $row;
                 }
-                if ((int)$row['role_id'] === 1 && $row['status'] === 'active') {
+                if ((int)$row['role_id'] === $adminRoleId && $row['status'] === 'active') {
                     $activeAdmins++;
                 }
             }
@@ -391,7 +442,7 @@ class UsersController
                 Response::error('User not found.', 404);
                 return;
             }
-            if ((int)$existing['role_id'] === 1 && $existing['status'] === 'active'
+            if ((int)$existing['role_id'] === $adminRoleId && $existing['status'] === 'active'
                 && $activeAdmins <= 1) {
                 Database::rollBack();
                 Response::error('The last active administrator cannot be deactivated.', 422);

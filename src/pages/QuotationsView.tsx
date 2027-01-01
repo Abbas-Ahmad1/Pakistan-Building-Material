@@ -17,27 +17,10 @@ import { useSettings } from '../context/SettingsContext';
 import { useAuth } from '../context/AuthContext';
 import { Product, Customer } from '../types';
 import { idempotencyKeyFor, IdempotencyRef } from '../utils/idempotency';
-import { formatMoney, karachiDatePlus, karachiToday } from '../utils/format';
+import { cleanInvoiceFooter, escapeHtml, formatMoney, karachiDatePlus, karachiToday } from '../utils/format';
 import { CASHIER_DISCOUNT_CAP_PERCENT, cashierDiscountCapRs } from '../utils/policy';
 
-// Print HTML is built as a string and written into an iframe document,
-// so every interpolated field must be escaped (React does not help here).
-const escapeHtml = (value: unknown): string =>
-  String(value ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
 
-// Same footer rule as the invoice bill (Abbas, 2026-12-20): no
-// "Thank you for your business!" on printed documents, even if an old
-// settings value still contains it; the rest of the footer stays.
-const cleanInvoiceFooter = (value?: string | null): string =>
-  (value || '')
-    .replace(/thank you for your business!?/gi, '')
-    .replace(/\s{2,}/g, ' ')
-    .trim();
 
 // Legacy quotations stored the loading fee as a "[loading_fee:123]"
 // marker at the end of notes; never print/show that marker.
@@ -136,11 +119,14 @@ export const QuotationsView: React.FC = () => {
   const [statusUpdatingId, setStatusUpdatingId] = useState<number | null>(null);
 
   const quotationsSeqRef = useRef(0);
-  const fetchQuotations = async (append = false) => {
+  const fetchQuotations = async (append = false, keepLoaded = false) => {
     const seq = ++quotationsSeqRef.current;
     if (append) setIsLoadingMore(true); else setIsLoading(true);
     try {
-      let url = `/api/quotations?search=${encodeURIComponent(search)}&limit=${PAGE_SIZE}&offset=${append ? quotations.length : 0}`;
+    // F-19: a refresh (not a filter change) keeps the rows already
+    // loaded via Load More instead of snapping back to page 1.
+      const limit = append ? PAGE_SIZE : keepLoaded ? Math.min(500, Math.max(PAGE_SIZE, quotations.length)) : PAGE_SIZE;
+      let url = `/api/quotations?search=${encodeURIComponent(search)}&limit=${limit}&offset=${append ? quotations.length : 0}`;
       if (selectedStatus !== 'all') url += `&status=${selectedStatus}`;
       const res = await apiRequest<any[]>(url);
       if (seq !== quotationsSeqRef.current) return;
@@ -151,7 +137,7 @@ export const QuotationsView: React.FC = () => {
         setQuotations(merged);
         const total = res.total !== undefined && res.total !== null ? Number(res.total) : null;
         setTotalCount(total);
-        setHasMore(total !== null ? merged.length < total : res.data.length >= PAGE_SIZE && merged.length > (append ? quotations.length : 0));
+        setHasMore(total !== null ? merged.length < total : res.data.length >= limit && merged.length > (append ? quotations.length : 0));
         setPageError(null);
       } else {
         setPageError(res.message || 'Quotations could not be loaded. Please try again.');
@@ -446,7 +432,7 @@ export const QuotationsView: React.FC = () => {
         }
         setShowCreateModal(false);
         resetQuotationForm();
-        fetchQuotations();
+        fetchQuotations(false, true);
       } else {
         setErrorMessage(
           res.message ||
@@ -569,6 +555,9 @@ export const QuotationsView: React.FC = () => {
       print-color-adjust: exact !important;
     }
     table { width: 100%; border-collapse: collapse; }
+    tr { break-inside: avoid; page-break-inside: avoid; }
+    thead { display: table-header-group; }
+    .totals-tbl, .signatures, .footer { break-inside: avoid; page-break-inside: avoid; }
     .header-tbl {
       border-bottom: 2px solid #000000;
       padding-bottom: 8px;
@@ -750,7 +739,7 @@ export const QuotationsView: React.FC = () => {
         // Reflect locally; if a status filter is active the row may no
         // longer belong, so refetch to keep the list truthful.
         if (selectedStatus !== 'all') {
-          fetchQuotations();
+          fetchQuotations(false, true);
         } else {
           setQuotations((prev) => prev.map((row) => (row.id === q.id ? { ...row, status } : row)));
         }
@@ -875,7 +864,7 @@ export const QuotationsView: React.FC = () => {
           message: res.message || 'Quotation successfully converted to Sale Invoice!',
         });
         setConvertingQuotation(null);
-        fetchQuotations();
+        fetchQuotations(false, true);
       } else {
         // Show the backend reason (incl. 422 delivery validation)
         // inside the modal, where the user can fix and retry.
@@ -898,7 +887,7 @@ export const QuotationsView: React.FC = () => {
       const res = await apiRequest(`/api/quotations/${id}`, { method: 'DELETE' });
       if (res.success) {
         setPageError(null);
-        fetchQuotations();
+        fetchQuotations(false, true);
       } else {
         setPageError(res.message || 'Quotation could not be deleted.');
       }

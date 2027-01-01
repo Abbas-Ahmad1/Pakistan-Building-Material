@@ -5,6 +5,7 @@ namespace App\Controllers;
 
 use App\Core\Auth;
 use App\Core\Database;
+use App\Core\InputValidation;
 use App\Core\Policy;
 use App\Core\Request;
 use App\Core\Response;
@@ -64,15 +65,15 @@ class ReportsController
      */
     private static function branchParam(Request $request, PDO $pdo): ?int
     {
-        $raw = $request->query('branch_id');
-        if ($raw === null || $raw === '' || $raw === 'all') {
-            return null;
-        }
-        if (!is_scalar($raw) || !preg_match('/^\d+$/', trim((string)$raw))
-            || (int)$raw <= 0) {
+        // B-07: shared strict parser (huge digit strings used to
+        // saturate the (int) cast before the existence check).
+        [$branchOk, $branchId] = InputValidation::branchId($request->query('branch_id'), true);
+        if (!$branchOk) {
             Response::error('branch_id must be a valid branch id, or all.', 422);
         }
-        $branchId = (int)$raw;
+        if ($branchId === null) {
+            return null;
+        }
         $stmt = $pdo->prepare('SELECT id FROM branches WHERE id = ? LIMIT 1');
         $stmt->execute([$branchId]);
         if (!$stmt->fetchColumn()) {
@@ -234,7 +235,12 @@ class ReportsController
         // gross_sales - total_discounts - returns - voids
         // = total_revenue. Billed basis (owner decision 2026-12-31):
         // fees on non-void bills count even before the customer pays.
-        $memoBindings = [':d_from' => $dateFrom, ':d_to' => self::dayAfter($dateTo)];
+        // R-20: loading memo capped at today even when the
+        // requested P&L period runs into the future — a
+        // future-dated bill's fee is not billed/payable yet,
+        // matching LoadingFees totals and Zakat.
+        $memoToExcl = min(self::dayAfter($dateTo), date('Y-m-d', strtotime('+1 day')));
+        $memoBindings = [':d_from' => $dateFrom, ':d_to' => $memoToExcl];
         $memoBranchSql = '';
         if ($branchId !== null) {
             $memoBranchSql = ' AND branch_id = :b_id';
@@ -269,8 +275,8 @@ class ReportsController
                 . ($branchId !== null ? ' AND s.branch_id = :b_id' : '')
             );
             $billedStmt->execute(array_merge($memoBindings, [
-                ':d_to2' => self::dayAfter($dateTo),
-                ':d_to3' => self::dayAfter($dateTo),
+                ':d_to2' => $memoToExcl,
+                ':d_to3' => $memoToExcl,
             ]));
             $loadingBilled = round((float)$billedStmt->fetchColumn(), 2);
             $adjStmt = $pdo->prepare(
@@ -295,7 +301,7 @@ class ReportsController
                    AND (status <> 'VOID' OR voided_at IS NULL OR voided_at >= :d_to2)"
                 . $memoBranchSql
             );
-            $billedStmt->execute(array_merge($memoBindings, [':d_to2' => self::dayAfter($dateTo)]));
+            $billedStmt->execute(array_merge($memoBindings, [':d_to2' => $memoToExcl]));
             $loadingBilled = round((float)$billedStmt->fetchColumn(), 2);
         }
         $billedVoidStmt = $pdo->prepare(
@@ -320,7 +326,7 @@ class ReportsController
                    AND (status = 'ACTIVE' OR voided_at IS NULL OR voided_at >= :d_to2)"
                 . $memoBranchSql
             );
-            $paidStmt->execute(array_merge($memoBindings, [':d_to2' => self::dayAfter($dateTo)]));
+            $paidStmt->execute(array_merge($memoBindings, [':d_to2' => $memoToExcl]));
             $loadingPaid = round((float)$paidStmt->fetchColumn(), 2);
             $paidVoidStmt = $pdo->prepare(
                 "SELECT COALESCE(SUM(amount), 0) FROM loading_fee_payments
@@ -334,7 +340,7 @@ class ReportsController
 
             $allPaidStmt = $pdo->prepare(
                 "SELECT COALESCE(SUM(amount), 0) FROM loading_fee_payments
-                 WHERE status = 'ACTIVE'" . $memoBranchSql
+                 WHERE status = 'ACTIVE' AND payment_date <= CURDATE()" . $memoBranchSql
             );
             $allPaidStmt->execute($branchId !== null ? [':b_id' => $branchId] : []);
             $loadingAllPaid = round((float)$allPaidStmt->fetchColumn(), 2);
@@ -343,11 +349,19 @@ class ReportsController
         // exactly as LoadingFeesController::totals computes it.
         $allBilledStmt = $pdo->prepare(
             "SELECT COALESCE(SUM(COALESCE(loading_fee, 0)), 0) FROM sales
-             WHERE status <> 'VOID'" . $memoBranchSql
+             WHERE status <> 'VOID' AND DATE(sale_date) <= CURDATE()" . $memoBranchSql
         );
         $allBilledStmt->execute($branchId !== null ? [':b_id' => $branchId] : []);
         $loadingPayable = round(
             (float)$allBilledStmt->fetchColumn() - $loadingAllPaid, 2);
+        // R-20: future-dated fees left out of billed/payable,
+        // reported so the cap is visible, never silent.
+        $futureBilledStmt = $pdo->prepare(
+            "SELECT COALESCE(SUM(COALESCE(loading_fee, 0)), 0) FROM sales
+             WHERE status <> 'VOID' AND DATE(sale_date) > CURDATE()" . $memoBranchSql
+        );
+        $futureBilledStmt->execute($branchId !== null ? [':b_id' => $branchId] : []);
+        $loadingFutureExcluded = round((float)$futureBilledStmt->fetchColumn(), 2);
 
         // Inventory adjustments (F-14): shrinkage (OUT) is a loss and
         // found stock (IN) a gain in the period recorded, at the
@@ -511,6 +525,8 @@ class ReportsController
             'loading_fees_billed'   => $loadingBilled,
             'loading_fees_paid_mazdoor' => $loadingPaid,
             'loading_balance_payable' => $loadingPayable,
+            'loading_future_billed_excluded' => $loadingFutureExcluded,
+            'loading_payable_basis' => 'BILLED_UP_TO_TODAY_EXCLUDES_FUTURE_DATED_BILLS',
             'total_sales_returns' => (float)$salesData['total_sales_returns'],
             'total_voids'         => (float)$voidData['void_revenue'],
             'void_count'          => (int)$voidData['void_count'],
@@ -626,7 +642,16 @@ class ReportsController
         $stmt->execute();
         $bestsellers = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
-        Response::success($bestsellers);
+        // R-23 basis label: sale-date period, net of returns
+        // recorded up to now (a later return restates this
+        // list), unlike event-period P&L.
+        Response::success($bestsellers, '', 200, [
+            'basis' => 'SALE_DATE_NET_OF_RETURNS_TO_DATE',
+            'basis_note' => 'Bestsellers count completed bills by sale date in the period, net of returns recorded up to now and after bill discount allocation. A return recorded later restates this list; Profit & Loss (event-period) will not match exactly.',
+            'date_from' => $dateFrom,
+            'date_to' => $dateTo,
+            'branch_id' => $branchId,
+        ]);
     }
 
     /**
@@ -648,16 +673,14 @@ class ReportsController
         // Branch scope: cashier own branch only; ADMIN all or ?branch_id=
         $summaryBranchId = null;
         if (!$isAdmin) {
-            $requestedBranch = $request->query('branch_id');
-            if ($requestedBranch !== null && $requestedBranch !== ''
-                && $requestedBranch !== 'all'
-                && (!is_scalar($requestedBranch)
-                    || !preg_match('/^\d+$/', trim((string)$requestedBranch)))) {
+            [$branchOk, $requestedBranch] = InputValidation::branchId($request->query('branch_id'), true);
+            if (!$branchOk) {
                 Response::error('branch_id must be a valid branch id, or all.', 422);
                 return;
             }
-            if ($requestedBranch !== null && $requestedBranch !== ''
-                && ($requestedBranch === 'all' || (int)$requestedBranch !== (int)$session['branchId'])) {
+            $rawBranch = $request->query('branch_id');
+            if ((is_string($rawBranch) && strtolower(trim($rawBranch)) === 'all')
+                || ($requestedBranch !== null && $requestedBranch !== (int)$session['branchId'])) {
                 Response::error('Forbidden: cashiers can only view their own branch.', 403);
                 return;
             }
@@ -763,8 +786,21 @@ class ReportsController
             $alertStmt->execute([$summaryBranchId]);
             $alerts = $alertStmt->fetch(PDO::FETCH_ASSOC);
         } else {
-            $custDue = (float)$pdo->query("SELECT COALESCE(SUM(outstanding_balance), 0) FROM customers")->fetchColumn();
-            $supDue = (float)$pdo->query("SELECT COALESCE(SUM(payable_balance), 0) FROM suppliers")->fetchColumn();
+            // R-25: all-branches balances derive from the same
+            // formula as a single branch (bill dues + opening
+            // remainders, every branch incl. legacy NULL-branch
+            // rows), never the stored customers/suppliers balance
+            // columns — the two definitions diverged whenever a
+            // stored balance drifted, so all-branch and the sum
+            // of branches disagreed.
+            $custDue = (float)$pdo->query(
+                "SELECT COALESCE((SELECT SUM(due_amount) FROM sales WHERE status = 'COMPLETED'), 0)
+                      + COALESCE((SELECT SUM(remaining_amount) FROM customer_opening_receivables), 0)"
+            )->fetchColumn();
+            $supDue = (float)$pdo->query(
+                "SELECT COALESCE((SELECT SUM(due_amount) FROM purchases), 0)
+                      + COALESCE((SELECT SUM(remaining_amount) FROM supplier_opening_payables), 0)"
+            )->fetchColumn();
             $alerts = $pdo->query("
                 SELECT
                     SUM(CASE WHEN current_stock <= 0 THEN 1 ELSE 0 END) as out_of_stock,
@@ -775,6 +811,11 @@ class ReportsController
         }
 
         Response::success([
+            // R-23 basis labels (see periodSales / R-25 above).
+            'basis' => 'EVENT_PERIOD',
+            'basis_note' => 'Today/this-month revenue and profit use event-period basis: bills in their sale period at original values (loading fee excluded), returns and voids in the period recorded. Collected (paid) is the current paid amount on those period bills. Receivables/payables are current derived balances: bill dues plus opening remainders, all branches combined the same way as one branch.',
+            'balances_basis' => 'DERIVED_BILL_DUES_PLUS_OPENING_REMAINDERS',
+            'branch_id' => $summaryBranchId,
             'today' => [
                 'invoices_count' => (int)$todayData['count'],
                 'revenue'        => (float)$todayData['revenue'],
@@ -898,6 +939,9 @@ class ReportsController
         $agg = $aggStmt->fetch(PDO::FETCH_ASSOC);
 
         Response::success([
+            // R-23 basis label.
+            'basis' => 'CURRENT_STOCK_NO_SALE_WITHIN_THRESHOLD',
+            'basis_note' => 'Dead stock is current stock on hand with no completed sale in the threshold days (all branches, or the selected branch stock/sales when a branch is chosen). Tied capital values that stock at weighted average cost (purchase price when no WAC).',
             'days_threshold'     => $days,
             // null = all branches (the default report).
             'branch_id'          => $branchId,
@@ -1013,6 +1057,9 @@ class ReportsController
         unset($a);
 
         Response::success($alerts, '', 200, [
+            // R-23 basis label.
+            'basis' => 'CURRENT_COST_CHANGE_VS_PREVIOUS_COST',
+            'basis_note' => 'Price alerts compare each active product current purchase cost with its previous cost; margin uses the current selling price. This is a current snapshot, not a period report.',
             'total' => $alertsTotal,
             'returned' => count($alerts),
             'limit' => $limit,
@@ -1659,6 +1706,9 @@ class ReportsController
 
         Response::success([
             'date' => $date,
+            // R-23 basis label.
+            'basis' => 'EVENT_DATE_CASH_MOVEMENT',
+            'basis_note' => 'Daily branch report is event-dated: sales on their sale date at original bill total, returns/voids/payments/expenses on the date recorded. Net cash movement is actual cash in minus cash out that date (checkout cash, khata cash, paint/Wadi/loading/udhaar cash legs); non-cash amounts are shown separately and never enter net cash.',
             'branches' => $out,
             'total' => $totalOut,
             'riyal_basis_note' => $isAdmin

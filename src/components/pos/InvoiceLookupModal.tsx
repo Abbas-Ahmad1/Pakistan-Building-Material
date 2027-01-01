@@ -118,7 +118,12 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
     (acc, it) => acc + (it.delivered_quantity !== undefined ? Number(it.delivered_quantity) : Number(it.quantity || 0)),
     0
   );
-  const totalRemainingDelivery = Math.max(0, totalPurchasedQty - totalDeliveredQty);
+  // D-12: returned units are not pending pickup (per item:
+  // quantity - returned - delivered, floored at 0).
+  const totalRemainingDelivery = (currentSale?.items || []).reduce((acc, it) => {
+    const delivered = it.delivered_quantity !== undefined ? Number(it.delivered_quantity) : Number(it.quantity || 0);
+    return acc + Math.max(0, Number(it.quantity || 0) - Number(it.returned_quantity || 0) - delivered);
+  }, 0);
 
   // A list-row sale (Sales Register Delivery/Manage) carries no items:
   // fetch the full invoice on open so delivery/returns/payment tabs
@@ -337,9 +342,11 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
             item.delivered_quantity !== undefined ? Number(item.delivered_quantity) : Number(item.quantity || 0);
           const targetTotal =
             deliveryMap[item.id!] !== undefined ? Number(deliveryMap[item.id!]) || 0 : alreadyDelivered;
+          // D-12: never deliver returned units; cap is quantity - returned.
+          const deliverableCap = Math.max(0, Number(item.quantity || 0) - Number(item.returned_quantity || 0));
           const increment = Math.max(
             0,
-            Math.min(item.quantity, targetTotal) - alreadyDelivered
+            Math.min(deliverableCap, targetTotal) - alreadyDelivered
           );
           return { sale_item_id: item.id!, delivered_quantity: increment };
         })
@@ -1151,7 +1158,7 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                         {currentSale.items?.map((item, idx) => {
                           const returned = item.returned_quantity || 0;
                           const delivered = item.delivered_quantity !== undefined ? item.delivered_quantity : item.quantity;
-                          const remaining = Math.max(0, item.quantity - delivered);
+                          const remaining = Math.max(0, item.quantity - returned - delivered);
 
                           return (
                             <tr key={idx} className="hover:bg-stone-50">
@@ -1408,10 +1415,15 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                       <tbody className="divide-y divide-stone-200">
                         {currentSale.items?.map((item) => {
                           const purchased = Number(item.quantity);
+                          const returnedQty = Number(item.returned_quantity || 0);
+                          // D-12: deliverable = purchased - returned; the
+                          // input may still show an already-delivered
+                          // quantity above that (delivered, then returned).
+                          const deliverable = Math.max(0, purchased - returnedQty);
                           const currentDeliveredVal = deliveryMap[item.id!] !== undefined 
                             ? Number(deliveryMap[item.id!]) 
                             : (item.delivered_quantity !== undefined ? Number(item.delivered_quantity) : purchased);
-                          const currentRemaining = Math.max(0, purchased - currentDeliveredVal);
+                          const currentRemaining = Math.max(0, deliverable - currentDeliveredVal);
 
                           return (
                             <tr key={item.id} className="hover:bg-stone-50/80">
@@ -1435,10 +1447,11 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                                   <input
                                     type="number"
                                     min={0}
-                                    max={purchased}
+                                    max={Math.max(deliverable, currentDeliveredVal)}
+                                    aria-label={`Delivered quantity for ${item.product_name || 'item'}`}
                                     value={currentDeliveredVal}
                                     onChange={(e) => {
-                                      const num = Math.max(0, Math.min(purchased, Number(e.target.value) || 0));
+                                      const num = Math.max(0, Math.min(Math.max(deliverable, currentDeliveredVal), Number(e.target.value) || 0));
                                       setDeliveryMap((prev) => ({
                                         ...prev,
                                         [item.id!]: num,
@@ -1452,12 +1465,12 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                                     onClick={() => {
                                       setDeliveryMap((prev) => ({
                                         ...prev,
-                                        [item.id!]: purchased,
+                                        [item.id!]: Math.max(deliverable, currentDeliveredVal),
                                       }));
                                     }}
                                     className="px-2 py-1 bg-stone-100 hover:bg-stone-200 text-[11px] font-bold text-stone-700 rounded border border-stone-200 whitespace-nowrap"
                                   >
-                                    All ({purchased})
+                                    All ({deliverable})
                                   </button>
                                 </div>
                               </td>

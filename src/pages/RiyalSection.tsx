@@ -2,15 +2,14 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertCircle, Ban, Coins } from 'lucide-react';
 import { apiRequest } from '../services/api';
 import { idempotencyKeyFor, IdempotencyRef } from '../utils/idempotency';
-import { karachiToday } from '../utils/format';
+import { formatMoneyTrim, formatRsTrim as rs, karachiToday } from '../utils/format';
 
 // Riyal received / sold + profit (migrations 043 + 049, ADMIN only).
 // Taken at Rs. 73, sold at Rs. 74: profit is the difference, locked
 // on the sale row at the pool moving-average cost when it was sold
 // (R-03), so a later receipt never restates it. List follows the
 // page date filter; balance/profit cards are all-time positions.
-const rs = (n: number) => `Rs. ${Number(n || 0).toLocaleString()}`;
-const sar = (n: number) => `${Number(n || 0).toLocaleString()} Riyal`;
+const sar = (n: number) => `${formatMoneyTrim(n)} Riyal`;
 // R-11: shop date is Asia/Karachi, not the device timezone.
 const todayKarachi = karachiToday;
 

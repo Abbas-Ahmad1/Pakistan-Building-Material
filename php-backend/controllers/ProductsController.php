@@ -248,12 +248,17 @@ class ProductsController
         $categoryId = $request->query('category_id');
         $status = $request->query('status');
         $stockStatus = $request->query('stock_status');
-        $requestedBranch = $request->query('branch_id');
-        if (!$isAdmin && $requestedBranch !== null && $requestedBranch !== '' && (int)$requestedBranch !== (int)$session['branchId']) {
+        // B-07: strict branch_id ('1abc'/array used to cast to 1).
+        [$branchOk, $requestedBranch] = InputValidation::branchId($request->query('branch_id'));
+        if (!$branchOk) {
+            Response::error('branch_id must be a valid branch number.', 422);
+            return;
+        }
+        if (!$isAdmin && $requestedBranch !== null && $requestedBranch !== (int)$session['branchId']) {
             Response::error('Forbidden: cashiers can only view their own branch.', 403);
             return;
         }
-        $branchId = $isAdmin ? (int)($requestedBranch ?: $session['branchId']) : (int)$session['branchId'];
+        $branchId = $isAdmin ? ($requestedBranch ?? (int)$session['branchId']) : (int)$session['branchId'];
         // Pagination (integration): limit/offset apply only when the
         // caller sends them. POS/catalog callers that send no limit
         // still receive the whole catalog, as before; paged callers
@@ -566,12 +571,17 @@ class ProductsController
         $session = Auth::requireAuth($request);
         $isAdmin = ($session['role'] ?? '') === 'ADMIN';
         $term = trim((string)$request->query('q', ''));
-        $requestedBranch = $request->query('branch_id');
-        if (!$isAdmin && $requestedBranch !== null && $requestedBranch !== '' && (int)$requestedBranch !== (int)$session['branchId']) {
+        // B-07: strict branch_id ('1abc'/array used to cast to 1).
+        [$branchOk, $requestedBranch] = InputValidation::branchId($request->query('branch_id'));
+        if (!$branchOk) {
+            Response::error('branch_id must be a valid branch number.', 422);
+            return;
+        }
+        if (!$isAdmin && $requestedBranch !== null && $requestedBranch !== (int)$session['branchId']) {
             Response::error('Forbidden: cashiers can only view their own branch.', 403);
             return;
         }
-        $branchId = $isAdmin ? (int)($requestedBranch ?: $session['branchId']) : (int)$session['branchId'];
+        $branchId = $isAdmin ? ($requestedBranch ?? (int)$session['branchId']) : (int)$session['branchId'];
 
         if ($term === '') {
             Response::success([]);
@@ -1691,7 +1701,12 @@ class ProductsController
         $session = Auth::requireAuth($request);
         Auth::requireAdmin($session);
         $id = (int)($params['id'] ?? 0);
-        $branchId = $request->query('branch_id');
+        // B-07: strict branch_id, 'all' keeps the unfiltered list.
+        [$branchOk, $branchId] = InputValidation::branchId($request->query('branch_id'), true);
+        if (!$branchOk) {
+            Response::error('branch_id must be a valid branch number or all.', 422);
+            return;
+        }
         $pdo = Database::getConnection();
 
         $query = "
@@ -1707,9 +1722,9 @@ class ProductsController
             WHERE ib.product_id = ?
         ";
         $bindings = [$id];
-        if ($branchId && $branchId !== 'all') {
+        if ($branchId !== null) {
             $query .= " AND ib.branch_id = ?";
-            $bindings[] = (int)$branchId;
+            $bindings[] = $branchId;
         }
         $query .= " ORDER BY ib.remaining_quantity > 0 DESC, ib.received_date DESC, ib.id DESC LIMIT 500";
 

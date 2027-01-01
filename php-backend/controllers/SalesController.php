@@ -10,6 +10,7 @@ use App\Core\Database;
 use App\Core\Request;
 use App\Core\Response;
 use App\Core\Idempotency;
+use App\Core\InputValidation;
 use App\Core\InvoiceHelper;
 use App\Core\Policy;
 use App\Core\Quantity;
@@ -83,7 +84,13 @@ class SalesController
         $dateFrom = $request->query('date_from');
         $dateTo = $request->query('date_to');
         $customerId = $request->query('customer_id');
-        $branchId = $request->query('branch_id');
+        // B-07: strict branch_id ('1abc' used to filter branch 1);
+        // 'all' keeps the ADMIN unfiltered list.
+        [$branchOk, $branchId] = InputValidation::branchId($request->query('branch_id'), true);
+        if (!$branchOk) {
+            Response::error('branch_id must be a valid branch number or all.', 422);
+            return;
+        }
         $limit = max(1, min(1000, (int)($request->query('limit', 100))));
         $offset = max(0, (int)($request->query('offset', 0)));
 
@@ -175,9 +182,9 @@ class SalesController
             // Cashiers only ever see their session branch.
             $where .= " AND s.branch_id = :branch_id";
             $bindings[':branch_id'] = (int)$session['branchId'];
-        } elseif ($branchId && $branchId !== 'all') {
+        } elseif ($branchId !== null) {
             $where .= " AND s.branch_id = :branch_id";
-            $bindings[':branch_id'] = (int)$branchId;
+            $bindings[':branch_id'] = $branchId;
         }
 
         if ($dateFrom) {
@@ -471,8 +478,13 @@ class SalesController
         // Sale branch is always the session branch. A conflicting body
         // branch_id is rejected rather than silently honoured.
         $branchId = (int)$session['branchId'];
-        $requestedBranchId = $request->body('branch_id');
-        if ($requestedBranchId !== null && (int)$requestedBranchId !== $branchId) {
+        // B-07: strict branch_id (an array used to cast to branch 1).
+        [$branchOk, $requestedBranchId] = InputValidation::branchId($request->body('branch_id'));
+        if (!$branchOk) {
+            Response::error('branch_id must be a valid branch number.', 422);
+            return;
+        }
+        if ($requestedBranchId !== null && $requestedBranchId !== $branchId) {
             Response::error('Sale branch must match your active branch. Switch branch first (ADMIN only).', 422);
             return;
         }

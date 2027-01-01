@@ -6,6 +6,7 @@ namespace App\Controllers;
 use App\Core\Auth;
 use App\Core\Database;
 use App\Core\Idempotency;
+use App\Core\InputValidation;
 use App\Core\Request;
 use App\Core\Response;
 use App\Core\SupplierPaymentException;
@@ -38,19 +39,13 @@ class SuppliersController
 
         $pdo = Database::getConnection();
 
-        $query = "
-            SELECT 
-                s.*,
-                (SELECT COUNT(*) FROM purchases WHERE supplier_id = s.id) as total_purchases_count,
-                (SELECT COUNT(*) FROM products WHERE supplier_id = s.id) as products_supplied_count
-            FROM suppliers s
-            WHERE 1=1
-        ";
-
+        // P-06: WHERE kept separate so the same filters drive both the
+        // page query and the `total` count below.
+        $where = " WHERE 1=1";
         $bindings = [];
 
         if ($search !== '') {
-            $query .= ' AND (' . SearchHelper::clause('s.name', ':search_1') . ' OR ' . SearchHelper::clause('s.company', ':search_2') . ' OR ' . SearchHelper::clause('s.phone', ':search_3') . ' OR ' . SearchHelper::clause('s.email', ':search_4') . ')';
+            $where .= ' AND (' . SearchHelper::clause('s.name', ':search_1') . ' OR ' . SearchHelper::clause('s.company', ':search_2') . ' OR ' . SearchHelper::clause('s.phone', ':search_3') . ' OR ' . SearchHelper::clause('s.email', ':search_4') . ')';
             $bindings[':search_1'] = SearchHelper::contains($search);
             $bindings[':search_2'] = SearchHelper::contains($search);
             $bindings[':search_3'] = SearchHelper::contains($search);
@@ -58,7 +53,7 @@ class SuppliersController
         }
 
         if (in_array((string)$request->query('has_payable', ''), ['true', '1'], true)) {
-            $query .= " AND s.payable_balance > 0";
+            $where .= " AND s.payable_balance > 0";
         }
 
         if ($status && $status !== 'all') {
@@ -68,11 +63,33 @@ class SuppliersController
                 self::invalidStatusError();
                 return;
             }
-            $query .= " AND s.status = :status";
+            $where .= " AND s.status = :status";
             $bindings[':status'] = $canonical;
         }
 
-        $query .= " ORDER BY s.payable_balance DESC, s.company ASC";
+        // P-06: optional paging, same contract as CustomersController:
+        // no limit sent = full list as before; `total` always reports
+        // the full filtered match count. LIMIT/OFFSET are clamped ints
+        // interpolated directly (PDO cannot bind them portably with
+        // emulated prepares off on MariaDB).
+        $countStmt = $pdo->prepare("SELECT COUNT(*) FROM suppliers s" . $where);
+        $countStmt->execute($bindings);
+        $total = (int)$countStmt->fetchColumn();
+
+        $query = "
+            SELECT
+                s.*,
+                (SELECT COUNT(*) FROM purchases WHERE supplier_id = s.id) as total_purchases_count,
+                (SELECT COUNT(*) FROM products WHERE supplier_id = s.id) as products_supplied_count
+            FROM suppliers s
+        " . $where . " ORDER BY s.payable_balance DESC, s.company ASC";
+
+        $rawLimit = $request->query('limit');
+        if ($rawLimit !== null && $rawLimit !== '') {
+            $limit = max(1, min(1000, (int)$rawLimit));
+            $offset = max(0, (int)$request->query('offset', 0));
+            $query .= " LIMIT {$limit} OFFSET {$offset}";
+        }
 
         $stmt = $pdo->prepare($query);
         $stmt->execute($bindings);
@@ -98,7 +115,7 @@ class SuppliersController
         ");
         $summary = $sumStmt->fetch(PDO::FETCH_ASSOC);
 
-        Response::success($suppliers, '', 200, ['summary' => $summary]);
+        Response::success($suppliers, '', 200, ['summary' => $summary, 'total' => $total]);
     }
 
     /**
@@ -172,25 +189,20 @@ class SuppliersController
         $session = Auth::requireAuth($request);
         Auth::requireAdmin($session);
 
-        // L-04: honour an Idempotency-Key when the caller sends one
-        // (same generic-record pattern as product create), so a retry
-        // replays the original supplier instead of duplicating it.
-        // Optional, not required: the current Suppliers screen does
-        // not send a key yet, and requiring one would break it.
-        $idempotencyKey = Idempotency::parseKey($request);
-        $idempotencyHash = $idempotencyKey !== null
-            ? Idempotency::requestHash(
-                ['scope' => 'supplier_create', 'user_id' => (int)$session['userId']],
-                $request->body()
-            )
-            : null;
-        if ($idempotencyKey !== null) {
-            $record = Idempotency::findRecord(
-                Database::getConnection(), 'supplier_create', $idempotencyKey, $idempotencyHash
-            );
-            if ($record !== null) {
-                Idempotency::replayRecord($record, 'Supplier already created. Returning the original supplier.');
-            }
+        // L-04/B-10: Idempotency-Key is REQUIRED (same
+        // generic-record pattern as product create; SuppliersView
+        // now sends a payload-bound key), so a retry replays the
+        // original supplier instead of duplicating it.
+        $idempotencyKey = Idempotency::requireKey($request, 'create a supplier');
+        $idempotencyHash = Idempotency::requestHash(
+            ['scope' => 'supplier_create', 'user_id' => (int)$session['userId']],
+            $request->body()
+        );
+        $record = Idempotency::findRecord(
+            Database::getConnection(), 'supplier_create', $idempotencyKey, $idempotencyHash
+        );
+        if ($record !== null) {
+            Idempotency::replayRecord($record, 'Supplier already created. Returning the original supplier.');
         }
 
         $name = trim((string)$request->body('name', ''));
@@ -227,9 +239,7 @@ class SuppliersController
         try {
             // Claim inside the create transaction: record, supplier
             // and audit commit or roll back together.
-            $idempotencyRecordId = $idempotencyKey !== null
-                ? Idempotency::claim($pdo, 'supplier_create', $idempotencyKey, $idempotencyHash, (int)$session['userId'])
-                : null;
+            $idempotencyRecordId = Idempotency::claim($pdo, 'supplier_create', $idempotencyKey, $idempotencyHash, (int)$session['userId']);
             $stmt = $pdo->prepare("
                 INSERT INTO suppliers (name, company, phone, email, address, payable_balance, total_purchases, status)
                 VALUES (?, ?, ?, ?, ?, 0, 0, ?)
@@ -240,13 +250,11 @@ class SuppliersController
             Auth::logAudit($session['userId'], 'CREATE_SUPPLIER', 'Suppliers', $id, "Added supplier: {$companyName}", $request->getClientIp());
 
             $resultPayload = ['id' => $id, 'name' => $displayName, 'company' => $companyName, 'status' => $status];
-            if ($idempotencyRecordId !== null) {
-                Idempotency::complete($pdo, $idempotencyRecordId, 'supplier', $id, $resultPayload);
-            }
+            Idempotency::complete($pdo, $idempotencyRecordId, 'supplier', $id, $resultPayload);
             Database::commit();
         } catch (\Throwable $e) {
             Database::rollBack();
-            if ($idempotencyKey !== null && Idempotency::isUniqueViolation($e)) {
+            if (Idempotency::isUniqueViolation($e)) {
                 $record = Idempotency::findRecord($pdo, 'supplier_create', $idempotencyKey, $idempotencyHash);
                 if ($record !== null) {
                     Idempotency::replayRecord($record, 'Supplier already created. Returning the original supplier.');
@@ -306,13 +314,22 @@ class SuppliersController
             return;
         }
 
+        // B-11: update + audit in ONE transaction (create already
+        // was); logAudit rethrows inside a transaction, so a
+        // failed audit rolls the update back.
         $update = $pdo->prepare("
             UPDATE suppliers SET name = ?, company = ?, phone = ?, email = ?, address = ?, status = ?
             WHERE id = ?
         ");
-        $update->execute([$name, $company, $phone, $email, $address, $status, $id]);
-
-        Auth::logAudit($session['userId'], 'UPDATE_SUPPLIER', 'Suppliers', $id, "Updated supplier: {$company}", $request->getClientIp());
+        Database::beginTransaction();
+        try {
+            $update->execute([$name, $company, $phone, $email, $address, $status, $id]);
+            Auth::logAudit($session['userId'], 'UPDATE_SUPPLIER', 'Suppliers', $id, "Updated supplier: {$company}", $request->getClientIp());
+            Database::commit();
+        } catch (\Throwable $e) {
+            Database::rollBack();
+            throw $e;
+        }
 
         Response::success(null, 'Supplier updated successfully');
     }
@@ -465,18 +482,10 @@ class SuppliersController
             return;
         }
         $isAdmin = (($session['role'] ?? '') === 'ADMIN');
-        $requestedBranch = $request->query('branch_id');
-        $branchScope = null;
-        if ($requestedBranch !== null && $requestedBranch !== '') {
-            if (!is_string($requestedBranch) && !is_int($requestedBranch)) {
-                Response::error('Branch ID must be a positive integer.', 422);
-                return;
-            }
-            $branchScope = (int)$requestedBranch;
-            if ($branchScope <= 0 || (string)$branchScope !== trim((string)$requestedBranch)) {
-                Response::error('Branch ID must be a positive integer.', 422);
-                return;
-            }
+        [$branchOk, $branchScope] = InputValidation::branchId($request->query('branch_id'));
+        if (!$branchOk) {
+            Response::error('Branch ID must be a positive integer.', 422);
+            return;
         }
         if (!$isAdmin) {
             $sessionBranchId = (int)($session['branchId'] ?? 0);

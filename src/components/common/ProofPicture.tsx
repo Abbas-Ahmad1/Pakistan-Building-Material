@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { TOKEN_KEY } from '../../services/api';
+import { apiFetchBlob } from '../../services/api';
 
 // Optional Hawala proof picture (migration 047), ADMIN only.
 // There is no public URL for a proof: the picture is fetched
@@ -20,12 +20,9 @@ export const ProofPicture: React.FC<{ endpoint: string; label?: string }> = ({
     let cancelled = false;
     (async () => {
       try {
-        const token = localStorage.getItem(TOKEN_KEY);
-        const res = await fetch(endpoint, {
-          headers: token ? { Authorization: `Bearer ${token}` } : {},
-        });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const blob = await res.blob();
+        // Through the shared API layer (base URL, auth, timeout,
+        // session-expiry) instead of a hand-rolled fetch (F-12).
+        const blob = await apiFetchBlob(endpoint);
         if (cancelled) return;
         objectUrl = URL.createObjectURL(blob);
         setUrl(objectUrl);

@@ -106,10 +106,14 @@ class ZakatController
         $bank = round(self::bankBalance($pdo), 2);
 
         // 4. Receivables: customer khata due + supplier advances.
-        $customerDue = (float)$pdo->query("
-            SELECT COALESCE(SUM(outstanding_balance), 0)
-            FROM customers WHERE outstanding_balance > 0
-        ")->fetchColumn();
+        // R-25: derived like every branch/all-branch balance
+        // (completed bill dues + opening remainders), not the
+        // stored outstanding_balance column.
+        $customerDue = (float)$pdo->query(
+            "SELECT COALESCE((SELECT SUM(due_amount) FROM sales WHERE status = 'COMPLETED'), 0)
+                  + COALESCE((SELECT SUM(remaining_amount) FROM customer_opening_receivables), 0)"
+        )->fetchColumn();
+        $customerDue = round(max(0.0, $customerDue), 2);
         $supplierAdvances = self::supplierAdvanceTotal($pdo);
         // BIZ-13: paint-card claim outstanding and a negative
         // hawala client balance (shop paid receivers from its own
@@ -128,10 +132,13 @@ class ZakatController
             + $generalUdhaar, 2);
 
         // 5. Liabilities: supplier payables + customer advances held.
-        $supplierPayables = (float)$pdo->query("
-            SELECT COALESCE(SUM(payable_balance), 0)
-            FROM suppliers WHERE payable_balance > 0
-        ")->fetchColumn();
+        // R-25: derived (purchase dues + opening remainders),
+        // same definition as dashboard/reports.
+        $supplierPayables = (float)$pdo->query(
+            "SELECT COALESCE((SELECT SUM(due_amount) FROM purchases), 0)
+                  + COALESCE((SELECT SUM(remaining_amount) FROM supplier_opening_payables), 0)"
+        )->fetchColumn();
+        $supplierPayables = round(max(0.0, $supplierPayables), 2);
         $customerAdvances = self::advanceTotal(
             $pdo, 'customer_payments', 'customer_payment_allocations', 'customer_id'
         );
@@ -187,6 +194,8 @@ class ZakatController
             'receivables'          => $receivables,
             'liabilities'          => $liabilities,
             // Breakdown.
+            'balances_basis'       => 'DERIVED_BILL_DUES_PLUS_OPENING_REMAINDERS',
+            'balances_basis_note'  => 'Customer receivables and supplier payables are derived current balances (bill dues plus opening remainders, all branches), the same definition as dashboard and reports — not the stored customer/supplier balance columns. Loading payable excludes future-dated bills.',
             'customer_receivables' => round($customerDue, 2),
             'supplier_advances'    => round($supplierAdvances, 2),
             'supplier_payables'    => round($supplierPayables, 2),
@@ -602,9 +611,13 @@ class ZakatController
     private static function loadingBalancePayable(PDO $pdo): float
     {
         try {
+            // R-20: capped at today, exactly like
+            // LoadingFeesController::totals — a future-dated
+            // bill's fee is not a liability yet.
             $billed = (float)$pdo->query(
                 "SELECT COALESCE(SUM(COALESCE(loading_fee, 0)), 0)
-                 FROM sales WHERE status <> 'VOID'"
+                 FROM sales WHERE status <> 'VOID'
+                   AND DATE(sale_date) <= CURDATE()"
             )->fetchColumn();
         } catch (\Throwable $e) {
             return 0.0;
@@ -613,7 +626,7 @@ class ZakatController
         try {
             $paid = (float)$pdo->query(
                 "SELECT COALESCE(SUM(amount), 0) FROM loading_fee_payments
-                 WHERE status = 'ACTIVE'"
+                 WHERE status = 'ACTIVE' AND payment_date <= CURDATE()"
             )->fetchColumn();
         } catch (\Throwable $e) {
             // Pre-036 database: no mazdoor payments recorded.

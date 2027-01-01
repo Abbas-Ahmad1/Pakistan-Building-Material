@@ -14,6 +14,41 @@ export const formatMoney = (amount: unknown): string => {
 export const formatRs = (amount: unknown): string => `Rs. ${formatMoney(amount)}`;
 
 /**
+ * Compact money label without forced decimals ("Rs. 1,234" /
+ * "Rs. 1,234.5"), for dense lists/cards that used local rs()/fmt()
+ * copies. Same grouping as formatMoney; paisa still show when present.
+ */
+export const formatRsTrim = (amount: unknown): string =>
+  `Rs. ${(Number(amount) || 0).toLocaleString('en-US', { maximumFractionDigits: 2 })}`;
+
+/** Compact money number without the Rs. prefix or forced decimals. */
+export const formatMoneyTrim = (amount: unknown): string =>
+  (Number(amount) || 0).toLocaleString('en-US', { maximumFractionDigits: 2 });
+
+/**
+ * Escape a value interpolated into print-window HTML strings, where
+ * React's own escaping does not apply (receipt/quotation/estimate).
+ */
+export const escapeHtml = (value: unknown): string =>
+  String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+
+/**
+ * Printed-document footer rule (Abbas, 2026-12-20): no "Thank you
+ * for your business!" on bills/quotations, even if an old settings
+ * value still contains it; the rest of the footer stays.
+ */
+export const cleanInvoiceFooter = (value?: string | null): string =>
+  (value || '')
+    .replace(/thank you for your business!?/gi, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+
+/**
  * Shop calendar date (Asia/Karachi) as YYYY-MM-DD, independent of the
  * device timezone (R-11): the backend dates every bill/expense/report
  * in Asia/Karachi, so a device set to another timezone must not

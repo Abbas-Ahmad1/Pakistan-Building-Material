@@ -581,10 +581,23 @@ class HawalaFormController
         $pdo = Database::getConnection(); if (!self::guard($pdo)) return;
         $id = InputValidation::positiveId($params['id'] ?? null);
         if ($id === null) { Response::error('Form link not found or already inactive.', 404); return; }
-        $stmt = $pdo->prepare("UPDATE hawala_form_links SET is_active = 0 WHERE id = ?");
-        $stmt->execute([$id]);
-        if ($stmt->rowCount() === 0) { Response::error('Form link not found or already inactive.', 404); return; }
-        Auth::logAudit((int)$session['userId'], 'DEACTIVATE', 'hawala_form_link', $id, null, $request->getClientIp());
+        // B-11: deactivate + audit in ONE transaction (create /
+        // approve already were); a failed audit rolls back.
+        Database::beginTransaction();
+        try {
+            $stmt = $pdo->prepare("UPDATE hawala_form_links SET is_active = 0 WHERE id = ? AND is_active = 1");
+            $stmt->execute([$id]);
+            if ($stmt->rowCount() === 0) {
+                Database::rollBack();
+                Response::error('Form link not found or already inactive.', 404);
+                return;
+            }
+            Auth::logAudit((int)$session['userId'], 'DEACTIVATE', 'hawala_form_link', $id, null, $request->getClientIp());
+            Database::commit();
+        } catch (\Throwable $e) {
+            if ($pdo->inTransaction()) Database::rollBack();
+            throw $e;
+        }
         Response::success(null, 'Form link deactivated.');
     }
 
@@ -605,7 +618,7 @@ class HawalaFormController
         // a bcrypt PIN verify, and valid-PIN calls can create
         // pending rows, so total volume per IP is capped before
         // any of that work, successes included. Generous for the
-        // one assistant (50 accepted/day/link) and shared NATs;
+        // one assistant (50 accepted/day across all links) and shared NATs;
         // fail-closed like the other public auth buckets.
         if (!RateLimiter::hit('hawala-form-submit:' . $request->getClientIp(),
                 RateLimiter::limitFromEnv('RATE_LIMIT_HAWALA_FORM_PER_MINUTE', 30), 60, true)) {
@@ -838,13 +851,21 @@ class HawalaFormController
         $storedProofFilename = null;
         Database::beginTransaction();
         try {
-            // Lock the link row: serializes submits for this link so
-            // dedupe recheck + daily-cap count + insert are atomic
-            // against concurrent double-taps, and rechecks the link
-            // is still active at insert time.
-            $ls = $pdo->prepare("SELECT id, branch_id, is_active FROM hawala_form_links WHERE id = ? FOR UPDATE");
-            $ls->execute([(int)$link['id']]);
-            $locked = $ls->fetch(PDO::FETCH_ASSOC);
+            // Lock ALL link rows in id order: the daily cap is
+            // across every link (R-21), so submits on different
+            // links must serialize against each other too, in a
+            // consistent order that cannot deadlock. Also
+            // rechecks this link is still active at insert time.
+            $ls = $pdo->query(
+                "SELECT id, branch_id, is_active FROM hawala_form_links ORDER BY id ASC FOR UPDATE"
+            );
+            $locked = null;
+            foreach ($ls->fetchAll(PDO::FETCH_ASSOC) as $linkRow) {
+                if ((int)$linkRow['id'] === (int)$link['id']) {
+                    $locked = $linkRow;
+                    break;
+                }
+            }
             if (!$locked || !(int)$locked['is_active']) {
                 Database::rollBack();
                 Response::error('This form link is not active. Please contact the shop.', 404); return;
@@ -858,12 +879,18 @@ class HawalaFormController
                     self::duplicateResponse($existing); return;
                 }
             }
-            // Daily cap: 50 valid accepted entries per link per day
-            // (database date, matching created_at). Counted from
-            // the requests table itself, not a rate-limit bucket,
-            // so only real entries count.
-            $cs = $pdo->prepare("SELECT COUNT(*) FROM hawala_requests WHERE link_id = ? AND DATE(created_at) = CURDATE()");
-            $cs->execute([(int)$link['id']]);
+            // R-21 daily cap: 50 valid entries per day across ALL
+            // form links (database date, matching created_at) —
+            // regenerating a link must not reset the assistant's
+            // allowance. REJECTED requests do not count (the shop
+            // turned them away; they were never accepted work),
+            // PENDING/APPROVED do. Counted from the requests
+            // table itself, not a rate-limit bucket.
+            $cs = $pdo->query(
+                "SELECT COUNT(*) FROM hawala_requests
+                 WHERE DATE(created_at) = CURDATE()
+                   AND UPPER(status) <> 'REJECTED'"
+            );
             if ((int)$cs->fetchColumn() >= 50) {
                 Database::rollBack();
                 Response::error('Daily limit reached for this form. Please contact the shop.', 429); return;
@@ -1033,6 +1060,7 @@ class HawalaFormController
         if ($id === null) { Response::error('Request not found.', 404); return; }
         $orderId = 0;
         $riyalAuto = null;
+        $riyalAutoWarning = null;
         Database::beginTransaction();
         try {
             $stmt = $pdo->prepare("SELECT * FROM hawala_requests WHERE id = ? FOR UPDATE");
@@ -1101,6 +1129,14 @@ class HawalaFormController
             if ($riyalTotal <= 0 && $riyalRate > 0) {
                 $riyalTotal = round($total / $riyalRate, 2);
             }
+            // R-21: a skipped auto-Riyal entry must warn loudly —
+            // approval succeeding silently without the Riyal
+            // receipt understates Riyal held until someone notices.
+            if ($riyalTotal <= 0 || $riyalRate <= 0) {
+                $riyalAutoWarning = 'Riyal was NOT recorded as received: this request has no Riyal amount/rate proof. Record the Riyal receipt manually in the Riyal section.';
+            } elseif (!self::riyalTableExists($pdo)) {
+                $riyalAutoWarning = 'Riyal was NOT recorded as received: the Riyal module is not set up on this server yet (migration 043). Record the Riyal receipt manually once it is set up.';
+            }
             if ($riyalTotal > 0 && $riyalRate > 0 && self::riyalTableExists($pdo)) {
                 $autoKey = 'hawala-form-request-' . $id;
                 $autoNote = 'Auto — form request #' . $id . ' (order #' . $orderId . ')';
@@ -1145,6 +1181,9 @@ class HawalaFormController
                         'source_request_id' => $id,
                         'source_order_id' => $orderId,
                     ];
+                    if (strtoupper((string)($autoRow['status'] ?? '')) === 'VOID') {
+                        $riyalAutoWarning = 'Riyal was NOT recorded as received: the earlier auto Riyal entry for this request was voided. Record the Riyal receipt manually in the Riyal section if the Riyal was actually received.';
+                    }
                     if ($autoStmt->rowCount() > 0) {
                         Auth::logAudit((int)$session['userId'], 'CREATE_RIYAL_RECEIVED', 'Wadi-AL-Maidan Group', (int)$autoRow['id'],
                             'Auto received ' . number_format($riyalTotal, 2) . ' Riyal at Rs. '
@@ -1152,6 +1191,8 @@ class HawalaFormController
                             . ' (form request #' . $id . ', order #' . $orderId . ')',
                             $request->getClientIp());
                     }
+                } else {
+                    $riyalAutoWarning = 'Riyal was NOT recorded as received: the auto entry could not be created. Record the Riyal receipt manually in the Riyal section.';
                 }
             }
             // Audit inside the transaction (M-06): logAudit rethrows
@@ -1162,12 +1203,14 @@ class HawalaFormController
         } catch (\Throwable $e) { if ($pdo->inTransaction()) Database::rollBack(); throw $e; }
         Response::success(
             ['request_id'=>$id,'order_id'=>$orderId,'riyal_auto'=>$riyalAuto,
+             'riyal_auto_warning'=>$riyalAutoWarning,
              'payment_method'=>$orderPaymentMethod ?? 'CASH',
              'payment_account_number'=>$orderPaymentAccount ?? null,
              'has_proof'=>$orderHasProof ?? false],
-            $riyalAuto
+            ($riyalAuto && $riyalAutoWarning === null)
                 ? 'Request approved. Wadi-AL-Maidan Group order created and ' . number_format($riyalAuto['riyal_amount'], 2) . ' Riyal recorded as received.'
                 : 'Request approved. Wadi-AL-Maidan Group order created.'
+                    . ($riyalAutoWarning !== null ? ' WARNING: ' . $riyalAutoWarning : '')
         );
     }
 
@@ -1216,10 +1259,23 @@ class HawalaFormController
         $reason = InputValidation::text($request, 'reason', 255);
         if ($reason === null) { Response::error('Reject reason must be text of at most 255 characters.', 422); return; }
         $reason = $reason ?: null;
-        $stmt = $pdo->prepare("UPDATE hawala_requests SET status='REJECTED', reviewed_by=?, reviewed_at=NOW(), reject_reason=? WHERE id=? AND status='PENDING' COLLATE utf8mb4_unicode_ci");
-        $stmt->execute([(int)$session['userId'], $reason, $id]);
-        if ($stmt->rowCount() === 0) { Response::error('Request not found or already reviewed.', 409); return; }
-        Auth::logAudit((int)$session['userId'], 'REJECT', 'hawala_request', $id, $reason, $request->getClientIp());
+        // B-11: reject + audit in ONE transaction; a failed
+        // audit rolls the rejection back to PENDING.
+        Database::beginTransaction();
+        try {
+            $stmt = $pdo->prepare("UPDATE hawala_requests SET status='REJECTED', reviewed_by=?, reviewed_at=NOW(), reject_reason=? WHERE id=? AND status='PENDING' COLLATE utf8mb4_unicode_ci");
+            $stmt->execute([(int)$session['userId'], $reason, $id]);
+            if ($stmt->rowCount() === 0) {
+                Database::rollBack();
+                Response::error('Request not found or already reviewed.', 409);
+                return;
+            }
+            Auth::logAudit((int)$session['userId'], 'REJECT', 'hawala_request', $id, $reason, $request->getClientIp());
+            Database::commit();
+        } catch (\Throwable $e) {
+            if ($pdo->inTransaction()) Database::rollBack();
+            throw $e;
+        }
         Response::success(null, 'Request rejected.');
     }
 }

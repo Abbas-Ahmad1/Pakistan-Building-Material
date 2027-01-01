@@ -70,7 +70,7 @@ export const ExpensesView: React.FC = () => {
   const expenseIdempotencyRef = useRef<IdempotencyRef>(null);
 
   const expensesSeqRef = useRef(0);
-  const fetchExpenses = async (append = false) => {
+  const fetchExpenses = async (append = false, keepLoaded = false) => {
     const seq = ++expensesSeqRef.current;
     if (append) setIsLoadingMore(true); else setIsLoading(true);
     try {
@@ -78,7 +78,10 @@ export const ExpensesView: React.FC = () => {
       // plus branch_id (ADMIN filter; cashiers are forced to their own
       // branch server-side). Changing any filter refetches page 1 (the
       // effect below), and total + summary reflect the filters.
-      let url = `/api/expenses?search=${encodeURIComponent(search)}&limit=${PAGE_SIZE}&offset=${append ? expenses.length : 0}`;
+    // F-19: a refresh (not a filter change) keeps the rows already
+    // loaded via Load More instead of snapping back to page 1.
+      const limit = append ? PAGE_SIZE : keepLoaded ? Math.min(500, Math.max(PAGE_SIZE, expenses.length)) : PAGE_SIZE;
+      let url = `/api/expenses?search=${encodeURIComponent(search)}&limit=${limit}&offset=${append ? expenses.length : 0}`;
       if (isAdmin && selectedBranch !== 'all') url += `&branch_id=${encodeURIComponent(selectedBranch)}`;
       if (selectedCategory !== 'all') url += `&category=${encodeURIComponent(selectedCategory)}`;
       if (selectedMethod !== 'all') url += `&payment_method=${encodeURIComponent(selectedMethod)}`;
@@ -94,7 +97,7 @@ export const ExpensesView: React.FC = () => {
         setExpenses(merged);
         const total = res.total !== undefined && res.total !== null ? Number(res.total) : null;
         setTotalCount(total);
-        setHasMore(total !== null ? merged.length < total : res.data.length >= PAGE_SIZE && merged.length > (append ? expenses.length : 0));
+        setHasMore(total !== null ? merged.length < total : res.data.length >= limit && merged.length > (append ? expenses.length : 0));
         if (res.summary) {
           setSummary(res.summary);
         }
@@ -225,7 +228,7 @@ export const ExpensesView: React.FC = () => {
           description: '',
           drawer_bypass_reason: '',
         });
-        fetchExpenses();
+        fetchExpenses(false, true);
         fetchCategories();
       } else {
         setErrorMessage(res.message || 'Failed to record expense.');
@@ -243,7 +246,7 @@ export const ExpensesView: React.FC = () => {
       const res = await apiRequest(`/api/expenses/${id}`, { method: 'DELETE' });
       if (res.success) {
         setPageError(null);
-        fetchExpenses();
+        fetchExpenses(false, true);
       } else {
         setPageError(res.message || 'Failed to void expense.');
       }
@@ -304,7 +307,7 @@ export const ExpensesView: React.FC = () => {
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
         <div className="p-4 bg-white rounded-xl border border-stone-200 shadow-xs">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-bold text-stone-500 uppercase tracking-wider">Recorded (Branch Scope)</span>
+            <span className="text-xs font-bold text-stone-500 uppercase tracking-wider">Net Recorded (Branch Scope)</span>
             <Wallet className="w-4 h-4 text-amber-600" />
           </div>
           <div className="mt-2 text-2xl font-black text-stone-900">
@@ -317,6 +320,7 @@ export const ExpensesView: React.FC = () => {
                 : `Cumulative for ${branches.find((b) => String(b.id) === selectedBranch)?.name || 'the selected branch'}`
               : 'Cumulative for your branch'}
             {selectedMethod !== 'all' ? ` · ${selectedMethod} payments only` : ''}
+            {' · VOID expenses reverse on the void date, so this can differ from the listed rows sum'}
           </span>
         </div>
 

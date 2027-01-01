@@ -72,25 +72,36 @@ export const Products: React.FC = () => {
     const [catRes, supRes] = await Promise.all([
       apiRequest<Category[]>('/api/categories'),
       isAdmin
-        ? apiRequest<Supplier[]>('/api/suppliers')
+        ? apiRequest<Supplier[]>('/api/suppliers?limit=1000')
         : Promise.resolve({ success: false, data: undefined }),
     ]);
 
     if (catRes.success && catRes.data) setCategories(catRes.data);
     else setAlertMessage({ type: 'error', text: catRes.message || 'Categories could not be loaded.' });
     if (isAdmin) {
-      if (supRes.success && supRes.data) setSuppliers(supRes.data);
-      else setAlertMessage({ type: 'error', text: (supRes as any).message || 'Suppliers could not be loaded.' });
+      if (supRes.success && supRes.data) {
+        setSuppliers(supRes.data);
+        // F-18: bounded picker load must never truncate silently.
+        const supTotal = (supRes as any).total !== undefined && (supRes as any).total !== null
+          ? Number((supRes as any).total) : null;
+        if (supTotal !== null && supTotal > supRes.data.length) {
+          setAlertMessage({
+            type: 'error',
+            text: `Supplier list shows the first ${supRes.data.length} of ${supTotal} suppliers — a supplier beyond that will not appear in the dropdown.`,
+          });
+        }
+      } else setAlertMessage({ type: 'error', text: (supRes as any).message || 'Suppliers could not be loaded.' });
     }
   };
 
   // Load products list with current filters
   const productsSeqRef = useRef(0);
-  const fetchProducts = async (append = false) => {
+  const fetchProducts = async (append = false, keepLoaded = false) => {
     const seq = ++productsSeqRef.current;
     if (append) setIsLoadingMore(true); else setIsLoading(true);
     const params = new URLSearchParams({
-      limit: String(PAGE_SIZE),
+      // F-19: refresh keeps Load-More rows; filter/search resets.
+      limit: String(append ? PAGE_SIZE : keepLoaded ? Math.min(500, Math.max(PAGE_SIZE, products.length)) : PAGE_SIZE),
       offset: String(append ? products.length : 0),
     });
     if (search.trim()) params.set('search', search.trim());
@@ -153,7 +164,7 @@ export const Products: React.FC = () => {
       setAlertMessage({ type: 'success', text: next ? `"${product.name}" is now shown on the public storefront.` : `"${product.name}" is now POS only (hidden from storefront).` });
     } else if (res.http_status === 409) {
       setAlertMessage({ type: 'error', text: res.message || `"${product.name}" was changed by someone else. The list has been refreshed; please try again.` });
-      fetchProducts();
+      fetchProducts(false, true);
     } else {
       setAlertMessage({ type: 'error', text: res.message || 'Storefront visibility could not be changed.' });
     }
@@ -167,7 +178,7 @@ export const Products: React.FC = () => {
     const res = await apiRequest(`/api/products/${product.id}`, { method: 'DELETE' });
     if (res.success) {
       setAlertMessage({ type: 'success', text: res.message || 'Product removed successfully.' });
-      fetchProducts();
+      fetchProducts(false, true);
     } else {
       setAlertMessage({ type: 'error', text: res.message || 'Failed to remove product.' });
     }
@@ -189,7 +200,7 @@ export const Products: React.FC = () => {
         <div className="flex items-center space-x-2.5">
           <button
             type="button"
-            onClick={() => fetchProducts()}
+            onClick={() => fetchProducts(false, true)}
             title="Refresh list"
             className="p-2 bg-white border border-stone-200 text-stone-600 hover:text-stone-900 rounded-lg hover:bg-stone-100 transition-colors shadow-xs"
            aria-label="Refresh list">
@@ -394,6 +405,8 @@ export const Products: React.FC = () => {
                               <img
                                 src={p.image_url}
                                 alt={p.name}
+                                loading="lazy"
+                                decoding="async"
                                 className="w-full h-full object-cover"
                                 referrerPolicy="no-referrer"
                                 onError={(e) => {
@@ -632,7 +645,7 @@ export const Products: React.FC = () => {
         isOpen={isFormOpen}
         onClose={() => setIsFormOpen(false)}
         onSuccess={() => {
-          fetchProducts();
+          fetchProducts(false, true);
           fetchMetadata();
           setAlertMessage({
             type: 'success',
@@ -642,7 +655,7 @@ export const Products: React.FC = () => {
         onReload={() => {
           // S-04 409 reload: refresh to the latest values; the
           // save did NOT happen, so no success message.
-          fetchProducts();
+          fetchProducts(false, true);
           fetchMetadata();
         }}
         productToEdit={productToEdit}
@@ -674,7 +687,7 @@ export const Products: React.FC = () => {
           setAdjustProduct(null);
         }}
         onSuccess={() => {
-          fetchProducts();
+          fetchProducts(false, true);
           setAlertMessage({ type: 'success', text: 'Stock level updated in database ledger.' });
         }}
         product={adjustProduct}
@@ -696,7 +709,7 @@ export const Products: React.FC = () => {
         isOpen={isBulkPriceOpen}
         onClose={() => setIsBulkPriceOpen(false)}
         onSuccess={(count) => {
-          fetchProducts();
+          fetchProducts(false, true);
           setAlertMessage({
             type: 'success',
             text: `Successfully updated retail prices for ${count} product(s). All shifts logged to audit trail.`,

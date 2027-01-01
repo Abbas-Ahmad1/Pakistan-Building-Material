@@ -302,6 +302,11 @@ class PasskeyController
             WebAuthn::verifyClientData($clientDataJson, 'webauthn.create', $challenge, $origin);
             $verified = WebAuthn::verifyRegistration($attestationObject, $rpId);
             $credentialId = WebAuthn::base64UrlEncode($verified['credential_id']);
+            // D-08: defence in depth beside WebAuthn's raw-length
+            // cap — the stored/looked-up form must fit VARCHAR(512).
+            if (strlen($credentialId) > 512) {
+                throw new \InvalidArgumentException('Credential id too long');
+            }
 
             // The id the browser reported must be the attested one.
             $reportedId = (string)$request->stringBody('credential_id', '');

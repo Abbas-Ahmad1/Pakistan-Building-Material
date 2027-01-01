@@ -5,6 +5,7 @@ namespace App\Controllers;
 
 use App\Core\Auth;
 use App\Core\Database;
+use App\Core\InputValidation;
 use App\Core\InventoryBatchHelper;
 use App\Core\Policy;
 use App\Core\Request;
@@ -26,23 +27,23 @@ class DashboardController
         // R-10: branch_id is validated, never cast ('2abc' used
         // to scope to branch 2, 'abc' to branch 0 / empty cards).
         $scopeBranchId = null;
-        $requestedBranch = $request->query('branch_id');
-        if ($requestedBranch !== null && $requestedBranch !== ''
-            && $requestedBranch !== 'all') {
-            if (!is_scalar($requestedBranch)
-                || !preg_match('/^\d+$/', trim((string)$requestedBranch))
-                || (int)$requestedBranch <= 0) {
-                Response::error('branch_id must be a valid branch id, or all.', 422);
-                return;
-            }
+        // B-07: shared strict parser (also rejects huge digit
+        // strings that saturated the old (int) cast).
+        [$branchOk, $requestedBranch] = InputValidation::branchId($request->query('branch_id'), true);
+        if (!$branchOk) {
+            Response::error('branch_id must be a valid branch id, or all.', 422);
+            return;
+        }
+        if ($requestedBranch !== null) {
             if ($isCashier
-                && (int)$requestedBranch !== (int)$session['branchId']) {
+                && $requestedBranch !== (int)$session['branchId']) {
                 Response::error('Forbidden: cashiers can only view their own branch.', 403);
                 return;
             }
-            $scopeBranchId = (int)$requestedBranch;
+            $scopeBranchId = $requestedBranch;
         } elseif ($isCashier) {
-            if ($requestedBranch === 'all') {
+            if (is_string($request->query('branch_id'))
+                && strtolower(trim($request->query('branch_id'))) === 'all') {
                 Response::error('Forbidden: cashiers can only view their own branch.', 403);
                 return;
             }
@@ -355,15 +356,22 @@ class DashboardController
             ");
             $supStmt->execute([$scopeBranchId, $scopeBranchId, $scopeBranchId, $scopeBranchId]);
         } else {
+            // R-25: all-branches balances use the same derived
+            // formula as one branch (bill dues + opening
+            // remainders incl. legacy NULL-branch rows), not the
+            // stored balance columns, so all-branch equals the
+            // sum of branches by construction.
             $custStmt = $pdo->query("
-                SELECT COUNT(*) as totalCustomers,
-                    COALESCE(SUM(outstanding_balance), 0) as customerOutstandingBalance
-                FROM customers
+                SELECT (SELECT COUNT(*) FROM customers) as totalCustomers,
+                    COALESCE((SELECT SUM(due_amount) FROM sales WHERE status = 'COMPLETED'), 0)
+                    + COALESCE((SELECT SUM(remaining_amount) FROM customer_opening_receivables), 0)
+                    as customerOutstandingBalance
             ");
             $supStmt = $pdo->query("
-                SELECT COUNT(*) as totalSuppliers,
-                    COALESCE(SUM(payable_balance), 0) as supplierPayableBalance
-                FROM suppliers
+                SELECT (SELECT COUNT(*) FROM suppliers) as totalSuppliers,
+                    COALESCE((SELECT SUM(due_amount) FROM purchases), 0)
+                    + COALESCE((SELECT SUM(remaining_amount) FROM supplier_opening_payables), 0)
+                    as supplierPayableBalance
             ");
         }
         $customerRow = $custStmt->fetch(PDO::FETCH_ASSOC);

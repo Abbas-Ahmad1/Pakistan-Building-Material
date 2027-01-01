@@ -55,12 +55,17 @@ class InventoryController
     {
         $session = Auth::requireAuth($request);
         $isAdmin = ($session['role'] ?? '') === 'ADMIN';
-        $requestedBranch = $request->query('branch_id');
-        if (!$isAdmin && $requestedBranch !== null && $requestedBranch !== '' && (int)$requestedBranch !== (int)$session['branchId']) {
+        // B-07: strict branch_id ('1abc'/array used to cast to 1).
+        [$branchOk, $requestedBranch] = InputValidation::branchId($request->query('branch_id'));
+        if (!$branchOk) {
+            Response::error('branch_id must be a valid branch number.', 422);
+            return;
+        }
+        if (!$isAdmin && $requestedBranch !== null && $requestedBranch !== (int)$session['branchId']) {
             Response::error('Forbidden: cashiers can only view their own branch.', 403);
             return;
         }
-        $branchId = $isAdmin ? (int)($requestedBranch ?: $session['branchId']) : (int)$session['branchId'];
+        $branchId = $isAdmin ? ($requestedBranch ?? (int)$session['branchId']) : (int)$session['branchId'];
 
         $pdo = Database::getConnection();
 
@@ -94,8 +99,23 @@ class InventoryController
         $potentialProfit = $isAdmin ? round($retailVal - $costVal, 2) : 0.0;
         $marginPct = ($isAdmin && $retailVal > 0) ? round(($potentialProfit / $retailVal) * 100, 2) : 0.00;
 
+        // S-26/S-27: name the scope and basis in the payload so
+        // no screen has to guess: counts/units below cover
+        // ACTIVE products in this one branch only, while the
+        // valuation totals include inactive/discontinued stock
+        // and are batch-FIFO (capped at branch stock), not
+        // current purchase/selling price x units.
+        $branchNameStmt = $pdo->prepare('SELECT name FROM branches WHERE id = ?');
+        $branchNameStmt->execute([$branchId]);
+        $branchName = $branchNameStmt->fetchColumn();
+
         Response::success([
             'branch_id'          => $branchId,
+            'branch_name'        => $branchName === false ? null : (string)$branchName,
+            'kpi_scope'          => 'single_branch',
+            'counts_scope'       => 'active_products_only',
+            'valuation_scope'    => 'all_stock_including_non_active',
+            'valuation_basis'    => 'batch_fifo_capped_at_branch_stock_legacy_at_product_prices',
             'total_products'     => (int)$summary['total_products'],
             // Alias: inventory KPI card reads total_items.
             'total_items'        => (int)$summary['total_products'],
@@ -129,7 +149,12 @@ class InventoryController
 
         $productId = $request->query('product_id');
         $type = $request->query('transaction_type');
-        $branchId = $request->query('branch_id');
+        // B-07: strict branch_id, 'all' keeps the unfiltered list.
+        [$branchOk, $branchId] = InputValidation::branchId($request->query('branch_id'), true);
+        if (!$branchOk) {
+            Response::error('branch_id must be a valid branch number or all.', 422);
+            return;
+        }
         $dateFrom = $request->query('date_from');
         $dateTo = $request->query('date_to');
         $limit = max(1, min(1000, (int)($request->query('limit', 100))));
@@ -165,9 +190,9 @@ class InventoryController
             $bindings[':tx_type'] = $type;
         }
 
-        if ($branchId && $branchId !== 'all') {
+        if ($branchId !== null) {
             $where .= " AND it.branch_id = :b_id";
-            $bindings[':b_id'] = (int)$branchId;
+            $bindings[':b_id'] = $branchId;
         }
 
         if ($dateFrom) {

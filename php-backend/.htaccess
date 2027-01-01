@@ -102,3 +102,10 @@ Options -Indexes
 
 # Set default UTF-8 charset
 AddDefaultCharset UTF-8
+
+# P-09 gzip the API's JSON responses (list endpoints are the largest
+# payloads on slow connections). Guarded: hosts without mod_deflate
+# (or LiteSpeed, which compresses itself) ignore this block.
+<IfModule mod_deflate.c>
+    AddOutputFilterByType DEFLATE application/json text/html text/plain
+</IfModule>

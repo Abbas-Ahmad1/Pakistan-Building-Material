@@ -10,7 +10,7 @@ import {
 import { apiRequest } from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import { idempotencyKeyFor, IdempotencyRef } from '../utils/idempotency';
-import { karachiToday } from '../utils/format';
+import { formatRsTrim as rs, karachiToday } from '../utils/format';
 
 // Loading / Unloading: the customer pays the loading fee on the
 // bill, but the money belongs to the mazdoor. The shop holds it as
@@ -24,6 +24,7 @@ interface Summary {
   paid_month: number;
   paid_total: number;
   balance_payable: number;
+  future_billed_excluded?: number;
 }
 
 interface FeeEntry {
@@ -46,7 +47,6 @@ interface MazdoorPayment {
   paid_by_name?: string | null;
 }
 
-const rs = (n: number) => `Rs. ${Number(n || 0).toLocaleString()}`;
 // R-11: shop date is Asia/Karachi, not the device timezone.
 const todayKarachi = karachiToday;
 
@@ -360,8 +360,11 @@ export const LoadingFeesView: React.FC = () => {
         ))}
       </div>
       <p className="text-[11px] text-stone-500">
-        Total billed {rs(summary.billed_total)} · Total paid to mazdoor {rs(summary.paid_total)} ·
+        Total billed up to today {rs(summary.billed_total)} · Total paid to mazdoor {rs(summary.paid_total)} ·
         This month paid {rs(summary.paid_month)}
+        {Number(summary.future_billed_excluded || 0) > 0
+          ? ` · Future-dated bills' loading fee ${rs(Number(summary.future_billed_excluded))} is not payable yet and is excluded above`
+          : ''}
       </p>
 
       {/* Pay mazdoor */}

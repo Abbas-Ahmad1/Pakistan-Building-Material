@@ -63,26 +63,17 @@ try {
     $migrator = new Migrator($pdo, __DIR__ . '/migrations');
 
     $action = $argv[1] ?? '--run';
+    // D-05: an unknown action must never fall through to running
+    // migrations, and every failure path exits non-zero so cron /
+    // CI / shell scripts can tell success from failure (the run
+    // path used to print [ERROR] and still exit 0).
+    if (!in_array($action, ['--run', 'run', '--status', 'status'], true)) {
+        fwrite(STDERR, "Usage: php migrate_schema.php [--run|--status]\n");
+        exit(2);
+    }
 
     if ($action === '--status' || $action === 'status') {
         $status = $migrator->getStatus();
-        // BE-10/SEC-11: audit any CLI run that applied something.
-    if (!empty($results['applied'])) {
-        try {
-            $pdo->prepare(
-                'INSERT INTO audit_logs (user_id, action, module, record_id, details, ip_address)
-                 VALUES (NULL, ?, ?, NULL, ?, ?)'
-            )->execute([
-                'MIGRATION_RUN',
-                'System',
-                'Applied ' . count($results['applied']) . ' migrations via migrate_schema.php (CLI): '
-                    . implode(', ', $results['applied']),
-                '127.0.0.1',
-            ]);
-        } catch (\Throwable $ignored) {
-        }
-    }
-
     echo "==================================================\n";
         echo "DATABASE MIGRATION STATUS\n";
         echo "==================================================\n";
@@ -117,7 +108,13 @@ try {
         foreach ($status['warnings'] ?? [] as $warning) {
             echo "  [WARNING] {$warning}\n";
         }
-        exit(0);
+        // D-05: pending migrations are information (exit 0); a
+        // wrong-shape schema, drifted file or missing applied
+        // file is a failure the caller must not miss.
+        $statusOk = ($status['schema_ok'] ?? true)
+            && empty($status['drifted'])
+            && empty($status['missing_files']);
+        exit($statusOk ? 0 : 1);
     }
 
     // Run pending migrations
@@ -149,6 +146,13 @@ try {
     foreach ($results['warnings'] ?? [] as $warn) {
         echo "[WARNING] " . $warn . "\n";
         }
+    // D-05: migration errors or post-run schema mismatches are a
+    // failed run, however many files applied before them.
+    if (!empty($results['errors']) || !empty($results['schema_mismatches'])) {
+        echo "[FAILED] Migration run did not complete cleanly. Fix the cause above and run it again.\n";
+        exit(1);
+    }
+    exit(0);
 
 } catch (PDOException $e) {
     echo "[FATAL PDO ERROR]: " . $e->getMessage() . "

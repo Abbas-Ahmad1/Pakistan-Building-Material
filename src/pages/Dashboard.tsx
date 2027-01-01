@@ -1,10 +1,15 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, Suspense, lazy } from 'react';
 import { useAuth } from '../context/AuthContext';
 import { useSettings } from '../context/SettingsContext';
 import { apiRequest } from '../services/api';
 import { Branch, DashboardMetrics } from '../types';
 import { StatCard } from '../components/dashboard/StatCard';
-import { SalesChart } from '../components/dashboard/SalesChart';
+// P-08: SalesChart is the only recharts consumer; lazy-load it so the
+// chart library is a separate chunk fetched with the dashboard chart,
+// not part of the dashboard screen's own bundle.
+const SalesChart = lazy(() =>
+  import('../components/dashboard/SalesChart').then((m) => ({ default: m.SalesChart }))
+);
 import { LowStockAlert } from '../components/dashboard/LowStockAlert';
 import {
   DollarSign,
@@ -271,7 +276,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ onNavigate }) => {
           <StatCard
             title="Total Inventory (Cost)"
             value={formatCurrency(metrics?.totalInventoryCostValue || 0)}
-            subtitle={`Retail value: ${formatCurrency(metrics?.totalInventoryRetailValue || 0)}${
+            subtitle={`${isAdmin && selectedBranch === 'all' ? 'All branches' : 'Selected branch'} · batch FIFO cost capped at branch stock · Retail value: ${formatCurrency(metrics?.totalInventoryRetailValue || 0)}${
               (metrics as any)?.nonActiveInventoryCostValue > 0
                 ? ` · incl. inactive/discontinued ${formatCurrency((metrics as any).nonActiveInventoryCostValue)}`
                 : ''
@@ -375,12 +380,20 @@ export const Dashboard: React.FC<DashboardProps> = ({ onNavigate }) => {
       {/* Row 3: Interactive Recharts Sales Trend & Low Stock Alerts */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         <div className="lg:col-span-2">
-          <SalesChart
-            data={metrics?.chartData || []}
-            range={range}
-            onRangeChange={handleRangeChange}
-            isAdmin={isAdmin}
-          />
+          <Suspense
+            fallback={
+              <div className="bg-white rounded-xl border border-stone-200 p-5 shadow-xs h-full min-h-64 flex items-center justify-center text-xs text-stone-500">
+                Loading chart…
+              </div>
+            }
+          >
+            <SalesChart
+              data={metrics?.chartData || []}
+              range={range}
+              onRangeChange={handleRangeChange}
+              isAdmin={isAdmin}
+            />
+          </Suspense>
         </div>
 
         <div className="lg:col-span-1">

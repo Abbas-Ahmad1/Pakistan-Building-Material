@@ -21,13 +21,12 @@ import { Customer, Supplier, DailyBranchReport } from '../types';
 import { useAuth } from '../context/AuthContext';
 import { useSettings } from '../context/SettingsContext';
 import { downloadCsv } from '../utils/csv';
-import { formatMoney, karachiToday, normalizeWhatsAppNumber } from '../utils/format';
+import { formatMoney, formatRs as fmtRs, karachiToday, normalizeWhatsAppNumber } from '../utils/format';
 
 // R-11: daily report date defaults to Asia/Karachi today (the
 // backend's dating), not the device timezone.
 const todayKarachi = karachiToday;
 
-const fmtRs = (v: any) => `Rs. ${formatMoney(v)}`;
 
 export const BusinessReportsView: React.FC = () => {
   const { user } = useAuth();
@@ -461,7 +460,7 @@ export const BusinessReportsView: React.FC = () => {
                     Rs. {formatMoney(summaryData.financials?.total_receivables)}
                   </div>
                   <span className="text-[11px] text-stone-500">
-                    {customersWithDues.length} contractors with outstanding khata
+                    {customersWithDues.length} contractors with outstanding khata · current derived balance (bill dues + opening remainders, all branches)
                   </span>
                 </div>
 
@@ -473,7 +472,7 @@ export const BusinessReportsView: React.FC = () => {
                     Rs. {formatMoney(summaryData.financials?.total_payables)}
                   </div>
                   <span className="text-[11px] text-stone-500">
-                    {suppliersWithDues.length} factories to be paid
+                    {suppliersWithDues.length} factories to be paid · current derived balance (purchase dues + opening remainders, all branches)
                   </span>
                 </div>
               </div>
@@ -485,10 +484,13 @@ export const BusinessReportsView: React.FC = () => {
                   { title: "This Month's Sales", d: summaryData.this_month },
                 ].map((panel) => (
                   <div key={panel.title} className="bg-white p-5 rounded-xl border border-stone-200 shadow-xs">
-                    <h3 className="text-xs font-bold text-stone-700 uppercase tracking-wider mb-4 flex items-center space-x-2">
+                    <h3 className="text-xs font-bold text-stone-700 uppercase tracking-wider mb-1 flex items-center space-x-2">
                       <CreditCard className="w-4 h-4 text-stone-500" />
                       <span>{panel.title}</span>
                     </h3>
+                    <p className="text-[11px] text-stone-500 mb-4">
+                      Event-period basis: bills in their sale period (loading fee excluded), returns/voids in the period recorded. Collected is the current paid amount on those bills.
+                    </p>
                     <div className="space-y-3">
                       {[
                         ['Invoices', `${Number(panel.d?.invoices_count) || 0}`],
@@ -518,9 +520,10 @@ export const BusinessReportsView: React.FC = () => {
                       <span>Daily Branch Report</span>
                     </h3>
                     <span className="text-[11px] text-stone-500">
-                      Sales, khata recovery, supplier payments, expenses and net cash movement per
-                      branch for the selected date. Net cash = checkout cash − void refunds −
-                      sales-return refunds + khata cash − supplier cash paid − cash expenses.
+                      Event-dated cash movement per branch for the selected date: sales on sale
+                      date, returns/voids/payments/expenses on the date recorded. Net cash is
+                      actual cash in minus cash out that date (including paint, Wadi-AL-Maidan,
+                      loading and udhaar cash legs); non-cash amounts never enter net cash.
                       Cashier accounts see only their own branch.
                     </span>
                   </div>

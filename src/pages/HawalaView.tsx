@@ -16,9 +16,10 @@ import { apiRequest } from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import { useSettings } from '../context/SettingsContext';
 import { idempotencyKeyFor, IdempotencyRef } from '../utils/idempotency';
-import { amountInWords, karachiDatePlus, karachiToday } from '../utils/format';
+import { amountInWords, formatRsTrim as rs, karachiDatePlus, karachiToday } from '../utils/format';
 import { HawalaFormAdmin } from './HawalaFormAdmin';
 import { ProofPicture } from '../components/common/ProofPicture';
+import { ReasonPromptModal } from '../components/common/ReasonPromptModal';
 import { RiyalSection } from './RiyalSection';
 
 // Wadi-AL-Maidan Group: a person in Saudi Arabia sends money through the
@@ -121,7 +122,6 @@ interface HawalaSummary {
   range_paid_out?: number;
 }
 
-const rs = (n: number) => `Rs. ${Number(n || 0).toLocaleString()}`;
 // CNIC: 13 digits, shown as 35202-1234567-1. Cashiers receive it masked
 // from the server (35202-*******-1); a masked value means one is recorded.
 const cnicDigits = (v: string) => v.replace(/\D/g, '');
@@ -301,6 +301,7 @@ export const HawalaView: React.FC = () => {
 
   // Void confirm
   const [voidTarget, setVoidTarget] = useState<HawalaPayment | null>(null);
+  const [reverseFundTarget, setReverseFundTarget] = useState<ClientFund | null>(null);
   const [voidError, setVoidError] = useState<string | null>(null);
   const [isVoiding, setIsVoiding] = useState(false);
 
@@ -758,11 +759,7 @@ export const HawalaView: React.FC = () => {
   };
 
   // BIZ-16: ADMIN reversal of a wrong client fund entry.
-  const reverseFund = async (fund: ClientFund) => {
-    const reason = window.prompt(
-      `Reverse this ${fund.type === 'ADVANCE' ? 'advance' : 'settlement'} of ${rs(fund.amount)}? Enter the reason (required):`
-    );
-    if (!reason || !reason.trim()) return;
+  const reverseFund = async (fund: ClientFund, reason: string) => {
     setPageError(null);
     setSuccessMessage(null);
     try {
@@ -1291,7 +1288,7 @@ export const HawalaView: React.FC = () => {
                       {isAdmin && f.status !== 'REVERSED' && (
                         <button
                           type="button"
-                          onClick={() => reverseFund(f)}
+                          onClick={() => setReverseFundTarget(f)}
                           className="shrink-0 whitespace-nowrap inline-flex items-center gap-1 px-2.5 py-1.5 border border-rose-300 text-rose-700 hover:bg-rose-50 rounded-lg text-[11px] font-bold transition-colors"
                         >
                           <Ban className="w-3.5 h-3.5" />
@@ -1999,6 +1996,16 @@ export const HawalaView: React.FC = () => {
       )}
 
       {/* ================= MODAL: VOID CONFIRM ================= */}
+      {reverseFundTarget && (
+        <ReasonPromptModal
+          title="Reverse client fund entry"
+          message={`Reverse this ${reverseFundTarget.type === 'ADVANCE' ? 'advance' : 'settlement'} of ${rs(reverseFundTarget.amount)}?`}
+          required
+          confirmLabel="Reverse"
+          onCancel={() => setReverseFundTarget(null)}
+          onConfirm={(reason) => { const fund = reverseFundTarget; setReverseFundTarget(null); reverseFund(fund, reason); }}
+        />
+      )}
       {voidTarget && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/60 backdrop-blur-xs p-4">
           <div className="bg-white rounded-xl shadow-2xl max-w-md w-full p-5 space-y-4">

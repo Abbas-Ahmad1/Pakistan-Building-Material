@@ -114,6 +114,7 @@ export const SuppliersView: React.FC = () => {
   // Payload-bound idempotency keys for every money POST below: a retry
   // with the same payload reuses the key (no duplicate payment), an
   // edited payload mints a new one. Cleared after each success.
+  const createIdempotencyRef = useRef<IdempotencyRef>(null);
   const payIdempotencyRef = useRef<IdempotencyRef>(null);
   const openingIdempotencyRef = useRef<IdempotencyRef>(null);
   const reversalIdempotencyRef = useRef<IdempotencyRef>(null);
@@ -177,18 +178,26 @@ export const SuppliersView: React.FC = () => {
     setCreateFieldErrors({});
     setCreateError('');
     try {
+      // B-10: backend requires an Idempotency-Key for supplier
+      // create; payload-bound like the money POSTs below so a
+      // retry replays instead of duplicating the supplier.
+      const createPayload = {
+        name: newSupplier.name.trim(),
+        company: newSupplier.company.trim(),
+        phone: newSupplier.phone.trim(),
+        email: newSupplier.email.trim(),
+        address: newSupplier.address.trim(),
+      };
       const res = await apiRequest<{ success: boolean; data: Supplier }>('/api/suppliers', {
         method: 'POST',
-        body: JSON.stringify({
-          name: newSupplier.name.trim(),
-          company: newSupplier.company.trim(),
-          phone: newSupplier.phone.trim(),
-          email: newSupplier.email.trim(),
-          address: newSupplier.address.trim(),
-        }),
+        headers: {
+          'Idempotency-Key': idempotencyKeyFor(createIdempotencyRef, createPayload, 'supplier-create'),
+        },
+        body: JSON.stringify(createPayload),
       });
 
       if (res.success) {
+        createIdempotencyRef.current = null;
         setActionMessage({ type: 'success', text: res.message || 'Supplier created successfully.' });
         setShowAddModal(false);
         setNewSupplier({

@@ -7,6 +7,7 @@ use App\Core\Auth;
 use App\Core\CnicCrypto;
 use App\Core\Database;
 use App\Core\Idempotency;
+use App\Core\InputValidation;
 use App\Core\PhoneNumber;
 use App\Core\Request;
 use App\Core\Response;
@@ -172,12 +173,18 @@ class HawalaController
     private static function writeBranch(Request $request, array $session, bool $isAdmin): ?int
     {
         $branchId = (int)$session['branchId'];
-        $requested = $request->body('branch_id');
-        if ($requested !== null && $requested !== '' && (int)$requested !== $branchId) {
+        // B-07: strict branch_id ('1abc'/array used to cast to 1,
+        // letting a tampered body pick branch 1); invalid is null
+        // like a cashier mismatch, which callers already 422.
+        [$branchOk, $requested] = InputValidation::branchId($request->body('branch_id'));
+        if (!$branchOk) {
+            return null;
+        }
+        if ($requested !== null && $requested !== $branchId) {
             if (!$isAdmin) {
                 return null;
             }
-            $branchId = (int)$requested;
+            $branchId = $requested;
         }
         return $branchId;
     }
@@ -337,21 +344,22 @@ class HawalaController
         // R-15: branch_id is validated, never cast ('2abc' used to
         // scope to branch 2, 'abc' to branch 0 with empty lists).
         $branchScope = null;
-        $rawBranch = $request->query('branch_id');
-        if ($rawBranch !== null && $rawBranch !== '' && $rawBranch !== 'all') {
-            if (!is_scalar($rawBranch)
-                || !preg_match('/^\d+$/', trim((string)$rawBranch))
-                || (int)$rawBranch <= 0) {
-                Response::error('branch_id must be a valid branch id, or all.', 422);
-                return;
-            }
-            if (!$isAdmin && (int)$rawBranch !== (int)$session['branchId']) {
+        // B-07: shared strict parser (also rejects huge digit
+        // strings that saturated the old (int) cast).
+        [$branchOk, $rawBranch] = InputValidation::branchId($request->query('branch_id'), true);
+        if (!$branchOk) {
+            Response::error('branch_id must be a valid branch id, or all.', 422);
+            return;
+        }
+        if ($rawBranch !== null) {
+            if (!$isAdmin && $rawBranch !== (int)$session['branchId']) {
                 Response::error('Forbidden: cashiers can only view their own branch.', 403);
                 return;
             }
-            $branchScope = (int)$rawBranch;
+            $branchScope = $rawBranch;
         } elseif (!$isAdmin) {
-            if ($rawBranch === 'all') {
+            if (is_string($request->query('branch_id'))
+                && strtolower(trim($request->query('branch_id'))) === 'all') {
                 Response::error('Forbidden: cashiers can only view their own branch.', 403);
                 return;
             }

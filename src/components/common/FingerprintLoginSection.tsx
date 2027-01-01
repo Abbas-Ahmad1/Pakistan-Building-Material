@@ -56,7 +56,7 @@ export const FingerprintLoginSection: React.FC = () => {
       setCurrentPassword('');
       setFeedback({
         type: 'success',
-        text: 'Fingerprint login registered. Next time, use "Login with Fingerprint" on the sign-in page.',
+        text: 'Fingerprint login registered for this website address on this device. Next time, use "Login with Fingerprint" on the sign-in page here — a different address or browser will need its own registration.',
       });
       loadDevices();
     } else {
@@ -97,6 +97,17 @@ export const FingerprintLoginSection: React.FC = () => {
             Register your own phone or laptop fingerprint to sign in without typing the
             password. Cashier accounts cannot use fingerprint login. Your fingerprint
             never leaves this device.
+          </p>
+          {/* R-22: domain/device binding warning — the common
+              "fingerprint stopped working" causes, said up front. */}
+          <p className="text-xs text-amber-900 bg-amber-50 border border-amber-200 rounded-lg p-2.5 mt-2" role="note">
+            <strong>Important:</strong> fingerprint login is tied to this exact website
+            address and this device/browser. It will not work on a different address
+            (for example the demo link vs the live shop address), another browser, or
+            after browser data is cleared — register again there, or sign in with your
+            password. Only register your own device: anyone whose fingerprint is
+            enrolled on a registered device can sign in as ADMIN. If a device is lost
+            or sold, remove it below immediately.
           </p>
         </div>
         <span className="text-[11px] font-medium text-stone-500 bg-stone-100 px-2.5 py-1 rounded-full border border-stone-200">

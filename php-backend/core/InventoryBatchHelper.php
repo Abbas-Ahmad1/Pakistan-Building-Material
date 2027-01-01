@@ -640,6 +640,14 @@ class InventoryBatchHelper
         return [
             'revenue' => $revenue,
             'weighted_unit_price' => $quantity > 0 ? round($revenue / $quantity, 2) : 0.0,
+            // S-10: display-only 4dp rate. The 2dp weighted price
+            // above is what sale_items.unit_price (DECIMAL(14,2))
+            // stores and the stale-quote check compares, so
+            // qty x displayed rate can differ from the exact
+            // revenue by a paisa (3 x 33.33 != 100.00). Screens
+            // showing a per-unit rate beside the line total
+            // should use this; revenue stays authoritative.
+            'weighted_unit_price_display' => $quantity > 0 ? round($revenue / $quantity, 4) : 0.0,
             'fifo_cogs' => round($fifoCogs, 2),
             'shortage_quantity' => $shortage,
             'layers' => $layers,
@@ -670,7 +678,8 @@ class InventoryBatchHelper
         self::assertQuantity2dp($quantity, 'sale stock consumption');
         if ($quantity <= 0) {
             return ['cogs' => 0.0, 'revenue' => 0.0, 'effective_unit_cost' => 0.0,
-                    'weighted_unit_price' => 0.0, 'consumed_layers' => []];
+                    'weighted_unit_price' => 0.0, 'weighted_unit_price_display' => 0.0,
+                    'consumed_layers' => []];
         }
         $tier = $tier === 'wholesale' ? 'wholesale' : 'retail';
 
@@ -802,6 +811,8 @@ class InventoryBatchHelper
             'revenue' => $totalRevenue,
             'effective_unit_cost' => $quantity > 0 ? round($totalCogs / $quantity, 4) : 0.0,
             'weighted_unit_price' => $quantity > 0 ? round($totalRevenue / $quantity, 2) : 0.0,
+            // S-10: see quoteBatchPricing — display-only 4dp rate.
+            'weighted_unit_price_display' => $quantity > 0 ? round($totalRevenue / $quantity, 4) : 0.0,
             'costing_method' => $isAvco ? 'WEIGHTED_AVERAGE' : 'FIFO',
             'consumed_layers' => $consumedLayers,
         ];

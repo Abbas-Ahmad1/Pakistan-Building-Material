@@ -6,6 +6,7 @@ namespace App\Controllers;
 use App\Core\Auth;
 use App\Core\Database;
 use App\Core\Idempotency;
+use App\Core\InputValidation;
 use App\Core\Request;
 use App\Core\Response;
 use PDO;
@@ -306,10 +307,12 @@ class RiyalController
             return;
         }
 
-        $branchScope = null;
-        if ($request->query('branch_id') !== null && $request->query('branch_id') !== ''
-            && $request->query('branch_id') !== 'all') {
-            $branchScope = (int)$request->query('branch_id');
+        // B-07: strict branch_id ('1abc' used to filter branch 1,
+        // 'abc' branch 0); 'all' keeps the unfiltered list.
+        [$branchOk, $branchScope] = InputValidation::branchId($request->query('branch_id'), true);
+        if (!$branchOk) {
+            Response::error('branch_id must be a valid branch number or all.', 422);
+            return;
         }
         $limit = max(1, min(500, (int)$request->query('limit', 100)));
         $offset = max(0, (int)$request->query('offset', 0));
@@ -412,9 +415,14 @@ class RiyalController
         $txnDate = self::parseDate($request->body('txn_date', $today));
         $note = trim((string)$request->body('note', '')) ?: null;
         $branchId = (int)$session['branchId'];
-        $requestedBranch = $request->body('branch_id');
-        if ($requestedBranch !== null && $requestedBranch !== '') {
-            $branchId = (int)$requestedBranch;
+        // B-07: strict branch_id ('1abc'/array used to cast to 1).
+        [$branchOk, $requestedBranch] = InputValidation::branchId($request->body('branch_id'));
+        if (!$branchOk) {
+            Response::error('branch_id must be a valid branch number.', 422);
+            return;
+        }
+        if ($requestedBranch !== null) {
+            $branchId = $requestedBranch;
         }
 
         if (!in_array($type, ['RECEIVED', 'SOLD'], true)) {

@@ -61,11 +61,14 @@ export const SalesRegister: React.FC = () => {
   const [lookupInitialTab, setLookupInitialTab] = useState<'details' | 'payment' | 'delivery' | 'returns' | 'history'>('details');
 
   const salesSeqRef = useRef(0);
-  const fetchSales = async (append = false) => {
+  const fetchSales = async (append = false, keepLoaded = false) => {
     const seq = ++salesSeqRef.current;
     if (append) setIsLoadingMore(true); else setIsLoading(true);
     try {
-      let url = `/api/sales?search=${encodeURIComponent(search)}&limit=${PAGE_SIZE}&offset=${append ? sales.length : 0}`;
+    // F-19: a refresh (not a filter change) keeps the rows already
+    // loaded via Load More instead of snapping back to page 1.
+      const limit = append ? PAGE_SIZE : keepLoaded ? Math.min(500, Math.max(PAGE_SIZE, sales.length)) : PAGE_SIZE;
+      let url = `/api/sales?search=${encodeURIComponent(search)}&limit=${limit}&offset=${append ? sales.length : 0}`;
       if (paymentStatus !== 'ALL') url += `&payment_status=${paymentStatus}`;
       if (paymentMethod !== 'ALL') url += `&payment_method=${encodeURIComponent(paymentMethod)}`;
       if (saleStatus !== 'ALL') url += `&status=${saleStatus}`;
@@ -82,7 +85,7 @@ export const SalesRegister: React.FC = () => {
         // total_invoices is unfiltered and would misstate search results.
         const total = res.total !== undefined && res.total !== null ? Number(res.total) : null;
         setTotalCount(total);
-        setHasMore(total !== null ? merged.length < total : res.data.length >= PAGE_SIZE && merged.length > (append ? sales.length : 0));
+        setHasMore(total !== null ? merged.length < total : res.data.length >= limit && merged.length > (append ? sales.length : 0));
         // GET /api/sales summary: { total_invoices, total_sales, total_paid,
         // total_due, total_returned, total_profit } (may be numeric strings).
         if (res.summary) {
@@ -197,7 +200,7 @@ export const SalesRegister: React.FC = () => {
 
           <button
             type="button"
-            onClick={() => fetchSales()}
+            onClick={() => fetchSales(false, true)}
             className="inline-flex items-center space-x-1.5 px-3 py-2 bg-white border border-stone-200 rounded-lg text-xs font-semibold text-stone-700 hover:bg-stone-100 shadow-xs transition-colors"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
@@ -562,7 +565,7 @@ export const SalesRegister: React.FC = () => {
             setSelectedSaleForLookup(null);
           }}
           onInvoiceUpdated={() => {
-            fetchSales();
+            fetchSales(false, true);
           }}
         />
       )}

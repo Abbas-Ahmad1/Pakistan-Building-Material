@@ -78,7 +78,7 @@ export const Inventory: React.FC<InventoryProps> = ({ onNavigate }) => {
   };
 
   const productsSeqRef = useRef(0);
-  const fetchProducts = async (append = false) => {
+  const fetchProducts = async (append = false, keepLoaded = false) => {
     const seq = ++productsSeqRef.current;
     if (append) setIsLoadingMore(true);
     try {
@@ -95,8 +95,10 @@ export const Inventory: React.FC<InventoryProps> = ({ onNavigate }) => {
             : stockStatusFilter === 'in_stock'
               ? '&stock_status=in_stock'
               : '';
+      // F-19: refresh keeps Load-More rows; search/filter resets.
+      const limit = append ? PAGE_SIZE : keepLoaded ? Math.min(500, Math.max(PAGE_SIZE, products.length)) : PAGE_SIZE;
       const res = await apiRequest<Product[]>(
-        `/api/products?limit=${PAGE_SIZE}&offset=${append ? products.length : 0}${searchParam}${stockStatusParam}`
+        `/api/products?limit=${limit}&offset=${append ? products.length : 0}${searchParam}${stockStatusParam}`
       );
       if (seq !== productsSeqRef.current) return;
       if (res.success && res.data) {
@@ -112,7 +114,7 @@ export const Inventory: React.FC<InventoryProps> = ({ onNavigate }) => {
         setProdHasMore(
           total !== null
             ? merged.length < total
-            : res.data.length === PAGE_SIZE && merged.length > (append ? products.length : 0)
+            : res.data.length === limit && merged.length > (append ? products.length : 0)
         );
         setSourceError('products', null);
       } else {
@@ -124,11 +126,14 @@ export const Inventory: React.FC<InventoryProps> = ({ onNavigate }) => {
   };
 
   const transactionsSeqRef = useRef(0);
-  const fetchTransactions = async (append = false) => {
+  const fetchTransactions = async (append = false, keepLoaded = false) => {
     const seq = ++transactionsSeqRef.current;
     if (append) setIsLoadingMore(true);
     try {
-      let url = `/api/inventory/transactions?limit=${PAGE_SIZE}&offset=${append ? transactions.length : 0}`;
+    // F-19: a refresh (not a filter change) keeps the rows already
+    // loaded via Load More instead of snapping back to page 1.
+      const limit = append ? PAGE_SIZE : keepLoaded ? Math.min(500, Math.max(PAGE_SIZE, transactions.length)) : PAGE_SIZE;
+      let url = `/api/inventory/transactions?limit=${limit}&offset=${append ? transactions.length : 0}`;
       if (transTypeFilter !== 'all') {
         url += `&transaction_type=${transTypeFilter}`;
       }
@@ -141,7 +146,7 @@ export const Inventory: React.FC<InventoryProps> = ({ onNavigate }) => {
         setTransactions(merged);
         const total = res.total !== undefined && res.total !== null ? Number(res.total) : null;
         setTransTotal(total);
-        setTransHasMore(total !== null ? merged.length < total : res.data.length >= PAGE_SIZE && merged.length > (append ? transactions.length : 0));
+        setTransHasMore(total !== null ? merged.length < total : res.data.length >= limit && merged.length > (append ? transactions.length : 0));
         setSourceError('transactions', null);
       } else {
         setSourceError('transactions', res.message || 'Failed to load stock movements.');
@@ -151,10 +156,10 @@ export const Inventory: React.FC<InventoryProps> = ({ onNavigate }) => {
     }
   };
 
-  const refreshAll = async () => {
+  const refreshAll = async (keepLoaded = false) => {
     setIsLoading(true);
     try {
-      await Promise.all([fetchSummary(), fetchProducts(), fetchTransactions()]);
+      await Promise.all([fetchSummary(), fetchProducts(false, keepLoaded), fetchTransactions(false, keepLoaded)]);
     } finally {
       setIsLoading(false);
     }
@@ -207,13 +212,19 @@ export const Inventory: React.FC<InventoryProps> = ({ onNavigate }) => {
           </h1>
           <p className="text-xs text-stone-500 mt-0.5">
             Real-time physical stock monitoring, valuation at cost vs retail, and forensic movement trail
+            {' '}· KPIs are for{' '}
+            <strong>
+              {(summary as any)?.branch_name || user?.branch_name || 'your current branch'} only
+            </strong>{' '}
+            (not all branches): unit/product counts cover active products, valuation includes
+            inactive/discontinued stock
           </p>
         </div>
 
         <div className="flex items-center space-x-2.5">
           <button
             type="button"
-            onClick={refreshAll}
+            onClick={() => refreshAll(true)}
             title="Refresh database records"
             className="p-2 bg-white border border-stone-200 text-stone-600 hover:text-stone-900 rounded-lg hover:bg-stone-100 transition-colors shadow-xs"
            aria-label="Refresh database records">
@@ -290,7 +301,7 @@ export const Inventory: React.FC<InventoryProps> = ({ onNavigate }) => {
           </span>
           <button
             type="button"
-            onClick={refreshAll}
+            onClick={() => refreshAll(true)}
             disabled={isLoading}
             className="inline-flex items-center space-x-1 px-3 py-1.5 bg-red-700 hover:bg-red-800 disabled:opacity-50 text-white rounded-lg font-bold shrink-0"
           >
@@ -311,7 +322,8 @@ export const Inventory: React.FC<InventoryProps> = ({ onNavigate }) => {
               {loadErrors.summary ? '—' : formatCurrency(summary?.total_cost_value || 0)}
             </div>
             <p className="text-[11px] text-stone-500 mt-1">
-              Capital tied up at purchase prices
+              This branch, batch FIFO cost capped at branch stock (legacy stock beyond batch
+              cover at purchase price)
               {(summary as any)?.non_active_cost_value > 0 && (
                 <>
                   {' '}· incl. inactive/discontinued{' '}
@@ -337,7 +349,8 @@ export const Inventory: React.FC<InventoryProps> = ({ onNavigate }) => {
             {loadErrors.summary ? '—' : formatCurrency(summary?.total_retail_value || 0)}
           </div>
           <p className="text-[11px] text-stone-500 mt-1">
-            Realizable value at current selling prices
+            This branch, at batch retail prices (legacy stock beyond batch cover at current
+            selling price)
             {(summary as any)?.non_active_retail_value > 0 && (
               <>
                 {' '}· incl. inactive/discontinued{' '}
@@ -365,8 +378,10 @@ export const Inventory: React.FC<InventoryProps> = ({ onNavigate }) => {
               }`}
             >
               {(summary?.potential_profit || 0) < 0
-                ? 'Retail value is below cost — selling at current prices loses money'
-                : 'Margin on current inventory liquidation'}
+                ? 'Batch retail value is below batch cost — selling this stock at batch prices loses money'
+                : `Batch retail minus batch cost on stock on hand (${Number(
+                    (summary as any)?.profit_margin_pct || 0
+                  ).toFixed(2)}% of retail), before discounts and expenses`}
             </p>
           </div>
         )}
@@ -379,13 +394,14 @@ export const Inventory: React.FC<InventoryProps> = ({ onNavigate }) => {
             {loadErrors.summary ? '—' : summary?.total_units || 0} <span className="text-xs font-normal text-stone-500">units</span>
           </div>
           <p className="text-[11px] text-stone-500 mt-1">
-            Across{' '}
+            Active products only, this branch, across{' '}
             {loadErrors.summary
               ? '—'
               : Number(
                   (summary as any)?.total_products ?? summary?.total_items ?? prodTotal ?? 0
                 )}{' '}
-            catalog hardware products
+            active products (net of any negative stock; inactive/discontinued units are in the
+            valuation cards, not here)
           </p>
         </div>
       </div>
@@ -402,8 +418,9 @@ export const Inventory: React.FC<InventoryProps> = ({ onNavigate }) => {
                 Inventory Reorder Thresholds Triggered
               </h3>
               <p className="text-xs text-amber-800/90 mt-0.5">
-                {summary?.out_of_stock_count || 0} item(s) are completely out of stock and{' '}
-                {summary?.low_stock_count || 0} item(s) have reached minimum reorder levels.
+                {summary?.out_of_stock_count || 0} active item(s) are completely out of stock and{' '}
+                {summary?.low_stock_count || 0} active item(s) have reached minimum reorder levels
+                in this branch.
               </p>
             </div>
           </div>
@@ -787,7 +804,7 @@ export const Inventory: React.FC<InventoryProps> = ({ onNavigate }) => {
           setSelectedProduct(null);
         }}
         onSuccess={() => {
-          refreshAll();
+          refreshAll(true);
           setNotification({
             type: 'success',
             text: 'Physical stock adjusted and logged in inventory transactions.',
@@ -828,7 +845,7 @@ export const Inventory: React.FC<InventoryProps> = ({ onNavigate }) => {
         isOpen={isBulkPriceOpen}
         onClose={() => setIsBulkPriceOpen(false)}
         onSuccess={(count) => {
-          refreshAll();
+          refreshAll(true);
           setNotification({
             type: 'success',
             text: `Updated retail pricing for ${count} product(s). Changes logged to audit history.`,

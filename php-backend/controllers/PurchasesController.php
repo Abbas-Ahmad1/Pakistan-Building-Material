@@ -6,6 +6,7 @@ namespace App\Controllers;
 use App\Core\Auth;
 use App\Core\Database;
 use App\Core\Idempotency;
+use App\Core\InputValidation;
 use App\Core\InvoiceHelper;
 use App\Core\Quantity;
 use App\Core\InventoryBatchHelper;
@@ -484,8 +485,13 @@ class PurchasesController
         $paymentMethod = trim((string)$request->body('payment_method', 'Bank Transfer'));
         $notes = trim((string)$request->body('notes', ''));
         $branchId = (int)($session['branchId'] ?? 0);
-        $requestedBranch = $request->body('branch_id');
-        if ($requestedBranch !== null && $requestedBranch !== '' && (int)$requestedBranch !== $branchId) {
+        // B-07: strict branch_id ('1abc'/array used to cast to 1).
+        [$branchOk, $requestedBranch] = InputValidation::branchId($request->body('branch_id'));
+        if (!$branchOk) {
+            Response::error('branch_id must be a valid branch number.', 422);
+            return;
+        }
+        if ($requestedBranch !== null && $requestedBranch !== $branchId) {
             Response::error('Purchase branch must be your session branch. Switch branch first.', 422);
             return;
         }
@@ -1354,13 +1360,31 @@ class PurchasesController
                     // cost, so tax/discount is not applied twice.
                     $billSubtotalCents = SupplierPaymentService::decimalToCents((string)$purchase['subtotal']);
                     $billGrandCents = SupplierPaymentService::decimalToCents((string)$purchase['grand_total']);
-                    $expectedLandedTenK = $billSubtotalCents > 0
-                        ? (int)round($unitCostTenK * $billGrandCents / $billSubtotalCents)
-                        : $batchCostTenK;
-                    // Tolerance stays one paisa (100 ten-thousandths),
-                    // as before, but neither cost is truncated first.
+                    // S-23: compare at LINE level, not per unit. The
+                    // batch unit cost is the exact landed line cents
+                    // (largest-remainder allocation, ±1 paisa on the
+                    // line) divided by quantity at 4dp, so per-unit
+                    // drift is legitimately large on a fractional
+                    // line (1 paisa over 0.01 units = Rs. 1/unit)
+                    // and the old flat 1-paisa/unit tolerance both
+                    // rejected those batches and, on a 10,000-unit
+                    // line, accepted Rs. 100 of drift. Line tolerance
+                    // is the allocation paisa + gross-line rounding
+                    // + 4dp unit-cost rounding (half a ten-thousandth
+                    // per unit = 0.005 paisa/unit).
+                    $purchasedQty = (float)$row['quantity'];
+                    $batchLineCents = self::lineCentsFromQtyAndUnit(
+                        $purchasedQty, $batchCostTenK
+                    );
+                    $expectedLineCents = $billSubtotalCents > 0
+                        ? (int)round(
+                            self::lineCentsFromQtyAndUnit($purchasedQty, $unitCostTenK)
+                            * $billGrandCents / $billSubtotalCents
+                        )
+                        : $batchLineCents;
+                    $toleranceCents = 2 + (int)ceil($purchasedQty * 0.005);
                     if ($batchCostTenK !== $unitCostTenK
-                        && abs($batchCostTenK - $expectedLandedTenK) > 100) {
+                        && abs($batchLineCents - $expectedLineCents) > $toleranceCents) {
                         throw new SupplierPaymentException(
                             'Selected batch #' . $batchId . ' cost does not match this purchase bill line.'
                         );
@@ -1547,8 +1571,14 @@ class PurchasesController
             $dueCents = SupplierPaymentService::decimalToCents((string)$purchase['due_amount']);
             $creditAppliedCents = min($dueCents, $totalCents);
             $advanceCents = $totalCents - $creditAppliedCents;
-            $returnNumber = 'PR-' . date('Ymd') . '-' . strtoupper(substr(uniqid(), -6));
-
+            // S-30: deterministic sequential number from the row
+            // id (same pattern as stock transfers). The old
+            // uniqid() suffix could collide on the UNIQUE
+            // return_number index and fail the whole return.
+            // Insert with a unique placeholder, then stamp
+            // PR-<date>-<id> in the same transaction; the
+            // auto-increment id is the lock, so concurrent
+            // returns can never take the same number.
             $pdo->prepare(
                 'INSERT INTO purchase_returns (
                     return_number, purchase_id, supplier_id, branch_id, total_amount,
@@ -1556,7 +1586,8 @@ class PurchasesController
                     idempotency_key, idempotency_request_hash
                  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, \'COMPLETED\', ?, ?, ?)'
             )->execute([
-                $returnNumber, $purchaseId, $supplierId, $branchId,
+                'PR-TMP-' . bin2hex(random_bytes(8)),
+                $purchaseId, $supplierId, $branchId,
                 SupplierPaymentService::centsToDecimal($totalCents),
                 SupplierPaymentService::centsToDecimal($creditAppliedCents),
                 SupplierPaymentService::centsToDecimal($advanceCents),
@@ -1564,6 +1595,9 @@ class PurchasesController
                 $idempotencyKey !== null ? $idempotencyHash : null,
             ]);
             $returnId = (int)$pdo->lastInsertId();
+            $returnNumber = 'PR-' . date('Ymd') . '-' . sprintf('%06d', $returnId);
+            $pdo->prepare('UPDATE purchase_returns SET return_number = ? WHERE id = ?')
+                ->execute([$returnNumber, $returnId]);
 
             $responseItems = [];
             foreach ($lines as $line) {

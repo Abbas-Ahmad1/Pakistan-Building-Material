@@ -39,7 +39,7 @@ import { VariantPickerModal, VariantGroup, isVariantProduct, variantGroupKey, va
 import { useAuth } from '../context/AuthContext';
 import { useSettings } from '../context/SettingsContext';
 import { CASHIER_DISCOUNT_CAP_PERCENT, cashierDiscountCapRs } from '../utils/policy';
-import { formatMoney } from '../utils/format';
+import { escapeHtml, formatMoney } from '../utils/format';
 
 // Cashier discount cap comes from utils/policy (FE-09, mirrors backend
 // Policy.php); re-exported for any existing importers.
@@ -56,17 +56,6 @@ export function normalizePkMobile(raw: string): string | null {
   return /^03\d{9}$/.test(digits) ? digits : null;
 }
 
-// Escape every value interpolated into the estimate print HTML so a
-// product/customer/store name containing markup cannot inject HTML/JS
-// into the print window (audit item 9).
-export function escapeHtml(value: unknown): string {
-  return String(value ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
 
 function newIdempotencyKey(): string {
   const c: any = typeof crypto !== 'undefined' ? crypto : null;
@@ -1812,16 +1801,16 @@ export const PosTerminal: React.FC = () => {
     const rows = estimateSuccess.items
       .map(
         (it, i) =>
-          `<tr><td>${i + 1}</td><td>${escapeHtml(it.name)}</td><td>${escapeHtml(it.quantity)} ${escapeHtml(it.unit)}</td><td style="text-align:right">Rs. ${escapeHtml(it.unit_price.toLocaleString())}</td><td style="text-align:right">Rs. ${escapeHtml(it.line_total.toLocaleString())}</td></tr>`
+          `<tr><td>${i + 1}</td><td>${escapeHtml(it.name)}</td><td>${escapeHtml(it.quantity)} ${escapeHtml(it.unit)}</td><td style="text-align:right">Rs. ${formatMoney(it.unit_price)}</td><td style="text-align:right">Rs. ${formatMoney(it.line_total)}</td></tr>`
       )
       .join('');
     const totalsRows = [
-      `<tr><td colspan="4" style="text-align:right">Subtotal</td><td style="text-align:right">Rs. ${escapeHtml(estimateSuccess.subtotal.toLocaleString())}</td></tr>`,
+      `<tr><td colspan="4" style="text-align:right">Subtotal</td><td style="text-align:right">Rs. ${formatMoney(estimateSuccess.subtotal)}</td></tr>`,
       estimateSuccess.discount_amount > 0
-        ? `<tr><td colspan="4" style="text-align:right">Discount</td><td style="text-align:right">- Rs. ${escapeHtml(estimateSuccess.discount_amount.toLocaleString())}</td></tr>`
+        ? `<tr><td colspan="4" style="text-align:right">Discount</td><td style="text-align:right">- Rs. ${formatMoney(estimateSuccess.discount_amount)}</td></tr>`
         : '',
       estimateSuccess.loading_fee > 0
-        ? `<tr><td colspan="4" style="text-align:right">Loading / Unloading Fee</td><td style="text-align:right">Rs. ${escapeHtml(estimateSuccess.loading_fee.toLocaleString())}</td></tr>`
+        ? `<tr><td colspan="4" style="text-align:right">Loading / Unloading Fee</td><td style="text-align:right">Rs. ${formatMoney(estimateSuccess.loading_fee)}</td></tr>`
         : '',
     ].join('');
     const win = window.open('', '_blank');
@@ -1830,14 +1819,14 @@ export const PosTerminal: React.FC = () => {
       return;
     }
     win.document.write(`<!DOCTYPE html><html><head><title>Estimate ${escapeHtml(estimateSuccess.quotation_number)}</title>
-      <style>body{font-family:Arial,sans-serif;padding:24px;color:#1c1917}table{width:100%;border-collapse:collapse;margin-top:16px}th,td{border:1px solid #d6d3d1;padding:8px;font-size:13px;text-align:left}th{background:#f5f5f4}</style></head><body>
+      <style>body{font-family:Arial,sans-serif;padding:24px;color:#1c1917}table{width:100%;border-collapse:collapse;margin-top:16px}th,td{border:1px solid #d6d3d1;padding:8px;font-size:13px;text-align:left}th{background:#f5f5f4}tr{break-inside:avoid;page-break-inside:avoid}thead{display:table-header-group}h3,p{break-inside:avoid;page-break-inside:avoid}</style></head><body>
       <h2>${escapeHtml(settings.store_name || 'Store')}</h2>
       <p><strong>Estimate / Quotation:</strong> ${escapeHtml(estimateSuccess.quotation_number)}<br/>
       <strong>Customer:</strong> ${escapeHtml(estimateSuccess.customer_name)}${estimateSuccess.customer_phone ? ` (${escapeHtml(estimateSuccess.customer_phone)})` : ''}<br/>
       <strong>Date:</strong> ${escapeHtml(new Date().toLocaleDateString('en-PK'))}</p>
       <table><thead><tr><th>#</th><th>Item</th><th>Qty</th><th style="text-align:right">Rate</th><th style="text-align:right">Amount</th></tr></thead>
       <tbody>${rows}${totalsRows}</tbody></table>
-      <h3 style="text-align:right">Grand Total: Rs. ${escapeHtml(estimateSuccess.grand_total.toLocaleString())}</h3>
+      <h3 style="text-align:right">Grand Total: Rs. ${formatMoney(estimateSuccess.grand_total)}</h3>
       <p style="font-size:12px;color:#57534e">This is an estimate only, not a bill. Prices and stock will be confirmed at the time of order.</p>
       </body></html>`);
     win.document.close();

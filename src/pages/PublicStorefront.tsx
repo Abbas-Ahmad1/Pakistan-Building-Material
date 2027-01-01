@@ -187,6 +187,7 @@ const ProductPicture: React.FC<{ product: PublicProduct }> = ({ product }) => {
         src={pictureSrc}
         alt={product.name}
         loading="lazy"
+        decoding="async"
         onError={() => setFailedSrcs((prev) => [...prev, pictureSrc])}
         className="h-full w-full object-cover transition-transform duration-500 group-hover:scale-105"
       />

@@ -11,7 +11,8 @@ import {
 import { apiRequest } from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import { idempotencyKeyFor, IdempotencyRef } from '../utils/idempotency';
-import { karachiToday } from '../utils/format';
+import { formatRsTrim as rs, karachiToday } from '../utils/format';
+import { ReasonPromptModal } from '../components/common/ReasonPromptModal';
 
 // Paint Card Claims: prize cards from paint cans. The shop pays the
 // painter/customer cash from the drawer and claims it back from the
@@ -63,7 +64,6 @@ interface Settlement {
   created_by_name?: string;
 }
 
-const rs = (n: number) => `Rs. ${Number(n || 0).toLocaleString()}`;
 // R-11: shop date is Asia/Karachi, not the device timezone.
 const todayKarachi = karachiToday;
 const currentMonth = () => todayKarachi().slice(0, 7);
@@ -133,6 +133,7 @@ export const PaintCardsView: React.FC = () => {
 
   // Void confirm
   const [voidTarget, setVoidTarget] = useState<CardReturn | null>(null);
+  const [reverseTarget, setReverseTarget] = useState<Settlement | null>(null);
   const [voidError, setVoidError] = useState<string | null>(null);
   const [isVoiding, setIsVoiding] = useState(false);
 
@@ -348,11 +349,7 @@ export const PaintCardsView: React.FC = () => {
   };
 
   // BIZ-16: ADMIN reversal of a wrong claim settlement.
-  const reverseSettlement = async (st: Settlement) => {
-    const reason = window.prompt(
-      `Reverse this claim receipt of ${rs(st.amount)} from ${st.supplier_company}? Enter the reason (required):`
-    );
-    if (!reason || !reason.trim()) return;
+  const reverseSettlement = async (st: Settlement, reason: string) => {
     setPageError(null);
     setSuccessMessage(null);
     try {
@@ -664,7 +661,7 @@ export const PaintCardsView: React.FC = () => {
                       {isAdmin && st.status !== 'REVERSED' && (
                         <button
                           type="button"
-                          onClick={() => reverseSettlement(st)}
+                          onClick={() => setReverseTarget(st)}
                           className="shrink-0 whitespace-nowrap inline-flex items-center gap-1 px-2.5 py-1.5 border border-rose-300 text-rose-700 hover:bg-rose-50 rounded-lg text-[11px] font-bold transition-colors"
                         >
                           <Ban className="w-3.5 h-3.5" />
@@ -993,6 +990,16 @@ export const PaintCardsView: React.FC = () => {
       )}
 
       {/* ================= MODAL: VOID CONFIRM ================= */}
+      {reverseTarget && (
+        <ReasonPromptModal
+          title="Reverse claim receipt"
+          message={`Reverse this claim receipt of ${rs(reverseTarget.amount)} from ${reverseTarget.supplier_company}?`}
+          required
+          confirmLabel="Reverse"
+          onCancel={() => setReverseTarget(null)}
+          onConfirm={(reason) => { const st = reverseTarget; setReverseTarget(null); reverseSettlement(st, reason); }}
+        />
+      )}
       {voidTarget && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/60 backdrop-blur-xs p-4">
           <div className="bg-white rounded-xl shadow-2xl max-w-md w-full p-5 space-y-4">

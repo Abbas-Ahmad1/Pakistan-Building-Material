@@ -38,6 +38,7 @@ export const CashDrawerModal: React.FC<CashDrawerModalProps> = ({
   const [isLoading, setIsLoading] = useState(true);
   const [activeShift, setActiveShift] = useState<CashDrawerShift | null>(null);
   const [recentShifts, setRecentShifts] = useState<CashDrawerShift[]>([]);
+  const [historyTruncated, setHistoryTruncated] = useState(false);
   const [activeTab, setActiveTab] = useState<'register' | 'expense' | 'close' | 'history'>('register');
 
   // Open Shift Form State
@@ -123,6 +124,8 @@ export const CashDrawerModal: React.FC<CashDrawerModalProps> = ({
       const histRes = await apiRequest<CashDrawerShift[]>(`/api/cash-drawer/shifts?branch_id=${branchId}`);
       if (histRes.success && histRes.data) {
         setRecentShifts(histRes.data.slice(0, 10));
+        // R-13: backend caps history at 100 and flags it.
+        setHistoryTruncated(Boolean((histRes as any).truncated) || histRes.data.length > 10);
       }
     } catch (err: any) {
       setErrorMsg(err.message || 'Failed to load shift information');
@@ -381,6 +384,10 @@ export const CashDrawerModal: React.FC<CashDrawerModalProps> = ({
       ? Number(activeShift.expected_closing_cash)
       : Math.max(0, opening + cashSales + khataCash - refunds - expensesTotal);
 
+  // R-13: another cashier's open shift (ADMIN oversight) is
+  // view-only — banner it and hide expense/close actions
+  // instead of letting them fail with a bare 404.
+  const shiftReadOnly = Boolean(activeShift?.read_only);
   const countedCashNumber = Number(actualCashCount) || 0;
   const liveDifference = Math.round((countedCashNumber - expectedCash) * 100) / 100;
 
@@ -441,6 +448,15 @@ export const CashDrawerModal: React.FC<CashDrawerModalProps> = ({
           </div>
         )}
 
+        {activeShift && shiftReadOnly && (
+          <div className="px-6 py-2.5 bg-amber-50 border-b border-amber-200 text-amber-900 text-xs flex items-center space-x-2 shrink-0" role="alert">
+            <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0" />
+            <span className="font-semibold flex-1">
+              Read-only: {activeShift.read_only_reason || `This is ${activeShift.cashier_name}'s open shift. Only the shift cashier can record expenses or close it.`}
+            </span>
+          </div>
+        )}
+
         {/* Navigation Tabs (When Shift is Active) */}
         {activeShift && (
           <div className="px-6 pt-3 bg-stone-50 border-b border-stone-200 flex space-x-2 shrink-0">
@@ -456,6 +472,7 @@ export const CashDrawerModal: React.FC<CashDrawerModalProps> = ({
               <Coins className="w-3.5 h-3.5" />
               <span>Register Balance</span>
             </button>
+            {!shiftReadOnly && (
             <button
               type="button"
               onClick={() => setActiveTab('expense')}
@@ -468,6 +485,8 @@ export const CashDrawerModal: React.FC<CashDrawerModalProps> = ({
               <ArrowDownRight className="w-3.5 h-3.5 text-rose-600" />
               <span>Petty Drawer Expense</span>
             </button>
+            )}
+            {!shiftReadOnly && (
             <button
               type="button"
               onClick={() => setActiveTab('close')}
@@ -480,6 +499,7 @@ export const CashDrawerModal: React.FC<CashDrawerModalProps> = ({
               <ShieldCheck className="w-3.5 h-3.5 text-amber-600" />
               <span>Close Shift & Count</span>
             </button>
+            )}
             <button
               type="button"
               onClick={() => setActiveTab('history')}
@@ -637,6 +657,7 @@ export const CashDrawerModal: React.FC<CashDrawerModalProps> = ({
                     </p>
                   </div>
 
+                  {!shiftReadOnly && (
                   <div className="flex items-center space-x-2">
                     <button
                       type="button"
@@ -655,6 +676,7 @@ export const CashDrawerModal: React.FC<CashDrawerModalProps> = ({
                       <span>Close Shift</span>
                     </button>
                   </div>
+                  )}
                 </div>
               </div>
 
@@ -678,14 +700,14 @@ export const CashDrawerModal: React.FC<CashDrawerModalProps> = ({
                   <span className="text-[11px] font-bold uppercase text-rose-700">(-) Drawer Expenses</span>
                   <div className="text-sm font-black text-rose-800">Rs. {formatMoney(expensesTotal)}</div>
                   <span className="text-[11px] text-rose-600 font-medium">
-                    {expensesList.length} petty payouts
+                    {expensesList.length}{activeShift.expenses_truncated ? '+' : ''} petty payouts
                   </span>
                 </div>
 
                 <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl space-y-1">
-                  <span className="text-[11px] font-bold uppercase text-amber-800">Digital / Credit</span>
+                  <span className="text-[11px] font-bold uppercase text-amber-800">Non-Cash Sales Paid</span>
                   <div className="text-sm font-black text-amber-900">Rs. {formatMoney(otherSales)}</div>
-                  <span className="text-[11px] text-amber-700">Bank, Card, Khata</span>
+                  <span className="text-[11px] text-amber-700">Card / bank / khata paid amount — not in drawer, not in expected cash</span>
                 </div>
               </div>
 
@@ -693,8 +715,9 @@ export const CashDrawerModal: React.FC<CashDrawerModalProps> = ({
               <div className="space-y-3">
                 <div className="flex items-center justify-between">
                   <h4 className="text-xs font-bold uppercase tracking-wider text-stone-700">
-                    Shift Petty Expenses ({expensesList.length})
+                    Shift Petty Expenses ({expensesList.length}{activeShift.expenses_truncated ? ' latest shown' : ''})
                   </h4>
+                  {!shiftReadOnly && (
                   <button
                     type="button"
                     onClick={() => setActiveTab('expense')}
@@ -703,7 +726,11 @@ export const CashDrawerModal: React.FC<CashDrawerModalProps> = ({
                     <PlusCircle className="w-3.5 h-3.5" />
                     <span>Log Expense</span>
                   </button>
+                  )}
                 </div>
+                {activeShift.expenses_truncated && (
+                  <p className="text-[11px] text-stone-500">Showing the latest {expensesList.length} petty expenses only — the drawer expense total above covers the whole shift.</p>
+                )}
 
                 {expensesList.length === 0 ? (
                   <div className="p-4 bg-stone-50 border border-dashed border-stone-200 rounded-xl text-center text-xs text-stone-500">
@@ -944,8 +971,11 @@ export const CashDrawerModal: React.FC<CashDrawerModalProps> = ({
             /* ================= TAB 4: SHIFT HISTORY ================= */
             <div className="space-y-4">
               <h4 className="text-xs font-bold uppercase tracking-wider text-stone-700">
-                Shift Register History ({recentShifts.length})
+                Shift Register History ({recentShifts.length} shown)
               </h4>
+              {historyTruncated && (
+                <p className="text-[11px] text-stone-500">Showing the most recent shifts only — older shifts are not listed here.</p>
+              )}
 
               {recentShifts.length === 0 ? (
                 <div className="p-6 text-center text-xs text-stone-400 bg-stone-50 rounded-xl">

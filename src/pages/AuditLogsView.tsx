@@ -78,11 +78,14 @@ export const AuditLogsView: React.FC = () => {
   const [apiModules, setApiModules] = useState<string[] | null>(null);
 
   const logsSeqRef = useRef(0);
-  const fetchLogs = async (append = false) => {
+  const fetchLogs = async (append = false, keepLoaded = false) => {
     const seq = ++logsSeqRef.current;
     if (append) setIsLoadingMore(true); else setIsLoading(true);
     try {
-      let url = `/api/audit-logs?search=${encodeURIComponent(search)}&limit=${PAGE_SIZE}&offset=${append ? logs.length : 0}`;
+    // F-19: a refresh (not a filter change) keeps the rows already
+    // loaded via Load More instead of snapping back to page 1.
+      const limit = append ? PAGE_SIZE : keepLoaded ? Math.min(500, Math.max(PAGE_SIZE, logs.length)) : PAGE_SIZE;
+      let url = `/api/audit-logs?search=${encodeURIComponent(search)}&limit=${limit}&offset=${append ? logs.length : 0}`;
       if (selectedModule !== 'all') url += `&module=${encodeURIComponent(selectedModule)}`;
       const res = await apiRequest<any[]>(url);
       if (seq !== logsSeqRef.current) return;
@@ -102,7 +105,7 @@ export const AuditLogsView: React.FC = () => {
         setLogs(merged);
         const total = res.total !== undefined && res.total !== null ? Number(res.total) : null;
         setTotalCount(total);
-        setHasMore(total !== null ? merged.length < total : res.data.length >= PAGE_SIZE && merged.length > (append ? logs.length : 0));
+        setHasMore(total !== null ? merged.length < total : res.data.length >= limit && merged.length > (append ? logs.length : 0));
         setLoadError(null);
       } else {
         setLoadError(res.message || 'Failed to load audit logs.');
@@ -152,7 +155,7 @@ export const AuditLogsView: React.FC = () => {
 
         <button
           type="button"
-          onClick={() => fetchLogs()}
+          onClick={() => fetchLogs(false, true)}
           className="inline-flex items-center space-x-1.5 px-3.5 py-2 bg-stone-200 hover:bg-stone-300 text-stone-800 rounded-lg text-xs font-bold transition-colors"
         >
           <RefreshCw className="w-3.5 h-3.5" />
@@ -201,7 +204,7 @@ export const AuditLogsView: React.FC = () => {
           </span>
           <button
             type="button"
-            onClick={() => fetchLogs()}
+            onClick={() => fetchLogs(false, true)}
             disabled={isLoading}
             className="inline-flex items-center space-x-1 px-3 py-1.5 bg-red-700 hover:bg-red-800 disabled:opacity-50 text-white rounded-lg font-bold shrink-0"
           >

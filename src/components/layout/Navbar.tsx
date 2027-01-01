@@ -35,11 +35,14 @@ export const Navbar: React.FC<NavbarProps> = ({
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [passwordFeedback, setPasswordFeedback] = useState<string | null>(null);
+  // F-13: success must be confirmed visibly, not just close silently.
+  const [passwordSuccess, setPasswordSuccess] = useState<string | null>(null);
   const [passwordSubmitting, setPasswordSubmitting] = useState(false);
   useEscapeKey(() => setShowPasswordModal(false), showPasswordModal);
 
   const handleChangePassword = async () => {
     setPasswordFeedback(null);
+    setPasswordSuccess(null);
     if (newPassword.length < 10) {
       setPasswordFeedback('New password must be at least 10 characters.');
       return;
@@ -58,7 +61,9 @@ export const Navbar: React.FC<NavbarProps> = ({
       setCurrentPassword('');
       setNewPassword('');
       setConfirmPassword('');
-      setShowPasswordModal(false);
+      setPasswordSuccess(
+        res.message || 'Password changed successfully. Other signed-in sessions have been signed out.'
+      );
     } else {
       setPasswordFeedback(res.message || 'Password change failed.');
     }
@@ -160,7 +165,7 @@ export const Navbar: React.FC<NavbarProps> = ({
 
           <button
             type="button"
-            onClick={() => setShowPasswordModal(true)}
+            onClick={() => { setPasswordFeedback(null); setPasswordSuccess(null); setShowPasswordModal(true); }}
             title="Change password"
             className="shrink-0 p-2.5 sm:p-2 text-stone-500 hover:text-amber-800 hover:bg-amber-50 rounded-lg transition-colors" aria-label="Change password"
           >
@@ -187,6 +192,11 @@ export const Navbar: React.FC<NavbarProps> = ({
                 <X className="w-4 h-4" />
               </button>
             </div>
+            {passwordSuccess && (
+              <div className="mb-3 rounded-lg border border-emerald-300 bg-emerald-50 p-3 text-xs font-semibold text-emerald-800" role="status">
+                {passwordSuccess}
+              </div>
+            )}
             {passwordFeedback && (
               <div className="mb-3 rounded-lg border border-red-300 bg-red-50 p-3 text-xs font-medium text-red-800" role="alert">
                 {passwordFeedback}
@@ -212,9 +222,15 @@ export const Navbar: React.FC<NavbarProps> = ({
                   <input id="navbar-confirm-password" type="password" value={confirmPassword} onChange={(e) => setConfirmPassword(e.target.value)} autoComplete="new-password" className="w-full rounded-lg border border-stone-300 px-3 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-amber-600" />
                 </div>
               </div>
-              <button type="submit" disabled={passwordSubmitting} className="mt-4 w-full rounded-lg bg-amber-800 py-2.5 text-sm font-semibold text-white hover:bg-amber-900 disabled:opacity-50">
-                {passwordSubmitting ? 'Changing...' : 'Change Password'}
-              </button>
+              {passwordSuccess ? (
+                <button type="button" onClick={() => setShowPasswordModal(false)} className="mt-4 w-full rounded-lg bg-emerald-700 py-2.5 text-sm font-semibold text-white hover:bg-emerald-800">
+                  Done
+                </button>
+              ) : (
+                <button type="submit" disabled={passwordSubmitting} className="mt-4 w-full rounded-lg bg-amber-800 py-2.5 text-sm font-semibold text-white hover:bg-amber-900 disabled:opacity-50">
+                  {passwordSubmitting ? 'Changing...' : 'Change Password'}
+                </button>
+              )}
             </form>
             <p className="mt-2 text-center text-[11px] text-stone-500">Other signed-in sessions will be signed out.</p>
           </div>

@@ -28,6 +28,12 @@ class Response
         // file is served only by the ADMIN-only proof endpoint,
         // keyed by request/order id, never by filename.
         'proof_filename' => true,
+        // B-08: generated uniqueness markers / canonical lookup
+        // columns (migrations 017/025) are server-side index
+        // values, never API fields, wherever a SELECT * row is
+        // returned (paint returns, customers).
+        'active_card_number' => true,
+        'phone_canonical' => true,
     ];
 
     private static function stripSensitive(mixed $data): mixed

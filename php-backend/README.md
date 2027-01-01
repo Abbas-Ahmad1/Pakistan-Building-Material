@@ -1,6 +1,16 @@
 # Hardware Store POS & ERP - PHP 8.2+ REST API Backend
 
-Production-ready PHP backend for the Hardware Store POS & ERP system, designed for standard shared hosting / cPanel environments (Hostinger, GoDaddy, Namecheap, Bluehost, etc.).
+PHP backend for the Pakistan Building Materials POS & ERP system,
+designed for standard shared hosting / cPanel environments
+(Hostinger, GoDaddy, Namecheap, Bluehost, etc.).
+
+Status (honest, per the 2027-01-01 grand audit): controlled testing
+on the demo is done and audit fix batches are applied there; the
+system is **not live in production yet**. Before a client pilot:
+real-host checks (HTTPS, MariaDB vs MySQL behaviour, printer
+output), opening register data entry, and the deployment steps in
+`DEPLOYMENT_CPANEL.md` still remain. Do not describe this backend
+as "production-ready" until those checks pass on the real host.
 
 ## Directory Layout
 ```
@@ -32,6 +42,11 @@ php-backend/
 │   ├── UploadController.php         # Product image upload handler
 │   ├── PaintCardsController.php     # Paint card claims (migration 025)
 │   ├── HawalaController.php         # Hawala hundi + orders + CNIC (027-030)
+│   ├── HawalaFormController.php     # Saudi assistant form link/PIN + pending requests (037+)
+│   ├── RiyalController.php          # Riyal received/sold + profit (043+)
+│   ├── LoadingFeesController.php    # Loading/unloading mazdoor amanat (036)
+│   ├── GeneralUdhaarController.php  # General cash udhaar loans/repayments (038, ADMIN-only)
+│   ├── PasskeyController.php        # ADMIN fingerprint/passkey login (048+)
 │   └── UsersController.php          # User accounts management
 ├── core/
 │   ├── Policy.php          # Cashier caps (5% discount, wholesale/custom ADMIN-only, Rs. 5,000 cash expense)
@@ -51,7 +66,12 @@ php-backend/
 │   ├── CustomerPaymentService.php   # Khata payment allocation/reversal
 │   ├── CustomerPaymentException.php
 │   ├── SupplierPaymentService.php   # Supplier payment allocation/reversal
-│   └── SupplierPaymentException.php
+│   ├── SupplierPaymentException.php
+│   ├── CnicCrypto.php               # CNIC encryption at rest (key backed up separately)
+│   ├── DrawerCashHelper.php         # Drawer cash in/out posting shared by money flows
+│   ├── InputValidation.php          # Shared request field validation
+│   ├── Quantity.php                 # Quantity parsing/rounding rules
+│   └── WebAuthn.php                 # Passkey (WebAuthn) verification helpers
 ├── migrations/             # Numbered schema migrations (001-052 pre-applied on fresh install)
 ├── uploads/                # Product images; .htaccess serves jpg/png/webp/gif only, scripts denied
 ├── .htaccess               # Apache 2.4/LiteSpeed rewrite rules & security headers
@@ -105,3 +125,13 @@ php-backend/
    `DEPLOYMENT_CPANEL.md` step 1 — check them before deploying, since
    missing pieces fail silently (uploads without EXIF stripping,
    backups that never run).
+10. Schema leftovers (D-19, documented — nothing dropped): every table
+    in `database.sql` is still referenced by the PHP code, so there is
+    no dead table safe to drop by hand. Known legacy-shaped data that
+    must stay until a migration removes it deliberately: nullable
+    branch/shift columns on pre-branch and pre-reversal rows (NULL =
+    legacy, code handles it), `sale_loading_fee_adjustments` (written
+    for audit; reporting reads the fee columns, so do not treat the
+    table as the source of truth), and old settings keys that newer
+    screens no longer edit. Removing any of these is a migration +
+    data-check task, never a manual `DROP`/`DELETE` on a live database.

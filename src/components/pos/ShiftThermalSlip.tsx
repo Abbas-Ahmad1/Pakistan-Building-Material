@@ -207,7 +207,7 @@ export const ShiftThermalSlip: React.FC<ShiftThermalSlipProps> = ({ shift, setti
               {expenses.length > 0 && (
                 <div className="pl-2 pr-1 py-1 bg-stone-50 rounded border border-stone-200 text-[11px] space-y-1 my-1">
                   <span className="block font-bold text-stone-600 uppercase text-[8px]">
-                    Petty Deductions Detail:
+                    Petty Deductions Detail{shift.expenses_truncated ? ` (latest ${expenses.length} only)` : ''}:
                   </span>
                   {expenses.map((e, idx) => (
                     <div key={idx} className="flex justify-between text-stone-700">
@@ -260,14 +260,15 @@ export const ShiftThermalSlip: React.FC<ShiftThermalSlipProps> = ({ shift, setti
             {/* Other Non-Cash Sales Summary */}
             <div className="py-2.5 border-b border-dashed border-stone-400 space-y-1 text-[11px]">
               <div className="text-[11px] uppercase font-bold text-stone-500 tracking-wider">
-                OTHER TERMINAL TURNOVER
+                NON-CASH SALES (NOT IN DRAWER)
               </div>
               <div className="flex justify-between text-stone-700">
-                <span>Card / Bank / Digital:</span>
+                <span>Non-cash sales paid (card/bank/khata):</span>
                 <span>{currency} {otherSales.toLocaleString()}</span>
               </div>
+              <p className="text-stone-500">Non-cash paid amount is not drawer cash and is not part of Expected Drawer Cash above.</p>
               <div className="flex justify-between text-stone-700">
-                <span>Total Shift Turnover:</span>
+                <span>Total Shift Turnover (cash + non-cash paid):</span>
                 <span className="font-bold text-stone-900">{currency} {totalSales.toLocaleString()}</span>
               </div>
             </div>

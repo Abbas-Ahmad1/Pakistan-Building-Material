@@ -9,6 +9,7 @@ use App\Core\PhoneNumber;
 use App\Core\Request;
 use App\Core\Response;
 use App\Core\Idempotency;
+use App\Core\InputValidation;
 use App\Core\InvoiceHelper;
 use App\Core\Policy;
 use App\Core\InventoryBatchHelper;
@@ -80,29 +81,36 @@ class QuotationsController
         }
     }
 
-    /** Parse a client branch_id: null = absent, -1 = 'all'/invalid. */
-    private static function requestedBranchId(mixed $value): ?int
+    /**
+     * B-07: strict client branch_id. Absent/empty (and 'all' on
+     * reads) is null; a positive id is itself; anything else
+     * ('1abc', 0, -1, 1.5, array, huge digit string) is a visible
+     * 422 instead of the old -1 sentinel that silently widened an
+     * ADMIN read to every branch or fell back to the session branch.
+     */
+    private static function requestedBranchId(mixed $value, bool $allowAll = false): ?int
     {
-        if ($value === null || $value === '') {
-            return null;
+        [$ok, $branchId] = InputValidation::branchId($value, $allowAll);
+        if (!$ok) {
+            Response::error('branch_id must be a valid branch number.', 422);
         }
-        if (is_int($value) || (is_string($value) && preg_match('/^-?\d+$/', trim($value)))) {
-            return (int)$value;
-        }
-        return -1;
+        return $branchId;
     }
 
     /** Read guard: effective branch scope (null = all, ADMIN only). */
     private static function readBranchScope(array $session, mixed $requested): ?int
     {
-        $branchId = self::requestedBranchId($requested);
+        $branchId = self::requestedBranchId($requested, true);
         if (!self::isAdmin($session)) {
-            if ($branchId !== null && $branchId !== (int)$session['branchId']) {
+            // 'all' is an ADMIN scope; a cashier naming it is a
+            // mismatch (403), not a silent own-branch read.
+            if ((is_string($requested) && strtolower(trim($requested)) === 'all')
+                || ($branchId !== null && $branchId !== (int)$session['branchId'])) {
                 Response::error('Forbidden: You can only view quotations for your branch.', 403);
             }
             return (int)$session['branchId'];
         }
-        return ($branchId !== null && $branchId > 0) ? $branchId : null;
+        return $branchId;
     }
 
     /** Write guard for a body branch_id (422 on non-admin mismatch). */
@@ -289,15 +297,39 @@ class QuotationsController
         }
 
         if ($search !== '') {
-            $where .= ' AND (' . SearchHelper::clause('q.quotation_number', ':search_1') . ' OR ' . SearchHelper::clause('c.name', ':search_2') . ' OR ' . SearchHelper::clause('c.phone', ':search_3') . ')';
-            $bindings[':search_1'] = SearchHelper::contains($search);
-            $bindings[':search_2'] = SearchHelper::contains($search);
-            $bindings[':search_3'] = SearchHelper::contains($search);
+            // R-17: walk-in / public-inquiry quotations carry the
+            // name+phone on the quotation row itself (no linked
+            // customer), so search must cover those columns too.
+            $where .= ' AND (' . SearchHelper::clause('q.quotation_number', ':search_1')
+                . ' OR ' . SearchHelper::clause('c.name', ':search_2')
+                . ' OR ' . SearchHelper::clause('c.phone', ':search_3')
+                . ' OR ' . SearchHelper::clause('q.customer_name', ':search_4')
+                . ' OR ' . SearchHelper::clause('q.customer_phone', ':search_5') . ')';
+            foreach ([':search_1', ':search_2', ':search_3', ':search_4', ':search_5'] as $key) {
+                $bindings[$key] = SearchHelper::contains($search);
+            }
         }
 
         if ($status && $status !== 'all') {
-            $where .= " AND q.status = :status";
-            $bindings[':status'] = $status;
+            // R-17: unknown status is a 422, and EXPIRED means
+            // expired in fact — stored EXPIRED, or valid_until
+            // passed on a not-yet-converted quotation (the same
+            // definition update/status/convert already use).
+            // Filtering only the stored status hid date-expired
+            // DRAFT/SENT/ACCEPTED quotations from this filter.
+            if (!is_string($status)
+                || !in_array($status, ['DRAFT', 'SENT', 'ACCEPTED', 'CONVERTED', 'EXPIRED'], true)) {
+                Response::error('status must be DRAFT, SENT, ACCEPTED, CONVERTED, EXPIRED or all.', 422);
+                return;
+            }
+            if ($status === 'EXPIRED') {
+                $where .= " AND (q.status = 'EXPIRED'"
+                    . " OR (q.valid_until IS NOT NULL AND q.valid_until < CURDATE()"
+                    . " AND q.status IN ('DRAFT', 'SENT', 'ACCEPTED')))";
+            } else {
+                $where .= " AND q.status = :status";
+                $bindings[':status'] = $status;
+            }
         }
 
         // quotations has no quotation_date column (schema: created_at);
@@ -498,10 +530,29 @@ class QuotationsController
             // New quotations belong to the session branch; an ADMIN may
             // name another branch explicitly (validated below).
             $requestedBranch = self::requestedBranchId($request->body('branch_id'));
-            $branchId = (self::isAdmin($session) && $requestedBranch !== null && $requestedBranch > 0)
+            $branchId = (self::isAdmin($session) && $requestedBranch !== null)
                 ? $requestedBranch
                 : (int)$session['branchId'];
-            $customerId = $request->body('customer_id') ? (int)$request->body('customer_id') : null;
+            // R-17: a named customer must exist (422) — before,
+            // a bogus id with a name sailed through to the INSERT
+            // and died as an FK 500; without a name it silently
+            // became a walk-in quotation still carrying the id.
+            $customerIdRaw = $request->body('customer_id');
+            if ($customerIdRaw === null || $customerIdRaw === '' || $customerIdRaw === 0 || $customerIdRaw === '0') {
+                $customerId = null;
+            } elseif (is_int($customerIdRaw)
+                || (is_string($customerIdRaw) && preg_match('/^\d+$/', trim($customerIdRaw)))) {
+                $customerId = (int)$customerIdRaw;
+                $custExists = $pdo->prepare('SELECT id FROM customers WHERE id = ?');
+                $custExists->execute([$customerId]);
+                if (!$custExists->fetchColumn()) {
+                    Response::error('Selected customer does not exist.', 422);
+                    return;
+                }
+            } else {
+                Response::error('Selected customer does not exist.', 422);
+                return;
+            }
             $customerName = trim((string)$request->body('customer_name', ''));
             $customerPhone = trim((string)$request->body('customer_phone', '')) ?: null;
             $projectTitle = trim((string)$request->body('project_title', 'General Construction Estimate')) ?: 'General Construction Estimate';
@@ -559,6 +610,8 @@ class QuotationsController
             if ($customerPhone !== null) {
                 $customerPhone = PhoneNumber::normalizePkMobile($customerPhone) ?? $customerPhone;
             }
+            // R-17: the optional time part must be a real time
+            // (25:99 used to pass the shape check and be stripped).
             // valid_until is a DATE compared against shop-local
             // today (Asia/Karachi via config) at conversion; reject
             // garbage/impossible dates here instead of a database
@@ -571,7 +624,7 @@ class QuotationsController
             if ($validUntilRaw === '') {
                 $validUntil = date('Y-m-d', strtotime('+15 days'));
             } else {
-                if (!preg_match('/^\d{4}-\d{2}-\d{2}([ T]\d{2}:\d{2}(:\d{2})?)?$/', $validUntilRaw)) {
+                if (!preg_match('/^\d{4}-\d{2}-\d{2}([ T]([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?)?$/', $validUntilRaw)) {
                     Response::error('valid_until must be a valid date (YYYY-MM-DD).', 422);
                     return;
                 }
@@ -894,9 +947,11 @@ class QuotationsController
                 ], 'Inquiry recorded successfully', 201);
             }
 
-            // F-20 tax: prices are tax-included (same basis as POS);
-            // report the included-tax portion so the estimate and
-            // the eventual invoice show the same breakdown.
+            // F-20/R-18 tax: prices are tax-included (same basis
+            // as POS); report the included-tax portion of the
+            // GOODS amount only (subtotal - discount). The loading
+            // fee is mazdoor amanat, not a taxable sale amount,
+            // so it stays out of the tax base.
             $taxRateStmt = $pdo->query("SELECT `value` FROM settings WHERE `key` = 'tax_rate' LIMIT 1");
             $taxRate = max(0.00, (float)($taxRateStmt ? $taxRateStmt->fetchColumn() : 0));
             Response::success([
@@ -908,7 +963,7 @@ class QuotationsController
                 'grand_total' => $grandTotal,
                 'tax_rate' => $taxRate,
                 'tax_amount' => $taxRate > 0
-                    ? round($grandTotal * $taxRate / (100 + $taxRate), 2) : 0.00,
+                    ? round(max(0.0, $subtotal - $discountAmount) * $taxRate / (100 + $taxRate), 2) : 0.00,
                 'status' => $status,
                 'branch_id' => $branchId,
                 'requires_admin_conversion' => $loadingFee > 0.005,
@@ -1090,7 +1145,7 @@ class QuotationsController
                 }
                 $validUntilRaw = trim((string)$body['valid_until']);
                 if ($validUntilRaw !== '') {
-                    if (!preg_match('/^\d{4}-\d{2}-\d{2}([ T]\d{2}:\d{2}(:\d{2})?)?$/', $validUntilRaw)) {
+                    if (!preg_match('/^\d{4}-\d{2}-\d{2}([ T]([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?)?$/', $validUntilRaw)) {
                         $fail('valid_until must be a valid date (YYYY-MM-DD).', 422);
                     }
                     $validUntilDay = substr($validUntilRaw, 0, 10);
@@ -1986,13 +2041,15 @@ class QuotationsController
             }
             $grossProfit = round($grandTotal - $totalCogs, 2);
 
-            // F-20 tax: same tax-included basis as POS — the stored
-            // tax_amount is the included portion of the grand total
-            // at the settings rate, not a hardcoded 0.
+            // F-20/R-18 tax: same tax-included basis as POS — the
+            // stored tax_amount is the included portion of the
+            // GOODS amount (lines - discount) at the settings
+            // rate. The loading fee (mazdoor amanat) is excluded
+            // from the tax base, matching the quotation response.
             $taxRateStmt = $pdo->query("SELECT `value` FROM settings WHERE `key` = 'tax_rate' LIMIT 1");
             $taxRate = max(0.00, (float)($taxRateStmt ? $taxRateStmt->fetchColumn() : 0));
             $taxAmount = $taxRate > 0
-                ? round($grandTotal * $taxRate / (100 + $taxRate), 2) : 0.00;
+                ? round(max(0.0, $linesTotal - $discountAmount) * $taxRate / (100 + $taxRate), 2) : 0.00;
 
             // M-25 step 6: allocate the invoice number LAST, after
             // every row lock and validation, immediately before the
@@ -2092,6 +2149,11 @@ class QuotationsController
                 ) VALUES (?, 'SALE', 'INVOICE', ?, ?, ?, ?, ?, ?, ?, ?)
             ");
 
+            // R-17: duplicate lines for one product share the
+            // snapshot current_stock; track the running balance
+            // so line 2's stock_before is after line 1, not the
+            // same opening figure repeated.
+            $runningStock = [];
             foreach ($items as $it) {
                 $pId = (int)$it['product_id'];
                 $qty = (float)$it['quantity'];
@@ -2099,7 +2161,8 @@ class QuotationsController
                 // comes from the FIFO batches actually consumed.
                 $price = (float)$it['unit_price'];
                 $lineTotal = round((float)$it['line_total'], 2);
-                $curStock = (float)$it['current_stock'];
+                $curStock = $runningStock[$pId] ?? (float)$it['current_stock'];
+                $runningStock[$pId] = round($curStock - $qty, 2);
 
                 $deliveredQty = $deliveredByItemId[(int)$it['id']] ?? 0.00;
                 $remainingQty = round(max(0.00, $qty - $deliveredQty), 2);

@@ -6,6 +6,7 @@ namespace App\Controllers;
 use App\Core\Auth;
 use App\Core\Database;
 use App\Core\Idempotency;
+use App\Core\InputValidation;
 use App\Core\Quantity;
 use App\Core\Request;
 use App\Core\Response;
@@ -755,10 +756,10 @@ class BranchesController
         $session = Auth::requireAuth($request);
         Auth::requireAdmin($session);
 
-        $fromRaw = $request->body('from_branch_id', 0);
-        $toRaw = $request->body('to_branch_id', 0);
-        $fromBranchId = is_int($fromRaw) || (is_string($fromRaw) && preg_match('/^\d+$/', trim($fromRaw))) ? (int)$fromRaw : 0;
-        $toBranchId = is_int($toRaw) || (is_string($toRaw) && preg_match('/^\d+$/', trim($toRaw))) ? (int)$toRaw : 0;
+        // B-07/B-13: strict branch ids (bool/array/huge digit
+        // strings must not cast/saturate into a real branch).
+        $fromBranchId = InputValidation::positiveId($request->body('from_branch_id')) ?? 0;
+        $toBranchId = InputValidation::positiveId($request->body('to_branch_id')) ?? 0;
         $items = $request->body('items', []);
         $notes = trim((string)$request->stringBody('notes', ''));
         if (strlen($notes) > 1000) {
@@ -780,8 +781,7 @@ class BranchesController
                 Response::error('Each transfer item needs a product and quantity greater than zero.', 422);
                 return;
             }
-            $pRaw = $it['product_id'] ?? 0;
-            $pId = is_int($pRaw) || (is_string($pRaw) && preg_match('/^\d+$/', trim($pRaw))) ? (int)$pRaw : 0;
+            $pId = InputValidation::positiveId($it['product_id'] ?? null) ?? 0;
             // BIZ-11: shared 2dp quantity validator (also rejects
             // boolean/INF/NAN/absurd values instead of casting
             // them into stock).
@@ -844,13 +844,30 @@ class BranchesController
                 "SELECT current_stock FROM branch_stocks
                  WHERE branch_id = ? AND product_id = ? FOR UPDATE"
             );
-            $prodStmt = $pdo->prepare("SELECT name, purchase_price, selling_price, wholesale_price, minimum_stock FROM products WHERE id = ?");
+            $prodStmt = $pdo->prepare("SELECT name, status, purchase_price, selling_price, wholesale_price, minimum_stock FROM products WHERE id = ?");
             $sourceStock = [];
             foreach ($qtyByProduct as $pId => $qty) {
                 $prodStmt->execute([$pId]);
                 $prod = $prodStmt->fetch(PDO::FETCH_ASSOC);
                 if (!$prod) {
                     throw new \Exception('TRANSFER_422: Product not found.');
+                }
+                // B-12: an inactive/discontinued product must not
+                // be transferred (its stock would land in the
+                // target branch unsellable and unadjustable-in).
+                // The product row is deliberately NOT locked here:
+                // locking it after the branch rows would deadlock
+                // against stock adjustment (product -> branch),
+                // and before them against purchase returns
+                // (branch -> product). The remaining race is
+                // covered by deactivation-with-stock being
+                // blocked, so a product holding transferable
+                // stock cannot be deactivated mid-transfer.
+                if (($prod['status'] ?? 'active') !== 'active') {
+                    throw new \Exception(
+                        "TRANSFER_422: '{$prod['name']}' is {$prod['status']} and cannot be transferred. "
+                        . 'Reactivate the product first, then transfer. Nothing was transferred.'
+                    );
                 }
                 $stockStmt->execute([$fromBranchId, $pId]);
                 $available = $stockStmt->fetchColumn();
@@ -862,6 +879,29 @@ class BranchesController
                     );
                 }
                 $sourceStock[$pId] = ['available' => $available, 'product' => $prod];
+            }
+
+            // B-12: pre-lock every target branch_stock row and
+            // every source batch layer (ascending product, FIFO
+            // within product — the canonical sale lock order)
+            // BEFORE any write. The target row used to be locked
+            // inside the move loop, after earlier products'
+            // batches, so lock acquisition interleaved with
+            // writes and with other paths' batch locks.
+            $targetStock = [];
+            foreach ($qtyByProduct as $pId => $qty) {
+                $stockStmt->execute([$toBranchId, $pId]);
+                $targetValue = $stockStmt->fetchColumn();
+                $targetStock[$pId] = $targetValue === false ? 0.0 : (float)$targetValue;
+            }
+            $batchPreLockStmt = $pdo->prepare(
+                "SELECT id FROM inventory_batches
+                 WHERE product_id = ? AND branch_id = ? AND remaining_quantity > 0
+                 ORDER BY received_date ASC, id ASC FOR UPDATE"
+            );
+            foreach ($qtyByProduct as $pId => $qty) {
+                $batchPreLockStmt->execute([$pId, $fromBranchId]);
+                $batchPreLockStmt->fetchAll(PDO::FETCH_COLUMN);
             }
 
             // Deterministic number from the row id: rand() numbers
@@ -888,10 +928,6 @@ class BranchesController
                 UPDATE branch_stocks SET current_stock = current_stock - ?
                 WHERE branch_id = ? AND product_id = ?
             ");
-            $targetStockStmt = $pdo->prepare(
-                "SELECT current_stock FROM branch_stocks
-                 WHERE branch_id = ? AND product_id = ? FOR UPDATE"
-            );
             // L-12/L-13: a branch_stock row created by a transfer
             // inherits the product's own low-stock threshold
             // (0 stays 0), not a hard-coded 5.
@@ -959,9 +995,8 @@ class BranchesController
                 $available = $sourceStock[$pId]['available'];
                 $insTrfItem->execute([$transferId, $pId, $qty]);
                 $deductFrom->execute([$qty, $fromBranchId, $pId]);
-                $targetStockStmt->execute([$toBranchId, $pId]);
-                $targetBefore = $targetStockStmt->fetchColumn();
-                $targetBefore = $targetBefore === false ? 0.0 : (float)$targetBefore;
+                // B-12: target row was pre-locked above.
+                $targetBefore = $targetStock[$pId] ?? 0.0;
                 $addTo->execute([$toBranchId, $pId, $qty, (float)($prod['minimum_stock'] ?? 5)]);
 
                 // Move batches FIFO preserving cost; legacy uncovered
@@ -1118,14 +1153,17 @@ class BranchesController
     {
         $session = Auth::requireAuth($request);
         Auth::requireAdmin($session);
-        $id = (int)($params['id'] ?? 0);
+        // B-13: a malformed transfer id ('abc', 0, -1, 1.5) is a
+        // 422 validation error, not a 404; a well-formed id that
+        // does not exist stays 404 below.
+        $id = InputValidation::positiveId($params['id'] ?? null);
         $reason = trim((string)$request->stringBody('reason', ''));
         if (strlen($reason) > 500) {
             Response::error('Reversal reason must be 500 characters or less.', 422);
             return;
         }
-        if ($id <= 0) {
-            Response::error('Transfer not found.', 404);
+        if ($id === null) {
+            Response::error('Transfer ID must be a positive integer.', 422);
             return;
         }
 

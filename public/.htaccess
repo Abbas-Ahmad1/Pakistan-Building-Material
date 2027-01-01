@@ -149,4 +149,13 @@ DirectoryIndex index.html
     </FilesMatch>
 </IfModule>
 
+# P-09 gzip compression for text responses (SPA bundle, CSS, HTML,
+# JSON, SVG). Images/fonts are already compressed formats -- deflating
+# them wastes CPU, so they are deliberately not listed. Guarded by
+# IfModule: hosts without mod_deflate (or LiteSpeed, which compresses
+# itself) simply ignore this block.
+<IfModule mod_deflate.c>
+    AddOutputFilterByType DEFLATE text/html text/plain text/css text/javascript application/javascript application/json application/xml image/svg+xml
+</IfModule>
+
 Options -Indexes

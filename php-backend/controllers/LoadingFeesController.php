@@ -174,16 +174,22 @@ class LoadingFeesController
         // basis per owner decision), not cash collected — a bill
         // the customer has not paid yet still counts. The month
         // figure is capped at today so future-dated bills never
-        // inflate it.
+        // inflate it. R-20: the TOTAL (and therefore balance
+        // payable and the mazdoor-payment blocker that reads it)
+        // is capped at today too — a future-dated bill's fee is
+        // not payable yet and must not let cash out of today's
+        // drawer. The excluded future amount is reported, not
+        // hidden.
         $collected = $pdo->prepare(
             "SELECT
                 COALESCE(SUM(CASE WHEN DATE(sale_date) = ? THEN loading_fee ELSE 0 END), 0) AS today,
                 COALESCE(SUM(CASE WHEN DATE(sale_date) >= ? AND DATE(sale_date) <= ? THEN loading_fee ELSE 0 END), 0) AS month,
-                COALESCE(SUM(loading_fee), 0) AS total
+                COALESCE(SUM(CASE WHEN DATE(sale_date) <= ? THEN loading_fee ELSE 0 END), 0) AS total,
+                COALESCE(SUM(CASE WHEN DATE(sale_date) > ? THEN loading_fee ELSE 0 END), 0) AS future_total
              FROM sales
              WHERE status <> 'VOID' AND COALESCE(loading_fee, 0) > 0" . $branchSql
         );
-        $collected->execute(array_merge([$today, $monthStart, $today], $bindings));
+        $collected->execute(array_merge([$today, $monthStart, $today, $today, $today], $bindings));
         $c = $collected->fetch(PDO::FETCH_ASSOC);
 
         $paid = ['today' => 0.0, 'month' => 0.0, 'total' => 0.0];
@@ -195,11 +201,11 @@ class LoadingFeesController
                 "SELECT
                     COALESCE(SUM(CASE WHEN payment_date = ? THEN amount ELSE 0 END), 0) AS today,
                     COALESCE(SUM(CASE WHEN payment_date >= ? AND payment_date <= ? THEN amount ELSE 0 END), 0) AS month,
-                    COALESCE(SUM(amount), 0) AS total
+                    COALESCE(SUM(CASE WHEN payment_date <= ? THEN amount ELSE 0 END), 0) AS total
                  FROM loading_fee_payments
                  WHERE status = 'ACTIVE'" . $branchSql
             );
-            $paidStmt->execute(array_merge([$today, $monthStart, $today], $bindings));
+            $paidStmt->execute(array_merge([$today, $monthStart, $today, $today], $bindings));
             $p = $paidStmt->fetch(PDO::FETCH_ASSOC);
             $paid = [
                 'today' => (float)$p['today'],
@@ -228,6 +234,10 @@ class LoadingFeesController
             'paid_month' => round($paid['month'], 2),
             'paid_total' => round($paid['total'], 2),
             'balance_payable' => round((float)$c['total'] - $paid['total'], 2),
+            // R-20: future-dated fees excluded from every figure
+            // above until their sale date arrives.
+            'future_billed_excluded' => round((float)($c['future_total'] ?? 0), 2),
+            'payable_basis' => 'BILLED_UP_TO_TODAY_EXCLUDES_FUTURE_DATED_BILLS',
         ];
     }
 

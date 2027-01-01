@@ -29,6 +29,39 @@ export interface ApiRequestOptions extends RequestInit {
 export const API_TIMEOUT_MS = 30000;
 export const API_UPLOAD_TIMEOUT_MS = 120000;
 
+/**
+ * Authenticated binary fetch (e.g. ADMIN-only Hawala proof pictures,
+ * which have no public URL). Same base URL, Bearer token, timeout and
+ * session-expiry handling as apiRequest, but returns the raw Blob
+ * instead of parsing JSON. Throws on a non-2xx response so callers can
+ * show a visible load failure.
+ */
+export async function apiFetchBlob(endpoint: string): Promise<Blob> {
+  const token = localStorage.getItem(TOKEN_KEY);
+  const resolvedUrl = endpoint.startsWith('http') ? endpoint : `${API_BASE_URL}${endpoint}`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), API_TIMEOUT_MS);
+  try {
+    const res = await fetch(resolvedUrl, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      signal: controller.signal,
+    });
+    if (res.status === 401 && token) {
+      localStorage.removeItem(TOKEN_KEY);
+      try {
+        sessionStorage.setItem(SESSION_EXPIRED_KEY, '1');
+      } catch (_) {
+        // sessionStorage unavailable: the event below still clears auth.
+      }
+      window.dispatchEvent(new Event(SESSION_EXPIRED_EVENT));
+    }
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return await res.blob();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function apiRequest<T = any>(
   endpoint: string,
   options: ApiRequestOptions = {}

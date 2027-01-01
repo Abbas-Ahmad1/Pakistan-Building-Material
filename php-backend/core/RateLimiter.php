@@ -25,12 +25,29 @@ namespace App\Core;
 class RateLimiter
 {
     /**
+     * B-14: hard ceiling for any configured limit. The largest
+     * legitimate bucket is the per-IP authenticated volume
+     * (default 3000/min); an env typo like 999999999 used to
+     * effectively disable throttling, and hit counts grew
+     * without bound past the limit. Limits clamp to this
+     * ceiling and stored counts cap at limit + 1 (enough to
+     * know the bucket is exhausted).
+     */
+    public const MAX_LIMIT = 10000;
+
+    private static function clampLimit(int $limit): int
+    {
+        return $limit <= 0 ? 0 : min($limit, self::MAX_LIMIT);
+    }
+
+    /**
      * Record one hit for $key; true when within $limit hits per
      * $windowSeconds, false when the bucket is exhausted (or, for
      * $failClosed buckets, when no counter store is available).
      */
     public static function hit(string $key, int $limit, int $windowSeconds = 60, bool $failClosed = false): bool
     {
+        $limit = self::clampLimit($limit);
         if ($limit <= 0) {
             return true; // Explicitly disabled via configuration.
         }
@@ -260,10 +277,10 @@ class RateLimiter
                 "INSERT INTO rate_limit_buckets (bucket_key, window_start, hit_count)
                  VALUES (?, ?, LAST_INSERT_ID(1))
                  ON DUPLICATE KEY UPDATE
-                   hit_count = LAST_INSERT_ID(IF(window_start <= ? - ?, 1, hit_count + 1)),
+                   hit_count = LAST_INSERT_ID(IF(window_start <= ? - ?, 1, LEAST(hit_count + 1, ?))),
                    window_start = IF(window_start <= ? - ?, ?, window_start)"
             );
-            $stmt->execute([$bucket, $now, $now, $windowSeconds, $now, $windowSeconds, $now]);
+            $stmt->execute([$bucket, $now, $now, $windowSeconds, $limit + 1, $now, $windowSeconds, $now]);
             // Both branches set LAST_INSERT_ID to the new count
             // (1 on insert, incremented/reset on duplicate), so a
             // stale id from an earlier INSERT on this connection
@@ -314,7 +331,7 @@ class RateLimiter
                 $start = $now;
                 $count = 0;
             }
-            $count++;
+            $count = min($count + 1, $limit + 1);
             rewind($handle);
             ftruncate($handle, 0);
             fwrite($handle, (string)json_encode(['start' => $start, 'count' => $count]));
@@ -334,8 +351,11 @@ class RateLimiter
     {
         $raw = getenv($envName);
         if ($raw === false || trim((string)$raw) === '' || !is_numeric(trim((string)$raw))) {
-            return $default;
+            return self::clampLimit($default);
         }
-        return max(0, (int)$raw);
+        // B-14: clamp the configured value too (a huge env number
+        // must not silently disable the throttle; 0 still means
+        // explicitly disabled, as documented for hit()).
+        return self::clampLimit((int)$raw);
     }
 }

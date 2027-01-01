@@ -6,6 +6,7 @@ namespace App\Controllers;
 use App\Core\Auth;
 use App\Core\Database;
 use App\Core\Idempotency;
+use App\Core\InputValidation;
 use App\Core\PhoneNumber;
 use App\Core\Policy;
 use App\Core\SupplierPaymentException;
@@ -114,21 +115,22 @@ class PaintCardsController
         $pdo = Database::getConnection();
 
         $branchScope = null;
-        $rawBranch = $request->query('branch_id');
-        if ($rawBranch !== null && $rawBranch !== '' && $rawBranch !== 'all') {
-            if (!is_scalar($rawBranch)
-                || !preg_match('/^\d+$/', trim((string)$rawBranch))
-                || (int)$rawBranch <= 0) {
-                Response::error('branch_id must be a valid branch id, or all.', 422);
-                return;
-            }
-            if (!$isAdmin && (int)$rawBranch !== (int)$session['branchId']) {
+        // B-07: shared strict parser (also rejects huge digit
+        // strings that saturated the old (int) cast).
+        [$branchOk, $rawBranch] = InputValidation::branchId($request->query('branch_id'), true);
+        if (!$branchOk) {
+            Response::error('branch_id must be a valid branch id, or all.', 422);
+            return;
+        }
+        if ($rawBranch !== null) {
+            if (!$isAdmin && $rawBranch !== (int)$session['branchId']) {
                 Response::error('Forbidden: cashiers can only view their own branch.', 403);
                 return;
             }
-            $branchScope = (int)$rawBranch;
+            $branchScope = $rawBranch;
         } elseif (!$isAdmin) {
-            if ($rawBranch === 'all') {
+            if (is_string($request->query('branch_id'))
+                && strtolower(trim($request->query('branch_id'))) === 'all') {
                 Response::error('Forbidden: cashiers can only view their own branch.', 403);
                 return;
             }
@@ -462,13 +464,18 @@ class PaintCardsController
         $returnDate = self::parseDate($request->body('return_date', $today));
 
         $branchId = (int)$session['branchId'];
-        $requestedBranch = $request->body('branch_id');
-        if ($requestedBranch !== null && $requestedBranch !== '' && (int)$requestedBranch !== $branchId) {
+        // B-07: strict branch_id ('1abc'/array used to cast to 1).
+        [$branchOk, $requestedBranch] = InputValidation::branchId($request->body('branch_id'));
+        if (!$branchOk) {
+            Response::error('branch_id must be a valid branch number.', 422);
+            return;
+        }
+        if ($requestedBranch !== null && $requestedBranch !== $branchId) {
             if (!$isAdmin) {
                 Response::error('Card return branch must be your session branch. Switch branch first.', 422);
                 return;
             }
-            $branchId = (int)$requestedBranch;
+            $branchId = $requestedBranch;
         }
 
         if ($supplierId <= 0) {
@@ -792,13 +799,18 @@ class PaintCardsController
         $settlementDate = self::parseDate($request->body('settlement_date', $today));
 
         $branchId = (int)$session['branchId'];
-        $requestedBranch = $request->body('branch_id');
-        if ($requestedBranch !== null && $requestedBranch !== '' && (int)$requestedBranch !== $branchId) {
+        // B-07: strict branch_id ('1abc'/array used to cast to 1).
+        [$branchOk, $requestedBranch] = InputValidation::branchId($request->body('branch_id'));
+        if (!$branchOk) {
+            Response::error('branch_id must be a valid branch number.', 422);
+            return;
+        }
+        if ($requestedBranch !== null && $requestedBranch !== $branchId) {
             if (!$isAdmin) {
                 Response::error('Claim receipt branch must be your session branch. Switch branch first.', 422);
                 return;
             }
-            $branchId = (int)$requestedBranch;
+            $branchId = $requestedBranch;
         }
 
         if ($supplierId <= 0) {

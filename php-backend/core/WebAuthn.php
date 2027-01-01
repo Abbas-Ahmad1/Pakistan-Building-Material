@@ -122,7 +122,12 @@ class WebAuthn
                 throw new \InvalidArgumentException('Attested data truncated');
             }
             $credIdLength = unpack('n', substr($authData, 53, 2))[1];
-            if ($credIdLength < 1 || $credIdLength > 1023
+            // D-08: credential_id is stored base64url in a
+            // VARCHAR(512); 384 raw bytes encode to exactly 512
+            // chars. Anything longer could never be stored or
+            // matched at login (which already rejects >512), so
+            // refuse it here instead of a truncated/500 insert.
+            if ($credIdLength < 1 || $credIdLength > 384
                 || strlen($authData) < 55 + $credIdLength) {
                 throw new \InvalidArgumentException('Credential id length invalid');
             }

@@ -378,7 +378,7 @@ export interface SaleItem {
   unit?: string;
   quantity: number; // Total Purchased Quantity
   delivered_quantity?: number; // Delivered / Picked Up quantity
-  remaining_delivery?: number; // Remaining Balance = quantity - delivered_quantity
+  remaining_delivery?: number; // Remaining Balance = quantity - returned_quantity - delivered_quantity (D-12)
   unit_cost?: number;
   unit_price: number;
   discount: number;
@@ -1041,6 +1041,13 @@ export interface CashDrawerShift {
   created_at?: string;
   runningMetrics?: ShiftRunningMetrics;
   expenses?: DrawerExpense[];
+  // R-13: foreign (another cashier's) shift is view-only;
+  // capped expense lists say so instead of looking complete.
+  is_own_shift?: boolean;
+  read_only?: boolean;
+  read_only_reason?: string | null;
+  expenses_returned?: number;
+  expenses_truncated?: boolean;
   sales_count?: number;
   credit_issued?: number;
 }

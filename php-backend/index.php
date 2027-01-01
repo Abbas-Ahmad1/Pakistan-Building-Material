@@ -381,7 +381,13 @@ $router->post('/api/system/migrations/run', function (Request $req) {
     $results = $migrator->runPending();
 
     if (!empty($results['errors'])) {
-        Response::error('Migration run encountered errors: ' . json_encode($results['errors']), 500, $results);
+        // B-08: raw migration errors can carry SQL/table detail;
+        // log them server-side and answer generically. The
+        // applied/warning lists stay so the operator sees how far
+        // the run got without the error internals.
+        error_log('Migration run errors: ' . json_encode($results['errors']));
+        unset($results['errors']);
+        Response::error('Migration run failed. Check the server error log for details, fix the cause, and run it again.', 500, $results);
         return;
     }
 

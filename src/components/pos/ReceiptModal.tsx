@@ -6,26 +6,11 @@ import { BarcodeSvg } from '../common/BarcodeSvg';
 import { QrCodeSvg } from '../common/QrCodeSvg';
 import { generateBarcodeBase64Png, generateQrCodeBase64Png } from '../../utils/receiptBarcodeGenerator';
 import { apiRequest } from '../../services/api';
-import { formatMoney, normalizeWhatsAppNumber } from '../../utils/format';
+import { cleanInvoiceFooter, escapeHtml, formatMoney, normalizeWhatsAppNumber } from '../../utils/format';
 import { useSettings } from '../../context/SettingsContext';
 import { useAuth } from '../../context/AuthContext';
 
-const escapeHtml = (value: unknown): string =>
-  String(value ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
 
-// Abbas 2026-12-20: bill par "Thank you for your business!" nahi aana
-// chahiye, purani settings mein ho tab bhi. Custom footer ka baqi hissa
-// barqarar rehta hai.
-const cleanInvoiceFooter = (value?: string | null): string =>
-  (value || '')
-    .replace(/thank you for your business!?/gi, '')
-    .replace(/\s{2,}/g, ' ')
-    .trim();
 
 const SOFTWARE_CREDIT = 'Software design and develop by Abbas';
 const SOFTWARE_CREDIT_WHATSAPP = '0307 007 0074';
@@ -35,7 +20,11 @@ interface ReceiptModalProps {
   onClose: () => void;
 }
 
-export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => {
+export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale: initialSale, onClose }) => {
+  // D-14: the prop is a snapshot from when the modal opened; printing
+  // refetches the sale first (see executeCleanPrint) and this state
+  // holds the freshest copy so preview and paper agree.
+  const [sale, setSale] = useState<Sale>(initialSale);
   useEscapeKey(onClose);
   const [printFormat, setPrintFormat] = useState<'thermal' | 'a4'>('thermal');
   const [loadingFee, setLoadingFee] = useState<number>(Number(sale.loading_fee || 0));
@@ -117,7 +106,16 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
     ? Number(sale.total_delivered_qty)
     : (sale.items || []).reduce((sum, it) => sum + Number(it.delivered_quantity !== undefined ? it.delivered_quantity : it.quantity), 0);
 
-  const totalRemainingDelivery = Math.max(0, totalPurchasedQty - totalDeliveredQty);
+  // D-12: returned units are no longer pending pickup. Per item:
+  // pending = quantity - returned - delivered (floored at 0, e.g.
+  // goods delivered then brought back). The old purchased-minus-
+  // delivered total kept returned units "pending" forever.
+  const totalRemainingDelivery = (sale.items || []).length > 0
+    ? (sale.items || []).reduce((sum, it) => {
+        const delivered = it.delivered_quantity !== undefined ? Number(it.delivered_quantity) : Number(it.quantity || 0);
+        return sum + Math.max(0, Number(it.quantity || 0) - Number(it.returned_quantity || 0) - delivered);
+      }, 0)
+    : Math.max(0, Number(sale.total_remaining_qty ?? (totalPurchasedQty - totalDeliveredQty)));
 
   const deliveryStatus = sale.delivery_status || (
     totalRemainingDelivery === 0 ? 'DELIVERED' : totalDeliveredQty > 0 ? 'PARTIAL' : 'PENDING'
@@ -127,14 +125,52 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
   const qrString = `INVOICE:${sale.invoice_number}|AMT:${effectiveNetTotal}|DUE:${effectiveDueAmount}${isVoidSale ? '|STATUS:VOID' : ''}`;
 
   // Build clean, standalone HTML document for printing / PDF saving (0 dependencies, 100% reliable)
-  const generateReceiptHtml = (format: 'thermal' | 'a4') => {
-    const storeName = settings.store_name || 'Store';
-    const ownerName = settings.owner_name || '';
-    const address = billAddress;
-    const phone = billPhone;
-    const email = settings.email || '';
-    const footer = cleanInvoiceFooter(settings.invoice_footer);
-    const saleDateObj = new Date(sale.sale_date);
+  const generateReceiptHtml = (
+    format: 'thermal' | 'a4',
+    printSale: Sale = sale,
+    printLoadingFee: number = loadingFee
+  ) => {
+    // Derived figures recomputed from the print copy (which may be a
+    // fresh refetch), not the modal-open snapshot (D-14).
+    const pSettings: Record<string, any> = { ...contextSettings, ...(printSale.settings || {}) };
+    const pBillAddress = (printSale.branch_address || '').trim() || pSettings.address || '';
+    const pBillPhone = (printSale.branch_phone || '').trim() || pSettings.phone || '';
+    const pIsVoidSale = printSale.status === 'VOID';
+    const pReturnedAmount = Number(printSale.returned_amount || 0);
+    const pHasReturns = pReturnedAmount > 0;
+    const pFeeDelta = (Number(printLoadingFee) || 0) - Number(printSale.loading_fee || 0);
+    const pOriginalGrandTotal = Number(printSale.original_grand_total || (printSale.grand_total + pReturnedAmount));
+    const pBaseNet = Number(
+      printSale.net_total !== undefined
+        ? printSale.net_total
+        : pHasReturns
+        ? pOriginalGrandTotal - pReturnedAmount
+        : printSale.grand_total
+    );
+    const pEffectiveGrandTotal = Math.max(0, Math.round((Number(printSale.grand_total || 0) + pFeeDelta) * 100) / 100);
+    const pEffectiveNetTotal = Math.max(0, Math.round((pBaseNet + pFeeDelta) * 100) / 100);
+    const pEffectiveDueAmount = Math.max(0, Math.round((Number(printSale.due_amount || 0) + pFeeDelta) * 100) / 100);
+    const pAdvanceApplied = Number(printSale.advance_applied || 0);
+    const pTenderedAmount = Number(printSale.tendered_amount || 0);
+    const pChangeAmount = Number(printSale.change_amount || 0);
+    const pTotalRemainingDelivery = (printSale.items || []).reduce((sum, it) => {
+      const delivered = it.delivered_quantity !== undefined ? Number(it.delivered_quantity) : Number(it.quantity || 0);
+      return sum + Math.max(0, Number(it.quantity || 0) - Number(it.returned_quantity || 0) - delivered);
+    }, 0);
+    const pDeliveredQty = (printSale.items || []).reduce(
+      (sum, it) => sum + Number(it.delivered_quantity !== undefined ? it.delivered_quantity : it.quantity || 0), 0
+    );
+    const pDeliveryStatus = printSale.delivery_status || (
+      pTotalRemainingDelivery === 0 ? 'DELIVERED' : pDeliveredQty > 0 ? 'PARTIAL' : 'PENDING'
+    );
+    const pQrString = `INVOICE:${printSale.invoice_number}|AMT:${pEffectiveNetTotal}|DUE:${pEffectiveDueAmount}${pIsVoidSale ? '|STATUS:VOID' : ''}`;
+    const storeName = pSettings.store_name || 'Store';
+    const ownerName = pSettings.owner_name || '';
+    const address = pBillAddress;
+    const phone = pBillPhone;
+    const email = pSettings.email || '';
+    const footer = cleanInvoiceFooter(pSettings.invoice_footer);
+    const saleDateObj = new Date(printSale.sale_date);
     const invoiceDate = saleDateObj.toLocaleDateString('en-PK', {
       year: 'numeric',
       month: 'short',
@@ -146,19 +182,19 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
       hour12: true,
     });
     const printedDateTime = new Date().toLocaleString('en-PK', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'Asia/Karachi' });
-    const voidedAtText = sale.voided_at
-      ? new Date(sale.voided_at).toLocaleString('en-PK')
+    const voidedAtText = printSale.voided_at
+      ? new Date(printSale.voided_at).toLocaleString('en-PK')
       : '';
-    const voidReasonHtml = sale.void_reason ? escapeHtml(sale.void_reason) : '';
+    const voidReasonHtml = printSale.void_reason ? escapeHtml(printSale.void_reason) : '';
 
     // Generate crisp Base64 PNG data URLs so barcodes and QR codes are 100% visible in print/PDF
-    const barcodeBase64A4 = generateBarcodeBase64Png(sale.invoice_number, 170, 40);
-    const qrBase64A4 = generateQrCodeBase64Png(qrString, 72);
-    const barcodeBase64Thermal = generateBarcodeBase64Png(sale.invoice_number, 185, 42);
-    const qrBase64Thermal = generateQrCodeBase64Png(qrString, 68);
+    const barcodeBase64A4 = generateBarcodeBase64Png(printSale.invoice_number, 170, 40);
+    const qrBase64A4 = generateQrCodeBase64Png(pQrString, 72);
+    const barcodeBase64Thermal = generateBarcodeBase64Png(printSale.invoice_number, 185, 42);
+    const qrBase64Thermal = generateQrCodeBase64Png(pQrString, 68);
 
     if (format === 'a4') {
-      const itemsHtml = (sale.items || []).map((it, idx) => {
+      const itemsHtml = (printSale.items || []).map((it, idx) => {
         const delivered = it.delivered_quantity !== undefined ? it.delivered_quantity : it.quantity;
         const returned = Number(it.returned_quantity || 0);
         const remaining = Math.max(0, it.quantity - returned - delivered);
@@ -180,7 +216,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
 <html>
 <head>
   <meta charset="utf-8">
-  <title>Invoice #${escapeHtml(sale.invoice_number)} - ${escapeHtml(storeName)}</title>
+  <title>Invoice #${escapeHtml(printSale.invoice_number)} - ${escapeHtml(storeName)}</title>
   <style>
     @page {
       size: A4 portrait;
@@ -265,6 +301,11 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
       padding: 4px 6px;
       font-size: 12px;
     }
+    tr { break-inside: avoid; page-break-inside: avoid; }
+    thead { display: table-header-group; }
+    .totals-tbl, .delivery-alert, .signatures, .footer {
+      break-inside: avoid; page-break-inside: avoid;
+    }
     .grand-row td {
       border-top: 2px solid #000 !important;
       border-bottom: 2px solid #000 !important;
@@ -331,36 +372,36 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
       </td>
       <td style="text-align: right;">
         <div style="display: inline-block; background: #000; color: #fff; padding: 4px 10px; font-weight: bold; font-size: 11px; text-transform: uppercase; margin-bottom: 4px;">
-          ${Number(sale.tax_amount) > 0 ? 'SALES TAX INVOICE (TAX INCLUDED IN PRICES)' : 'SALES INVOICE'}
+          ${Number(printSale.tax_amount) > 0 ? 'SALES TAX INVOICE (TAX INCLUDED IN PRICES)' : 'SALES INVOICE'}
         </div>
-        <div style="font-size: 15px; font-weight: bold;">${escapeHtml(sale.invoice_number)}</div>
+        <div style="font-size: 15px; font-weight: bold;">${escapeHtml(printSale.invoice_number)}</div>
         <div style="color: #4b5563; font-size: 11px;">Bill Date: <strong>${escapeHtml(invoiceDate)} ${escapeHtml(invoiceTime)}</strong></div>
         <div style="color: #6b7280; font-size: 10px;">Printed: ${escapeHtml(printedDateTime)}</div>
       </td>
     </tr>
   </table>
 
-  ${isVoidSale ? `
+  ${pIsVoidSale ? `
   <div style="background: #b91c1c; color: #ffffff; text-align: center; padding: 8px 10px; margin-bottom: 12px; border-radius: 4px;">
     <div style="font-size: 16px; font-weight: 900; letter-spacing: 2px;">VOID</div>
-    <div style="font-size: 10px;">This sale has been voided${voidedAtText ? ` on ${escapeHtml(voidedAtText)}` : ''}.${voidReasonHtml ? ` Reason: ${voidReasonHtml}` : ''}</div>
+    <div style="font-size: 10px;">This printSale has been voided${voidedAtText ? ` on ${escapeHtml(voidedAtText)}` : ''}.${voidReasonHtml ? ` Reason: ${voidReasonHtml}` : ''}</div>
   </div>` : ''}
 
   <div class="meta-box">
     <table>
       <tr>
-        <td style="width: 50%;"><strong>Customer:</strong> ${escapeHtml(sale.customer_name || 'Walk-in Customer')}</td>
-        <td style="width: 50%;"><strong>Payment Method:</strong> ${escapeHtml(sale.payment_method)}</td>
+        <td style="width: 50%;"><strong>Customer:</strong> ${escapeHtml(printSale.customer_name || 'Walk-in Customer')}</td>
+        <td style="width: 50%;"><strong>Payment Method:</strong> ${escapeHtml(printSale.payment_method)}</td>
       </tr>
       <tr>
-        <td><strong>Phone:</strong> ${escapeHtml(sale.customer_phone || 'N/A')}</td>
-        <td><strong>Cashier:</strong> ${escapeHtml(sale.cashier_name || '')}</td>
+        <td><strong>Phone:</strong> ${escapeHtml(printSale.customer_phone || 'N/A')}</td>
+        <td><strong>Cashier:</strong> ${escapeHtml(printSale.cashier_name || '')}</td>
       </tr>
       <tr>
-        <td><strong>Delivery Status:</strong> ${escapeHtml(deliveryStatus)}</td>
-        <td><strong>Branch:</strong> ${escapeHtml(sale.branch_name || 'Branch not recorded')}</td>
+        <td><strong>Delivery Status:</strong> ${escapeHtml(pDeliveryStatus)}</td>
+        <td><strong>Branch:</strong> ${escapeHtml(printSale.branch_name || 'Branch not recorded')}</td>
       </tr>
-      ${isVoidSale ? `<tr><td colspan="2" style="color: #b91c1c;"><strong>Sale Status: VOID</strong>${voidedAtText ? ` (voided ${escapeHtml(voidedAtText)})` : ''}</td></tr>` : ''}
+      ${pIsVoidSale ? `<tr><td colspan="2" style="color: #b91c1c;"><strong>Sale Status: VOID</strong>${voidedAtText ? ` (voided ${escapeHtml(voidedAtText)})` : ''}</td></tr>` : ''}
     </table>
   </div>
 
@@ -382,55 +423,55 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
   <table class="totals-tbl">
     <tr>
       <td>Subtotal:</td>
-      <td style="text-align: right;">Rs. ${formatMoney(sale.subtotal || 0)}</td>
+      <td style="text-align: right;">Rs. ${formatMoney(printSale.subtotal || 0)}</td>
     </tr>
-    ${sale.discount_amount > 0 ? `
+    ${printSale.discount_amount > 0 ? `
     <tr style="color: #047857;">
       <td>Discount:</td>
-      <td style="text-align: right;">-Rs. ${formatMoney(sale.discount_amount)}</td>
+      <td style="text-align: right;">-Rs. ${formatMoney(printSale.discount_amount)}</td>
     </tr>` : ''}
-    ${sale.tax_amount > 0 ? `
+    ${printSale.tax_amount > 0 ? `
     <tr>
-      <td>Included Tax${Number(settings.tax_rate) > 0 ? ` (${Number(settings.tax_rate)}%)` : ''}:</td>
-      <td style="text-align: right;">Rs. ${formatMoney(sale.tax_amount)}</td>
+      <td>Included Tax${Number(pSettings.tax_rate) > 0 ? ` (${Number(pSettings.tax_rate)}%)` : ''}:</td>
+      <td style="text-align: right;">Rs. ${formatMoney(printSale.tax_amount)}</td>
     </tr>` : ''}
-    ${loadingFee > 0 ? `
+    ${printLoadingFee > 0 ? `
     <tr style="font-weight: bold;">
       <td>Loading / Unloading Fee:</td>
-      <td style="text-align: right;">Rs. ${formatMoney(loadingFee)}</td>
+      <td style="text-align: right;">Rs. ${formatMoney(printLoadingFee)}</td>
     </tr>` : ''}
-    ${hasReturns ? `
+    ${pHasReturns ? `
     <tr>
       <td>Original Total:</td>
-      <td style="text-align: right;">Rs. ${formatMoney(originalGrandTotal + feeDelta)}</td>
+      <td style="text-align: right;">Rs. ${formatMoney(pOriginalGrandTotal + pFeeDelta)}</td>
     </tr>
     <tr style="color: #b91c1c; font-weight: bold;">
       <td>Less Returns / Refunds:</td>
-      <td style="text-align: right;">- Rs. ${formatMoney(returnedAmount)}</td>
+      <td style="text-align: right;">- Rs. ${formatMoney(pReturnedAmount)}</td>
     </tr>
     <tr class="grand-row">
       <td>FINAL NET TOTAL:</td>
-      <td style="text-align: right;">Rs. ${formatMoney(effectiveNetTotal)}</td>
+      <td style="text-align: right;">Rs. ${formatMoney(pEffectiveNetTotal)}</td>
     </tr>` : `
     <tr class="grand-row">
       <td>GRAND TOTAL:</td>
-      <td style="text-align: right;">Rs. ${formatMoney(effectiveGrandTotal)}</td>
+      <td style="text-align: right;">Rs. ${formatMoney(pEffectiveGrandTotal)}</td>
     </tr>`}
     <tr>
       <td>Paid Amount:</td>
-      <td style="text-align: right;">Rs. ${formatMoney(sale.paid_amount || 0)}</td>
+      <td style="text-align: right;">Rs. ${formatMoney(printSale.paid_amount || 0)}</td>
     </tr>
-    ${advanceApplied > 0 ? `<tr><td>Advance Applied:</td><td style="text-align: right;">Rs. ${formatMoney(advanceApplied)}</td></tr>` : ''}
-    ${tenderedAmount > 0 ? `<tr><td>Cash Tendered:</td><td style="text-align: right;">Rs. ${formatMoney(tenderedAmount)}</td></tr>` : ''}
-    ${changeAmount > 0 ? `<tr><td>Change Returned:</td><td style="text-align: right;">Rs. ${formatMoney(changeAmount)}</td></tr>` : ''}
-    ${isVoidSale ? `
+    ${pAdvanceApplied > 0 ? `<tr><td>Advance Applied:</td><td style="text-align: right;">Rs. ${formatMoney(pAdvanceApplied)}</td></tr>` : ''}
+    ${pTenderedAmount > 0 ? `<tr><td>Cash Tendered:</td><td style="text-align: right;">Rs. ${formatMoney(pTenderedAmount)}</td></tr>` : ''}
+    ${pChangeAmount > 0 ? `<tr><td>Change Returned:</td><td style="text-align: right;">Rs. ${formatMoney(pChangeAmount)}</td></tr>` : ''}
+    ${pIsVoidSale ? `
     <tr style="color: #b91c1c; font-weight: bold;">
       <td>Sale Status:</td>
       <td style="text-align: right;">VOID</td>
-    </tr>` : effectiveDueAmount > 0 ? `
+    </tr>` : pEffectiveDueAmount > 0 ? `
     <tr class="due-row">
       <td>Current Balance Due:</td>
-      <td style="text-align: right;">Rs. ${formatMoney(effectiveDueAmount)}</td>
+      <td style="text-align: right;">Rs. ${formatMoney(pEffectiveDueAmount)}</td>
     </tr>` : `
     <tr style="color: #047857; font-weight: bold;">
       <td>Payment Status:</td>
@@ -438,9 +479,9 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
     </tr>`}
   </table>
 
-  ${totalRemainingDelivery > 0 ? `
+  ${pTotalRemainingDelivery > 0 ? `
   <div class="delivery-alert">
-    <strong>📦 Pending Pickup:</strong> ${Number(totalRemainingDelivery) || 0} units pending collection by customer.
+    <strong>📦 Pending Pickup:</strong> ${Number(pTotalRemainingDelivery) || 0} units pending collection by customer.
   </div>` : ''}
 
   <!-- Barcode & QR Code Electronic Verification Section -->
@@ -456,14 +497,14 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
               <div style="font-weight: bold; text-transform: uppercase; font-size: 11px; color: #111827;">Electronic Verification</div>
               <div style="color: #6b7280; font-size: 9.5px; margin-top: 1px;">Scan QR or barcode at POS terminal for instant bill lookup & balance settlement.</div>
               <div style="margin-top: 5px;">
-                ${barcodeBase64A4 ? `<img src="${escapeHtml(barcodeBase64A4)}" width="160" height="38" alt="Barcode ${escapeHtml(sale.invoice_number)}" style="display: block;" />` : ''}
+                ${barcodeBase64A4 ? `<img src="${escapeHtml(barcodeBase64A4)}" width="160" height="38" alt="Barcode ${escapeHtml(printSale.invoice_number)}" style="display: block;" />` : ''}
               </div>
             </td>
           </tr>
         </table>
       </td>
       <td style="vertical-align: middle; width: 38%; text-align: right; border: none; padding: 0;">
-        <div style="font-size: 12px; font-weight: bold; color: #111827;">INVOICE: ${escapeHtml(sale.invoice_number)}</div>
+        <div style="font-size: 12px; font-weight: bold; color: #111827;">INVOICE: ${escapeHtml(printSale.invoice_number)}</div>
         <div style="font-size: 10px; color: #6b7280; margin-top: 2px;">${escapeHtml(storeName)}</div>
         <div style="font-size: 9.5px; color: #047857; font-weight: bold; margin-top: 2px;">✓ Verified Genuine Digital Receipt</div>
       </td>
@@ -480,14 +521,14 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
   <div class="footer">
     ${escapeHtml(footer)}<br>
     Store Helpline: ${escapeHtml(phone)} • Printed: ${escapeHtml(printedDateTime)}
-    <div style="font-size: 9.5px; color: #6b7280; margin-top: 4px;">Page 1 of 1 • Official Business Copy</div>
+    <div style="font-size: 9.5px; color: #6b7280; margin-top: 4px;">Official Business Copy</div>
     <div style="font-size: 9.5px; color: #6b7280; margin-top: 2px;">${escapeHtml(SOFTWARE_CREDIT)} | WhatsApp: ${escapeHtml(SOFTWARE_CREDIT_WHATSAPP)}</div>
   </div>
 </body>
 </html>`;
     } else {
       // 80mm Thermal Slip format
-      const thermalItemsHtml = (sale.items || []).map((it) => {
+      const thermalItemsHtml = (printSale.items || []).map((it) => {
         const delivered = it.delivered_quantity !== undefined ? it.delivered_quantity : it.quantity;
         const returned = Number(it.returned_quantity || 0);
         const rem = it.quantity - returned - delivered;
@@ -497,7 +538,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
             <td colspan="2" style="padding-top: 3px; font-weight: bold;">${escapeHtml(it.product_name)}${remText}</td>
           </tr>
           <tr>
-            <td style="color: #555; font-size: 10px;">${Number(it.quantity) || 0} ${escapeHtml(it.unit || 'pcs')} @ ${Number(it.unit_price) || 0}</td>
+            <td style="color: #555; font-size: 10px;">${Number(it.quantity) || 0} ${escapeHtml(it.unit || 'pcs')} @ Rs. ${formatMoney(it.unit_price || 0)}</td>
             <td style="text-align: right; font-weight: bold; font-size: 11px;">Rs. ${formatMoney(it.line_total || 0)}</td>
           </tr>
         `;
@@ -507,7 +548,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
 <html>
 <head>
   <meta charset="utf-8">
-  <title>Receipt #${escapeHtml(sale.invoice_number)}</title>
+  <title>Receipt #${escapeHtml(printSale.invoice_number)}</title>
   <style>
     @page {
       size: 80mm auto;
@@ -537,6 +578,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
     .store-name { font-size: 13px; font-weight: 900; text-transform: uppercase; margin-bottom: 2px; }
     .divider { border-top: 1px dashed #000; margin: 5px 0; }
     table { width: 100%; border-collapse: collapse; }
+    tr { break-inside: avoid; page-break-inside: avoid; }
     td { vertical-align: top; }
     .bold { font-weight: bold; }
     .right { text-align: right; }
@@ -559,21 +601,21 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
     <div style="display: inline-block; background: #000; color: #fff; padding: 1px 5px; font-weight: bold; font-size: 9px; margin-top: 3px;">
       CASH / SALES MEMO
     </div>
-    ${isVoidSale ? `
+    ${pIsVoidSale ? `
     <div style="background: #b91c1c; color: #ffffff; padding: 5px; margin-top: 6px;">
       <div style="font-size: 15px; font-weight: 900; letter-spacing: 3px;">VOID</div>
-      <div style="font-size: 9px;">This sale has been voided${voidedAtText ? ` on ${escapeHtml(voidedAtText)}` : ''}.${voidReasonHtml ? ` Reason: ${voidReasonHtml}` : ''}</div>
+      <div style="font-size: 9px;">This printSale has been voided${voidedAtText ? ` on ${escapeHtml(voidedAtText)}` : ''}.${voidReasonHtml ? ` Reason: ${voidReasonHtml}` : ''}</div>
     </div>` : ''}
   </div>
 
   <div class="divider"></div>
 
   <table>
-    <tr><td>Inv #: <span class="bold">${escapeHtml(sale.invoice_number)}</span></td><td class="right">${escapeHtml(sale.payment_method)}</td></tr>
+    <tr><td>Inv #: <span class="bold">${escapeHtml(printSale.invoice_number)}</span></td><td class="right">${escapeHtml(printSale.payment_method)}</td></tr>
     <tr><td>Bill Date:</td><td class="right bold">${escapeHtml(invoiceDate)} ${escapeHtml(invoiceTime)}</td></tr>
     <tr><td>Printed:</td><td class="right">${escapeHtml(printedDateTime)}</td></tr>
-    <tr><td>Cust: <span class="bold">${escapeHtml(sale.customer_name || 'Walk-in')}</span></td><td class="right">${escapeHtml(sale.customer_phone || '')}</td></tr>
-    <tr><td>Cashier: ${escapeHtml(sale.cashier_name || '')}</td><td class="right">${escapeHtml(sale.branch_name || 'Branch not recorded')}</td></tr>
+    <tr><td>Cust: <span class="bold">${escapeHtml(printSale.customer_name || 'Walk-in')}</span></td><td class="right">${escapeHtml(printSale.customer_phone || '')}</td></tr>
+    <tr><td>Cashier: ${escapeHtml(printSale.cashier_name || '')}</td><td class="right">${escapeHtml(printSale.branch_name || 'Branch not recorded')}</td></tr>
   </table>
 
   <div class="divider"></div>
@@ -585,24 +627,24 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
   <div class="divider"></div>
 
   <table>
-    <tr><td>Subtotal:</td><td class="right">Rs. ${formatMoney(sale.subtotal || 0)}</td></tr>
-    ${sale.discount_amount > 0 ? `<tr><td>Discount:</td><td class="right">-Rs. ${formatMoney(sale.discount_amount)}</td></tr>` : ''}
-    ${sale.tax_amount > 0 ? `<tr><td>Included Tax${Number(settings.tax_rate) > 0 ? ` (${Number(settings.tax_rate)}%)` : ''}:</td><td class="right">Rs. ${formatMoney(sale.tax_amount)}</td></tr>` : ''}
-    ${loadingFee > 0 ? `<tr><td class="bold">Loading Fee:</td><td class="right bold">Rs. ${formatMoney(loadingFee)}</td></tr>` : ''}
-    ${hasReturns ? `<tr><td>Original Total:</td><td class="right">Rs. ${formatMoney(originalGrandTotal + feeDelta)}</td></tr>
-    <tr class="bold" style="color: #b91c1c;"><td>Less Returns / Refunds:</td><td class="right">- Rs. ${formatMoney(returnedAmount)}</td></tr>
-    <tr style="font-size: 12.5px; font-weight: 900;"><td>FINAL NET TOTAL:</td><td class="right">Rs. ${formatMoney(effectiveNetTotal)}</td></tr>` : `<tr style="font-size: 12.5px; font-weight: 900;"><td>GRAND TOTAL:</td><td class="right">Rs. ${formatMoney(effectiveGrandTotal)}</td></tr>`}
-    <tr><td>Paid:</td><td class="right">Rs. ${formatMoney(sale.paid_amount || 0)}</td></tr>
-    ${advanceApplied > 0 ? `<tr><td>Advance Applied:</td><td class="right">Rs. ${formatMoney(advanceApplied)}</td></tr>` : ''}
-    ${tenderedAmount > 0 ? `<tr><td>Cash Tendered:</td><td class="right">Rs. ${formatMoney(tenderedAmount)}</td></tr>` : ''}
-    ${changeAmount > 0 ? `<tr><td>Change Returned:</td><td class="right">Rs. ${formatMoney(changeAmount)}</td></tr>` : ''}
-    ${isVoidSale ? `<tr class="bold" style="color: #b91c1c;"><td>STATUS:</td><td class="right bold">VOID</td></tr>` : effectiveDueAmount > 0 ? `<tr class="bold" style="color: #b91c1c;"><td>DUE BALANCE:</td><td class="right">Rs. ${formatMoney(effectiveDueAmount)}</td></tr>` : `<tr><td class="bold">STATUS:</td><td class="right bold">FULL PAID</td></tr>`}
+    <tr><td>Subtotal:</td><td class="right">Rs. ${formatMoney(printSale.subtotal || 0)}</td></tr>
+    ${printSale.discount_amount > 0 ? `<tr><td>Discount:</td><td class="right">-Rs. ${formatMoney(printSale.discount_amount)}</td></tr>` : ''}
+    ${printSale.tax_amount > 0 ? `<tr><td>Included Tax${Number(pSettings.tax_rate) > 0 ? ` (${Number(pSettings.tax_rate)}%)` : ''}:</td><td class="right">Rs. ${formatMoney(printSale.tax_amount)}</td></tr>` : ''}
+    ${printLoadingFee > 0 ? `<tr><td class="bold">Loading Fee:</td><td class="right bold">Rs. ${formatMoney(printLoadingFee)}</td></tr>` : ''}
+    ${pHasReturns ? `<tr><td>Original Total:</td><td class="right">Rs. ${formatMoney(pOriginalGrandTotal + pFeeDelta)}</td></tr>
+    <tr class="bold" style="color: #b91c1c;"><td>Less Returns / Refunds:</td><td class="right">- Rs. ${formatMoney(pReturnedAmount)}</td></tr>
+    <tr style="font-size: 12.5px; font-weight: 900;"><td>FINAL NET TOTAL:</td><td class="right">Rs. ${formatMoney(pEffectiveNetTotal)}</td></tr>` : `<tr style="font-size: 12.5px; font-weight: 900;"><td>GRAND TOTAL:</td><td class="right">Rs. ${formatMoney(pEffectiveGrandTotal)}</td></tr>`}
+    <tr><td>Paid:</td><td class="right">Rs. ${formatMoney(printSale.paid_amount || 0)}</td></tr>
+    ${pAdvanceApplied > 0 ? `<tr><td>Advance Applied:</td><td class="right">Rs. ${formatMoney(pAdvanceApplied)}</td></tr>` : ''}
+    ${pTenderedAmount > 0 ? `<tr><td>Cash Tendered:</td><td class="right">Rs. ${formatMoney(pTenderedAmount)}</td></tr>` : ''}
+    ${pChangeAmount > 0 ? `<tr><td>Change Returned:</td><td class="right">Rs. ${formatMoney(pChangeAmount)}</td></tr>` : ''}
+    ${pIsVoidSale ? `<tr class="bold" style="color: #b91c1c;"><td>STATUS:</td><td class="right bold">VOID</td></tr>` : pEffectiveDueAmount > 0 ? `<tr class="bold" style="color: #b91c1c;"><td>DUE BALANCE:</td><td class="right">Rs. ${formatMoney(pEffectiveDueAmount)}</td></tr>` : `<tr><td class="bold">STATUS:</td><td class="right bold">FULL PAID</td></tr>`}
   </table>
 
-  ${totalRemainingDelivery > 0 ? `
+  ${pTotalRemainingDelivery > 0 ? `
   <div class="divider"></div>
   <div style="font-size: 10px; text-align: center; font-weight: bold;">
-    ⚠️ PENDING PICKUP: ${Number(totalRemainingDelivery) || 0} units
+    ⚠️ PENDING PICKUP: ${Number(pTotalRemainingDelivery) || 0} units
   </div>` : ''}
 
   <!-- Barcode & QR Code Verification on Thermal Receipt -->
@@ -621,7 +663,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
       </tr>
     </table>
     <div style="margin-top: 4px; text-align: center;">
-      ${barcodeBase64Thermal ? `<img src="${escapeHtml(barcodeBase64Thermal)}" width="180" height="40" alt="Barcode ${escapeHtml(sale.invoice_number)}" style="display: block; margin: 0 auto;" />` : ''}
+      ${barcodeBase64Thermal ? `<img src="${escapeHtml(barcodeBase64Thermal)}" width="180" height="40" alt="Barcode ${escapeHtml(printSale.invoice_number)}" style="display: block; margin: 0 auto;" />` : ''}
     </div>
   </div>
 
@@ -639,9 +681,43 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
   };
 
   // Direct Hidden Clean Print-Window / Iframe Engine (Zero dependencies, 100% reliable on mobile and laptop)
-  const executeCleanPrint = (format: 'thermal' | 'a4') => {
-    setPdfNotification('Opening Print & PDF engine...');
-    const htmlContent = generateReceiptHtml(format);
+  const printInFlightRef = useRef(false);
+  const executeCleanPrint = async (format: 'thermal' | 'a4') => {
+    if (printInFlightRef.current) return;
+    printInFlightRef.current = true;
+    setPdfNotification('Refreshing bill before printing...');
+    let printSale = sale;
+    let printFee = loadingFee;
+    let refreshNote = '';
+    try {
+      // D-14: paper must not show the modal-open snapshot if the bill
+      // changed since (payment, return, delivery, void, fee). Refetch
+      // the sale; on failure print the on-screen copy and say so.
+      if (sale.id) {
+        const res = await apiRequest<Sale>(`/api/sales/${sale.id}`);
+        if (res.success && res.data && Number(res.data.id) === Number(sale.id)) {
+          printSale = res.data;
+          printFee = Number(res.data.loading_fee || 0);
+          // Sync the on-screen copy + fee editor with the fresh sale
+          // unless the admin has an unsaved fee draft typed (then the
+          // preview totals are mid-edit; paper still prints fresh).
+          const draftDirty = Math.max(0, Number(feeDraft) || 0) !== (Number(loadingFee) || 0);
+          if (!draftDirty) {
+            setSale(res.data);
+            initialLoadingFeeRef.current = printFee;
+            confirmedLoadingFeeRef.current = printFee;
+            setLoadingFee(printFee);
+            setFeeDraft(String(printFee || ''));
+          }
+        } else {
+          refreshNote = 'Could not refresh the bill from the server; printing the copy on screen. ';
+        }
+      }
+    } catch {
+      refreshNote = 'Could not refresh the bill from the server; printing the copy on screen. ';
+    }
+    setPdfNotification(refreshNote + 'Opening Print & PDF engine...');
+    const htmlContent = generateReceiptHtml(format, printSale, printFee);
 
     try {
       // 1. Clean up any existing print iframe
@@ -716,6 +792,8 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
     } catch (err) {
       console.warn('Iframe print error, falling back to window popup:', err);
       openPrintWindowFallback(htmlContent);
+    } finally {
+      printInFlightRef.current = false;
     }
   };
 
@@ -1311,7 +1389,7 @@ _Store Contact: ${storePhone}_`;
                         : item.line_total;
 
                       const itemDelivered = item.delivered_quantity !== undefined ? Number(item.delivered_quantity) : Number(item.quantity);
-                      const itemRemaining = Math.max(0, Number(item.quantity) - itemDelivered);
+                      const itemRemaining = Math.max(0, Number(item.quantity) - returnedQty - itemDelivered);
 
                       return (
                         <tr key={idx} className={`align-top ${isFullyReturned ? 'opacity-70 bg-stone-50/50' : ''}`}>
@@ -1684,7 +1762,7 @@ _Store Contact: ${storePhone}_`;
                         : item.line_total;
 
                       const itemDelivered = item.delivered_quantity !== undefined ? Number(item.delivered_quantity) : Number(item.quantity);
-                      const itemRemaining = Math.max(0, Number(item.quantity) - itemDelivered);
+                      const itemRemaining = Math.max(0, Number(item.quantity) - returnedQty - itemDelivered);
 
                       return (
                         <tr key={idx} className={isFullyReturned ? 'bg-rose-50/40 opacity-75' : (idx % 2 === 0 ? 'bg-white' : 'bg-stone-50/50')}>

@@ -39,6 +39,19 @@ Production architecture:
   separate from the PHP `openssl` extension above: a host can have the
   extension and still lack the CLI binary, and then encrypted backups
   fail while the site itself looks fine.
+- PHP ini minimums (P-21; hPanel *PHP Configuration* / cPanel
+  *MultiPHP INI Editor* — shared-host defaults are often below these
+  and the failure is silent: uploads just "fail"):
+  `upload_max_filesize` **≥ 8M** and `post_max_size` **≥ 16M** (the app
+  accepts product/proof images up to 5 MB; `post_max_size` must exceed
+  `upload_max_filesize` plus the rest of the form, or PHP discards the
+  whole request), `memory_limit` **≥ 256M** (GD re-encoding a large
+  phone photo and the backup script both spike memory),
+  `max_execution_time` **≥ 120** and `max_input_time` **≥ 120**
+  (slow-connection 5 MB uploads and `mysqldump` backups),
+  `max_input_vars` **≥ 3000** (large bulk-price / opening-balance
+  forms). Verify with the pre-flight command below; if the host caps
+  any value below these minimums, pick another plan/host before buying.
 - MySQL 8+ or MariaDB 10.5+, one database + one user with ALL PRIVILEGES
   on that database only.
 - Apache/LiteSpeed with `mod_rewrite` and `.htaccess` enabled
@@ -54,6 +67,7 @@ enabled. With shell access (Hostinger *Advanced → SSH Access*, cPanel
 php -v
 php -m | grep -iE 'pdo_mysql|mbstring|openssl|fileinfo|gd|exif'
 php -r "echo function_exists('exec') ? 'exec OK' : 'exec DISABLED', PHP_EOL;"
+php -r "foreach (['upload_max_filesize','post_max_size','memory_limit','max_execution_time','max_input_time','max_input_vars'] as \$k) echo \$k, '=', ini_get(\$k), PHP_EOL;"
 command -v mysqldump openssl
 ```
 
@@ -374,6 +388,18 @@ executed as a script). After the first product image upload, open the
 image URL in the browser and confirm the picture itself displays —
 if you see the POS login/storefront instead, the URL prefix or an
 `.htaccess` is wrong (step 13).
+
+**Hawala proof pictures (P-22):** the deployment package must include
+`php-backend/uploads/proofs/` containing its own `.htaccess`
+(deny-all) and an empty `index.html` — both ship in the repo. Proof
+pictures are private payment screenshots served only through the
+ADMIN-only API endpoints; if a zip/upload drops the dotfile
+`.htaccess` (some tools hide dotfiles), recreate it from the repo
+before go-live and confirm
+`https://your-domain.example/php-backend/uploads/proofs/` returns
+403/404, never a listing or a picture. Preserve this folder (and its
+guard files) on updates like the rest of `uploads/`, and include it
+in the separate uploads backup.
 
 ## 7. SSL and force HTTPS
 

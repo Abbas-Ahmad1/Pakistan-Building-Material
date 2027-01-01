@@ -103,6 +103,16 @@ class CashDrawerController
         return $branchId ?? (int)$session['branchId'];
     }
 
+    /** Explicitly named body branch_id (null = not sent), already
+     *  validated by writeBranch(). R-13: expense/close compare it
+     *  with the SHIFT's branch — naming another branch used to be
+     *  silently ignored while the money moved in the shift branch. */
+    private static function explicitBranch(Request $request): ?int
+    {
+        [$ok, $branchId] = InputValidation::branchId($request->body('branch_id'));
+        return $ok ? $branchId : null;
+    }
+
     /** Strict shift_id: absent/empty = 0 (own OPEN shift), else a
      *  positive id. (int) on an array used to become shift 1. */
     private static function requestedShiftId(Request $request): int
@@ -181,11 +191,24 @@ class CashDrawerController
         $expectedCash = self::expectedCash($openingFloat, $metrics);
 
         // Fetch recent drawer expenses
+        // R-13 truncation honesty: fetch one extra row so the
+        // client can say "latest 10 only" instead of implying
+        // the list is the whole shift.
         $recExpStmt = $pdo->prepare("
-            SELECT * FROM drawer_expenses WHERE shift_id = ? ORDER BY id DESC LIMIT 10
+            SELECT * FROM drawer_expenses WHERE shift_id = ? ORDER BY id DESC LIMIT 11
         ");
         $recExpStmt->execute([$shiftId]);
         $expenses = $recExpStmt->fetchAll(PDO::FETCH_ASSOC);
+        $expensesTruncated = count($expenses) > 10;
+        if ($expensesTruncated) {
+            $expenses = array_slice($expenses, 0, 10);
+        }
+        // R-13: an ADMIN may be shown another cashier's OPEN
+        // shift (oversight). Say so explicitly: expense/close
+        // act only on the signed-in user's own shift, so this
+        // view is read-only and the UI must banner it instead
+        // of offering actions that 404.
+        $isOwnShift = (int)$shift['cashier_id'] === (int)$session['userId'];
 
         Response::success([
             'is_open' => true,
@@ -221,7 +244,14 @@ class CashDrawerController
                 'correction_cash_in_amount' => $metrics['correction_cash_in_amount'] ?? 0,
                 'correction_cash_out_amount' => $metrics['correction_cash_out_amount'] ?? 0,
                 'expected_closing_cash'  => $expectedCash,
+                'cashier_id'             => (int)$shift['cashier_id'],
+                'is_own_shift'           => $isOwnShift,
+                'read_only'              => !$isOwnShift,
+                'read_only_reason'       => $isOwnShift ? null
+                    : 'This is ' . $shift['cashier_name'] . "'s open shift. You can view it, but only the shift cashier can record expenses or close it.",
                 'expenses_list'          => $expenses,
+                'expenses_returned'      => count($expenses),
+                'expenses_truncated'     => $expensesTruncated,
             ],
         ]);
     }
@@ -250,26 +280,22 @@ class CashDrawerController
         }
         $openingNotes = $openingNotes ?: null;
 
-        // L-10: honor the frontend Idempotency-Key (generic
-        // idempotency_records, scope drawer_open). Optional so
-        // older clients still work; when sent, a retry replays
-        // the original shift instead of 409 "already open" —
-        // the double-tap that timed out did open the shift.
-        $idempotencyKey = Idempotency::parseKey($request);
-        $idempotencyHash = $idempotencyKey !== null
-            ? Idempotency::requestHash(
-                ['scope' => 'drawer_open', 'user_id' => (int)$session['userId']],
-                $request->body()
-            )
-            : null;
+        // L-10/B-10: Idempotency-Key is REQUIRED (generic
+        // idempotency_records, scope drawer_open; CashDrawerModal
+        // already sends one). A retry replays the original shift
+        // instead of 409 "already open" — the double-tap that
+        // timed out did open the shift.
+        $idempotencyKey = Idempotency::requireKey($request, 'open a cash drawer shift');
+        $idempotencyHash = Idempotency::requestHash(
+            ['scope' => 'drawer_open', 'user_id' => (int)$session['userId']],
+            $request->body()
+        );
 
         $pdo = Database::getConnection();
 
-        if ($idempotencyKey !== null) {
-            $record = Idempotency::findRecord($pdo, 'drawer_open', $idempotencyKey, $idempotencyHash);
-            if ($record !== null) {
-                Idempotency::replayRecord($record, 'Shift already opened. Returning the original shift.');
-            }
+        $record = Idempotency::findRecord($pdo, 'drawer_open', $idempotencyKey, $idempotencyHash);
+        if ($record !== null) {
+            Idempotency::replayRecord($record, 'Shift already opened. Returning the original shift.');
         }
 
         // One OPEN shift per cashier, race-safe: the cashier's
@@ -293,16 +319,12 @@ class CashDrawerController
             // may have committed while we waited for the user
             // lock. Replay it instead of 409ing on the shift it
             // just opened.
-            if ($idempotencyKey !== null) {
-                $record = Idempotency::findRecord($pdo, 'drawer_open', $idempotencyKey, $idempotencyHash);
-                if ($record !== null) {
-                    Database::rollBack();
-                    Idempotency::replayRecord($record, 'Shift already opened. Returning the original shift.');
-                }
+            $record = Idempotency::findRecord($pdo, 'drawer_open', $idempotencyKey, $idempotencyHash);
+            if ($record !== null) {
+                Database::rollBack();
+                Idempotency::replayRecord($record, 'Shift already opened. Returning the original shift.');
             }
-            $idempotencyRecordId = $idempotencyKey !== null
-                ? Idempotency::claim($pdo, 'drawer_open', $idempotencyKey, $idempotencyHash, (int)$session['userId'])
-                : null;
+            $idempotencyRecordId = Idempotency::claim($pdo, 'drawer_open', $idempotencyKey, $idempotencyHash, (int)$session['userId']);
 
             // A named branch that does not exist / is inactive is
             // a 422, not an FK-violation 500 on insert (L-18).
@@ -370,9 +392,7 @@ class CashDrawerController
                 'opening_balance' => $openingFloat,
                 'opening_notes'   => $openingNotes,
             ]);
-            if ($idempotencyRecordId !== null) {
-                Idempotency::complete($pdo, $idempotencyRecordId, 'cash_drawer_shift', $shiftId, $openPayload);
-            }
+            Idempotency::complete($pdo, $idempotencyRecordId, 'cash_drawer_shift', $shiftId, $openPayload);
 
             Database::commit();
         } catch (\Throwable $e) {
@@ -382,11 +402,9 @@ class CashDrawerController
                 // other unique hit is migration 023's
                 // one-OPEN-shift-per-cashier backstop, a friendly
                 // conflict rather than a server error.
-                if ($idempotencyKey !== null) {
-                    $record = Idempotency::findRecord($pdo, 'drawer_open', $idempotencyKey, $idempotencyHash);
-                    if ($record !== null) {
-                        Idempotency::replayRecord($record, 'Shift already opened. Returning the original shift.');
-                    }
+                $record = Idempotency::findRecord($pdo, 'drawer_open', $idempotencyKey, $idempotencyHash);
+                if ($record !== null) {
+                    Idempotency::replayRecord($record, 'Shift already opened. Returning the original shift.');
                 }
                 Response::error('You already have an open shift. Please close it first.', 409);
                 return;
@@ -407,6 +425,7 @@ class CashDrawerController
     {
         $session = Auth::requireAuth($request);
         self::writeBranch($session, $request->body('branch_id'));
+        $explicitBranch = self::explicitBranch($request);
         // L-09 strict money/text: '100abc' used to pay Rs. 100,
         // array fields became "Array"/shift 1, INF 500'd.
         $amountCents = InputValidation::moneyCents($request->body('amount'));
@@ -513,6 +532,13 @@ class CashDrawerController
                 return;
             }
             $shiftBranchId = (int)$shift['branch_id'];
+            // R-13: a named branch that is not the shift's branch
+            // is a visible 422, never silently ignored.
+            if ($explicitBranch !== null && $explicitBranch !== $shiftBranchId) {
+                Database::rollBack();
+                Response::error('Branch mismatch: this shift belongs to another branch. Switch branch first or remove branch_id.', 422);
+                return;
+            }
 
             $ins = $pdo->prepare("
                 INSERT INTO drawer_expenses (
@@ -589,6 +615,7 @@ class CashDrawerController
     {
         $session = Auth::requireAuth($request);
         self::writeBranch($session, $request->body('branch_id'));
+        $explicitBranch = self::explicitBranch($request);
         $shiftId = self::requestedShiftId($request);
         // L-09 strict money: INF passed is_numeric and >2dp was
         // silently rounded by the DECIMAL column, so the counted
@@ -606,6 +633,26 @@ class CashDrawerController
         }
 
         $pdo = Database::getConnection();
+
+        // R-13 close idempotency: the frontend already sends a
+        // stable Idempotency-Key for one close attempt, but it
+        // was ignored — a retry after a timeout got 404 "already
+        // closed" for a shift that HAD closed successfully.
+        // Mirror open(): optional key, hash-bound, replay the
+        // original Z-report payload.
+        $idempotencyKey = Idempotency::parseKey($request);
+        $idempotencyHash = $idempotencyKey !== null
+            ? Idempotency::requestHash(
+                ['scope' => 'drawer_close', 'user_id' => (int)$session['userId']],
+                $request->body()
+            )
+            : null;
+        if ($idempotencyKey !== null) {
+            $record = Idempotency::findRecord($pdo, 'drawer_close', $idempotencyKey, $idempotencyHash);
+            if ($record !== null) {
+                Idempotency::replayRecord($record, 'Shift already closed. Returning the original Z-report.');
+            }
+        }
 
         if ($shiftId <= 0) {
             // Own OPEN shift; a non-admin's must also be in the session
@@ -631,6 +678,18 @@ class CashDrawerController
         Database::beginTransaction();
 
         try {
+            // Concurrent retry: original may have committed while
+            // we waited; replay instead of 404 on the closed shift.
+            if ($idempotencyKey !== null) {
+                $record = Idempotency::findRecord($pdo, 'drawer_close', $idempotencyKey, $idempotencyHash);
+                if ($record !== null) {
+                    Database::rollBack();
+                    Idempotency::replayRecord($record, 'Shift already closed. Returning the original Z-report.');
+                }
+            }
+            $idempotencyRecordId = $idempotencyKey !== null
+                ? Idempotency::claim($pdo, 'drawer_close', $idempotencyKey, $idempotencyHash, (int)$session['userId'])
+                : null;
             // Lock the shift row before aggregating. A cash khata payment
             // locks the same row, so payment and close cannot interleave:
             // either the payment commits first and is included below, or
@@ -646,6 +705,12 @@ class CashDrawerController
                 || (!self::isAdmin($session) && (int)$shift['branch_id'] !== (int)$session['branchId'])) {
                 Database::rollBack();
                 Response::error('Active shift not found or already closed.', 404);
+                return;
+            }
+            // R-13: named branch != shift branch is a 422.
+            if ($explicitBranch !== null && $explicitBranch !== (int)$shift['branch_id']) {
+                Database::rollBack();
+                Response::error('Branch mismatch: this shift belongs to another branch. Switch branch first or remove branch_id.', 422);
                 return;
             }
 
@@ -710,9 +775,7 @@ class CashDrawerController
                 $request->getClientIp()
             );
 
-            Database::commit();
-
-            Response::success(array_merge(
+            $closePayload = array_merge(
                 self::branchMeta($pdo, (int)$shift['branch_id']),
                 [
                 'shift_id'              => $shiftId,
@@ -743,9 +806,21 @@ class CashDrawerController
                 'actual_closing_cash'   => $actualClosingCash,
                 'cash_difference'       => $difference,
                 ]
-            ), "Shift {$shift['shift_code']} closed successfully. Z-Report generated!");
+            );
+            if ($idempotencyRecordId !== null) {
+                Idempotency::complete($pdo, $idempotencyRecordId, 'cash_drawer_shift', $shiftId, $closePayload);
+            }
+            Database::commit();
+            $closePayload['idempotent_replay'] = false;
+            Response::success($closePayload, "Shift {$shift['shift_code']} closed successfully. Z-Report generated!");
         } catch (\Throwable $e) {
             Database::rollBack();
+            if ($idempotencyKey !== null && Idempotency::isUniqueViolation($e)) {
+                $record = Idempotency::findRecord($pdo, 'drawer_close', $idempotencyKey, $idempotencyHash);
+                if ($record !== null) {
+                    Idempotency::replayRecord($record, 'Shift already closed. Returning the original Z-report.');
+                }
+            }
             error_log("Failed to close cash drawer: " . $e->getMessage());
             Response::error('Unable to close cash drawer. Please check values and try again.', 500);
         }
@@ -830,13 +905,23 @@ class CashDrawerController
             $bindings[':d_to'] = $dateTo;
         }
 
-        $query .= " ORDER BY cds.opened_at DESC, cds.id DESC LIMIT 100";
+        // R-13: fetch one extra row and flag truncation; a
+        // capped 100-row history must never read as complete.
+        $query .= " ORDER BY cds.opened_at DESC, cds.id DESC LIMIT 101";
 
         $stmt = $pdo->prepare($query);
         $stmt->execute($bindings);
         $shifts = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        $truncated = count($shifts) > 100;
+        if ($truncated) {
+            $shifts = array_slice($shifts, 0, 100);
+        }
 
-        Response::success($shifts);
+        Response::success($shifts, '', 200, [
+            'returned' => count($shifts),
+            'limit' => 100,
+            'truncated' => $truncated,
+        ]);
     }
 
     /**
@@ -926,9 +1011,13 @@ class CashDrawerController
             $shift['drawer_expenses_amount'] = $metrics['drawer_expenses_amount'];
             $shift['expected_closing_cash'] = self::expectedCash((float)$shift['opening_balance'], $metrics);
         }
-        $expStmt = $pdo->prepare("SELECT * FROM drawer_expenses WHERE shift_id = ? ORDER BY id DESC LIMIT 50");
+        $expStmt = $pdo->prepare("SELECT * FROM drawer_expenses WHERE shift_id = ? ORDER BY id DESC LIMIT 51");
         $expStmt->execute([$id]);
-        $shift['expenses_list'] = $expStmt->fetchAll(PDO::FETCH_ASSOC);
+        $shiftExpenses = $expStmt->fetchAll(PDO::FETCH_ASSOC);
+        $shift['expenses_truncated'] = count($shiftExpenses) > 50;
+        $shift['expenses_list'] = $shift['expenses_truncated']
+            ? array_slice($shiftExpenses, 0, 50) : $shiftExpenses;
+        $shift['expenses_returned'] = count($shift['expenses_list']);
         $settings = [];
         try {
             // Batch 2 (audit item 26): a cashier reprinting a Z-report

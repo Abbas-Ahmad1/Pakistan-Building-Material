@@ -405,6 +405,12 @@ export const Login: React.FC<LoginProps> = ({ onBackToWebsite }) => {
                 </button>
               )}
 
+              {!setupRequired && fingerprintAvailable && (
+                <p className="text-center text-[11px] text-stone-500">
+                  Fingerprint login works only on the device and website address where
+                  it was registered. If it does not work here, sign in with your password.
+                </p>
+              )}
               {!setupRequired && (
                 <p className="text-center text-[11px] text-stone-500">
                   You will sign in to your assigned branch automatically.

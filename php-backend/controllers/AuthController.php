@@ -356,10 +356,22 @@ class AuthController
             // stores for an over-long submitted identifier.
             array_map(static fn(string $v): string => substr(strtolower(trim($v)), 0, 191), $identifiers)
         ));
-        // New attempts are always recorded under the canonical username
-        // (or the submitted value when no account matches), so the bucket
-        // can never split again.
-        $attemptKey = $user ? strtolower((string)$user['username']) : strtolower($username);
+        // New attempts are always recorded under the canonical username,
+        // so the bucket can never split again. D-09: an UNKNOWN
+        // identifier is recorded under a hashed bucket, never the
+        // raw submitted value — otherwise an attacker could
+        // pre-pollute the failure bucket of a username/email that
+        // does not exist yet (locking that account the day it is
+        // created), fill login_attempts with arbitrary strings,
+        // or collide distinct over-long identifiers on their
+        // shared 191-char prefix. The hash keeps per-identifier
+        // lockout + IP-stuffing counting identical.
+        if ($user) {
+            $attemptKey = strtolower((string)$user['username']);
+        } else {
+            $attemptKey = 'unknown:' . hash('sha256', strtolower(trim($username)));
+            $identifiers = [$attemptKey];
+        }
 
         // B-01 reserve-before-check (see setup()): the attempt row
         // is inserted first and every cap is counted including it

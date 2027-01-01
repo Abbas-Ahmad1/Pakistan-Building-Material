@@ -161,6 +161,13 @@ class UploadController
         // up forever. Only our own prod_* files, only when older
         // than 30 days, only when nothing references them.
         $this->cleanupOrphans($uploadDir);
+        // D-16: a request that died mid-strip (timeout, fatal, host
+        // kill) leaves its .tmp_* re-encode behind; the prod_* orphan
+        // pass above never matches those names, so they piled up
+        // forever. Sweep stale temp files in the upload dir and the
+        // private proofs subdir (same .tmp_ naming) too.
+        $this->cleanupTmpOrphans($uploadDir);
+        $this->cleanupTmpOrphans($uploadDir . 'proofs/');
 
         $publicUrl = rtrim((string)($config['upload_url'] ?? '/php-backend/uploads'), '/') . '/' . $filename;
 
@@ -219,12 +226,25 @@ class UploadController
             imagedestroy($image);
             $image = null;
             if (!$written || !is_file($destination) || filesize($destination) === 0) {
+                @unlink($destination);
+                return false;
+            }
+            // D-16: the 5MB cap was checked on the ORIGINAL upload,
+            // but re-encoding can grow a file past it (e.g. a small
+            // highly-compressed PNG re-encoded at GD quality). The
+            // stored file must obey the same cap, so recheck the
+            // re-encoded size and refuse (deleting the temp output)
+            // instead of storing an over-limit file.
+            if (filesize($destination) > self::MAX_BYTES) {
+                error_log('Upload refused: re-encoded image exceeds the 5MB limit.');
+                @unlink($destination);
                 return false;
             }
             // The re-encoded output must itself be a valid image of
             // the same type before it may be stored.
             $outInfo = @getimagesize($destination);
             if ($outInfo === false || ($outInfo['mime'] ?? '') !== $mime) {
+                @unlink($destination);
                 return false;
             }
             // D-01: the re-encoded file starts private (0600).
@@ -282,6 +302,46 @@ class UploadController
     private const ORPHAN_SCAN_LIMIT = 1000;
     private const ORPHAN_CANDIDATE_LIMIT = 200;
     private const ORPHAN_DELETE_LIMIT = 50;
+
+    /**
+     * D-16: delete stale .tmp_* re-encode leftovers (older than a
+     * day, so an in-flight upload is never touched). Bounded like
+     * the prod_* orphan pass; only our exact temp naming, never a
+     * symlink, and any failure just skips cleanup.
+     */
+    private function cleanupTmpOrphans(string $dir): void
+    {
+        try {
+            if (!is_dir($dir)) {
+                return;
+            }
+            $cutoff = time() - 86400;
+            $handle = @opendir($dir);
+            if ($handle === false) {
+                return;
+            }
+            $examined = 0;
+            $deleted = 0;
+            while (($entry = readdir($handle)) !== false) {
+                if (++$examined > self::ORPHAN_SCAN_LIMIT
+                    || $deleted >= self::ORPHAN_DELETE_LIMIT) {
+                    break;
+                }
+                if (!preg_match('/^\.tmp_[0-9a-f]+\.(?:jpg|png|webp|gif)$/', $entry)) {
+                    continue;
+                }
+                $full = $dir . $entry;
+                if (is_file($full) && !is_link($full)
+                    && ($mtime = filemtime($full)) !== false && $mtime < $cutoff
+                    && @unlink($full)) {
+                    $deleted++;
+                }
+            }
+            closedir($handle);
+        } catch (\Throwable $e) {
+            error_log('Upload tmp cleanup skipped: ' . $e->getMessage());
+        }
+    }
 
     private function cleanupOrphans(string $uploadDir): void
     {

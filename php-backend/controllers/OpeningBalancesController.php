@@ -93,20 +93,18 @@ class OpeningBalancesController
         }
         $notes = $notes ?: null;
 
-        // L-10: honor the frontend Idempotency-Key (generic
-        // idempotency_records, scope opening_balance). Optional
-        // so older clients still work; when sent, a retry
+        // L-10/B-10: Idempotency-Key is REQUIRED (generic
+        // idempotency_records, scope opening_balance; the
+        // BusinessReports screen already sends one). A retry
         // replays the original save instead of upserting and
         // audit-logging a second time. Replay is checked before
         // the M-19 lock below, so a retry after the branch has
         // started trading still returns its original result.
-        $idempotencyKey = Idempotency::parseKey($request);
-        $idempotencyHash = $idempotencyKey !== null
-            ? Idempotency::requestHash(
-                ['scope' => 'opening_balance', 'user_id' => (int)$session['userId']],
-                $request->body()
-            )
-            : null;
+        $idempotencyKey = Idempotency::requireKey($request, 'save an opening balance');
+        $idempotencyHash = Idempotency::requestHash(
+            ['scope' => 'opening_balance', 'user_id' => (int)$session['userId']],
+            $request->body()
+        );
         $parsed = \DateTimeImmutable::createFromFormat('!Y-m-d', $balanceDate);
         if ($parsed === false || $parsed->format('Y-m-d') !== $balanceDate) {
             Response::error('balance_date must be a valid YYYY-MM-DD date.', 422);
@@ -121,11 +119,9 @@ class OpeningBalancesController
 
         $pdo = Database::getConnection();
 
-        if ($idempotencyKey !== null) {
-            $record = Idempotency::findRecord($pdo, 'opening_balance', $idempotencyKey, $idempotencyHash);
-            if ($record !== null) {
-                Idempotency::replayRecord($record, 'Opening balance already saved. Returning the original entry.');
-            }
+        $record = Idempotency::findRecord($pdo, 'opening_balance', $idempotencyKey, $idempotencyHash);
+        if ($record !== null) {
+            Idempotency::replayRecord($record, 'Opening balance already saved. Returning the original entry.');
         }
 
         $pdo->beginTransaction();
@@ -150,16 +146,12 @@ class OpeningBalancesController
             // Concurrent retry: the original may have committed
             // while we waited for the branch lock. Replay it
             // instead of hitting the M-19 lock it created.
-            if ($idempotencyKey !== null) {
-                $record = Idempotency::findRecord($pdo, 'opening_balance', $idempotencyKey, $idempotencyHash);
-                if ($record !== null) {
-                    $pdo->rollBack();
-                    Idempotency::replayRecord($record, 'Opening balance already saved. Returning the original entry.');
-                }
+            $record = Idempotency::findRecord($pdo, 'opening_balance', $idempotencyKey, $idempotencyHash);
+            if ($record !== null) {
+                $pdo->rollBack();
+                Idempotency::replayRecord($record, 'Opening balance already saved. Returning the original entry.');
             }
-            $idempotencyRecordId = $idempotencyKey !== null
-                ? Idempotency::claim($pdo, 'opening_balance', $idempotencyKey, $idempotencyHash, (int)$session['userId'])
-                : null;
+            $idempotencyRecordId = Idempotency::claim($pdo, 'opening_balance', $idempotencyKey, $idempotencyHash, (int)$session['userId']);
 
             // M-19: locked once the branch has transacted. This covers
             // a late first insert as well as correcting an existing
@@ -203,15 +195,13 @@ class OpeningBalancesController
                 'id' => $id, 'branch_id' => $branchId, 'account_type' => $accountType,
                 'amount' => $amount, 'balance_date' => $balanceDate, 'notes' => $notes,
             ];
-            if ($idempotencyRecordId !== null) {
-                Idempotency::complete($pdo, $idempotencyRecordId, 'opening_balance', $id, $payload);
-            }
+            Idempotency::complete($pdo, $idempotencyRecordId, 'opening_balance', $id, $payload);
             $pdo->commit();
         } catch (\Throwable $e) {
             if ($pdo->inTransaction()) {
                 $pdo->rollBack();
             }
-            if ($idempotencyKey !== null && Idempotency::isUniqueViolation($e)) {
+            if (Idempotency::isUniqueViolation($e)) {
                 $record = Idempotency::findRecord($pdo, 'opening_balance', $idempotencyKey, $idempotencyHash);
                 if ($record !== null) {
                     Idempotency::replayRecord($record, 'Opening balance already saved. Returning the original entry.');

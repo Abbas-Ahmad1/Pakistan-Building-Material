@@ -8,6 +8,7 @@ use App\Core\CustomerPaymentException;
 use App\Core\CustomerPaymentService;
 use App\Core\Database;
 use App\Core\Idempotency;
+use App\Core\InputValidation;
 use App\Core\PhoneNumber;
 use App\Core\Request;
 use App\Core\Response;
@@ -54,29 +55,36 @@ class CustomersController
         return $customer;
     }
 
-    /** Parse a client branch_id: null = absent, -1 = 'all'/invalid. */
-    private static function requestedBranchId(mixed $value): ?int
+    /**
+     * B-07: strict client branch_id. Absent/empty (and 'all' on
+     * reads) is null; a positive id is itself; anything else
+     * ('1abc', 0, -1, 1.5, array, huge digit string) is a visible
+     * 422 instead of the old -1 sentinel that silently widened an
+     * ADMIN read to every branch or fell back to the session branch.
+     */
+    private static function requestedBranchId(mixed $value, bool $allowAll = false): ?int
     {
-        if ($value === null || $value === '') {
-            return null;
+        [$ok, $branchId] = InputValidation::branchId($value, $allowAll);
+        if (!$ok) {
+            Response::error('branch_id must be a valid branch number.', 422);
         }
-        if (is_int($value) || (is_string($value) && preg_match('/^-?\d+$/', trim($value)))) {
-            return (int)$value;
-        }
-        return -1;
+        return $branchId;
     }
 
     /** Read guard: effective money scope (null = global, ADMIN only). */
     private static function readBranchScope(array $session, mixed $requested): ?int
     {
-        $branchId = self::requestedBranchId($requested);
+        $branchId = self::requestedBranchId($requested, true);
         if (!self::isAdmin($session)) {
-            if ($branchId !== null && $branchId !== (int)$session['branchId']) {
+            // 'all' is an ADMIN scope; a cashier naming it is a
+            // mismatch (403), not a silent own-branch read.
+            if ((is_string($requested) && strtolower(trim($requested)) === 'all')
+                || ($branchId !== null && $branchId !== (int)$session['branchId'])) {
                 Response::error('Forbidden: You can only view customer balances for your branch.', 403);
             }
             return (int)$session['branchId'];
         }
-        return ($branchId !== null && $branchId > 0) ? $branchId : null;
+        return $branchId;
     }
 
     /** Write guard for a body branch_id (422 on non-admin mismatch). */
@@ -467,13 +475,21 @@ class CustomersController
             return;
         }
 
+        // B-11: insert + audit in ONE transaction — logAudit
+        // rethrows inside a transaction, so a failed audit rolls
+        // the customer back instead of leaving an unaudited row.
         $stmt = $pdo->prepare("
             INSERT INTO customers (name, phone, email, address, credit_limit, outstanding_balance, total_purchases)
             VALUES (?, ?, ?, ?, ?, 0, 0)
         ");
+        Database::beginTransaction();
         try {
             $stmt->execute([$name, $phone, $email, $address, $creditLimit]);
+            $id = (int)$pdo->lastInsertId();
+            Auth::logAudit($session['userId'], 'CREATE_CUSTOMER', 'Customers', $id, "Created customer: {$name}", $request->getClientIp());
+            Database::commit();
         } catch (\PDOException $e) {
+            Database::rollBack();
             // Migration 017 canonical-mobile unique index (race-safe
             // backstop for the duplicate pre-check above).
             if ((string)$e->getCode() === '23000') {
@@ -481,10 +497,10 @@ class CustomersController
                 return;
             }
             throw $e;
+        } catch (\Throwable $e) {
+            Database::rollBack();
+            throw $e;
         }
-        $id = (int)$pdo->lastInsertId();
-
-        Auth::logAudit($session['userId'], 'CREATE_CUSTOMER', 'Customers', $id, "Created customer: {$name}", $request->getClientIp());
 
         Response::success(['id' => $id, 'name' => $name], 'Customer created successfully', 201);
     }
@@ -508,19 +524,66 @@ class CustomersController
             return;
         }
 
-        $name = trim((string)$request->body('name', $cust['name']));
-        $phone = trim((string)$request->body('phone', (string)$cust['phone'])) ?: null;
+        // S-19: the shared walk-in row is system-owned (the UI
+        // already hides its edit button); editing its name/phone/
+        // credit limit would corrupt every walk-in bill's identity.
+        if ((int)($cust['is_walk_in'] ?? 0) === 1) {
+            Response::error('The walk-in customer cannot be edited.', 409);
+            return;
+        }
+
+        // S-19: stringBody() returns null for a present non-scalar
+        // (array/object/bool/INF) instead of casting it to "Array";
+        // absent/null fields keep the stored value.
+        $nameRaw = $request->stringBody('name', (string)$cust['name']);
+        $phoneRaw = $request->stringBody('phone', (string)($cust['phone'] ?? ''));
+        if ($nameRaw === null || $phoneRaw === null) {
+            Response::error('Customer name and phone must be plain text.', 422);
+            return;
+        }
+        $name = trim($nameRaw);
+        if ($name === '' || mb_strlen($name) > 150) {
+            Response::error('Customer name is required and must be 150 characters or less.', 422);
+            return;
+        }
+        $phone = trim($phoneRaw) ?: null;
         // Email/address are ADMIN-only fields: a cashier's masked
         // (null) resubmit must preserve, never wipe or change them.
-        $email = self::isAdmin($session)
-            ? (trim((string)$request->body('email', (string)$cust['email'])) ?: null)
-            : $cust['email'];
-        $address = self::isAdmin($session)
-            ? (trim((string)$request->body('address', (string)$cust['address'])) ?: null)
-            : $cust['address'];
-        $creditLimit = (float)$request->body('credit_limit', $cust['credit_limit']);
+        if (self::isAdmin($session)) {
+            $emailRaw = $request->stringBody('email', (string)($cust['email'] ?? ''));
+            $addressRaw = $request->stringBody('address', (string)($cust['address'] ?? ''));
+            if ($emailRaw === null || $addressRaw === null) {
+                Response::error('Customer email and address must be plain text.', 422);
+                return;
+            }
+            $email = trim($emailRaw) ?: null;
+            $address = trim($addressRaw) ?: null;
+            if ($email !== null
+                && (mb_strlen($email) > 100 || !filter_var($email, FILTER_VALIDATE_EMAIL))) {
+                Response::error('Customer email must be a valid email address of 100 characters or less.', 422);
+                return;
+            }
+            if ($address !== null && mb_strlen($address) > 2000) {
+                Response::error('Customer address must be 2000 characters or less.', 422);
+                return;
+            }
+        } else {
+            $email = $cust['email'];
+            $address = $cust['address'];
+        }
+        $creditLimitRaw = $request->body('credit_limit', $cust['credit_limit']);
+        if (!is_numeric($creditLimitRaw) || !is_finite((float)$creditLimitRaw)) {
+            Response::error('Credit limit must be a number.', 422);
+            return;
+        }
+        $creditLimit = (float)$creditLimitRaw;
         if ($creditLimit < 0) {
             Response::error('Credit limit cannot be negative.', 422);
+            return;
+        }
+        if ($creditLimit > 999999999999.99
+            || abs($creditLimit - round($creditLimit, 2)) > 0.0000001) {
+            Response::error('Credit limit must have at most 2 decimal places.', 422);
             return;
         }
         // Cashiers may edit directory fields and may resubmit the
@@ -570,13 +633,18 @@ class CustomersController
             $phone = $existingPhone;
         }
 
+        // B-11: update + audit in ONE transaction (see store()).
         $update = $pdo->prepare("
             UPDATE customers SET name = ?, phone = ?, email = ?, address = ?, credit_limit = ?
             WHERE id = ?
         ");
+        Database::beginTransaction();
         try {
             $update->execute([$name, $phone, $email, $address, $creditLimit, $id]);
+            Auth::logAudit($session['userId'], 'UPDATE_CUSTOMER', 'Customers', $id, "Updated customer details: {$name}", $request->getClientIp());
+            Database::commit();
         } catch (\PDOException $e) {
+            Database::rollBack();
             // Migration 017 unique index on the canonical mobile: the
             // pre-check above can race a concurrent create/update, so a
             // duplicate must surface as a clean 409, never a 500.
@@ -585,9 +653,10 @@ class CustomersController
                 return;
             }
             throw $e;
+        } catch (\Throwable $e) {
+            Database::rollBack();
+            throw $e;
         }
-
-        Auth::logAudit($session['userId'], 'UPDATE_CUSTOMER', 'Customers', $id, "Updated customer details: {$name}", $request->getClientIp());
 
         Response::success(null, 'Customer updated successfully');
     }
@@ -609,7 +678,9 @@ class CustomersController
             // history exists. Payments are never deleted to make a customer
             // deletable, and no raw FK error reaches the user.
             $customerStmt = $pdo->prepare(
-                'SELECT id, name, is_walk_in FROM customers WHERE id = ? FOR UPDATE'
+                'SELECT id, name, is_walk_in, outstanding_balance,
+                        total_purchases, total_paid
+                 FROM customers WHERE id = ? FOR UPDATE'
             );
             $customerStmt->execute([$id]);
             $customer = $customerStmt->fetch(PDO::FETCH_ASSOC);
@@ -625,8 +696,25 @@ class CustomersController
             }
 
             $historyCounts = [];
+            // S-19: a legacy folded balance can exist with no
+            // history rows at all; deleting would silently erase
+            // money owed (or advance held) from the khata.
+            foreach ([
+                'outstanding_balance' => 'outstanding balance',
+                'total_purchases' => 'total purchases',
+                'total_paid' => 'total paid',
+            ] as $column => $label) {
+                if (self::decimalToCents((string)($customer[$column] ?? '0')) !== 0) {
+                    $historyCounts[] = "non-zero {$label} (Rs. "
+                        . number_format((float)$customer[$column], 2) . ')';
+                }
+            }
             foreach ([
                 'sales' => 'sales invoices',
+                'sales_returns' => 'sales returns',
+                // Quotations FK is ON DELETE SET NULL: without this
+                // guard deletion silently orphaned them (S-19).
+                'quotations' => 'quotations',
                 'customer_payments' => 'payments',
                 'customer_opening_receivables' => 'opening receivables',
                 'customer_payment_allocations' => 'payment allocations',
@@ -700,18 +788,10 @@ class CustomersController
         }
 
         $isAdmin = (($session['role'] ?? '') === 'ADMIN');
-        $requestedBranch = $request->query('branch_id');
-        $branchScope = null;
-        if ($requestedBranch !== null && $requestedBranch !== '') {
-            if (!is_string($requestedBranch) && !is_int($requestedBranch)) {
-                Response::error('Branch ID must be a positive integer.', 422);
-                return;
-            }
-            $branchScope = (int)$requestedBranch;
-            if ($branchScope <= 0 || (string)$branchScope !== trim((string)$requestedBranch)) {
-                Response::error('Branch ID must be a positive integer.', 422);
-                return;
-            }
+        [$branchOk, $branchScope] = InputValidation::branchId($request->query('branch_id'));
+        if (!$branchOk) {
+            Response::error('Branch ID must be a positive integer.', 422);
+            return;
         }
         if (!$isAdmin) {
             $sessionBranchId = (int)($session['branchId'] ?? 0);

@@ -6,6 +6,7 @@ namespace App\Controllers;
 use App\Core\Auth;
 use App\Core\Database;
 use App\Core\Idempotency;
+use App\Core\InputValidation;
 use App\Core\Policy;
 use App\Core\Request;
 use App\Core\Response;
@@ -126,13 +127,15 @@ class ExpensesController
         } elseif ($branchFilter === 'unknown') {
             $where .= " AND e.branch_id IS NULL";
         } elseif ($branchFilter !== null && $branchFilter !== '' && $branchFilter !== 'all') {
-            // BE-12: '1abc' must not silently mean branch 1.
-            if (!is_string($branchFilter) || !preg_match('/^\d+$/', trim($branchFilter))) {
+            // BE-12/B-07: '1abc' must not silently mean branch 1,
+            // and 0/huge digit strings are 422, not an empty list.
+            [$branchOk, $branchFilterId] = InputValidation::branchId($branchFilter);
+            if (!$branchOk) {
                 Response::error('branch_id must be a valid branch.', 422);
                 return;
             }
             $where .= " AND e.branch_id = :branch_scope";
-            $bindings[':branch_scope'] = (int)$branchFilter;
+            $bindings[':branch_scope'] = $branchFilterId;
         }
 
         if ($search !== '') {
@@ -161,14 +164,33 @@ class ExpensesController
                 ?? trim((string)$paymentMethodRaw);
         }
 
+        // R-12: invalid/reversed date filters are a visible 422,
+        // never a silently empty list + zero summary.
+        foreach (['date_from' => $dateFrom, 'date_to' => $dateTo] as $field => $value) {
+            if ($value === null || $value === '') {
+                continue;
+            }
+            $parsed = is_string($value)
+                ? \DateTimeImmutable::createFromFormat('!Y-m-d', trim($value))
+                : false;
+            if ($parsed === false || $parsed->format('Y-m-d') !== trim((string)$value)) {
+                Response::error("{$field} must be a valid YYYY-MM-DD date.", 422);
+                return;
+            }
+        }
+        if (is_string($dateFrom) && is_string($dateTo)
+            && $dateFrom !== '' && $dateTo !== '' && trim($dateFrom) > trim($dateTo)) {
+            Response::error('date_from cannot be after date_to.', 422);
+            return;
+        }
         if ($dateFrom) {
             $where .= " AND DATE(e.expense_date) >= :d_from";
-            $bindings[':d_from'] = $dateFrom;
+            $bindings[':d_from'] = trim((string)$dateFrom);
         }
 
         if ($dateTo) {
             $where .= " AND DATE(e.expense_date) <= :d_to";
-            $bindings[':d_to'] = $dateTo;
+            $bindings[':d_to'] = trim((string)$dateTo);
         }
 
         $query .= $where . " ORDER BY e.expense_date DESC, e.id DESC LIMIT :limit OFFSET :offset";
@@ -218,6 +240,11 @@ class ExpensesController
         }
         $summary['total_expenses'] = (float)$summary['total_expenses'];
         $summary['count'] = (int)$summary['count'];
+        // R-12: label the signed basis so the KPI is never read
+        // as the plain sum of the listed rows (VOID rows list at
+        // full amount but reverse on their voided_at date).
+        $summary['basis'] = 'SIGNED_EXPENSE_DATE_WITH_VOID_REVERSAL_ON_VOIDED_DATE';
+        $summary['basis_note'] = 'Net recorded expenses for the filters: each expense counts on its expense date; a VOID expense reverses on the date it was voided, so this total can differ from the sum of the rows listed.';
 
         // `total` = filtered count (same WHERE as summary) for the
         // frontend X-of-Y / Load More pagination UI.
@@ -248,11 +275,11 @@ class ExpensesController
         if (!$isAdmin) {
             $scopeBranch = (int)$session['branchId'];
         } elseif ($branchFilter !== null && $branchFilter !== '' && $branchFilter !== 'all') {
-            if (!is_string($branchFilter) || !preg_match('/^\d+$/', trim($branchFilter))) {
+            [$branchOk, $scopeBranch] = InputValidation::branchId($branchFilter);
+            if (!$branchOk) {
                 Response::error('branch_id must be a valid branch.', 422);
                 return;
             }
-            $scopeBranch = (int)$branchFilter;
         }
         $scopeSql = $scopeBranch !== null ? ' AND branch_id = ?' : '';
         $stmt = $pdo->prepare("
@@ -366,7 +393,6 @@ class ExpensesController
             $amount = null; // >2dp, non-finite, or beyond DECIMAL(14,2)
         }
         $paymentMethod = self::canonicalMethod($request->body('payment_method', 'Cash'));
-        $description = trim((string)$request->body('description', '')) ?: null;
         $rawBypassReason = $request->body('drawer_bypass_reason');
         if ($rawBypassReason !== null && !is_string($rawBypassReason)) {
             Response::error('drawer_bypass_reason must be text.', 422);
@@ -383,8 +409,10 @@ class ExpensesController
             return;
         }
         $amount = round($amount, 2);
-        if (strlen($title) > 255 || strlen($category) > 100
-            || ($description !== null && strlen($description) > 5000)) {
+        // R-12: character length, not bytes — Urdu titles are
+        // 2 bytes/char and were rejected at half the limit.
+        if (mb_strlen($title) > 255 || mb_strlen($category) > 100
+            || ($description !== null && mb_strlen($description) > 5000)) {
             Response::error('Expense title, category or description is too long.', 422);
             return;
         }
@@ -444,12 +472,13 @@ class ExpensesController
         // Branch is always the session branch; a conflicting body
         // branch_id is rejected, never silently honoured.
         $branchId = (int)$session['branchId'];
-        $requestedBranch = $request->body('branch_id');
-        $requestedBranchId = is_int($requestedBranch)
-            || (is_string($requestedBranch) && preg_match('/^\d+$/', trim($requestedBranch)))
-            ? (int)$requestedBranch : null;
-        if ($requestedBranch !== null && $requestedBranch !== ''
-            && $requestedBranchId !== $branchId) {
+        // B-07: strict branch_id (bool/array used to cast to 1).
+        [$branchOk, $requestedBranchId] = InputValidation::branchId($request->body('branch_id'));
+        if (!$branchOk) {
+            Response::error('branch_id must be a valid branch number.', 422);
+            return;
+        }
+        if ($requestedBranchId !== null && $requestedBranchId !== $branchId) {
             Response::error('Expense branch must be your session branch. Switch branch first.', 422);
             return;
         }

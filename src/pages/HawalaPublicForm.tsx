@@ -1,10 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { apiRequest } from '../services/api';
+import { formatMoneyTrim, formatRsTrim as rs } from '../utils/format';
 
 // Public hawala form (migration 037): private link + PIN, no login.
 // Entry goes to Pending Requests; shop ADMIN approves before payment.
-const rs = (n: number) => `Rs. ${Number(n || 0).toLocaleString(undefined, { maximumFractionDigits: 2 })}`;
-const riyal = (n: number) => `${Number(n || 0).toLocaleString(undefined, { maximumFractionDigits: 2 })} Riyal`;
+const riyal = (n: number) => `${formatMoneyTrim(n)} Riyal`;
 const emptyRow = () => ({ name: '', mobile: '', address: '', amount: '' });
 // Idempotency key (M-06): one per form mount/entry so a double-tap
 // or retry returns the original request instead of a duplicate

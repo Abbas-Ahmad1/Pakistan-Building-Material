@@ -9,7 +9,7 @@ import {
 } from 'lucide-react';
 import { apiRequest } from '../services/api';
 import { idempotencyKeyFor, IdempotencyRef } from '../utils/idempotency';
-import { karachiToday } from '../utils/format';
+import { formatRsTrim as rs, karachiToday } from '../utils/format';
 
 // General Udhaar: general cash loans to relatives / acquaintances.
 // Not goods khata, not a sale, not an expense — money given from
@@ -48,7 +48,6 @@ interface Repayment {
   received_by_name?: string | null;
 }
 
-const rs = (n: number) => `Rs. ${Number(n || 0).toLocaleString()}`;
 // R-11: shop date is Asia/Karachi, not the device timezone.
 const todayKarachi = karachiToday;
 
