@@ -80,7 +80,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
   const billPhone = (sale.branch_phone || '').trim() || settings.phone || '';
   const isVoidSale = sale.status === 'VOID';
   const billDateText = new Date(sale.sale_date).toLocaleString('en-PK', { dateStyle: 'medium', timeStyle: 'short' });
-  const printDateText = new Date().toLocaleString('en-PK', { dateStyle: 'medium', timeStyle: 'short' });
+  const printDateText = new Date().toLocaleString('en-PK', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'Asia/Karachi' });
   const invoiceFooterText = cleanInvoiceFooter(settings.invoice_footer);
   const tenderedAmount = Number(sale.tendered_amount || 0);
   const changeAmount = Number(sale.change_amount || 0);
@@ -145,7 +145,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
       minute: '2-digit',
       hour12: true,
     });
-    const printedDateTime = new Date().toLocaleString('en-PK', { dateStyle: 'medium', timeStyle: 'short' });
+    const printedDateTime = new Date().toLocaleString('en-PK', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'Asia/Karachi' });
     const voidedAtText = sale.voided_at
       ? new Date(sale.voided_at).toLocaleString('en-PK')
       : '';
@@ -324,7 +324,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
     <tr>
       <td>
         <div class="store-title">${escapeHtml(storeName)}</div>
-        <div><strong>Proprietor:</strong> ${escapeHtml(ownerName)}</div>
+        ${ownerName ? `<div><strong>Proprietor:</strong> ${escapeHtml(ownerName)}</div>` : ''}
         <div>Hardware, Sanitary, Pipes, Paints & Building Materials</div>
         <div>${escapeHtml(address)}</div>
         <div>Phone: ${escapeHtml(phone)} ${email ? `| Email: ${escapeHtml(email)}` : ''}</div>
@@ -917,7 +917,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({ sale, onClose }) => 
 ━━━━━━━━━━━━━━━━━━━━
 *Sales Invoice:* #${invoiceNum}
 *Bill Date:* ${dateFormatted}
-*Printed:* ${new Date().toLocaleString('en-PK', { dateStyle: 'medium', timeStyle: 'short' })}
+*Printed:* ${new Date().toLocaleString('en-PK', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'Asia/Karachi' })}
 *Customer:* ${customerName}${customerPhone ? ` (${customerPhone})` : ''}
 *Cashier:* ${sale.cashier_name || ''} | *Branch:* ${sale.branch_name || 'Branch not recorded'}
 ━━━━━━━━━━━━━━━━━━━━
@@ -1547,12 +1547,16 @@ _Store Contact: ${storePhone}_`;
                   <h1 className="text-xl font-black uppercase text-stone-900 tracking-tight">
                     {settings.store_name}
                   </h1>
-                  <p className="text-stone-700 text-xs font-semibold mt-0.5">
-                    Proprietor: {settings.owner_name || ''}
-                  </p>
+                  {settings.owner_name ? (
+                    <p className="text-stone-700 text-xs font-semibold mt-0.5">
+                      Proprietor: {settings.owner_name}
+                    </p>
+                  ) : null}
                   <p className="text-stone-600 text-xs mt-0.5">Hardware, Sanitary, Pipes, Paints & Building Materials</p>
                   <p className="text-stone-500 text-xs mt-0.5">{billAddress}</p>
-                  <p className="text-stone-600 text-xs font-semibold mt-0.5">Phone: {billPhone} | Email: {settings.email}</p>
+                  <p className="text-stone-600 text-xs font-semibold mt-0.5">
+                    Phone: {billPhone}{settings.email ? ` | Email: ${settings.email}` : ''}
+                  </p>
                 </div>
                 <div className="text-right">
                   <span className="inline-block px-3 py-1 bg-stone-900 text-white font-bold text-xs uppercase tracking-wider rounded">

@@ -10,6 +10,7 @@ import {
 import { apiRequest } from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import { idempotencyKeyFor, IdempotencyRef } from '../utils/idempotency';
+import { karachiToday } from '../utils/format';
 
 // Loading / Unloading: the customer pays the loading fee on the
 // bill, but the money belongs to the mazdoor. The shop holds it as
@@ -46,7 +47,8 @@ interface MazdoorPayment {
 }
 
 const rs = (n: number) => `Rs. ${Number(n || 0).toLocaleString()}`;
-const todayLocal = () => new Date().toLocaleDateString('en-CA');
+// R-11: shop date is Asia/Karachi, not the device timezone.
+const todayKarachi = karachiToday;
 
 export const LoadingFeesView: React.FC = () => {
   const { user } = useAuth();
@@ -257,7 +259,7 @@ export const LoadingFeesView: React.FC = () => {
       mazdoor_name: form.mazdoor_name.trim(),
       amount,
       notes: form.notes.trim() || undefined,
-      payment_date: todayLocal(),
+      payment_date: todayKarachi(),
     };
     const key = idempotencyKeyFor(payIdempotencyRef, payload, 'loading-fee');
 

@@ -17,7 +17,7 @@ import { useSettings } from '../context/SettingsContext';
 import { useAuth } from '../context/AuthContext';
 import { Product, Customer } from '../types';
 import { idempotencyKeyFor, IdempotencyRef } from '../utils/idempotency';
-import { formatMoney } from '../utils/format';
+import { formatMoney, karachiDatePlus, karachiToday } from '../utils/format';
 import { CASHIER_DISCOUNT_CAP_PERCENT, cashierDiscountCapRs } from '../utils/policy';
 
 // Print HTML is built as a string and written into an iframe document,
@@ -95,7 +95,7 @@ export const QuotationsView: React.FC = () => {
   const [customerPhone, setCustomerPhone] = useState('');
   const [projectTitle, setProjectTitle] = useState('Construction & Sanitary Package');
   const [validUntil, setValidUntil] = useState(
-    new Date(Date.now() + 15 * 24 * 60 * 60 * 1000).toLocaleDateString('en-CA')
+    karachiDatePlus(15)
   );
   const [discountAmount, setDiscountAmount] = useState(0);
   const [notes, setNotes] = useState(
@@ -304,7 +304,7 @@ export const QuotationsView: React.FC = () => {
     setCustomerName('');
     setCustomerPhone('');
     setProjectTitle('Construction & Sanitary Package');
-    setValidUntil(new Date(Date.now() + 15 * 24 * 60 * 60 * 1000).toLocaleDateString('en-CA'));
+    setValidUntil(karachiDatePlus(15));
     setDiscountAmount(0);
     setNotes('Rates are valid for 15 days due to market fluctuations in cement and pipe prices.');
     setItems([]);
@@ -346,7 +346,7 @@ export const QuotationsView: React.FC = () => {
       setValidUntil(
         detail.valid_until
           ? String(detail.valid_until).slice(0, 10)
-          : new Date(Date.now() + 15 * 24 * 60 * 60 * 1000).toLocaleDateString('en-CA')
+          : karachiDatePlus(15)
       );
       setDiscountAmount(Number(detail.discount_amount || 0));
       setNotes(cleanQuotationNotes(detail.notes));
@@ -395,7 +395,7 @@ export const QuotationsView: React.FC = () => {
       setErrorMessage(`Cashier discount limit is ${CASHIER_DISCOUNT_CAP_PERCENT}% (max Rs. ${cashierDiscountCapRs(subtotal).toLocaleString()} on this quotation). Ask an ADMIN for a larger discount.`);
       return;
     }
-    if (!validUntil || validUntil < new Date().toLocaleDateString('en-CA')) {
+    if (!validUntil || validUntil < karachiToday()) {
       setErrorMessage('Valid-until date cannot be in the past.');
       return;
     }
@@ -512,6 +512,7 @@ export const QuotationsView: React.FC = () => {
     const printedOn = new Date().toLocaleString('en-PK', {
       year: 'numeric', month: 'short', day: 'numeric',
       hour: '2-digit', minute: '2-digit', hour12: true,
+      timeZone: 'Asia/Karachi',
     });
     const loadingFee = Number(q.loading_fee || 0);
     // L-15: print the quotation branch's own address/phone when known
@@ -767,7 +768,7 @@ export const QuotationsView: React.FC = () => {
   const isExpiredByDate = (q: any): boolean =>
     q.status !== 'CONVERTED' &&
     !!q.valid_until &&
-    String(q.valid_until).slice(0, 10) < new Date().toLocaleDateString('en-CA');
+    String(q.valid_until).slice(0, 10) < karachiToday();
 
   const handleOpenConvert = async (q: any) => {
     // Expired estimates must be re-quoted at current rates, and a
@@ -1148,6 +1149,9 @@ export const QuotationsView: React.FC = () => {
                           </button>
                         )}
 
+                        {/* F-08: quotation delete is ADMIN-only on the
+                            backend; never show it to a cashier. */}
+                        {isAdmin && (
                         <button
                           type="button"
                           onClick={() => handleDelete(q.id)}
@@ -1157,6 +1161,7 @@ export const QuotationsView: React.FC = () => {
                         >
                           <Trash2 className="w-4 h-4" />
                         </button>
+                        )}
                       </div>
                     </td>
                   </tr>
@@ -1567,7 +1572,11 @@ export const QuotationsView: React.FC = () => {
                 </h2>
                 <p className="text-stone-600 text-xs">{settings.tagline}</p>
                 <p className="text-[11px] text-stone-500 mt-1">
-                  Proprietor: {settings.owner_name} • Phone: {settings.phone} • {settings.address}
+                  {[
+                    settings.owner_name ? `Proprietor: ${settings.owner_name}` : '',
+                    settings.phone ? `Phone: ${settings.phone}` : '',
+                    settings.address || '',
+                  ].filter(Boolean).join(' • ')}
                 </p>
                 <div className="mt-2 inline-block px-3 py-1 bg-stone-100 rounded text-xs font-bold uppercase tracking-widest text-stone-800">
                   PROJECT QUOTATION / ESTIMATE SLIP

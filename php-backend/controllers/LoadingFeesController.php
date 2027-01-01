@@ -39,6 +39,102 @@ class LoadingFeesController
         return $id ? (int)$id : null;
     }
 
+    /** Migration 052 void_shift_id probe. */
+    private static function voidShiftColumnExists(PDO $pdo): bool
+    {
+        try {
+            return (bool)$pdo->query(
+                "SHOW COLUMNS FROM loading_fee_payments LIKE 'void_shift_id'"
+            )->fetchColumn();
+        } catch (\Throwable $e) {
+            return false;
+        }
+    }
+
+    /**
+     * R-07 event-dated billed fees for [from, toExclusive):
+     * original fee on the sale date, each later fee change
+     * (sale_loading_fee_adjustments.amount_diff) on its own date,
+     * and a void reversing the then-current fee in the void
+     * period. A fee changed next month therefore never restates
+     * this month. Falls back to the current-fee figure when the
+     * adjustments table (migration 024) is absent.
+     */
+    private static function billedForPeriod(
+        PDO $pdo, string $from, string $toExclusive, ?int $branchScope
+    ): float {
+        $branchSql = $branchScope !== null ? ' AND branch_id = ?' : '';
+        $bp = $branchScope !== null ? [$branchScope] : [];
+        $adjExists = false;
+        try {
+            $adjExists = (bool)$pdo->query(
+                "SHOW TABLES LIKE 'sale_loading_fee_adjustments'"
+            )->fetchColumn();
+        } catch (\Throwable $e) {
+            $adjExists = false;
+        }
+        if (!$adjExists) {
+            $stmt = $pdo->prepare(
+                "SELECT COALESCE(SUM(loading_fee), 0) FROM sales
+                 WHERE status <> 'VOID' AND sale_date >= ? AND sale_date < ?"
+                . $branchSql
+            );
+            $stmt->execute(array_merge([$from, $toExclusive], $bp));
+            return round((float)$stmt->fetchColumn(), 2);
+        }
+        // Sales in period at their fee as known at period end
+        // (current fee minus changes recorded after the period),
+        // excluding bills voided before period end.
+        $stmt = $pdo->prepare(
+            "SELECT COALESCE(SUM(
+                COALESCE(s.loading_fee, 0) - COALESCE(adj.later_diff, 0)), 0)
+             FROM sales s
+             LEFT JOIN (
+                SELECT sale_id, SUM(amount_diff) AS later_diff
+                FROM sale_loading_fee_adjustments
+                WHERE created_at >= ?
+                GROUP BY sale_id
+             ) adj ON adj.sale_id = s.id
+             WHERE s.sale_date >= ? AND s.sale_date < ?
+               AND (s.status <> 'VOID' OR s.voided_at IS NULL
+                    OR s.voided_at >= ?)"
+            . ($branchScope !== null ? ' AND s.branch_id = ?' : '')
+        );
+        $stmt->execute(array_merge(
+            [$toExclusive, $from, $toExclusive, $toExclusive], $bp));
+        $billed = (float)$stmt->fetchColumn();
+        // Fee changes in period on earlier bills.
+        $stmt = $pdo->prepare(
+            "SELECT COALESCE(SUM(a.amount_diff), 0)
+             FROM sale_loading_fee_adjustments a
+             INNER JOIN sales s ON s.id = a.sale_id
+             WHERE a.created_at >= ? AND a.created_at < ?
+               AND s.sale_date < ?
+               AND (s.status <> 'VOID' OR s.voided_at IS NULL
+                    OR s.voided_at >= ?)"
+            . ($branchScope !== null ? ' AND a.branch_id = ?' : '')
+        );
+        // voided_at >= period start: a change recorded before a
+        // same-period void counts, then the void leg below
+        // reverses the full then-current fee.
+        $stmt->execute(array_merge(
+            [$from, $toExclusive, $from, $from], $bp));
+        $billed += (float)$stmt->fetchColumn();
+        // Voids in period of earlier bills reverse the fee then
+        // current (fee changes after a void are blocked, so the
+        // stored fee is the void-time fee; changes in this same
+        // period before the void were added just above).
+        $stmt = $pdo->prepare(
+            "SELECT COALESCE(SUM(COALESCE(loading_fee, 0)), 0) FROM sales
+             WHERE status = 'VOID' AND voided_at IS NOT NULL
+               AND voided_at >= ? AND voided_at < ?
+               AND sale_date < ?" . $branchSql
+        );
+        $stmt->execute(array_merge([$from, $toExclusive, $from], $bp));
+        $billed -= (float)$stmt->fetchColumn();
+        return round($billed, 2);
+    }
+
     private static function findByIdempotencyKey(PDO $pdo, string $key): ?array
     {
         $stmt = $pdo->prepare(
@@ -112,13 +208,21 @@ class LoadingFeesController
             ];
         }
 
+        // R-07: today/month are event-dated (fee changes count
+        // on the day they are recorded, voids reverse on the
+        // void day); billed_total / balance_payable stay the
+        // current position at current fees.
+        $tomorrow = date('Y-m-d', strtotime('+1 day'));
+        $billedToday = self::billedForPeriod($pdo, $today, $tomorrow, $branchScope);
+        $billedMonth = self::billedForPeriod($pdo, $monthStart, $tomorrow, $branchScope);
         return [
-            'billed_today' => round((float)$c['today'], 2),
-            'billed_month' => round((float)$c['month'], 2),
+            'billed_today' => $billedToday,
+            'billed_month' => $billedMonth,
+            'billed_basis' => 'EVENT_DATED_FEE_CHANGES_AND_VOIDS',
             'billed_total' => round((float)$c['total'], 2),
             // Legacy aliases (same billed figures).
-            'collected_today' => round((float)$c['today'], 2),
-            'collected_month' => round((float)$c['month'], 2),
+            'collected_today' => $billedToday,
+            'collected_month' => $billedMonth,
             'collected_total' => round((float)$c['total'], 2),
             'paid_today' => round($paid['today'], 2),
             'paid_month' => round($paid['month'], 2),
@@ -453,23 +557,44 @@ class LoadingFeesController
                 Response::error('This mazdoor payment is already void.', 409);
                 return;
             }
+            // R-24 correcting entry, as in HawalaController.
+            $voidShiftId = null;
             if (!empty($row['shift_id'])) {
                 $shiftStmt = $pdo->prepare(
                     "SELECT status FROM cash_drawer_shifts WHERE id = ? FOR UPDATE"
                 );
                 $shiftStmt->execute([(int)$row['shift_id']]);
-                if ($shiftStmt->fetchColumn() !== 'OPEN') {
+                if ($shiftStmt->fetchColumn() === 'OPEN') {
+                    $voidShiftId = (int)$row['shift_id'];
+                } elseif (!self::voidShiftColumnExists($pdo)) {
                     Database::rollBack();
-                    Response::error('This mazdoor payment was paid from a closed drawer shift; its Z-report cannot be rewritten. Record a correcting entry instead of voiding.', 409);
+                    Response::error('This mazdoor payment was paid from a closed drawer shift; its Z-report cannot be rewritten. Run migration 052, then void again: the void will record a correcting cash-in entry in your current open shift.', 409);
                     return;
+                } else {
+                    $voidShiftId = self::lockOpenShift(
+                        $pdo, (int)$session['userId'], (int)$row['branch_id']);
+                    if ($voidShiftId === null) {
+                        Database::rollBack();
+                        Response::error('This mazdoor payment was paid from a closed drawer shift. Open your drawer shift in that branch first: voiding will record the correcting cash-in entry there and leave the closed Z-report unchanged.', 409);
+                        return;
+                    }
                 }
             }
 
-            $pdo->prepare(
-                "UPDATE loading_fee_payments
-                 SET status = 'VOID', void_reason = ?, voided_by = ?, voided_at = NOW()
-                 WHERE id = ?"
-            )->execute([$reason, (int)$session['userId'], $id]);
+            if (self::voidShiftColumnExists($pdo)) {
+                $pdo->prepare(
+                    "UPDATE loading_fee_payments
+                     SET status = 'VOID', void_reason = ?, voided_by = ?,
+                         voided_at = NOW(), void_shift_id = ?
+                     WHERE id = ?"
+                )->execute([$reason, (int)$session['userId'], $voidShiftId, $id]);
+            } else {
+                $pdo->prepare(
+                    "UPDATE loading_fee_payments
+                     SET status = 'VOID', void_reason = ?, voided_by = ?, voided_at = NOW()
+                     WHERE id = ?"
+                )->execute([$reason, (int)$session['userId'], $id]);
+            }
 
             Auth::logAudit(
                 (int)$session['userId'],
@@ -487,6 +612,13 @@ class LoadingFeesController
             throw $e;
         }
 
-        Response::success(['id' => $id, 'status' => 'VOID'], 'Mazdoor payment voided. Drawer cash and balance payable are restored.');
+        Response::success(
+            ['id' => $id, 'status' => 'VOID',
+             'void_shift_id' => $voidShiftId ?? null,
+             'correcting_entry' => ($voidShiftId ?? null) !== null
+                 && !empty($row['shift_id'])
+                 && $voidShiftId !== (int)$row['shift_id']],
+            'Mazdoor payment voided. Drawer cash and balance payable are restored.'
+        );
     }
 }

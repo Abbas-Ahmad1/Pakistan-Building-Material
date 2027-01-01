@@ -21,14 +21,11 @@ import { Customer, Supplier, DailyBranchReport } from '../types';
 import { useAuth } from '../context/AuthContext';
 import { useSettings } from '../context/SettingsContext';
 import { downloadCsv } from '../utils/csv';
-import { formatMoney, normalizeWhatsAppNumber } from '../utils/format';
+import { formatMoney, karachiToday, normalizeWhatsAppNumber } from '../utils/format';
 
-// Local (not UTC) today as YYYY-MM-DD for the daily report date picker.
-const todayLocal = () => {
-  const d = new Date();
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-};
+// R-11: daily report date defaults to Asia/Karachi today (the
+// backend's dating), not the device timezone.
+const todayKarachi = karachiToday;
 
 const fmtRs = (v: any) => `Rs. ${formatMoney(v)}`;
 
@@ -42,6 +39,28 @@ export const BusinessReportsView: React.FC = () => {
   const [customersWithDues, setCustomersWithDues] = useState<Customer[]>([]);
   const [suppliersWithDues, setSuppliersWithDues] = useState<Supplier[]>([]);
   const [priceAlerts, setPriceAlerts] = useState<any[]>([]);
+  // F-06: backend caps price alerts at 500 and reports the full
+  // `total`; keep it so a capped list is never read as complete.
+  const [priceAlertsTotal, setPriceAlertsTotal] = useState<number | null>(null);
+  // F-06: long report lists render the first 100 rows with an
+  // explicit Show-all toggle (data + CSV already hold every row).
+  const [showAllLists, setShowAllLists] = useState<Record<string, boolean>>({});
+  const listFooter = (key: string, total: number) =>
+    total > 100 ? (
+      <div className="flex items-center justify-between gap-3 px-4 py-2.5 border-t border-stone-200">
+        <span className="text-[11px] text-stone-500">
+          Showing <strong className="text-stone-800">{showAllLists[key] ? total : 100}</strong> of{' '}
+          <strong className="text-stone-800">{total}</strong> rows
+        </span>
+        <button
+          type="button"
+          onClick={() => setShowAllLists((prev) => ({ ...prev, [key]: !prev[key] }))}
+          className="px-3 py-1.5 border border-stone-300 hover:bg-stone-50 rounded-lg text-[11px] font-bold"
+        >
+          {showAllLists[key] ? 'Show fewer' : `Show all ${total}`}
+        </button>
+      </div>
+    ) : null;
   const [alertThreshold, setAlertThreshold] = useState<number>(5.0);
   const [isLoadingAlerts, setIsLoadingAlerts] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -49,7 +68,7 @@ export const BusinessReportsView: React.FC = () => {
   // Daily Branch Report (GET /api/reports/daily?date=YYYY-MM-DD).
   // ADMIN receives every branch plus a total row; a cashier receives only
   // their own branch row and total=null.
-  const [dailyDate, setDailyDate] = useState<string>(todayLocal());
+  const [dailyDate, setDailyDate] = useState<string>(todayKarachi());
   const [dailyReport, setDailyReport] = useState<DailyBranchReport | null>(null);
   const [dailyError, setDailyError] = useState<string | null>(null);
   const [isLoadingDaily, setIsLoadingDaily] = useState(false);
@@ -186,6 +205,9 @@ export const BusinessReportsView: React.FC = () => {
       }
       if (alertRes.success && Array.isArray(alertRes.data)) {
         setPriceAlerts(alertRes.data);
+        setPriceAlertsTotal(
+          alertRes.total !== undefined && alertRes.total !== null ? Number(alertRes.total) : null
+        );
       } else if (!alertRes.success) {
         errors.push(alertRes.message || 'Failed to load price change alerts.');
       }
@@ -207,6 +229,9 @@ export const BusinessReportsView: React.FC = () => {
       if (seq !== alertsSeqRef.current) return;
       if (res.success && Array.isArray(res.data)) {
         setPriceAlerts(res.data);
+        setPriceAlertsTotal(
+          res.total !== undefined && res.total !== null ? Number(res.total) : null
+        );
       } else {
         setErrorMessage(res.message || 'Failed to load price change alerts.');
       }
@@ -286,7 +311,7 @@ export const BusinessReportsView: React.FC = () => {
             <span>Business Reports & Financial Statements</span>
           </h1>
           <p className="text-xs text-stone-600 mt-0.5">
-            Inventory capital valuation, market credit recovery and supplier payables — all branches, current balances unless a date is shown. Lists show the first 100 rows; CSV export includes all.
+            Inventory capital valuation, market credit recovery and supplier payables — all branches, current balances unless a date is shown. Long lists show the first 100 rows with a Show-all option; CSV export includes every loaded row.
           </p>
         </div>
 
@@ -372,7 +397,7 @@ export const BusinessReportsView: React.FC = () => {
           <span>Cost Shift & Margin Alerts</span>
           {priceAlerts.length > 0 && (
             <span className="ml-1 px-1.5 py-0.2 bg-amber-100 text-amber-800 rounded-full text-[11px] font-bold">
-              {priceAlerts.length}
+              {priceAlertsTotal ?? priceAlerts.length}
             </span>
           )}
         </button>
@@ -771,7 +796,7 @@ export const BusinessReportsView: React.FC = () => {
                         </td>
                       </tr>
                     ) : (
-                      customersWithDues.slice(0, 100).map((c) => (
+                      (showAllLists.receivables ? customersWithDues : customersWithDues.slice(0, 100)).map((c) => (
                         <tr key={c.id} className="hover:bg-stone-50">
                           <td className="py-2.5 px-4 font-bold text-stone-900">{c.name}</td>
                           <td className="py-2.5 px-4 text-stone-600 font-mono">{c.phone || '-'}</td>
@@ -805,6 +830,7 @@ export const BusinessReportsView: React.FC = () => {
                   </tbody>
                 </table>
               </div>
+              {listFooter('receivables', customersWithDues.length)}
             </div>
           )}
 
@@ -851,7 +877,7 @@ export const BusinessReportsView: React.FC = () => {
                         </td>
                       </tr>
                     ) : (
-                      suppliersWithDues.slice(0, 100).map((s) => (
+                      (showAllLists.payables ? suppliersWithDues : suppliersWithDues.slice(0, 100)).map((s) => (
                         <tr key={s.id} className="hover:bg-stone-50">
                           <td className="py-2.5 px-4 font-bold text-stone-900">{s.company}</td>
                           <td className="py-2.5 px-4 text-stone-700">{s.name}</td>
@@ -871,6 +897,7 @@ export const BusinessReportsView: React.FC = () => {
                   </tbody>
                 </table>
               </div>
+              {listFooter('payables', suppliersWithDues.length)}
             </div>
           )}
 
@@ -882,11 +909,18 @@ export const BusinessReportsView: React.FC = () => {
                   <h3 className="font-bold text-xs text-stone-800 flex items-center space-x-1.5">
                     <span>Products with Significant Cost Shift (≥ {alertThreshold}%)</span>
                     <span className="px-2 py-0.5 bg-amber-100 text-amber-900 rounded text-[11px] font-bold">
-                      {priceAlerts.length} Flagged
+                      {priceAlertsTotal ?? priceAlerts.length} Flagged
                     </span>
                   </h3>
                   <span className="text-[11px] text-stone-500">
                     Highlights products whose inward purchase cost shifted significantly vs previous batch, affecting gross margin.
+                    {priceAlertsTotal !== null && priceAlertsTotal > priceAlerts.length && (
+                      <span className="block text-amber-800 font-semibold">
+                        Showing the {priceAlerts.length} largest shifts of {priceAlertsTotal} flagged
+                        products (server cap). CSV export includes these {priceAlerts.length} rows;
+                        raise the threshold to narrow the list.
+                      </span>
+                    )}
                   </span>
                 </div>
 
@@ -950,7 +984,7 @@ export const BusinessReportsView: React.FC = () => {
                           </td>
                         </tr>
                       ) : (
-                        priceAlerts.slice(0, 100).map((p) => {
+                        (showAllLists.priceAlerts ? priceAlerts : priceAlerts.slice(0, 100)).map((p) => {
                           const isUp = (Number(p.cost_change_percent) || 0) > 0;
                           const margin = Number(p.current_margin_percent) || 0;
                           const isMarginTight = margin < 10;
@@ -1029,6 +1063,7 @@ export const BusinessReportsView: React.FC = () => {
                   </table>
                 </div>
               )}
+              {!isLoadingAlerts && listFooter('priceAlerts', priceAlerts.length)}
             </div>
           )}
         </div>

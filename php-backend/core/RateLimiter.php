@@ -75,6 +75,89 @@ class RateLimiter
     }
 
     /**
+     * Give back one hit recorded by hit() for $key (B-01/B-05
+     * reserve-then-verify): a failure-only throttle hits the
+     * bucket BEFORE checking the secret -- atomically, so a
+     * parallel burst cannot all pass a peek() and guess at once --
+     * and releases it when the secret turns out correct, so
+     * successes never consume the failure budget. Best-effort:
+     * an expired window is left alone (the next hit resets it),
+     * the count never goes below zero, and a missing bucket is
+     * a no-op. Never throws.
+     */
+    public static function release(string $key, int $windowSeconds = 60): void
+    {
+        if (self::releaseDatabase($key, $windowSeconds)) {
+            return;
+        }
+        self::releasePrivateFile($key, $windowSeconds);
+    }
+
+    /** True when a live DB bucket was decremented. */
+    private static function releaseDatabase(string $key, int $windowSeconds): bool
+    {
+        try {
+            $pdo = Database::getConnection();
+            $bucket = hash('sha256', $key);
+            // Existence first: rowCount() is 0 when the count is
+            // already 0 or the window expired, and that must not
+            // fall through to decrementing a stale file bucket.
+            $check = $pdo->prepare(
+                "SELECT COUNT(*) FROM rate_limit_buckets WHERE bucket_key = ?"
+            );
+            $check->execute([$bucket]);
+            if ((int)$check->fetchColumn() === 0) {
+                return false;
+            }
+            $pdo->prepare(
+                "UPDATE rate_limit_buckets
+                 SET hit_count = GREATEST(hit_count - 1, 0)
+                 WHERE bucket_key = ? AND window_start > ?"
+            )->execute([$bucket, time() - $windowSeconds]);
+            return true;
+        } catch (\Throwable $e) {
+            if (!str_contains($e->getMessage(), 'rate_limit_buckets')) {
+                error_log('RateLimiter release unavailable: ' . $e->getMessage());
+            }
+            return false;
+        }
+    }
+
+    private static function releasePrivateFile(string $key, int $windowSeconds): void
+    {
+        $file = dirname(__DIR__) . '/storage/rate_limits/' . hash('sha256', $key) . '.json';
+        if (!is_file($file)) {
+            return;
+        }
+        $handle = @fopen($file, 'c+');
+        if ($handle === false) {
+            return;
+        }
+        try {
+            if (!flock($handle, LOCK_EX)) {
+                return;
+            }
+            $raw = stream_get_contents($handle);
+            $state = is_string($raw) && $raw !== '' ? json_decode($raw, true) : null;
+            if (is_array($state)) {
+                $start = (int)($state['start'] ?? 0);
+                if ($start > 0 && time() - $start < $windowSeconds) {
+                    $count = max(0, (int)($state['count'] ?? 0) - 1);
+                    rewind($handle);
+                    ftruncate($handle, 0);
+                    fwrite($handle, (string)json_encode(['start' => $start, 'count' => $count]));
+                    fflush($handle);
+                }
+            }
+            flock($handle, LOCK_UN);
+        } catch (\Throwable $e) {
+            error_log('RateLimiter file release error: ' . $e->getMessage());
+        } finally {
+            fclose($handle);
+        }
+    }
+
+    /**
      * Read-only DB bucket lookup. Returns null when the
      * table/database is unavailable so the caller can fall back;
      * never throws, never writes.

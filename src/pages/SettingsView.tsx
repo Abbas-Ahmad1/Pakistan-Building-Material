@@ -63,7 +63,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack }) => {
     email: '',
     store_logo: '',
     tax_rate: '',
-    default_discount: '',
     allow_negative_stock: 'false',
     inventory_costing_method: '',
     invoice_prefix: '',
@@ -238,7 +237,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack }) => {
     // so a bad value is caught here with a clear message.
     for (const [key, label] of [
       ['tax_rate', 'Tax rate'],
-      ['default_discount', 'Default discount'],
     ] as const) {
       const raw = String(formData[key] ?? '').trim();
       if (raw !== '' && (!Number.isFinite(Number(raw)) || Number(raw) < 0 || Number(raw) > 100)) {
@@ -263,7 +261,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack }) => {
     const WHITELIST = [
       'store_name', 'owner_name', 'tagline', 'store_logo', 'address',
       'phone', 'phone_primary', 'phone_secondary', 'email', 'currency',
-      'invoice_prefix', 'invoice_footer', 'tax_rate', 'default_discount',
+      // F-09: default_discount is not sent — it was a dead setting
+      // (nothing applied it at checkout), so its UI was removed and
+      // any stored value is left untouched on the server.
+      'invoice_prefix', 'invoice_footer', 'tax_rate',
       'low_stock_threshold', 'zakat_rate', 'silver_rate_per_gram',
       'allow_negative_stock', 'inventory_costing_method',
     ];
@@ -588,22 +589,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onBack }) => {
                 onChange={handleChange}
                 placeholder="0 = no tax shown"
                 className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs focus:ring-2 focus:ring-amber-600 focus:outline-none" aria-label="0 = no tax shown" />
-            </div>
-
-            <div>
-              <label className="block text-xs font-semibold text-stone-700 uppercase tracking-wider mb-1">
-                Default Discount (%)
-              </label>
-              <input
-                type="number"
-                step="0.01"
-                min="0"
-                max="100"
-                name="default_discount"
-                value={formData.default_discount ?? ''}
-                onChange={handleChange}
-                placeholder="0 = none"
-                className="w-full px-3 py-2 border border-stone-300 rounded-lg text-xs focus:ring-2 focus:ring-amber-600 focus:outline-none" aria-label="0 = none" />
             </div>
 
             <div className="md:col-span-2">

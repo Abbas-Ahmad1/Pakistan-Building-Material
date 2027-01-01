@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertCircle, Ban, Coins } from 'lucide-react';
 import { apiRequest } from '../services/api';
 import { idempotencyKeyFor, IdempotencyRef } from '../utils/idempotency';
+import { karachiToday } from '../utils/format';
 
 // Riyal received / sold + profit (migrations 043 + 049, ADMIN only).
 // Taken at Rs. 73, sold at Rs. 74: profit is the difference, locked
@@ -10,7 +11,8 @@ import { idempotencyKeyFor, IdempotencyRef } from '../utils/idempotency';
 // page date filter; balance/profit cards are all-time positions.
 const rs = (n: number) => `Rs. ${Number(n || 0).toLocaleString()}`;
 const sar = (n: number) => `${Number(n || 0).toLocaleString()} Riyal`;
-const todayLocal = () => new Date().toLocaleDateString('en-CA');
+// R-11: shop date is Asia/Karachi, not the device timezone.
+const todayKarachi = karachiToday;
 
 interface RiyalTxn {
   id: number;
@@ -54,11 +56,18 @@ export const RiyalSection: React.FC<{ dateFrom: string; dateTo: string }> = ({ d
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
+  // F-04: the list is paged (100/page, backend `total`); Load More
+  // appends instead of silently hiding older entries past 100.
+  const PAGE_SIZE = 100;
+  const [totalCount, setTotalCount] = useState<number | null>(null);
+  const rowsLengthRef = useRef(0);
+  rowsLengthRef.current = rows.length;
+  const [isLoadingMore, setIsLoadingMore] = useState(false);
   const [form, setForm] = useState({
     type: 'RECEIVED' as 'RECEIVED' | 'SOLD',
     riyal_amount: '',
     rate: '',
-    txn_date: todayLocal(),
+    txn_date: todayKarachi(),
     note: '',
   });
   const [formError, setFormError] = useState<string | null>(null);
@@ -68,15 +77,24 @@ export const RiyalSection: React.FC<{ dateFrom: string; dateTo: string }> = ({ d
   const [voidError, setVoidError] = useState<string | null>(null);
   const [isVoiding, setIsVoiding] = useState(false);
 
-  const load = useCallback(async () => {
-    setIsLoading(true);
+  const load = useCallback(async (append = false) => {
+    if (append) setIsLoadingMore(true); else setIsLoading(true);
     try {
-      const params = new URLSearchParams({ limit: '100', offset: '0' });
+      const params = new URLSearchParams({
+        limit: String(PAGE_SIZE),
+        offset: String(append ? rowsLengthRef.current : 0),
+      });
       if (dateFrom) params.set('date_from', dateFrom);
       if (dateTo) params.set('date_to', dateTo);
       const res = await apiRequest(`/api/hawala/riyal?${params.toString()}`);
       if (res.success) {
-        setRows(Array.isArray(res.data) ? res.data : []);
+        const page: RiyalTxn[] = Array.isArray(res.data) ? res.data : [];
+        setRows((prev) =>
+          append ? [...prev, ...page.filter((r) => !prev.some((x) => x.id === r.id))] : page
+        );
+        setTotalCount(
+          res.total !== undefined && res.total !== null ? Number(res.total) : null
+        );
         if (res.summary && typeof res.summary === 'object') {
           setSummary((prev) => {
             const merged: any = { ...prev, ...res.summary };
@@ -95,6 +113,7 @@ export const RiyalSection: React.FC<{ dateFrom: string; dateTo: string }> = ({ d
       setError(e?.message || 'Could not load Riyal record. Please try again.');
     } finally {
       setIsLoading(false);
+      setIsLoadingMore(false);
     }
   }, [dateFrom, dateTo]);
 
@@ -120,7 +139,7 @@ export const RiyalSection: React.FC<{ dateFrom: string; dateTo: string }> = ({ d
       focusField('riyal-rate');
       return;
     }
-    if (!form.txn_date || form.txn_date > todayLocal()) {
+    if (!form.txn_date || form.txn_date > todayKarachi()) {
       setFormError('Enter a valid date, today or earlier.');
       focusField('riyal-date');
       return;
@@ -300,7 +319,7 @@ export const RiyalSection: React.FC<{ dateFrom: string; dateTo: string }> = ({ d
               <input
                 id="riyal-date"
                 type="date"
-                max={todayLocal()}
+                max={todayKarachi()}
                 value={form.txn_date}
                 onChange={(e) => { setForm({ ...form, txn_date: e.target.value }); setFormError(null); }}
                 className={inputClass}
@@ -395,6 +414,26 @@ export const RiyalSection: React.FC<{ dateFrom: string; dateTo: string }> = ({ d
                 ))}
               </tbody>
             </table>
+            <div className="flex items-center justify-between gap-3 py-2.5 px-1">
+              <span className="text-[11px] text-stone-500">
+                Showing <strong className="text-stone-800">{rows.length}</strong>
+                {totalCount !== null ? (
+                  <> of <strong className="text-stone-800">{totalCount}</strong> entries</>
+                ) : (
+                  <> entries{rows.length >= PAGE_SIZE ? ' (more may exist)' : ''}</>
+                )}
+              </span>
+              {(totalCount !== null ? rows.length < totalCount : rows.length >= PAGE_SIZE) && (
+                <button
+                  type="button"
+                  disabled={isLoadingMore}
+                  onClick={() => load(true)}
+                  className="px-3 py-1.5 border border-stone-300 hover:bg-stone-50 disabled:opacity-50 rounded-lg text-[11px] font-bold"
+                >
+                  {isLoadingMore ? 'Loading...' : 'Load More'}
+                </button>
+              )}
+            </div>
           </div>
         )}
       </div>

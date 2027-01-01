@@ -14,6 +14,38 @@ use PDO;
  */
 class DrawerCashHelper
 {
+    /** Migration 052 column probe (void_shift_id), cached per table. */
+    private static function hasVoidShiftColumn(PDO $pdo, string $table): bool
+    {
+        static $cache = [];
+        if (!isset($cache[$table])) {
+            try {
+                $cache[$table] = (bool)$pdo->query(
+                    "SHOW COLUMNS FROM {$table} LIKE 'void_shift_id'"
+                )->fetchColumn();
+            } catch (\Throwable $e) {
+                $cache[$table] = false;
+            }
+        }
+        return $cache[$table];
+    }
+
+    /** Migration 052 unpay-events table probe. */
+    private static function hasUnpayEventsTable(PDO $pdo): bool
+    {
+        static $exists = null;
+        if ($exists === null) {
+            try {
+                $exists = (bool)$pdo->query(
+                    "SHOW TABLES LIKE 'hawala_receiver_unpay_events'"
+                )->fetchColumn();
+            } catch (\Throwable $e) {
+                $exists = false;
+            }
+        }
+        return $exists;
+    }
+
     /**
      * Drawer cash metrics without double-counting khata settlements.
      *
@@ -211,6 +243,12 @@ class DrawerCashHelper
         // the DECIMAL sum string, like the older terms — the
         // paint/hawala/loading/udhaar terms used to be float
         // casts, so expected cash could drift a paisa.
+        // R-24 correcting entries (migration 052): cash handed
+        // back/taken out in THIS shift to correct an entry whose
+        // original shift is already closed. Same-shift voids net
+        // in the original leg instead and never reach these terms.
+        $correctionInCents = 0;
+        $correctionOutCents = 0;
         $paintCardOutCents = 0;
         $paintCardInCents = 0;
         $paintCardReversalOutCents = 0;
@@ -238,11 +276,31 @@ class DrawerCashHelper
             }
         }
         if ($paintTablesExist) {
-            $paintOutStmt = $pdo->prepare(
-                "SELECT COALESCE(SUM(card_amount), 0) FROM paint_card_returns
-                 WHERE shift_id = ? AND status = 'ACTIVE'"
-            );
-            $paintOutStmt->execute([$shiftId]);
+            if (self::hasVoidShiftColumn($pdo, 'paint_card_returns')) {
+                // R-24: voided after this shift closed (void_shift_id
+                // is the correcting shift) still counts here; voided
+                // while open (void_shift_id = this shift) nets out.
+                $paintOutStmt = $pdo->prepare(
+                    "SELECT COALESCE(SUM(card_amount), 0) FROM paint_card_returns
+                     WHERE shift_id = ?
+                       AND (status = 'ACTIVE'
+                            OR (void_shift_id IS NOT NULL AND void_shift_id <> ?))"
+                );
+                $paintOutStmt->execute([$shiftId, $shiftId]);
+                $paintCorrStmt = $pdo->prepare(
+                    "SELECT COALESCE(SUM(card_amount), 0) FROM paint_card_returns
+                     WHERE status = 'VOID' AND void_shift_id = ?
+                       AND (shift_id IS NULL OR shift_id <> ?)"
+                );
+                $paintCorrStmt->execute([$shiftId, $shiftId]);
+                $correctionInCents += self::decimalToCents((string)$paintCorrStmt->fetchColumn());
+            } else {
+                $paintOutStmt = $pdo->prepare(
+                    "SELECT COALESCE(SUM(card_amount), 0) FROM paint_card_returns
+                     WHERE shift_id = ? AND status = 'ACTIVE'"
+                );
+                $paintOutStmt->execute([$shiftId]);
+            }
             $paintCardOutCents = self::decimalToCents((string)$paintOutStmt->fetchColumn());
 
             // BIZ-16/R-02: a settlement reversed in this same shift
@@ -306,11 +364,28 @@ class DrawerCashHelper
             }
         }
         if ($hawalaTablesExist) {
-            $hawalaOutStmt = $pdo->prepare(
-                "SELECT COALESCE(SUM(amount), 0) FROM hawala_payments
-                 WHERE shift_id = ? AND status = 'ACTIVE'"
-            );
-            $hawalaOutStmt->execute([$shiftId]);
+            if (self::hasVoidShiftColumn($pdo, 'hawala_payments')) {
+                $hawalaOutStmt = $pdo->prepare(
+                    "SELECT COALESCE(SUM(amount), 0) FROM hawala_payments
+                     WHERE shift_id = ?
+                       AND (status = 'ACTIVE'
+                            OR (void_shift_id IS NOT NULL AND void_shift_id <> ?))"
+                );
+                $hawalaOutStmt->execute([$shiftId, $shiftId]);
+                $hawalaCorrStmt = $pdo->prepare(
+                    "SELECT COALESCE(SUM(amount), 0) FROM hawala_payments
+                     WHERE status = 'VOID' AND void_shift_id = ?
+                       AND (shift_id IS NULL OR shift_id <> ?)"
+                );
+                $hawalaCorrStmt->execute([$shiftId, $shiftId]);
+                $correctionInCents += self::decimalToCents((string)$hawalaCorrStmt->fetchColumn());
+            } else {
+                $hawalaOutStmt = $pdo->prepare(
+                    "SELECT COALESCE(SUM(amount), 0) FROM hawala_payments
+                     WHERE shift_id = ? AND status = 'ACTIVE'"
+                );
+                $hawalaOutStmt->execute([$shiftId]);
+            }
             $hawalaOutCents = self::decimalToCents((string)$hawalaOutStmt->fetchColumn());
 
             // BIZ-16/R-02: same reversal rule as paint settlements
@@ -392,6 +467,32 @@ class DrawerCashHelper
             }
             $hawalaOrderOutStmt->execute([$shiftId]);
             $hawalaOutCents += self::decimalToCents((string)$hawalaOrderOutStmt->fetchColumn());
+
+            // R-05/R-24 unpay events: a receiver unticked after
+            // this (original) shift closed keeps its cash-out here
+            // via the event (the receiver row itself is PENDING
+            // again); the cash back in is a correcting entry in
+            // the shift that took it. Same-shift unticks net to
+            // zero (correction = original) and add nothing.
+            if (self::hasUnpayEventsTable($pdo)) {
+                $unpayOutStmt = $pdo->prepare(
+                    "SELECT COALESCE(SUM(amount), 0)
+                     FROM hawala_receiver_unpay_events
+                     WHERE original_shift_id = ? AND payment_method = 'CASH'
+                       AND correction_shift_id IS NOT NULL
+                       AND correction_shift_id <> ?"
+                );
+                $unpayOutStmt->execute([$shiftId, $shiftId]);
+                $hawalaOutCents += self::decimalToCents((string)$unpayOutStmt->fetchColumn());
+                $unpayCorrStmt = $pdo->prepare(
+                    "SELECT COALESCE(SUM(amount), 0)
+                     FROM hawala_receiver_unpay_events
+                     WHERE correction_shift_id = ? AND payment_method = 'CASH'
+                       AND (original_shift_id IS NULL OR original_shift_id <> ?)"
+                );
+                $unpayCorrStmt->execute([$shiftId, $shiftId]);
+                $correctionInCents += self::decimalToCents((string)$unpayCorrStmt->fetchColumn());
+            }
         }
 
         // Loading / Unloading (migration 036): cash paid to the
@@ -411,11 +512,28 @@ class DrawerCashHelper
             }
         }
         if ($loadingTableExists) {
-            $loadingOutStmt = $pdo->prepare(
-                "SELECT COALESCE(SUM(amount), 0) FROM loading_fee_payments
-                 WHERE shift_id = ? AND status = 'ACTIVE'"
-            );
-            $loadingOutStmt->execute([$shiftId]);
+            if (self::hasVoidShiftColumn($pdo, 'loading_fee_payments')) {
+                $loadingOutStmt = $pdo->prepare(
+                    "SELECT COALESCE(SUM(amount), 0) FROM loading_fee_payments
+                     WHERE shift_id = ?
+                       AND (status = 'ACTIVE'
+                            OR (void_shift_id IS NOT NULL AND void_shift_id <> ?))"
+                );
+                $loadingOutStmt->execute([$shiftId, $shiftId]);
+                $loadingCorrStmt = $pdo->prepare(
+                    "SELECT COALESCE(SUM(amount), 0) FROM loading_fee_payments
+                     WHERE status = 'VOID' AND void_shift_id = ?
+                       AND (shift_id IS NULL OR shift_id <> ?)"
+                );
+                $loadingCorrStmt->execute([$shiftId, $shiftId]);
+                $correctionInCents += self::decimalToCents((string)$loadingCorrStmt->fetchColumn());
+            } else {
+                $loadingOutStmt = $pdo->prepare(
+                    "SELECT COALESCE(SUM(amount), 0) FROM loading_fee_payments
+                     WHERE shift_id = ? AND status = 'ACTIVE'"
+                );
+                $loadingOutStmt->execute([$shiftId]);
+            }
             $loadingFeeOutCents = self::decimalToCents((string)$loadingOutStmt->fetchColumn());
         }
 
@@ -437,18 +555,53 @@ class DrawerCashHelper
             }
         }
         if ($udhaarTablesExist) {
-            $udhaarOutStmt = $pdo->prepare(
-                "SELECT COALESCE(SUM(amount), 0) FROM general_loans
-                 WHERE shift_id = ? AND status <> 'VOID'"
-            );
-            $udhaarOutStmt->execute([$shiftId]);
+            if (self::hasVoidShiftColumn($pdo, 'general_loans')) {
+                $udhaarOutStmt = $pdo->prepare(
+                    "SELECT COALESCE(SUM(amount), 0) FROM general_loans
+                     WHERE shift_id = ?
+                       AND (status <> 'VOID'
+                            OR (void_shift_id IS NOT NULL AND void_shift_id <> ?))"
+                );
+                $udhaarOutStmt->execute([$shiftId, $shiftId]);
+                $loanCorrStmt = $pdo->prepare(
+                    "SELECT COALESCE(SUM(amount), 0) FROM general_loans
+                     WHERE status = 'VOID' AND void_shift_id = ?
+                       AND (shift_id IS NULL OR shift_id <> ?)"
+                );
+                $loanCorrStmt->execute([$shiftId, $shiftId]);
+                $correctionInCents += self::decimalToCents((string)$loanCorrStmt->fetchColumn());
+            } else {
+                $udhaarOutStmt = $pdo->prepare(
+                    "SELECT COALESCE(SUM(amount), 0) FROM general_loans
+                     WHERE shift_id = ? AND status <> 'VOID'"
+                );
+                $udhaarOutStmt->execute([$shiftId]);
+            }
             $udhaarOutCents = self::decimalToCents((string)$udhaarOutStmt->fetchColumn());
 
-            $udhaarInStmt = $pdo->prepare(
-                "SELECT COALESCE(SUM(amount), 0) FROM general_loan_repayments
-                 WHERE shift_id = ? AND status = 'ACTIVE'"
-            );
-            $udhaarInStmt->execute([$shiftId]);
+            if (self::hasVoidShiftColumn($pdo, 'general_loan_repayments')) {
+                $udhaarInStmt = $pdo->prepare(
+                    "SELECT COALESCE(SUM(amount), 0) FROM general_loan_repayments
+                     WHERE shift_id = ?
+                       AND (status = 'ACTIVE'
+                            OR (void_shift_id IS NOT NULL AND void_shift_id <> ?))"
+                );
+                $udhaarInStmt->execute([$shiftId, $shiftId]);
+                // Voiding a repayment hands the cash back OUT.
+                $repayCorrStmt = $pdo->prepare(
+                    "SELECT COALESCE(SUM(amount), 0) FROM general_loan_repayments
+                     WHERE status = 'VOID' AND void_shift_id = ?
+                       AND (shift_id IS NULL OR shift_id <> ?)"
+                );
+                $repayCorrStmt->execute([$shiftId, $shiftId]);
+                $correctionOutCents += self::decimalToCents((string)$repayCorrStmt->fetchColumn());
+            } else {
+                $udhaarInStmt = $pdo->prepare(
+                    "SELECT COALESCE(SUM(amount), 0) FROM general_loan_repayments
+                     WHERE shift_id = ? AND status = 'ACTIVE'"
+                );
+                $udhaarInStmt->execute([$shiftId]);
+            }
             $udhaarInCents = self::decimalToCents((string)$udhaarInStmt->fetchColumn());
         }
 
@@ -485,6 +638,8 @@ class DrawerCashHelper
             'general_udhaar_cash_out_amount' => $udhaarOutCents / 100,
             'general_udhaar_cash_in_amount' => $udhaarInCents / 100,
             'cash_refunds_amount' => self::decimalToCents((string)$refStmt->fetchColumn()) / 100,
+            'correction_cash_in_amount' => $correctionInCents / 100,
+            'correction_cash_out_amount' => $correctionOutCents / 100,
         ];
     }
 
@@ -510,7 +665,9 @@ class DrawerCashHelper
             - (int)round(($metrics['hawala_reversal_cash_out_amount'] ?? 0) * 100)
             - (int)round(($metrics['loading_fee_cash_out_amount'] ?? 0) * 100)
             - (int)round(($metrics['general_udhaar_cash_out_amount'] ?? 0) * 100)
-            + (int)round(($metrics['general_udhaar_cash_in_amount'] ?? 0) * 100);
+            + (int)round(($metrics['general_udhaar_cash_in_amount'] ?? 0) * 100)
+            + (int)round(($metrics['correction_cash_in_amount'] ?? 0) * 100)
+            - (int)round(($metrics['correction_cash_out_amount'] ?? 0) * 100);
         return $cents / 100;
     }
 

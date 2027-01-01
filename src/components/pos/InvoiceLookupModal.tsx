@@ -44,6 +44,7 @@ const normalizeSale = (sale: Sale): Sale => ({
   // Walk-in flag may arrive as 1/0; coerce so checks are reliable.
   is_walk_in: Boolean(Number(sale.is_walk_in || 0)),
   returned_amount: Number(sale.returned_amount || 0),
+  loading_fee: Number(sale.loading_fee || 0),
   // Lifecycle status; absent on older payloads means COMPLETED.
   status:
     typeof sale.status === 'string' && sale.status.toUpperCase() === 'VOID'
@@ -450,12 +451,27 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
     }));
   };
 
-  // Calculate total return summary
+  // Calculate total return summary. S-13: mirror the backend
+  // refund math (SalesController::returns) so the modal never
+  // overstates what will actually be refunded: each line refunds
+  // at line_total/qty scaled by the order-discount factor
+  // (sum(line_total) - discount_amount) / sum(line_total), and
+  // returning the last goods trues up to the goods value still on
+  // the bill (net_total - loading_fee), capped the same way.
   const returnSummary = React.useMemo(() => {
-    if (!currentSale || !currentSale.items) return { totalQty: 0, totalRefund: 0, itemsToReturn: [] };
+    if (!currentSale || !currentSale.items) {
+      return { totalQty: 0, totalRefund: 0, itemsToReturn: [], refundByItemId: {} as Record<number, number>, discountAmount: 0 };
+    }
+    const round2 = (n: number) => Math.round(n * 100) / 100;
+    const sumLineTotal = round2(
+      currentSale.items.reduce((sum, it) => sum + (Number(it.line_total) || 0), 0)
+    );
+    const orderDiscount = round2(Number(currentSale.discount_amount) || 0);
+    const discountFactor = sumLineTotal > 0.005
+      ? Math.max(0, Math.min(1, (sumLineTotal - orderDiscount) / sumLineTotal))
+      : 0;
 
     let totalQty = 0;
-    let totalRefund = 0;
     const itemsToReturn: {
       sale_item_id: number;
       product_id: number;
@@ -470,11 +486,10 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
       const entry = returnMap[item.id!];
       if (entry && entry.returnQty > 0) {
         totalQty += entry.returnQty;
-        // Calculate proportional unit price
-        const effectivePrice = item.quantity > 0 ? item.line_total / item.quantity : item.unit_price;
-        const lineRefund = Math.round(entry.returnQty * effectivePrice * 100) / 100;
-        totalRefund += lineRefund;
-
+        const effectiveUnit = item.quantity > 0
+          ? (Number(item.line_total) / item.quantity) * discountFactor
+          : 0;
+        const lineRefund = round2(entry.returnQty * effectiveUnit);
         itemsToReturn.push({
           sale_item_id: item.id!,
           product_id: item.product_id,
@@ -487,7 +502,47 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
       }
     }
 
-    return { totalQty: roundQty(totalQty), totalRefund, itemsToReturn };
+    let totalRefund = round2(itemsToReturn.reduce((sum, it) => sum + it.refund_line_total, 0));
+    if (itemsToReturn.length > 0) {
+      const netBefore = round2(
+        currentSale.net_total !== undefined && currentSale.net_total !== null
+          ? Number(currentSale.net_total)
+          : Number(currentSale.grand_total || 0) - Number(currentSale.returned_amount || 0)
+      );
+      const goodsNetRemaining = Math.max(0, round2(netBefore - (Number(currentSale.loading_fee) || 0)));
+      const allReturnedAfter = currentSale.items.every((it) => {
+        const after = Number(it.returned_quantity || 0) + (returnMap[it.id!]?.returnQty || 0);
+        return after >= Number(it.quantity || 0) - 0.001;
+      });
+      const targetRefund = allReturnedAfter
+        ? goodsNetRemaining
+        : Math.min(totalRefund, goodsNetRemaining);
+      if (Math.abs(targetRefund - totalRefund) > 0.004) {
+        // Same true-up as the backend: absorb on the last lines.
+        let adjustment = round2(targetRefund - totalRefund);
+        for (let i = itemsToReturn.length - 1; i >= 0 && Math.abs(adjustment) > 0.004; i--) {
+          const newLine = round2(itemsToReturn[i].refund_line_total + adjustment);
+          if (newLine < 0) {
+            adjustment = round2(adjustment + itemsToReturn[i].refund_line_total);
+            itemsToReturn[i].refund_line_total = 0;
+          } else {
+            itemsToReturn[i].refund_line_total = newLine;
+            adjustment = 0;
+          }
+        }
+        totalRefund = round2(itemsToReturn.reduce((sum, it) => sum + it.refund_line_total, 0));
+      }
+    }
+
+    const refundByItemId: Record<number, number> = {};
+    for (const it of itemsToReturn) refundByItemId[it.sale_item_id] = it.refund_line_total;
+    return {
+      totalQty: roundQty(totalQty),
+      totalRefund,
+      itemsToReturn,
+      refundByItemId,
+      discountAmount: orderDiscount,
+    };
   }, [currentSale, returnMap, returnNotes]);
 
   // Process Item Returns & Inventory Restock
@@ -1566,8 +1621,9 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                           const alreadyReturned = item.returned_quantity || 0;
                           const maxReturnable = roundQty(Math.max(0, item.quantity - alreadyReturned));
                           const currentReturnQty = returnMap[item.id!]?.returnQty || 0;
-                          const effectivePrice = item.quantity > 0 ? item.line_total / item.quantity : item.unit_price;
-                          const refundLine = Math.round(currentReturnQty * effectivePrice * 100) / 100;
+                          // S-13: net of the bill discount, as the
+                          // backend will actually refund it.
+                          const refundLine = returnSummary.refundByItemId[item.id!] || 0;
 
                           return (
                             <tr
@@ -1679,6 +1735,12 @@ export const InvoiceLookupModal: React.FC<InvoiceLookupModalProps> = ({
                         <div className="text-xl font-black text-rose-700">
                           Rs. {returnSummary.totalRefund.toLocaleString()}
                         </div>
+                        {returnSummary.discountAmount > 0 && (
+                          <div className="text-[11px] text-stone-500">
+                            Net of this bill's Rs. {returnSummary.discountAmount.toLocaleString()} discount,
+                            shared across its lines.
+                          </div>
+                        )}
                       </div>
                     </div>
 

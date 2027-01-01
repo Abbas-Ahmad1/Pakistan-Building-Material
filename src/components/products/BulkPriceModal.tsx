@@ -49,21 +49,52 @@ export const BulkPriceModal: React.FC<BulkPriceModalProps> = ({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [previewProducts, setPreviewProducts] = useState<Product[] | null>(null);
+  // F-05: set when the catalog could not be loaded in full, so the
+  // preview counts are never silently short of the server scope.
+  const [previewTruncated, setPreviewTruncated] = useState<string | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [confirmedPreview, setConfirmedPreview] = useState(false);
 
   // Preview loads the full active catalog so the scope count and
   // sample old -> new prices match what the server will change.
+  // F-05: /api/products caps a page at 1000, so page through with
+  // limit/offset until the backend `total` is reached (safety cap
+  // 20 pages); if still short, warn instead of previewing silently
+  // on the first 1000 only.
   useEffect(() => {
     if (!isOpen) return;
     setConfirmedPreview(false);
     setPreviewError(null);
+    setPreviewTruncated(null);
+    setPreviewProducts(null);
     let cancelled = false;
-    apiRequest<Product[]>('/api/products?status=active').then((res) => {
+    (async () => {
+      const PAGE = 1000;
+      const all: Product[] = [];
+      let total: number | null = null;
+      for (let page = 0; page < 20; page++) {
+        const res = await apiRequest<Product[]>(
+          `/api/products?status=active&limit=${PAGE}&offset=${all.length}`
+        );
+        if (cancelled) return;
+        if (!res.success || !Array.isArray(res.data)) {
+          setPreviewError(res.message || 'Preview could not be loaded.');
+          return;
+        }
+        if (res.total !== undefined && res.total !== null) total = Number(res.total);
+        const fresh = res.data.filter((prod) => !all.some((x) => x.id === prod.id));
+        all.push(...fresh);
+        if (total !== null ? all.length >= total : res.data.length < PAGE) break;
+        if (fresh.length === 0) break;
+      }
       if (cancelled) return;
-      if (res.success && Array.isArray(res.data)) setPreviewProducts(res.data);
-      else setPreviewError(res.message || 'Preview could not be loaded.');
-    });
+      setPreviewProducts(all);
+      if (total !== null && all.length < total) {
+        setPreviewTruncated(
+          `Preview loaded ${all.length} of ${total} active products, so the counts below may be short. The adjustment itself still applies to the full selected scope on the server.`
+        );
+      }
+    })();
     return () => {
       cancelled = true;
     };
@@ -483,6 +514,9 @@ export const BulkPriceModal: React.FC<BulkPriceModalProps> = ({
           {/* Preview: scope count + sample old -> new before applying */}
           <div className="p-3 bg-stone-50 rounded-xl border border-stone-200 text-xs space-y-2">
             <p className="font-bold text-stone-800">Preview</p>
+            {previewTruncated && (
+              <p className="text-amber-800 font-semibold">{previewTruncated}</p>
+            )}
             {previewError ? (
               <p className="text-rose-700 font-semibold">
                 Preview could not be loaded ({previewError}). Close and reopen to retry before applying.

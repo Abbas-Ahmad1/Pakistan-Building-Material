@@ -152,7 +152,10 @@ class CustomersController
                 'total_paid' => (self::decimalToCents((string)$row['paid_sales'])
                     - self::decimalToCents((string)$row['net_sale_alloc'])
                     + $branchPaymentsCents) / 100,
-                'advance_amount' => max(0, $branchPaymentsCents
+                // S-17: raw advance, no zero floor (negative =
+                // allocations exceed payments, an inconsistency
+                // that must surface, not be erased).
+                'advance_amount' => ($branchPaymentsCents
                     - self::decimalToCents((string)$row['net_alloc'])) / 100,
                 'total_invoices_count' => (int)$row['invoices_count'],
                 'last_purchase_date' => $row['last_purchase_date'],
@@ -1136,7 +1139,7 @@ class CustomersController
             ];
         }
 
-        $advanceCents = max(0, $branchPaymentCents - $netAllocatedCents);
+        $advanceCents = $branchPaymentCents - $netAllocatedCents; // S-17 raw, see branchMoney
         $storedBalanceCents = self::decimalToCents((string)$customer['outstanding_balance']);
         $scopeOutstandingCents = $branchScope === null
             ? $storedBalanceCents
@@ -1183,6 +1186,7 @@ class CustomersController
                 'outstanding_balance' => $scopeOutstandingCents / 100,
                 'stored_outstanding_balance' => $reportedStoredCents / 100,
                 'advance_amount' => $advanceCents / 100,
+                'advance_inconsistent' => $advanceCents < 0,
                 'total_debit' => $totalDebitCents / 100,
                 'total_credit' => $totalCreditCents / 100,
                 'ledger_net' => $ledgerNetCents / 100,
@@ -1285,7 +1289,7 @@ class CustomersController
         } else {
             // Global advance: completed khata payments minus net
             // allocations (allocations to VOID sales excluded, same
-            // rule as the ledger), floored at zero.
+            // rule as the ledger). S-17: raw, no zero floor.
             $advanceStmt = $pdo->prepare(
                 "SELECT
                     (SELECT COALESCE(SUM(cp.amount), 0) FROM customer_payments cp
@@ -1299,7 +1303,7 @@ class CustomersController
             );
             $advanceStmt->execute([$id, $id]);
             $adv = $advanceStmt->fetch(PDO::FETCH_ASSOC) ?: [];
-            $advance = max(0, self::decimalToCents((string)($adv['payments'] ?? '0'))
+            $advance = (self::decimalToCents((string)($adv['payments'] ?? '0'))
                 - self::decimalToCents((string)($adv['net_alloc'] ?? '0'))) / 100;
         }
 

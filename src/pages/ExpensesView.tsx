@@ -16,6 +16,7 @@ import { apiRequest } from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import { Branch, Expense } from '../types';
 import { idempotencyKeyFor, IdempotencyRef } from '../utils/idempotency';
+import { karachiToday } from '../utils/format';
 import { CASHIER_CASH_EXPENSE_MAX, CASHIER_CASH_EXPENSE_DAILY_MAX, cashierCashExpenseCapMessage } from '../utils/policy';
 
 
@@ -60,7 +61,7 @@ export const ExpensesView: React.FC = () => {
     custom_category: '',
     amount: '',
     payment_method: 'Cash',
-    expense_date: new Date().toLocaleDateString('en-CA'),
+    expense_date: karachiToday(),
     description: '',
     drawer_bypass_reason: '',
   });
@@ -220,7 +221,7 @@ export const ExpensesView: React.FC = () => {
           custom_category: '',
           amount: '',
           payment_method: 'Cash',
-          expense_date: new Date().toLocaleDateString('en-CA'),
+          expense_date: karachiToday(),
           description: '',
           drawer_bypass_reason: '',
         });

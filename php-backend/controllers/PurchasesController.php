@@ -627,12 +627,55 @@ class PurchasesController
 
         try {
             $supplier = SupplierPaymentService::lockSupplier($pdo, $supplierId);
+            // S-25: no new purchase from an INACTIVE supplier.
+            // (Paying/returning against an existing bill stays
+            // allowed so payable/advance never gets trapped.)
+            if (strtoupper((string)($supplier['status'] ?? 'ACTIVE')) !== 'ACTIVE') {
+                throw new SupplierPaymentException(
+                    'Supplier is INACTIVE, so a new purchase cannot be recorded for them. '
+                    . 'Reactivate the supplier first, or choose an active supplier.',
+                    422
+                );
+            }
             SupplierPaymentService::lockActiveBranch($pdo, $branchId);
             $shiftId = $paidAmount > 0
                 ? SupplierPaymentService::lockCashShiftIfNeeded(
                     $pdo, $paymentMethod, $branchId, (int)$session['userId'],
                     'recording a cash purchase payment')
                 : null;
+            // S-15 canonical lock order: product rows (then branch
+            // stock rows) in ASCENDING product_id before the PO
+            // number lock and before any inward, matching sale
+            // store. Locking in cart order inside
+            // processStockInward let two reversed purchases (or a
+            // purchase vs a sale) deadlock. S-25: an inactive /
+            // discontinued product cannot be purchased either.
+            $lockProductIds = array_values(array_unique(array_map(
+                static fn($it) => (int)$it['product_id'], $items
+            )));
+            sort($lockProductIds);
+            foreach ($lockProductIds as $lockPid) {
+                $lockStmt = $pdo->prepare(
+                    'SELECT id, name, status FROM products WHERE id = ? FOR UPDATE'
+                );
+                $lockStmt->execute([$lockPid]);
+                $lockedProduct = $lockStmt->fetch(PDO::FETCH_ASSOC);
+                if (!$lockedProduct) {
+                    throw new \Exception("Product ID #{$lockPid} not found in catalog.");
+                }
+                if (($lockedProduct['status'] ?? 'active') !== 'active') {
+                    throw new SupplierPaymentException(
+                        "'{$lockedProduct['name']}' is {$lockedProduct['status']} and cannot be purchased. "
+                        . 'Reactivate it first if this is a mistake.',
+                        422
+                    );
+                }
+                $bsLock = $pdo->prepare(
+                    'SELECT id FROM branch_stocks WHERE branch_id = ? AND product_id = ? FOR UPDATE'
+                );
+                $bsLock->execute([$branchId, $lockPid]);
+                $bsLock->fetchColumn();
+            }
             // 1. Generate Unique PO Number: PO-YYYYMMDD-XXXX
             $poNumber = InvoiceHelper::generatePurchaseNumber($pdo);
 
@@ -742,9 +785,15 @@ class PurchasesController
                     $purchaseItemId
                 );
 
-                // Update product + branch current_stock after WAC calculation
-                $pdo->prepare("UPDATE products SET current_stock = current_stock + ?, updated_at = NOW() WHERE id = ?")->execute([$qty, $pId]);
+                // Update branch stock after WAC calculation, then
+                // re-derive global stock from the branch sum (S-29:
+                // incrementing preserved any global desync).
                 $updateBranchStock->execute([$branchId, $pId, $qty]);
+                $pdo->prepare(
+                    "UPDATE products SET current_stock = COALESCE((
+                         SELECT SUM(current_stock) FROM branch_stocks WHERE product_id = ?
+                     ), 0), updated_at = NOW() WHERE id = ?"
+                )->execute([$pId, $pId]);
 
                 // Inventory transaction audit
                 $invTxStmt->execute([
@@ -980,6 +1029,11 @@ class PurchasesController
         $batches = $batchStmt->fetchAll(PDO::FETCH_ASSOC);
 
         $responseItems = [];
+        // S-21: a batch linked only at purchase level (no
+        // purchase_item_id) belongs to ONE line of its product,
+        // not to every line: listing it under each duplicate-
+        // product line double-counted its remaining quantity.
+        $assignedBatchIds = [];
         foreach ($items as $item) {
             $itemBatches = [];
             foreach ($batches as $batch) {
@@ -987,10 +1041,12 @@ class PurchasesController
                     ? (int)$batch['purchase_item_id'] : null;
                 $belongs = $linkedItem !== null
                     ? $linkedItem === (int)$item['id']
-                    : (int)$batch['product_id'] === (int)$item['product_id'];
+                    : ((int)$batch['product_id'] === (int)$item['product_id']
+                        && !isset($assignedBatchIds[(int)$batch['batch_id']]));
                 if (!$belongs) {
                     continue;
                 }
+                $assignedBatchIds[(int)$batch['batch_id']] = true;
                 $itemBatches[] = [
                     'batch_id' => (int)$batch['batch_id'],
                     'batch_number' => $batch['batch_number'],
@@ -1461,13 +1517,13 @@ class PurchasesController
                 $qtyByProduct[$line['product_id']] =
                     ($qtyByProduct[$line['product_id']] ?? 0.0) + $line['quantity'];
             }
-            foreach ($qtyByProduct as $availProductId => $availQty) {
-                $line = ['product_id' => $availProductId, 'quantity' => $availQty];
-                $branchStockStmt = $pdo->prepare(
-                    'SELECT current_stock FROM branch_stocks WHERE branch_id = ? AND product_id = ? FOR UPDATE'
-                );
-                $branchStockStmt->execute([$branchId, $line['product_id']]);
-                $branchStock = $branchStockStmt->fetchColumn();
+            // S-15 ascending product locks; S-29 branch stock is
+            // the authority (a desynced global figure must not
+            // block a return this branch can fulfil).
+            $availProductIds = array_keys($qtyByProduct);
+            sort($availProductIds);
+            foreach ($availProductIds as $availProductId) {
+                $line = ['product_id' => $availProductId, 'quantity' => $qtyByProduct[$availProductId]];
                 $productStmt = $pdo->prepare(
                     'SELECT current_stock, weighted_avg_cost, purchase_price FROM products WHERE id = ? FOR UPDATE'
                 );
@@ -1476,8 +1532,12 @@ class PurchasesController
                 if (!$product) {
                     throw new SupplierPaymentException('Product not found for return item.', 404);
                 }
-                if ($branchStock === false || (float)$branchStock + 0.001 < $line['quantity']
-                    || (float)$product['current_stock'] + 0.001 < $line['quantity']) {
+                $branchStockStmt = $pdo->prepare(
+                    'SELECT current_stock FROM branch_stocks WHERE branch_id = ? AND product_id = ? FOR UPDATE'
+                );
+                $branchStockStmt->execute([$branchId, $line['product_id']]);
+                $branchStock = $branchStockStmt->fetchColumn();
+                if ($branchStock === false || (float)$branchStock + 0.001 < $line['quantity']) {
                     throw new SupplierPaymentException(
                         'Insufficient stock in this branch to return product #' . $line['product_id'] . '.'
                     );
@@ -1534,12 +1594,29 @@ class PurchasesController
                     );
                     $batchStmt->execute([$line['batch_id']]);
                 } else {
+                    // S-21: FIFO fallback depletes THIS bill's batches
+                    // first (purchase_id / purchase_item_id link),
+                    // then legacy unlinked batches of the same
+                    // supplier. It must never deplete another bill's
+                    // batch layer while crediting at this bill's
+                    // cost — that silently moved value between bills.
                     $batchStmt = $pdo->prepare(
                         'SELECT id, unit_cost, remaining_quantity FROM inventory_batches
                          WHERE product_id = ? AND branch_id = ? AND remaining_quantity > 0
-                         ORDER BY received_date ASC, id ASC FOR UPDATE'
+                           AND (purchase_id = ?
+                                OR purchase_item_id IN (
+                                    SELECT id FROM purchase_items WHERE purchase_id = ?
+                                )
+                                OR (purchase_id IS NULL AND purchase_item_id IS NULL
+                                    AND supplier_id = ?))
+                         ORDER BY CASE WHEN purchase_id = ? OR purchase_item_id IS NOT NULL
+                                       THEN 0 ELSE 1 END,
+                                  received_date ASC, id ASC FOR UPDATE'
                     );
-                    $batchStmt->execute([$line['product_id'], $branchId]);
+                    $batchStmt->execute([
+                        $line['product_id'], $branchId,
+                        $purchaseId, $purchaseId, $supplierId, $purchaseId,
+                    ]);
                 }
                 $remainingToDeplete = $line['quantity'];
                 $depletedValue = 0.0;
@@ -1549,7 +1626,9 @@ class PurchasesController
                     }
                     $take = min($remainingToDeplete, (float)$batch['remaining_quantity']);
                     $newRem = round((float)$batch['remaining_quantity'] - $take, 2);
-                    $depletedValue += round($take * (float)$batch['unit_cost'], 2);
+                    // S-22: accumulate unrounded, round once via
+                    // the 4dp depleted unit cost below.
+                    $depletedValue += $take * (float)$batch['unit_cost'];
                     $pdo->prepare('UPDATE inventory_batches SET remaining_quantity = ? WHERE id = ?')
                         ->execute([$newRem, (int)$batch['id']]);
                     $pdo->prepare(
@@ -1570,22 +1649,35 @@ class PurchasesController
                     );
                 }
 
-                // WAC: remove the ACTUAL batch value depleted (net
-                // landed cost for new batches, F03), so inventory
-                // value leaving matches the layer that left.
+                // S-22 WAC: derived from the positive batch layers
+                // that remain, at 4dp (the column width). The old
+                // formula valued global stock at the stored WAC,
+                // subtracted the depleted value and rounded to 2dp,
+                // so a desynced/negative global figure and paisa
+                // rounding both drifted every later AVCO figure.
+                $batchWac = InventoryBatchHelper::batchWeightedAvgCost($pdo, $line['product_id']);
                 $wac = (float)$product['weighted_avg_cost'] > 0
                     ? (float)$product['weighted_avg_cost'] : (float)$product['purchase_price'];
-                $newWac = $stockAfter > 0
-                    ? max(0.0, round(($stockBefore * $wac - $depletedValue) / $stockAfter, 2))
-                    : $wac;
+                $newWac = $batchWac !== null ? round($batchWac, 4)
+                    : ($stockAfter > 0 ? round((float)$product['purchase_price'], 4) : round($wac, 4));
                 $depletedUnitCost = $line['quantity'] > 0
                     ? round($depletedValue / $line['quantity'], 4) : 0.0;
                 $pdo->prepare(
-                    'UPDATE products SET current_stock = ?, weighted_avg_cost = ?, updated_at = NOW() WHERE id = ?'
-                )->execute([$stockAfter, $newWac, $line['product_id']]);
-                $pdo->prepare(
                     'UPDATE branch_stocks SET current_stock = current_stock - ? WHERE branch_id = ? AND product_id = ?'
                 )->execute([$line['quantity'], $branchId, $line['product_id']]);
+                // S-29: global re-derived from branch sum; the
+                // audit stock_after below follows the same figure.
+                $pdo->prepare(
+                    'UPDATE products SET current_stock = COALESCE((
+                         SELECT SUM(current_stock) FROM branch_stocks WHERE product_id = ?
+                     ), 0), weighted_avg_cost = ?, updated_at = NOW() WHERE id = ?'
+                )->execute([$line['product_id'], $newWac, $line['product_id']]);
+                $globalSumStmt = $pdo->prepare(
+                    "SELECT COALESCE(SUM(current_stock), 0) FROM branch_stocks WHERE product_id = ?"
+                );
+                $globalSumStmt->execute([$line['product_id']]);
+                $stockAfter = round((float)$globalSumStmt->fetchColumn(), 2);
+                $stockBefore = round($stockAfter + $line['quantity'], 2);
                 $pdo->prepare(
                     "INSERT INTO inventory_transactions (
                         product_id, transaction_type, reference_type, reference_id,
@@ -1634,8 +1726,25 @@ class PurchasesController
             $pdo->prepare('UPDATE purchases SET returned_amount = returned_amount + ? WHERE id = ?')
                 ->execute([SupplierPaymentService::centsToDecimal($totalCents), $purchaseId]);
 
-            $newPayableCents = max(0,
-                SupplierPaymentService::decimalToCents((string)$supplier['payable_balance']) - $creditAppliedCents);
+            // S-16: return advance nets against other same-branch
+            // due immediately instead of coexisting with it.
+            $advanceNettedCents = 0;
+            if ($advanceCents > 0) {
+                $netting = SupplierPaymentService::netAdvanceAgainstDue(
+                    $pdo, $supplierId, $branchId, $userId, $purchaseId
+                );
+                $advanceNettedCents = (int)$netting['advance_applied_cents'];
+            }
+            // S-17: no zero floor on payable.
+            $newPayableCents = SupplierPaymentService::decimalToCents((string)$supplier['payable_balance'])
+                - $creditAppliedCents - $advanceNettedCents;
+            if ($newPayableCents < 0) {
+                throw new SupplierPaymentException(
+                    'Supplier payable balance is smaller than this return credit, so the ledger is inconsistent. '
+                    . 'Please review the supplier ledger manually before recording this return.',
+                    409
+                );
+            }
             $pdo->prepare('UPDATE suppliers SET payable_balance = ? WHERE id = ?')
                 ->execute([SupplierPaymentService::centsToDecimal($newPayableCents), $supplierId]);
 
@@ -1659,7 +1768,8 @@ class PurchasesController
                 'gross_total_amount' => $grossTotalCents / 100,
                 'discount_amount' => ($grossTotalCents - $totalCents) / 100,
                 'credit_applied' => $creditAppliedCents / 100,
-                'advance_amount' => $advanceCents / 100,
+                'advance_amount' => max(0, $advanceCents - $advanceNettedCents) / 100,
+                'advance_netted_against_due' => $advanceNettedCents / 100,
                 'new_payable_balance' => $newPayableCents / 100,
                 'items' => $responseItems,
             ], 'Purchase return recorded successfully.', 201);

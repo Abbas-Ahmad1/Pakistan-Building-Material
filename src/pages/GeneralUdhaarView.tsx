@@ -9,6 +9,7 @@ import {
 } from 'lucide-react';
 import { apiRequest } from '../services/api';
 import { idempotencyKeyFor, IdempotencyRef } from '../utils/idempotency';
+import { karachiToday } from '../utils/format';
 
 // General Udhaar: general cash loans to relatives / acquaintances.
 // Not goods khata, not a sale, not an expense — money given from
@@ -48,7 +49,8 @@ interface Repayment {
 }
 
 const rs = (n: number) => `Rs. ${Number(n || 0).toLocaleString()}`;
-const todayLocal = () => new Date().toLocaleDateString('en-CA');
+// R-11: shop date is Asia/Karachi, not the device timezone.
+const todayKarachi = karachiToday;
 
 export const GeneralUdhaarView: React.FC = () => {
   const [summary, setSummary] = useState<Summary>({
@@ -260,7 +262,7 @@ export const GeneralUdhaarView: React.FC = () => {
       mobile: mobile || undefined,
       amount,
       note: form.note.trim() || undefined,
-      loan_date: todayLocal(),
+      loan_date: todayKarachi(),
     };
     const key = idempotencyKeyFor(loanIdempotencyRef, payload, 'general-udhaar');
 
@@ -315,7 +317,7 @@ export const GeneralUdhaarView: React.FC = () => {
     const payload = {
       amount,
       note: repayForm.note.trim() || undefined,
-      repay_date: todayLocal(),
+      repay_date: todayKarachi(),
     };
     const key = idempotencyKeyFor(
       repayIdempotencyRef,

@@ -26,12 +26,12 @@ Requires only PHP 8 CLI. It asserts, and exits non-zero on any failure:
 - **DB-01 (static):** the `database.sql` fresh-install guard sits before
   the first `DROP TABLE`, uses no `DELIMITER` (phpMyAdmin/mysql/PDO
   importers all accept it), and its checked-table list is **exactly** the
-  60 tables the file drops (parsed from the file, so adding a table
+  61 tables the file drops (parsed from the file, so adding a table
   without guarding it fails this script); the 2 migration-bookkeeping
-  tables are neither dropped nor checked; the 62 `CREATE TABLE`s and the
-  recorded migrations match `php-backend/migrations/` on disk (001–049).
+  tables are neither dropped nor checked; the 63 `CREATE TABLE`s and the
+  recorded migrations match `php-backend/migrations/` on disk (001–052).
 - **Docs:** deployment checklist, guard abort name, fail-closed setup,
-  and the 001–049 range are present and not stale.
+  and the 001–052 range are present and not stale.
 
 Not covered here: the live HTTP setup flow and actually executing the
 SQL guard. For the guard, run this against a **disposable** MariaDB/MySQL
@@ -41,7 +41,7 @@ database (never a client database):
 CREATE DATABASE pos_guard_test;
 ```
 ```bash
-mysql pos_guard_test < php-backend/database.sql   # fresh: succeeds, 62 tables
+mysql pos_guard_test < php-backend/database.sql   # fresh: succeeds, 63 tables
 mysql pos_guard_test < php-backend/database.sql   # schema-only retry: succeeds
 mysql pos_guard_test < php-backend/seed.sql       # seed roles/branch/settings
 mysql pos_guard_test < php-backend/database.sql   # MUST abort:

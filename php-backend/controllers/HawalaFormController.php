@@ -54,6 +54,23 @@ class HawalaFormController
         return $exists;
     }
 
+    /** Whether the B-05 idempotency_payload_hash column exists
+     *  (fresh database.sql; existing databases need a migration).
+     *  Until it does, payload binding compares the stored
+     *  request/receivers against the incoming validated payload. */
+    private static function idempotencyHashColumnExists(PDO $pdo): bool
+    {
+        static $exists = null;
+        if ($exists === null) {
+            try {
+                $exists = (bool)$pdo->query(
+                    "SHOW COLUMNS FROM hawala_requests LIKE 'idempotency_payload_hash'"
+                )->fetchColumn();
+            } catch (\Throwable $e) { $exists = false; }
+        }
+        return $exists;
+    }
+
     /** Whether migration 042 has run (riyal_rate column + nullable
      *  sender_mobile). Until it has, submits still work: the rate
      *  is validated but not stored, and an empty sender mobile is
@@ -182,10 +199,19 @@ class HawalaFormController
         $config = require __DIR__ . '/../config/config.php';
         $uploadDir = rtrim((string)($config['upload_dir'] ?? (__DIR__ . '/../uploads')), '/\\');
         $dir = $uploadDir . '/proofs/';
-        if (!is_dir($dir) && !@mkdir($dir, 0755, true) && !is_dir($dir)) {
+        if (!is_dir($dir) && !@mkdir($dir, 0700, true) && !is_dir($dir)) {
             error_log('Proof picture refused: uploads/proofs directory could not be created.');
             return null;
         }
+        // D-01: proof pictures are private documents. The
+        // directory is 0700 and stored files 0600 (below), on top
+        // of the deny-all .htaccess and random filenames, so no
+        // other account on shared hosting can read them even if
+        // the web-server rules are misconfigured. Tightening an
+        // existing 0755 directory here covers upgrades; proof
+        // files stored before this change need a one-time
+        // chmod 0600 on the server.
+        @chmod($dir, 0700);
         if (!is_file($dir . '.htaccess')) {
             @file_put_contents($dir . '.htaccess',
                 "# Wadi-AL-Maidan Group proof pictures (migration 047): never served directly.\n"
@@ -273,7 +299,7 @@ class HawalaFormController
             @unlink($tmpDestination);
             return null;
         }
-        @chmod($dir . $filename, 0644);
+        @chmod($dir . $filename, 0600); // D-01 private proof file
         return $filename;
     }
 
@@ -375,12 +401,99 @@ class HawalaFormController
      *  transaction so a just-committed concurrent winner is seen. */
     private static function findByIdempotencyKey(PDO $pdo, int $linkId, string $key, bool $forUpdate = false): ?array
     {
-        $sql = "SELECT id, total_amount FROM hawala_requests WHERE link_id = ? AND idempotency_key = ? LIMIT 1";
+        $hashCol = self::idempotencyHashColumnExists($pdo)
+            ? ', idempotency_payload_hash' : '';
+        $sql = "SELECT id, total_amount{$hashCol} FROM hawala_requests WHERE link_id = ? AND idempotency_key = ? LIMIT 1";
         if ($forUpdate) $sql .= " FOR UPDATE";
         $stmt = $pdo->prepare($sql);
         $stmt->execute([$linkId, $key]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
         return $row ?: null;
+    }
+
+    /** Decimal string normalized to 2dp without float rounding. */
+    private static function decimal2($value): ?string
+    {
+        if ($value === null || $value === '') return null;
+        $parts = explode('.', trim((string)$value), 2);
+        if (!preg_match('/^-?[0-9]+$/', $parts[0])) return (string)$value;
+        return $parts[0] . '.' . str_pad(substr($parts[1] ?? '', 0, 2), 2, '0');
+    }
+
+    /**
+     * B-05 payload binding: a reused idempotency key must carry
+     * the SAME validated payload as the original request, else
+     * 409 -- never a silent replay that loses the new entry.
+     * With the hash column this is one hash_equals (the hash
+     * covers the proof picture bytes too; the PIN is never in
+     * it). Without it (pre-migration) or for a legacy NULL hash,
+     * the stored request/receivers are compared field by field
+     * (proof compared by presence/mime only there).
+     * Returns true when the payload matches.
+     */
+    private static function payloadMatches(PDO $pdo, array $existing, string $payloadHash, array $canonical): bool
+    {
+        $storedHash = $existing['idempotency_payload_hash'] ?? null;
+        if (is_string($storedHash) && $storedHash !== '') {
+            return hash_equals($storedHash, $payloadHash);
+        }
+        $stmt = $pdo->prepare("SELECT * FROM hawala_requests WHERE id = ? LIMIT 1");
+        $stmt->execute([(int)$existing['id']]);
+        $req = $stmt->fetch(PDO::FETCH_ASSOC);
+        if (!$req) return false;
+        $rs = $pdo->prepare(
+            "SELECT receiver_name, mobile, address, amount"
+            . (self::riyalAmountColumnsExist($pdo) ? ", riyal_amount" : "")
+            . " FROM hawala_request_receivers WHERE request_id = ? ORDER BY id"
+        );
+        $rs->execute([(int)$existing['id']]);
+        $storedReceivers = [];
+        foreach ($rs->fetchAll(PDO::FETCH_ASSOC) as $r) {
+            $storedReceivers[] = [
+                'name' => $r['receiver_name'],
+                'mobile' => $r['mobile'],
+                'address' => ($r['address'] ?? '') !== '' ? $r['address'] : null,
+                'amount' => self::decimal2($r['amount']),
+                'riyal_amount' => isset($r['riyal_amount']) ? self::decimal2($r['riyal_amount']) : null,
+            ];
+        }
+        $stored = [
+            'sender_name' => $req['sender_name'],
+            'sender_mobile' => ($req['sender_mobile'] ?? '') !== '' ? $req['sender_mobile'] : null,
+            'riyal_rate' => isset($req['riyal_rate']) && $req['riyal_rate'] !== null
+                ? sprintf('%.4F', (float)$req['riyal_rate']) : null,
+            'note' => ($req['note'] ?? '') !== '' ? $req['note'] : null,
+            'payment_method' => self::normalizePaymentMethod($req['payment_method'] ?? null) ?? 'CASH',
+            'payment_account_number' => ($req['payment_account_number'] ?? '') !== ''
+                ? $req['payment_account_number'] : null,
+            'receivers' => $storedReceivers,
+            'proof_mime' => $req['proof_mime'] ?? null,
+        ];
+        $incoming = $canonical;
+        unset($incoming['proof_hash']);
+        // Fields the stored row predates (NULL rate / riyal proof)
+        // cannot be verified; drop them from both sides rather
+        // than 409ing a genuine retry of an old request.
+        if ($stored['riyal_rate'] === null) {
+            unset($stored['riyal_rate'], $incoming['riyal_rate']);
+        }
+        foreach ($stored['receivers'] as $i => $r) {
+            if ($r['riyal_amount'] === null && isset($incoming['receivers'][$i])) {
+                unset($stored['receivers'][$i]['riyal_amount'],
+                      $incoming['receivers'][$i]['riyal_amount']);
+            }
+        }
+        return $stored === $incoming;
+    }
+
+    /** 409 answer for same key + different payload. */
+    private static function payloadConflict(): void
+    {
+        Response::error(
+            'This form submission key was already used with different details. '
+            . 'Please reload the form and send the new request again.',
+            409
+        );
     }
 
     private static function isUniqueViolation(\Throwable $e): bool
@@ -466,7 +579,8 @@ class HawalaFormController
     {
         $session = Auth::requireAuth($request); Auth::requireAdmin($session);
         $pdo = Database::getConnection(); if (!self::guard($pdo)) return;
-        $id = (int)($params['id'] ?? 0);
+        $id = InputValidation::positiveId($params['id'] ?? null);
+        if ($id === null) { Response::error('Form link not found or already inactive.', 404); return; }
         $stmt = $pdo->prepare("UPDATE hawala_form_links SET is_active = 0 WHERE id = ?");
         $stmt->execute([$id]);
         if ($stmt->rowCount() === 0) { Response::error('Form link not found or already inactive.', 404); return; }
@@ -486,6 +600,17 @@ class HawalaFormController
 
     public function publicSubmit(Request $request, array $params = []): void
     {
+        // D-02 per-IP volume throttle for the public submit:
+        // every call costs a link lookup and (with a live token)
+        // a bcrypt PIN verify, and valid-PIN calls can create
+        // pending rows, so total volume per IP is capped before
+        // any of that work, successes included. Generous for the
+        // one assistant (50 accepted/day/link) and shared NATs;
+        // fail-closed like the other public auth buckets.
+        if (!RateLimiter::hit('hawala-form-submit:' . $request->getClientIp(),
+                RateLimiter::limitFromEnv('RATE_LIMIT_HAWALA_FORM_PER_MINUTE', 30), 60, true)) {
+            Response::error('Too many attempts. Please wait a minute and try again.', 429); return;
+        }
         $pdo = Database::getConnection(); if (!self::guard($pdo)) return;
         // Optional proof picture (migration 047): with a picture
         // the form submits multipart, fields as one JSON `payload`
@@ -525,34 +650,51 @@ class HawalaFormController
         if ($idempotencyKey !== null && !preg_match('/^[A-Za-z0-9_-]{8,64}$/', $idempotencyKey)) {
             Response::error('Idempotency key must be 8 to 64 characters (letters, digits, - and _).', 422); return;
         }
-        // Failure-only PIN throttle (M-06): peek the failure counts
-        // before checking the PIN and hit() ONLY on failure, so a
-        // correct PIN never consumes budget and busy legitimate use
-        // cannot lock the assistant out. Per IP+token: 10 failures
-        // / 15 min; per link ceiling (all IPs): 30 / 15 min. peek()
-        // fails closed (PHP_INT_MAX) when no counter store works.
+        // Failure-only PIN throttle (M-06 + B-01): hit() the
+        // failure buckets BEFORE verifying the PIN -- atomically,
+        // so a parallel burst cannot all pass a peek() and guess
+        // at once -- and release() both when the PIN is correct,
+        // so successes never consume the failure budget and busy
+        // legitimate use cannot lock the assistant out. Per
+        // IP+token: 10 failures / 15 min; per link ceiling (all
+        // IPs): 30 / 15 min. Fail-closed when no counter store
+        // works.
         $ipFailKey = 'hawala-form-pin-fail:' . hash('sha256', $token) . ':' . $ip;
-        if (RateLimiter::peek($ipFailKey, 900) >= 10) {
-            Response::error('Too many attempts. Please wait 15 minutes and try again.', 429); return;
-        }
         $link = self::linkByToken($pdo, $token);
         if (!$link || !(int)$link['is_active']) {
             // Token guessing / dead-link probing counts as a
-            // failure for this IP+token, as the old hit-before-
-            // lookup throttle did.
-            RateLimiter::hit($ipFailKey, 10, 900, true);
+            // failure for this IP+token.
+            if (!RateLimiter::hit($ipFailKey, 10, 900, true)) {
+                Response::error('Too many attempts. Please wait 15 minutes and try again.', 429); return;
+            }
             Response::error('This form link is not active. Please contact the shop.', 404); return;
         }
         $linkFailKey = 'hawala-form-pin-fail-link:' . (int)$link['id'];
-        if (RateLimiter::peek($linkFailKey, 900) >= 30) {
+        if (!RateLimiter::hit($ipFailKey, 10, 900, true)) {
+            Response::error('Too many attempts. Please wait 15 minutes and try again.', 429); return;
+        }
+        if (!RateLimiter::hit($linkFailKey, 30, 900, true)) {
+            RateLimiter::release($ipFailKey, 900);
             Response::error('Too many attempts. Please wait 15 minutes and try again.', 429); return;
         }
         $pin = InputValidation::text($request, 'pin', 6);
         if ($pin === null) $pin = ''; // non-text PIN: falls into the counted wrong-PIN path below
         if (!password_verify($pin, (string)$link['pin_hash'])) {
-            RateLimiter::hit($ipFailKey, 10, 900, true);
-            RateLimiter::hit($linkFailKey, 30, 900, true);
+            // Both reservations stay: they are the recorded failure.
             Response::error('Wrong PIN. Please check and try again.', 403); return;
+        }
+        RateLimiter::release($ipFailKey, 900);
+        RateLimiter::release($linkFailKey, 900);
+        // B-05 valid-PIN throttle: knowing the PIN must not mean
+        // unlimited submit volume (pending-request spam / proof
+        // upload flooding) from one IP or against one link. The
+        // 50/day accepted cap still applies on top; this only
+        // slows bursts, including invalid-field retries.
+        if (!RateLimiter::hit('hawala-form-valid:' . (int)$link['id'] . ':' . $ip,
+                RateLimiter::limitFromEnv('RATE_LIMIT_HAWALA_FORM_VALID_PER_MINUTE', 20), 60, true)
+            || !RateLimiter::hit('hawala-form-valid-link:' . (int)$link['id'],
+                RateLimiter::limitFromEnv('RATE_LIMIT_HAWALA_FORM_VALID_LINK_PER_MINUTE', 30), 60, true)) {
+            Response::error('Too many attempts. Please wait a minute and try again.', 429); return;
         }
         // Validate ALL fields before the daily cap is counted, so
         // invalid attempts never burn the 50/day allowance (M-06).
@@ -654,6 +796,29 @@ class HawalaFormController
         if ($proofFile !== null && !$hasProofColumns) {
             Response::error('Proof picture is not set up on this server yet. Please run migration 047 first, or send without a picture.', 409); return;
         }
+        // B-05 canonical validated payload bound to the
+        // idempotency key. Built from normalized values only
+        // (never the PIN/token), so a retry that spells the same
+        // entry the same way hashes identically, and any changed
+        // sender/receiver/amount/rate/payment/proof is a 409
+        // instead of a silent replay of the first request.
+        $canonicalPayload = [
+            'sender_name' => $sender,
+            'sender_mobile' => $senderMobile,
+            'riyal_rate' => sprintf('%.4F', $riyalRate),
+            'note' => $note,
+            'payment_method' => $paymentMethod,
+            'payment_account_number' => $paymentAccount,
+            'receivers' => array_map(static fn(array $r) => [
+                'name' => $r[0], 'mobile' => $r[1], 'address' => $r[2],
+                'amount' => $r[3], 'riyal_amount' => $r[4],
+            ], $receivers),
+            'proof_mime' => $proofFile !== null ? $proofMime : null,
+            'proof_hash' => $proofFile !== null
+                ? hash_file('sha256', $proofFile['tmp_name']) : null,
+        ];
+        $payloadHash = hash('sha256', (string)json_encode(
+            $canonicalPayload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
         // Dedupe only when a key was sent AND migration 040 has run;
         // without the column the submit still works, just without
         // dedupe. A duplicate replays the original answer even if
@@ -662,7 +827,12 @@ class HawalaFormController
         $dedupe = $idempotencyKey !== null && $hasIdempotencyColumn;
         if ($dedupe) {
             $existing = self::findByIdempotencyKey($pdo, (int)$link['id'], $idempotencyKey);
-            if ($existing) { self::duplicateResponse($existing); return; }
+            if ($existing) {
+                if (!self::payloadMatches($pdo, $existing, $payloadHash, $canonicalPayload)) {
+                    self::payloadConflict(); return;
+                }
+                self::duplicateResponse($existing); return;
+            }
         }
         $reqId = 0;
         $storedProofFilename = null;
@@ -682,7 +852,9 @@ class HawalaFormController
             if ($dedupe) {
                 $existing = self::findByIdempotencyKey($pdo, (int)$link['id'], $idempotencyKey, true);
                 if ($existing) {
+                    $matches = self::payloadMatches($pdo, $existing, $payloadHash, $canonicalPayload);
                     Database::rollBack();
+                    if (!$matches) { self::payloadConflict(); return; }
                     self::duplicateResponse($existing); return;
                 }
             }
@@ -707,6 +879,10 @@ class HawalaFormController
             $hasRiyalAmountColumns = self::riyalAmountColumnsExist($pdo);
             if ($hasRiyalAmountColumns) { $cols[] = 'riyal_total'; $vals[] = sprintf('%d.%02d', intdiv($totalRiyalCents, 100), $totalRiyalCents % 100); }
             if ($hasIdempotencyColumn) { $cols[] = 'idempotency_key'; $vals[] = $idempotencyKey; }
+            if ($hasIdempotencyColumn && self::idempotencyHashColumnExists($pdo)) {
+                $cols[] = 'idempotency_payload_hash';
+                $vals[] = $idempotencyKey !== null ? $payloadHash : null;
+            }
             $hasPaymentMethodColumns = self::paymentMethodColumnsExist($pdo);
             if (!$hasPaymentMethodColumns && $paymentMethod !== 'CASH') {
                 Database::rollBack();
@@ -751,7 +927,12 @@ class HawalaFormController
             // the winner committed first; replay the winner.
             if ($dedupe && self::isUniqueViolation($e)) {
                 $existing = self::findByIdempotencyKey($pdo, (int)$link['id'], $idempotencyKey);
-                if ($existing) { self::duplicateResponse($existing); return; }
+                if ($existing) {
+                    if (!self::payloadMatches($pdo, $existing, $payloadHash, $canonicalPayload)) {
+                        self::payloadConflict(); return;
+                    }
+                    self::duplicateResponse($existing); return;
+                }
             }
             throw $e;
         }
@@ -830,7 +1011,7 @@ class HawalaFormController
             unset($r['proof_filename'], $r['proof_mime']);
             // Never echo the client's idempotency key back (Response
             // also strips it centrally; belt and braces).
-            unset($r['idempotency_key']);
+            unset($r['idempotency_key'], $r['idempotency_payload_hash']);
             $r['receivers'] = $receiversByRequest[$r['id']] ?? [];
         }
         unset($r);
@@ -848,7 +1029,8 @@ class HawalaFormController
     {
         $session = Auth::requireAuth($request); Auth::requireAdmin($session);
         $pdo = Database::getConnection(); if (!self::guard($pdo)) return;
-        $id = (int)($params['id'] ?? 0);
+        $id = InputValidation::positiveId($params['id'] ?? null);
+        if ($id === null) { Response::error('Request not found.', 404); return; }
         $orderId = 0;
         $riyalAuto = null;
         Database::beginTransaction();
@@ -1001,7 +1183,7 @@ class HawalaFormController
             Response::error('No proof picture attached.', 404); return;
         }
         $stmt = $pdo->prepare("SELECT proof_filename, proof_mime FROM hawala_requests WHERE id = ? LIMIT 1");
-        $stmt->execute([(int)($params['id'] ?? 0)]);
+        $stmt->execute([InputValidation::positiveId($params['id'] ?? null) ?? 0]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
         if (!$row) { Response::error('Request not found.', 404); return; }
         self::serveProof($row['proof_filename'] ?? null, $row['proof_mime'] ?? null);
@@ -1017,7 +1199,7 @@ class HawalaFormController
             Response::error('No proof picture attached.', 404); return;
         }
         $stmt = $pdo->prepare("SELECT proof_filename, proof_mime FROM hawala_orders WHERE id = ? LIMIT 1");
-        $stmt->execute([(int)($params['id'] ?? 0)]);
+        $stmt->execute([InputValidation::positiveId($params['id'] ?? null) ?? 0]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
         if (!$row) { Response::error('Order not found.', 404); return; }
         self::serveProof($row['proof_filename'] ?? null, $row['proof_mime'] ?? null);
@@ -1027,7 +1209,8 @@ class HawalaFormController
     {
         $session = Auth::requireAuth($request); Auth::requireAdmin($session);
         $pdo = Database::getConnection(); if (!self::guard($pdo)) return;
-        $id = (int)($params['id'] ?? 0);
+        $id = InputValidation::positiveId($params['id'] ?? null);
+        if ($id === null) { Response::error('Request not found or already reviewed.', 409); return; }
         // Reason stays optional (the admin prompt says so), but a
         // non-text/over-length one is a 422, not "Array"/a 500.
         $reason = InputValidation::text($request, 'reason', 255);

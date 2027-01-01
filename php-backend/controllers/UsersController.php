@@ -24,6 +24,30 @@ class UsersController
     }
 
     /**
+     * B-03 defence in depth: delete every passkey credential +
+     * pending challenge of a user inside the caller's
+     * transaction, so an admin password reset / role change /
+     * status change can never leave a live fingerprint login
+     * behind even before migration 051's triggers exist.
+     * No-op before migration 048 (tables absent); any other
+     * failure throws and rolls the user update back.
+     */
+    private static function purgePasskeys(PDO $pdo, int $userId): void
+    {
+        $probe = $pdo->query("SHOW TABLES LIKE 'passkey_credentials'");
+        if (!$probe || !$probe->fetch()) {
+            return;
+        }
+        $pdo->prepare("DELETE FROM passkey_credentials WHERE user_id = ?")
+            ->execute([$userId]);
+        $probe = $pdo->query("SHOW TABLES LIKE 'passkey_challenges'");
+        if ($probe && $probe->fetch()) {
+            $pdo->prepare("DELETE FROM passkey_challenges WHERE user_id = ?")
+                ->execute([$userId]);
+        }
+    }
+
+    /**
      * GET /api/users
      */
     public function index(Request $request, array $params = []): void
@@ -297,7 +321,15 @@ class UsersController
                 $stmt->execute([$name, $email, $roleId, $branchId, $status, $id]);
             }
 
-            if ($password !== '' || $status !== $existing['status'] || $roleId !== (int)$existing['role_id'] || $branchId !== (int)$existing['branch_id']) {
+            // Admin password reset / role change / status change
+            // purges passkeys + challenges + sessions in this
+            // same transaction (B-03; migration 051 triggers are
+            // the DB-level backstop). A branch-only move revokes
+            // sessions but keeps the fingerprint.
+            if ($password !== '' || $status !== $existing['status'] || $roleId !== (int)$existing['role_id']) {
+                self::purgePasskeys($pdo, $id);
+                Auth::revokeAllSessions($id);
+            } elseif ($branchId !== (int)$existing['branch_id']) {
                 Auth::revokeAllSessions($id);
             }
 
@@ -366,6 +398,7 @@ class UsersController
                 return;
             }
             $pdo->prepare("UPDATE users SET status = 'inactive' WHERE id = ?")->execute([$id]);
+            self::purgePasskeys($pdo, $id);
             Auth::revokeAllSessions($id);
             // Direct audit insert in the same transaction (major 11):
             // every delete/deactivation is audited or it does not happen.

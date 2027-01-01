@@ -12,6 +12,15 @@ declare(strict_types=1);
  * php-backend/.env, runs mysqldump, and writes a timestamped .sql file
  * plus a SHA-256 checksum sidecar (<dump>.sql.sha256, in the standard
  * "<hash>  <basename>" format, so `sha256sum -c` also works on it).
+ * D-03: the same run also archives php-backend/uploads/ -- public
+ * product images AND the private uploads/proofs/ proof pictures --
+ * to <name>-<timestamp>-uploads.zip with the same encryption,
+ * HMAC, checksum, 0600 permissions and 14-day pruning as the dump,
+ * because the database alone cannot restore files it references.
+ * If the uploads archive cannot be created the whole backup fails
+ * and no partial backup is kept. Restore: decrypt/verify both
+ * files, import the .sql, and unzip the uploads archive into
+ * php-backend/uploads/ (proofs/ back to 0700, proof files 0600).
  * The dump contains full business data, so:
  *  - the default directory is OUTSIDE the web root (~/backups when the
  *    backend lives in public_html/php-backend; BACKUP_DIR env or the
@@ -242,7 +251,8 @@ if ($insideWebRoot) {
 }
 @chmod($realOutDir, 0700);
 
-$file = $realOutDir . '/' . $name . '-' . date('Ymd-His') . '.sql';
+$backupStamp = date('Ymd-His');
+$file = $realOutDir . '/' . $name . '-' . $backupStamp . '.sql';
 
 // Restrictive umask so the dump is never briefly world-readable.
 $previousUmask = umask(0077);
@@ -272,70 +282,155 @@ if ($exitCode !== 0 || !is_file($file) || filesize($file) === 0) {
 @chmod($file, 0600);
 echo "Backup written: {$file} (" . filesize($file) . " bytes)\n";
 
-// Encryption at rest (required in production, see gate above). The
-// passphrase travels via the environment (openssl -pass env:...),
-// never on the command line.
-$encrypted = false;
-if ($backupPassphrase !== '') {
-    $encFile = $file . '.enc';
-    $encCmd = sprintf(
-        'openssl enc -aes-256-cbc -salt -pbkdf2 -iter 200000 -in %s -out %s -pass env:BACKUP_ENCRYPTION_PASSPHRASE',
-        escapeshellarg($file),
-        escapeshellarg($encFile)
-    );
-    exec($encCmd, $encOutput, $encExit);
-    if ($encExit !== 0 || !is_file($encFile) || filesize($encFile) === 0) {
-        // Encryption was requested: never fall back to leaving a
-        // plain dump the operator believes is encrypted.
-        if (is_file($encFile)) {
-            @unlink($encFile);
+// D-03 uploads archive (product images + private proof pictures).
+// Created before encryption so it gets exactly the same
+// protection as the dump; a failure removes the dump too, so a
+// database-only backup is never mistaken for a complete one.
+$uploadsDir = $backendDir . '/uploads';
+$uploadsFile = $realOutDir . '/' . $name . '-' . $backupStamp . '-uploads.zip';
+$uploadsCount = 0;
+$uploadsError = null;
+// Restrictive umask again: the zip holds proof pictures and must
+// never be briefly world-readable before its chmod below.
+$previousUmask = umask(0077);
+if (!class_exists('ZipArchive')) {
+    $uploadsError = 'PHP ZipArchive extension is unavailable';
+} else {
+    $zip = new ZipArchive();
+    if ($zip->open($uploadsFile, ZipArchive::CREATE | ZipArchive::OVERWRITE) !== true) {
+        $uploadsError = 'cannot create ' . $uploadsFile;
+    } else {
+        $zip->addFromString('BACKUP-CONTENTS.txt',
+            "Contents of php-backend/uploads/ at backup time.\n"
+            . "Restore into php-backend/uploads/ (proofs/ directory 0700, proof files 0600).\n");
+        $zip->addEmptyDir('proofs');
+        if (is_dir($uploadsDir)) {
+            $iterator = new RecursiveIteratorIterator(
+                new RecursiveDirectoryIterator($uploadsDir, FilesystemIterator::SKIP_DOTS),
+                RecursiveIteratorIterator::SELF_FIRST
+            );
+            foreach ($iterator as $entry) {
+                $path = $entry->getPathname();
+                $relative = str_replace('\\', '/', substr($path, strlen($uploadsDir) + 1));
+                if ($entry->isLink()) {
+                    continue; // never follow links out of uploads/
+                }
+                if ($entry->isDir()) {
+                    $zip->addEmptyDir($relative);
+                    continue;
+                }
+                if (!$entry->isFile()
+                    || str_starts_with($entry->getFilename(), '.tmp_')) {
+                    continue; // in-flight upload temp files
+                }
+                if (!$zip->addFile($path, $relative)) {
+                    $uploadsError = 'cannot add ' . $relative;
+                    break;
+                }
+                $uploadsCount++;
+            }
         }
-        @unlink($file);
-        fwrite(STDERR, "Backup encryption FAILED (openssl exit {$encExit}). Plain dump removed; no backup kept. Check openssl is installed.\n");
-        exit(1);
-    }
-    @chmod($encFile, 0600);
-    // Encrypt-then-MAC: HMAC-SHA256 over the ciphertext with an
-    // HKDF-derived key (separate from the openssl PBKDF2 key), so
-    // tampering is detected before decryption. --verify checks it.
-    $macKey = hash_hkdf('sha256', $backupPassphrase, 32, 'pos-backup-hmac-v1');
-    $hmac = $macKey === false ? false : hash_hmac_file('sha256', $encFile, $macKey);
-    $hmacFile = $encFile . '.hmac';
-    if ($hmac === false
-        || file_put_contents($hmacFile, $hmac . '  ' . basename($encFile) . "\n", LOCK_EX) === false) {
-        @unlink($encFile);
-        if (is_file($hmacFile)) {
-            @unlink($hmacFile);
+        if (!$zip->close()) {
+            $uploadsError = $uploadsError ?? 'cannot finish ' . $uploadsFile;
         }
-        @unlink($file);
-        fwrite(STDERR, "Backup authentication FAILED (HMAC sidecar). No backup kept; check disk space/permissions and re-run.\n");
-        exit(1);
     }
-    @chmod($hmacFile, 0600);
-    @unlink($file);
-    $file = $encFile;
-    $encrypted = true;
-    echo "Backup encrypted: {$file} (" . filesize($file) . " bytes, AES-256-CBC/PBKDF2 + HMAC-SHA256)\n";
-    echo "Keep the backup passphrase stored separately from the backups; without it this dump cannot be restored.\n";
 }
-
-// SHA-256 sidecar in sha256sum format ("<hash>  <basename>"), so both
-// `backup.php --verify <dump>` and `sha256sum -c <dump>.sha256` (run
-// in the backup directory) can prove the dump is intact before a
-// restore. This detects corruption/tampering; it does not encrypt
-// the dump, which stays plain SQL.
-$checksum = hash_file('sha256', $file);
-$sidecar = $file . '.sha256';
-if ($checksum === false
-    || file_put_contents($sidecar, $checksum . '  ' . basename($file) . "\n", LOCK_EX) === false) {
-    // Keep the dump (it may still be usable) but fail loudly so cron
-    // mail/monitoring notices the backup cannot be verified.
-    fwrite(STDERR, "Backup written but checksum sidecar FAILED: {$sidecar}\n");
-    fwrite(STDERR, "Do not treat this backup as verified; check disk space/permissions and re-run.\n");
+if ($uploadsError !== null || !is_file($uploadsFile) || filesize($uploadsFile) === 0) {
+    if (is_file($uploadsFile)) {
+        @unlink($uploadsFile);
+    }
+    @unlink($file);
+    fwrite(STDERR, "Backup FAILED: uploads/proofs archive could not be created ({$uploadsError}). No backup kept; check the zip extension and disk space.\n");
     exit(1);
 }
-@chmod($sidecar, 0600);
-echo "Checksum written: {$sidecar} (sha256 {$checksum})\n";
+@chmod($uploadsFile, 0600);
+umask($previousUmask);
+echo "Uploads backup written: {$uploadsFile} ({$uploadsCount} file(s), " . filesize($uploadsFile) . " bytes)\n";
+
+// Encryption at rest (required in production, see gate above). The
+// passphrase travels via the environment (openssl -pass env:...),
+// never on the command line. Dump and uploads archive (D-03) get
+// identical treatment; if either fails, no backup is kept.
+$encrypted = false;
+$backupFiles = [$file, $uploadsFile];
+if ($backupPassphrase !== '') {
+    $previousUmask = umask(0077); // .enc/.hmac never briefly readable
+    $encryptedFiles = [];
+    foreach ($backupFiles as $plainFile) {
+        $encFile = $plainFile . '.enc';
+        $encCmd = sprintf(
+            'openssl enc -aes-256-cbc -salt -pbkdf2 -iter 200000 -in %s -out %s -pass env:BACKUP_ENCRYPTION_PASSPHRASE',
+            escapeshellarg($plainFile),
+            escapeshellarg($encFile)
+        );
+        exec($encCmd, $encOutput, $encExit);
+        if ($encExit !== 0 || !is_file($encFile) || filesize($encFile) === 0) {
+            // Encryption was requested: never fall back to leaving
+            // a plain file the operator believes is encrypted.
+            foreach (array_merge($backupFiles, $encryptedFiles) as $cleanup) {
+                @unlink($cleanup);
+                @unlink($cleanup . '.enc');
+                @unlink($cleanup . '.enc.hmac');
+            }
+            fwrite(STDERR, "Backup encryption FAILED (openssl exit {$encExit}). Plain files removed; no backup kept. Check openssl is installed.\n");
+            exit(1);
+        }
+        @chmod($encFile, 0600);
+        // Encrypt-then-MAC: HMAC-SHA256 over the ciphertext with
+        // an HKDF-derived key (separate from the openssl PBKDF2
+        // key), so tampering is detected before decryption.
+        // --verify checks it.
+        $macKey = hash_hkdf('sha256', $backupPassphrase, 32, 'pos-backup-hmac-v1');
+        $hmac = $macKey === false ? false : hash_hmac_file('sha256', $encFile, $macKey);
+        $hmacFile = $encFile . '.hmac';
+        if ($hmac === false
+            || file_put_contents($hmacFile, $hmac . '  ' . basename($encFile) . "\n", LOCK_EX) === false) {
+            foreach (array_merge($backupFiles, $encryptedFiles) as $cleanup) {
+                @unlink($cleanup);
+                @unlink($cleanup . '.enc');
+                @unlink($cleanup . '.enc.hmac');
+            }
+            @unlink($encFile);
+            @unlink($hmacFile);
+            fwrite(STDERR, "Backup authentication FAILED (HMAC sidecar). No backup kept; check disk space/permissions and re-run.\n");
+            exit(1);
+        }
+        @chmod($hmacFile, 0600);
+        @unlink($plainFile);
+        $encryptedFiles[] = $encFile;
+        echo "Backup encrypted: {$encFile} (" . filesize($encFile) . " bytes, AES-256-CBC/PBKDF2 + HMAC-SHA256)\n";
+    }
+    $backupFiles = $encryptedFiles;
+    $file = $backupFiles[0];
+    $uploadsFile = $backupFiles[1];
+    $encrypted = true;
+    umask($previousUmask);
+    echo "Keep the backup passphrase stored separately from the backups; without it these files cannot be restored.\n";
+}
+
+// SHA-256 sidecars in sha256sum format ("<hash>  <basename>"), so
+// both `backup.php --verify <file>` and `sha256sum -c <file>.sha256`
+// (run in the backup directory) can prove dump and uploads archive
+// intact before a restore. This detects corruption/tampering; it
+// does not encrypt the files.
+$sidecars = [];
+foreach ($backupFiles as $backupFile) {
+    $checksum = hash_file('sha256', $backupFile);
+    $sidecar = $backupFile . '.sha256';
+    if ($checksum === false
+        || file_put_contents($sidecar, $checksum . '  ' . basename($backupFile) . "\n", LOCK_EX) === false) {
+        // Keep the files (they may still be usable) but fail
+        // loudly so cron mail/monitoring notices the backup
+        // cannot be verified.
+        fwrite(STDERR, "Backup written but checksum sidecar FAILED: {$sidecar}\n");
+        fwrite(STDERR, "Do not treat this backup as verified; check disk space/permissions and re-run.\n");
+        exit(1);
+    }
+    @chmod($sidecar, 0600);
+    $sidecars[] = $sidecar;
+    echo "Checksum written: {$sidecar} (sha256 {$checksum})\n";
+}
+$sidecar = $sidecars[0];
 
 // Prune this database's dumps older than 14 days (only files this
 // script's naming pattern produces; nothing else in the directory).
@@ -347,17 +442,24 @@ foreach (scandir($realOutDir) ?: [] as $entry) {
     if (!str_starts_with($entry, $name . '-')
         || !(str_ends_with($entry, '.sql') || str_ends_with($entry, '.sql.sha256')
             || str_ends_with($entry, '.sql.enc') || str_ends_with($entry, '.sql.enc.sha256')
-            || str_ends_with($entry, '.sql.enc.hmac'))) {
+            || str_ends_with($entry, '.sql.enc.hmac')
+            || str_ends_with($entry, '-uploads.zip') || str_ends_with($entry, '-uploads.zip.sha256')
+            || str_ends_with($entry, '-uploads.zip.enc') || str_ends_with($entry, '-uploads.zip.enc.sha256')
+            || str_ends_with($entry, '-uploads.zip.enc.hmac'))) {
         continue;
     }
     $oldFile = $realOutDir . '/' . $entry;
-    if ($oldFile === $file || $oldFile === $sidecar || !is_file($oldFile) || is_link($oldFile)) {
+    if (in_array($oldFile, $backupFiles, true) || in_array($oldFile, $sidecars, true)
+        || !is_file($oldFile) || is_link($oldFile)) {
         continue;
     }
     $mtime = filemtime($oldFile);
     if ($mtime !== false && $mtime < $cutoff && @unlink($oldFile)) {
         if (str_ends_with($entry, '.sql') || str_ends_with($entry, '.sql.enc')) {
             $pruned++;
+        }
+        if (str_ends_with($entry, '.sql') || str_ends_with($entry, '.sql.enc')
+            || str_ends_with($entry, '-uploads.zip') || str_ends_with($entry, '-uploads.zip.enc')) {
             @unlink($oldFile . '.sha256');
             @unlink($oldFile . '.hmac');
         }
@@ -367,7 +469,7 @@ if ($pruned > 0) {
     echo "Pruned {$pruned} backup(s) older than 14 days.\n";
 }
 if (!$encrypted) {
-    echo "WARNING: this backup is PLAIN SQL (not encrypted) and contains full business data.\n";
+    echo "WARNING: this backup is PLAIN SQL + PLAIN uploads zip (not encrypted) and contains full business data including proof pictures.\n";
     echo "Keep it only in access-controlled/encrypted storage. In production this needs the explicit BACKUP_ALLOW_PLAINTEXT=1 opt-out; prefer BACKUP_ENCRYPTION_PASSPHRASE (16+ chars) for encrypted dumps.\n";
 }
 echo "Keep daily backups for at least 14 days, copy one off-server weekly, and test restore monthly into a disposable database.\n";

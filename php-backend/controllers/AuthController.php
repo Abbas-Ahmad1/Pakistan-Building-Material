@@ -5,6 +5,7 @@ namespace App\Controllers;
 
 use App\Core\Auth;
 use App\Core\Policy;
+use App\Core\InputValidation;
 use App\Core\RateLimiter;
 use App\Core\Database;
 use App\Core\Request;
@@ -167,14 +168,25 @@ class AuthController
 
         if ($configuredToken !== null) {
             $ip = $request->getClientIp();
-            if ($this->isLockedOut($pdo, ['setup-token'], $ip)) {
+            // B-01 reserve-before-check: record the attempt BEFORE
+            // verifying, then count including our own row. A
+            // parallel burst can no longer all pass the lockout
+            // check before any failure is recorded: at most
+            // MAX_FAILED_ATTEMPTS reservations can see a count
+            // within the cap. Over-cap reservations delete
+            // themselves so locked-out retries do not extend the
+            // lockout window; a wrong token keeps its row (it IS
+            // the recorded failure), a correct one clears them.
+            $reservationId = $this->recordAttempt($pdo, 'setup-token', $ip, false);
+            if ($reservationId === 0
+                || $this->isLockedOut($pdo, ['setup-token'], $ip, self::MAX_FAILED_ATTEMPTS + 1)) {
+                $this->deleteAttempt($pdo, $reservationId);
                 Response::error('Too many failed setup attempts. Please try again later.', 429);
                 return;
             }
             $provided = $request->body('setup_token', '');
             $provided = is_string($provided) ? trim($provided) : '';
             if (!hash_equals($configuredToken, $provided)) {
-                $this->recordAttempt($pdo, 'setup-token', $ip, false);
                 Response::error('Setup token is missing or incorrect. Enter the SETUP_TOKEN value from the server .env file.', 403);
                 return;
             }
@@ -339,16 +351,31 @@ class AuthController
             $identifiers[] = (string)$user['email'];
         }
         $identifiers = array_values(array_unique(
-            array_map(static fn(string $v): string => strtolower(trim($v)), $identifiers)
+            // Truncated to the login_attempts column width so the
+            // count queries match the reservation row recordAttempt
+            // stores for an over-long submitted identifier.
+            array_map(static fn(string $v): string => substr(strtolower(trim($v)), 0, 191), $identifiers)
         ));
         // New attempts are always recorded under the canonical username
         // (or the submitted value when no account matches), so the bucket
         // can never split again.
         $attemptKey = $user ? strtolower((string)$user['username']) : strtolower($username);
 
-        if ($this->isLockedOut($pdo, $identifiers, $ip)
-            || $this->isIpStuffing($pdo, $ip)
-            || $this->isGloballyAttacked($pdo, $identifiers, $ip)) {
+        // B-01 reserve-before-check (see setup()): the attempt row
+        // is inserted first and every cap is counted including it
+        // (hence cap + 1 thresholds), so a parallel burst gets at
+        // most the capped number of bcrypt verifies instead of
+        // all of them passing a check-then-record race. Over-cap
+        // reservations delete themselves (locked retries must not
+        // extend the window); the row stays as the recorded
+        // failure when the password is wrong, and success clears
+        // it with the other failures below.
+        $reservationId = $this->recordAttempt($pdo, $attemptKey, $ip, false);
+        if ($reservationId === 0
+            || $this->isLockedOut($pdo, $identifiers, $ip, self::MAX_FAILED_ATTEMPTS + 1)
+            || $this->isIpStuffing($pdo, $ip, self::IP_FAILED_ATTEMPTS + 1)
+            || $this->isGloballyAttacked($pdo, $identifiers, $ip, self::GLOBAL_FAILED_ATTEMPTS + 1)) {
+            $this->deleteAttempt($pdo, $reservationId);
             Response::error('Too many failed login attempts. Please try again later.', 429);
             return;
         }
@@ -360,7 +387,19 @@ class AuthController
         $passwordValid = password_verify($password, $hash);
 
         if (!$user || !$passwordValid || $user['status'] !== 'active') {
-            $this->recordAttempt($pdo, $attemptKey, $ip, false);
+            // The reservation row is the recorded failure.
+            if ($user && $passwordValid && $user['status'] !== 'active') {
+                // B-03: a deactivated account must not keep live
+                // passkeys/sessions for a later reactivation to
+                // resurrect. Proven password + inactive status is
+                // a safe moment to purge both.
+                try {
+                    $this->revokePasskeys($pdo, (int)$user['id']);
+                    Auth::revokeAllSessions((int)$user['id']);
+                } catch (\Throwable $e) {
+                    error_log('Deactivated-account credential purge failed: ' . $e->getMessage());
+                }
+            }
             Response::error('Username or password is incorrect. Please try again.', 401);
             return;
         }
@@ -371,6 +410,8 @@ class AuthController
         $branch = $branchStmt->fetch(PDO::FETCH_ASSOC);
 
         if (!$branch || $branch['status'] !== 'ACTIVE') {
+            // Password was correct: not a guessing failure.
+            $this->deleteAttempt($pdo, $reservationId);
             Response::error('Your assigned branch is inactive. Please contact the administrator.', 403);
             return;
         }
@@ -389,6 +430,14 @@ class AuthController
             }
             $this->recordAttempt($pdo, $attemptKey, $ip, true);
             $this->clearFailedAttempts($pdo, $identifiers, $ip);
+            if (strtoupper((string)$user['role_name']) !== 'ADMIN') {
+                // B-03 demotion guard: passkeys are ADMIN-only, so
+                // a demoted account's credentials are deleted at
+                // its next proven login instead of surviving for a
+                // later re-promotion. (Passkey login also refuses
+                // and purges non-ADMIN credentials itself.)
+                $this->revokePasskeys($pdo, (int)$user['id']);
+            }
             $token = Auth::createSession(
                 (int)$user['id'],
                 $branchId,
@@ -457,7 +506,7 @@ class AuthController
      *
      * @param string[] $identifiers
      */
-    private function isGloballyAttacked(PDO $pdo, array $identifiers, string $ip): bool
+    private function isGloballyAttacked(PDO $pdo, array $identifiers, string $ip, int $threshold = self::GLOBAL_FAILED_ATTEMPTS): bool
     {
         try {
             $placeholders = implode(',', array_fill(0, count($identifiers), '?'));
@@ -468,7 +517,7 @@ class AuthController
                   AND attempted_at > (NOW() - INTERVAL ? MINUTE)
             ");
             $stmt->execute([...$identifiers, self::LOCKOUT_MINUTES]);
-            if ((int)$stmt->fetchColumn() < self::GLOBAL_FAILED_ATTEMPTS) {
+            if ((int)$stmt->fetchColumn() < $threshold) {
                 return false;
             }
             $knownStmt = $pdo->prepare("
@@ -485,7 +534,7 @@ class AuthController
     }
 
     /** True when one IP is failing across many accounts (stuffing). */
-    private function isIpStuffing(PDO $pdo, string $ip): bool
+    private function isIpStuffing(PDO $pdo, string $ip, int $threshold = self::IP_FAILED_ATTEMPTS): bool
     {
         try {
             $stmt = $pdo->prepare("
@@ -494,24 +543,70 @@ class AuthController
                   AND attempted_at > (NOW() - INTERVAL ? MINUTE)
             ");
             $stmt->execute([$ip, self::LOCKOUT_MINUTES]);
-            return (int)$stmt->fetchColumn() >= self::IP_FAILED_ATTEMPTS;
+            return (int)$stmt->fetchColumn() >= $threshold;
         } catch (\Throwable $e) {
             error_log('Login IP rate-limit check unavailable (failing closed): ' . $e->getMessage());
             return true;
         }
     }
 
-    private function recordAttempt(PDO $pdo, string $username, string $ip, bool $success): void
+    /**
+     * Record an attempt; returns its row id, or 0 when recording
+     * failed. B-01 callers reserve with this BEFORE verifying a
+     * secret and fail closed on 0 (no reservation, no verify).
+     */
+    private function recordAttempt(PDO $pdo, string $username, string $ip, bool $success): int
     {
         try {
             $stmt = $pdo->prepare(
                 "INSERT INTO login_attempts (username, ip_address, success) VALUES (?, ?, ?)"
             );
-            $stmt->execute([$username, $ip, $success ? 1 : 0]);
+            // Column is VARCHAR(191): a longer submitted identifier
+            // must not make the reservation insert fail (which
+            // would fail closed for the wrong reason).
+            $stmt->execute([substr($username, 0, 191), $ip, $success ? 1 : 0]);
+            $id = (int)$pdo->lastInsertId();
             // Opportunistic cleanup of old rows.
             $pdo->exec("DELETE FROM login_attempts WHERE attempted_at < (NOW() - INTERVAL 30 DAY)");
+            return $id;
         } catch (\Throwable $e) {
             error_log('Login attempt recording unavailable: ' . $e->getMessage());
+            return 0;
+        }
+    }
+
+    /** Remove one reservation row (over-cap or proven-correct). */
+    private function deleteAttempt(PDO $pdo, int $id): void
+    {
+        if ($id <= 0) {
+            return;
+        }
+        try {
+            $pdo->prepare("DELETE FROM login_attempts WHERE id = ?")->execute([$id]);
+        } catch (\Throwable $e) {
+            error_log('Login attempt reservation cleanup unavailable: ' . $e->getMessage());
+        }
+    }
+
+    /**
+     * B-03: delete every passkey credential + pending challenge
+     * of a user. No-op before migration 048 (tables absent);
+     * any other failure throws so a surrounding transaction
+     * (password change) rolls back instead of leaving a live
+     * fingerprint login behind a changed password.
+     */
+    private function revokePasskeys(PDO $pdo, int $userId): void
+    {
+        $probe = $pdo->query("SHOW TABLES LIKE 'passkey_credentials'");
+        if (!$probe || !$probe->fetch()) {
+            return;
+        }
+        $pdo->prepare("DELETE FROM passkey_credentials WHERE user_id = ?")
+            ->execute([$userId]);
+        $probe = $pdo->query("SHOW TABLES LIKE 'passkey_challenges'");
+        if ($probe && $probe->fetch()) {
+            $pdo->prepare("DELETE FROM passkey_challenges WHERE user_id = ?")
+                ->execute([$userId]);
         }
     }
 
@@ -565,7 +660,11 @@ class AuthController
         // change-password key so they never pollute login lockouts.
         $attemptKey = 'change-password:' . (int)$session['userId'];
         $ip = $request->getClientIp();
-        if ($this->isLockedOut($pdo, [$attemptKey], $ip, self::CHANGE_PASSWORD_MAX_FAILED)) {
+        // B-01 reserve-before-check, same as login.
+        $reservationId = $this->recordAttempt($pdo, $attemptKey, $ip, false);
+        if ($reservationId === 0
+            || $this->isLockedOut($pdo, [$attemptKey], $ip, self::CHANGE_PASSWORD_MAX_FAILED + 1)) {
+            $this->deleteAttempt($pdo, $reservationId);
             Response::error('Too many failed attempts. Please try again later.', 429);
             return;
         }
@@ -574,7 +673,7 @@ class AuthController
         $hash = $stmt->fetchColumn();
 
         if (!$hash || !password_verify($current, (string)$hash)) {
-            $this->recordAttempt($pdo, $attemptKey, $ip, false);
+            // The reservation row is the recorded failure.
             Response::error('Current password is incorrect.', 401);
             return;
         }
@@ -590,8 +689,16 @@ class AuthController
                 ->execute([Auth::hashPassword($new), $session['userId']]);
             if ($token) {
                 Auth::revokeOtherSessions((int)$session['userId'], $token);
+            } else {
+                Auth::revokeAllSessions((int)$session['userId']);
             }
-            Auth::logAudit((int)$session['userId'], 'CHANGE_PASSWORD', 'Auth', (int)$session['userId'], 'Password changed; other sessions revoked', $request->getClientIp());
+            // B-03: a fingerprint registered under the old
+            // password must not survive the change (it may be
+            // exactly the credential being rotated away from a
+            // compromise). The current session stays: it just
+            // proved the old password and set the new one.
+            $this->revokePasskeys($pdo, (int)$session['userId']);
+            Auth::logAudit((int)$session['userId'], 'CHANGE_PASSWORD', 'Auth', (int)$session['userId'], 'Password changed; other sessions and fingerprint devices revoked', $request->getClientIp());
             $pdo->commit();
         } catch (\Throwable $e) {
             if ($pdo->inTransaction()) {
@@ -601,7 +708,7 @@ class AuthController
             Response::error('Password change failed. Please try again.', 500);
             return;
         }
-        Response::success(null, 'Password changed successfully. Other sessions have been signed out.');
+        Response::success(null, 'Password changed successfully. Other sessions and fingerprint devices have been signed out; register your fingerprint again from Settings if needed.');
     }
 
     /**
@@ -686,10 +793,8 @@ class AuthController
         Auth::requireAdmin($session);
         $token = $request->getBearerToken();
 
-        $branchIdRaw = $request->body('branch_id', 0);
-        $branchId = is_int($branchIdRaw) || (is_string($branchIdRaw) && preg_match('/^\d+$/', trim($branchIdRaw)))
-            ? (int)$branchIdRaw : 0;
-        if ($branchId <= 0) {
+        $branchId = InputValidation::positiveId($request->body('branch_id'));
+        if ($branchId === null) {
             Response::error('Branch ID is required.', 422);
             return;
         }

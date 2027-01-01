@@ -33,7 +33,11 @@ use PDO;
  * owner's, like General Udhaar).
  *
  * The cash drawer is deliberately NOT touched: how Riyal sale cash
- * enters the drawer is an owner decision not yet made.
+ * enters the drawer is an owner decision not yet made. Reporting
+ * inclusion (R-04) does not wait for that decision: locked sale
+ * profit counts in Profit & Loss net profit, appears as memo legs
+ * on the dashboard/daily report, and Riyal held counts in Zakat
+ * at pool cost — none of which moves drawer cash.
  */
 class RiyalController
 {

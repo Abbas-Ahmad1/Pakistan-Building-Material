@@ -5,6 +5,7 @@ namespace App\Controllers;
 
 use App\Core\Auth;
 use App\Core\Database;
+use App\Core\InputValidation;
 use App\Core\Policy;
 use App\Core\RateLimiter;
 use App\Core\Request;
@@ -152,14 +153,27 @@ class PasskeyController
         $current = (string)$request->stringBody('current_password', '');
         $attemptKey = 'passkey-password:' . (int)$session['userId'];
         $ip = $request->getClientIp();
+        // B-01 reserve-before-check: insert the attempt first and
+        // count including it, so a parallel burst cannot all pass
+        // the lockout check before any failure is recorded. At
+        // most 5 reservations see a count within the cap;
+        // over-cap rows delete themselves so locked retries do
+        // not extend the window. Fail closed when the attempts
+        // store is unavailable.
+        $reservationId = 0;
         try {
+            $pdo->prepare('INSERT INTO login_attempts (username, ip_address, success) VALUES (?, ?, 0)')
+                ->execute([$attemptKey, $ip]);
+            $reservationId = (int)$pdo->lastInsertId();
             $stmt = $pdo->prepare(
                 'SELECT COUNT(*) FROM login_attempts
                  WHERE username = ? AND ip_address = ? AND success = 0
                    AND attempted_at > (NOW() - INTERVAL 15 MINUTE)'
             );
             $stmt->execute([$attemptKey, $ip]);
-            if ((int)$stmt->fetchColumn() >= 5) {
+            if ((int)$stmt->fetchColumn() > 5) {
+                $pdo->prepare('DELETE FROM login_attempts WHERE id = ?')
+                    ->execute([$reservationId]);
                 Response::error('Too many failed attempts. Please try again later.', 429);
                 return false;
             }
@@ -172,13 +186,16 @@ class PasskeyController
         $stmt->execute([(int)$session['userId']]);
         $hash = $stmt->fetchColumn();
         if ($current === '' || !$hash || !password_verify($current, (string)$hash)) {
-            try {
-                $pdo->prepare('INSERT INTO login_attempts (username, ip_address, success) VALUES (?, ?, 0)')
-                    ->execute([$attemptKey, $ip]);
-            } catch (\Throwable $ignored) {
-            }
+            // The reservation row is the recorded failure.
             Response::error('Current password is incorrect. Fingerprint devices can only be changed with your password.', 401);
             return false;
+        }
+        // Correct password: refund the reservation (prior real
+        // failures still count, as before).
+        try {
+            $pdo->prepare('DELETE FROM login_attempts WHERE id = ?')
+                ->execute([$reservationId]);
+        } catch (\Throwable $ignored) {
         }
         return true;
     }
@@ -262,7 +279,7 @@ class PasskeyController
         if ($deviceName === '') {
             $deviceName = 'This device';
         }
-        $deviceName = substr(preg_replace('/[^\p{L}\p{N} ._-]/u', '', $deviceName) ?: 'This device', 0, 100);
+        $deviceName = mb_substr(preg_replace('/[^\p{L}\p{N} ._-]/u', '', $deviceName) ?: 'This device', 0, 100);
         $transports = $request->body('transports', []);
         $transports = is_array($transports)
             ? substr(implode(',', array_filter(array_map(
@@ -375,7 +392,11 @@ class PasskeyController
         if (!$this->verifyCurrentPassword($request, $pdo, $session)) {
             return;
         }
-        $id = (int)($params['id'] ?? 0);
+        $id = InputValidation::positiveId($params['id'] ?? null);
+        if ($id === null) {
+            Response::error('Fingerprint device not found.', 404);
+            return;
+        }
         $pdo->beginTransaction();
         try {
             $stmt = $pdo->prepare(
@@ -486,7 +507,17 @@ class PasskeyController
             // for another role (role changed after registration).
             if (strtoupper((string)$credential['role_name']) !== 'ADMIN'
                 || $credential['status'] !== 'active') {
-                $pdo->rollBack();
+                // B-03: demotion/deactivation revokes passkeys and
+                // sessions, it does not merely pause them -- a
+                // later re-promotion/reactivation must not
+                // resurrect a fingerprint registered before it.
+                // Commit the purge, then refuse.
+                $pdo->prepare('DELETE FROM passkey_credentials WHERE user_id = ?')
+                    ->execute([(int)$credential['user_id']]);
+                $pdo->prepare('DELETE FROM passkey_challenges WHERE user_id = ?')
+                    ->execute([(int)$credential['user_id']]);
+                Auth::revokeAllSessions((int)$credential['user_id']);
+                $pdo->commit();
                 Response::error('Fingerprint login is available for the administrator account only.', 403);
                 return;
             }

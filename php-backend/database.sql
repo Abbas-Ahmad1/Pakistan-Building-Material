@@ -19,7 +19,7 @@
 -- A fresh empty database imports normally; so does a schema-only database
 -- whose tables are all still empty (e.g. retrying a failed first import
 -- before seed.sql ran). The schema_migrations bookkeeping tables are not
--- checked and never dropped: this file records migrations 001-050 there.
+-- checked and never dropped: this file records migrations 001-052 there.
 -- If the guard aborts on a database you truly mean to wipe: take a backup
 -- first, then drop and recreate the whole database yourself and re-import
 -- into the empty database. Do not edit out the guard to force it through.
@@ -49,7 +49,7 @@ SELECT GROUP_CONCAT(CONCAT('(SELECT 1 FROM `', TABLE_NAME, '` LIMIT 1)') SEPARAT
      'purchase_returns', 'purchase_return_items', 'supplier_payment_allocations', 'login_attempts',
      'opening_balances', 'idempotency_records', 'sale_loading_fee_adjustments', 'paint_card_returns',
      'paint_card_claim_settlements', 'hawala_payments', 'hawala_client_funds', 'hawala_orders',
-     'hawala_order_receivers', 'hawala_form_links', 'hawala_requests', 'hawala_request_receivers', 'loading_fee_payments', 'general_loans', 'general_loan_repayments', 'riyal_transactions', 'rate_limit_buckets', 'passkey_credentials', 'passkey_challenges'
+     'hawala_order_receivers', 'hawala_form_links', 'hawala_requests', 'hawala_request_receivers', 'loading_fee_payments', 'general_loans', 'general_loan_repayments', 'riyal_transactions', 'rate_limit_buckets', 'passkey_credentials', 'passkey_challenges', 'hawala_receiver_unpay_events'
    );
 
 -- Guard step 2: count how many guarded tables hold at least one row.
@@ -174,6 +174,50 @@ CREATE TABLE `passkey_challenges` (
   UNIQUE INDEX `uq_passkey_challenge` (`challenge_hash`),
   INDEX `idx_passkey_challenge_expires` (`expires_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- B-03 credential-revoke guard: a password reset/change, role
+-- change (demotion or promotion) or status change (deactivate or
+-- reactivate) deletes the user's passkey credentials/challenges
+-- at the database level, whichever code path made the update, so
+-- a fingerprint registered before it can never be resurrected.
+-- The password condition requires the OLD hash to already be at
+-- the current bcrypt cost ($2y$12$): a cost-upgrade rehash of the
+-- same password at login (old cost < 12) is not a password
+-- change and must not wipe devices. Role/status changes also
+-- delete sessions here; password changes revoke sessions in the
+-- controllers (all on admin reset, other sessions on self
+-- change, so the just-proven current session is not killed).
+-- Existing databases get these triggers via migration 051; the
+-- controllers also purge on admin reset/role/status change,
+-- self change / proven login /
+-- passkey login as defence in depth.
+DROP TRIGGER IF EXISTS `trg_users_passkey_revoke`;
+CREATE TRIGGER `trg_users_passkey_revoke`
+AFTER UPDATE ON `users`
+FOR EACH ROW
+DELETE FROM `passkey_credentials`
+ WHERE `user_id` = OLD.`id`
+   AND ((OLD.`password_hash` <> NEW.`password_hash` AND OLD.`password_hash` LIKE '$2y$12$%')
+        OR OLD.`role_id` <> NEW.`role_id`
+        OR OLD.`status` <> NEW.`status`);
+
+DROP TRIGGER IF EXISTS `trg_users_passkey_challenge_revoke`;
+CREATE TRIGGER `trg_users_passkey_challenge_revoke`
+AFTER UPDATE ON `users`
+FOR EACH ROW
+DELETE FROM `passkey_challenges`
+ WHERE `user_id` = OLD.`id`
+   AND ((OLD.`password_hash` <> NEW.`password_hash` AND OLD.`password_hash` LIKE '$2y$12$%')
+        OR OLD.`role_id` <> NEW.`role_id`
+        OR OLD.`status` <> NEW.`status`);
+
+DROP TRIGGER IF EXISTS `trg_users_session_revoke`;
+CREATE TRIGGER `trg_users_session_revoke`
+AFTER UPDATE ON `users`
+FOR EACH ROW
+DELETE FROM `user_sessions`
+ WHERE `user_id` = OLD.`id`
+   AND (OLD.`role_id` <> NEW.`role_id` OR OLD.`status` <> NEW.`status`);
 
 -- 5. CATEGORIES
 DROP TABLE IF EXISTS `categories`;
@@ -350,6 +394,11 @@ CREATE TABLE `cash_drawer_shifts` (
   `actual_closing_cash` DECIMAL(14,2) DEFAULT NULL,
   `cash_difference` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
   `closing_notes` TEXT DEFAULT NULL,
+  -- Migration 052: full DrawerCashHelper metrics JSON stored at
+  -- close; closed-shift detail reads it verbatim so the Z slip
+  -- always foots to the stored expected cash. NULL while open
+  -- (and on legacy closed shifts, flagged incomplete by code).
+  `z_metrics_snapshot` JSON DEFAULT NULL,
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   INDEX `idx_shifts_branch` (`branch_id`),
   INDEX `idx_shifts_cashier` (`cashier_id`),
@@ -1300,6 +1349,10 @@ CREATE TABLE `paint_card_returns` (
   `void_reason` VARCHAR(255) DEFAULT NULL,
   `voided_by` INT DEFAULT NULL,
   `voided_at` DATETIME DEFAULT NULL,
+  -- Migration 052: shift whose drawer takes the correcting
+  -- cash when this entry is voided after its own shift closed
+  -- (original shift when voided while still open; NULL legacy).
+  `void_shift_id` INT DEFAULT NULL,
   `created_by` INT NOT NULL,
   `idempotency_key` VARCHAR(128) DEFAULT NULL,
   `idempotency_request_hash` CHAR(64) DEFAULT NULL,
@@ -1308,6 +1361,7 @@ CREATE TABLE `paint_card_returns` (
   INDEX `idx_paint_returns_supplier` (`supplier_id`, `status`),
   INDEX `idx_paint_returns_branch_date` (`branch_id`, `return_date`),
   INDEX `idx_paint_returns_shift` (`shift_id`),
+  INDEX `idx_paint_returns_void_shift` (`void_shift_id`),
   UNIQUE INDEX `uq_paint_returns_supplier_card` (`supplier_id`, `active_card_number`),
   UNIQUE INDEX `uq_paint_returns_idempotency` (`idempotency_key`),
   CONSTRAINT `fk_paint_returns_supplier` FOREIGN KEY (`supplier_id`) REFERENCES `suppliers` (`id`),
@@ -1315,6 +1369,7 @@ CREATE TABLE `paint_card_returns` (
   CONSTRAINT `fk_paint_returns_shift` FOREIGN KEY (`shift_id`) REFERENCES `cash_drawer_shifts` (`id`) ON DELETE SET NULL,
   CONSTRAINT `fk_paint_returns_creator` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`),
   CONSTRAINT `fk_paint_returns_voider` FOREIGN KEY (`voided_by`) REFERENCES `users` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `fk_paint_returns_void_shift` FOREIGN KEY (`void_shift_id`) REFERENCES `cash_drawer_shifts` (`id`) ON DELETE SET NULL,
   CONSTRAINT `chk_paint_returns_amount` CHECK (`card_amount` > 0)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
@@ -1372,6 +1427,10 @@ CREATE TABLE `hawala_payments` (
   `void_reason` VARCHAR(255) DEFAULT NULL,
   `voided_by` INT DEFAULT NULL,
   `voided_at` DATETIME DEFAULT NULL,
+  -- Migration 052: shift whose drawer takes the correcting
+  -- cash when this entry is voided after its own shift closed
+  -- (original shift when voided while still open; NULL legacy).
+  `void_shift_id` INT DEFAULT NULL,
   `note` VARCHAR(255) DEFAULT NULL,
   `created_by` INT NOT NULL,
   `idempotency_key` VARCHAR(128) DEFAULT NULL,
@@ -1381,12 +1440,14 @@ CREATE TABLE `hawala_payments` (
   INDEX `idx_hawala_payments_branch_date` (`branch_id`, `payment_date`),
   INDEX `idx_hawala_payments_status` (`status`),
   INDEX `idx_hawala_payments_shift` (`shift_id`),
+  INDEX `idx_hawala_payments_void_shift` (`void_shift_id`),
   INDEX `idx_hawala_payments_cnic_hash` (`receiver_cnic_hash`),
   UNIQUE INDEX `uq_hawala_payments_idempotency` (`idempotency_key`),
   CONSTRAINT `fk_hawala_payments_branch` FOREIGN KEY (`branch_id`) REFERENCES `branches` (`id`),
   CONSTRAINT `fk_hawala_payments_shift` FOREIGN KEY (`shift_id`) REFERENCES `cash_drawer_shifts` (`id`) ON DELETE SET NULL,
   CONSTRAINT `fk_hawala_payments_creator` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`),
   CONSTRAINT `fk_hawala_payments_voider` FOREIGN KEY (`voided_by`) REFERENCES `users` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `fk_hawala_payments_void_shift` FOREIGN KEY (`void_shift_id`) REFERENCES `cash_drawer_shifts` (`id`) ON DELETE SET NULL,
   CONSTRAINT `chk_hawala_payments_amount` CHECK (`amount` > 0)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
@@ -1495,6 +1556,42 @@ CREATE TABLE `hawala_order_receivers` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 
+-- 32e1. HAWALA RECEIVER UNPAY EVENTS (migration 052, R-05)
+-- Dated record of every receiver untick: original_paid_at keeps
+-- the payout in its original period, unpaid_at carries the
+-- negative leg in the untick period, correction_shift_id is the
+-- drawer shift that took the cash back (original shift when
+-- still open, else the ADMIN's current open shift; NULL for
+-- non-cash payouts).
+DROP TABLE IF EXISTS `hawala_receiver_unpay_events`;
+CREATE TABLE `hawala_receiver_unpay_events` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `receiver_id` INT NOT NULL,
+  `order_id` INT NOT NULL,
+  `branch_id` INT NOT NULL,
+  `amount` DECIMAL(14,2) NOT NULL,
+  `payment_method` VARCHAR(20) NOT NULL DEFAULT 'CASH',
+  `original_paid_at` DATETIME DEFAULT NULL,
+  `original_shift_id` INT DEFAULT NULL,
+  `correction_shift_id` INT DEFAULT NULL,
+  `unpaid_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `unpaid_by` INT DEFAULT NULL,
+  `reason` VARCHAR(255) DEFAULT NULL,
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  INDEX `idx_unpay_receiver` (`receiver_id`),
+  INDEX `idx_unpay_branch_original` (`branch_id`, `original_paid_at`),
+  INDEX `idx_unpay_branch_unpaid` (`branch_id`, `unpaid_at`),
+  INDEX `idx_unpay_original_shift` (`original_shift_id`),
+  INDEX `idx_unpay_correction_shift` (`correction_shift_id`),
+  CONSTRAINT `fk_unpay_receiver` FOREIGN KEY (`receiver_id`) REFERENCES `hawala_order_receivers` (`id`),
+  CONSTRAINT `fk_unpay_order` FOREIGN KEY (`order_id`) REFERENCES `hawala_orders` (`id`),
+  CONSTRAINT `fk_unpay_branch` FOREIGN KEY (`branch_id`) REFERENCES `branches` (`id`),
+  CONSTRAINT `fk_unpay_original_shift` FOREIGN KEY (`original_shift_id`) REFERENCES `cash_drawer_shifts` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `fk_unpay_correction_shift` FOREIGN KEY (`correction_shift_id`) REFERENCES `cash_drawer_shifts` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `fk_unpay_user` FOREIGN KEY (`unpaid_by`) REFERENCES `users` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `chk_unpay_amount` CHECK (`amount` >= 0)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 -- 32e. LOADING / UNLOADING MAZDOOR FEE PAYMENTS (migration 036)
 DROP TABLE IF EXISTS `loading_fee_payments`;
 CREATE TABLE `loading_fee_payments` (
@@ -1510,18 +1607,24 @@ CREATE TABLE `loading_fee_payments` (
   `void_reason` VARCHAR(255) DEFAULT NULL,
   `voided_by` INT DEFAULT NULL,
   `voided_at` DATETIME DEFAULT NULL,
+  -- Migration 052: shift whose drawer takes the correcting
+  -- cash when this entry is voided after its own shift closed
+  -- (original shift when voided while still open; NULL legacy).
+  `void_shift_id` INT DEFAULT NULL,
   `idempotency_key` VARCHAR(128) DEFAULT NULL,
   `idempotency_request_hash` CHAR(64) DEFAULT NULL,
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   INDEX `idx_loading_payments_branch_date` (`branch_id`, `payment_date`),
   INDEX `idx_loading_payments_branch_status` (`branch_id`, `status`),
+  INDEX `idx_loading_payments_void_shift` (`void_shift_id`),
   INDEX `idx_loading_payments_shift` (`shift_id`),
   UNIQUE INDEX `uq_loading_payments_idempotency` (`idempotency_key`),
   CONSTRAINT `fk_loading_payments_branch` FOREIGN KEY (`branch_id`) REFERENCES `branches` (`id`),
   CONSTRAINT `fk_loading_payments_shift` FOREIGN KEY (`shift_id`) REFERENCES `cash_drawer_shifts` (`id`) ON DELETE SET NULL,
   CONSTRAINT `fk_loading_payments_payer` FOREIGN KEY (`paid_by`) REFERENCES `users` (`id`),
   CONSTRAINT `fk_loading_payments_voider` FOREIGN KEY (`voided_by`) REFERENCES `users` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `fk_loading_payments_void_shift` FOREIGN KEY (`void_shift_id`) REFERENCES `cash_drawer_shifts` (`id`) ON DELETE SET NULL,
   CONSTRAINT `chk_loading_payments_amount` CHECK (`amount` > 0)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
@@ -1571,6 +1674,12 @@ CREATE TABLE `hawala_requests` (
   `note` VARCHAR(255) DEFAULT NULL,
   -- Migration 040: public-form submit idempotency (per link).
   `idempotency_key` VARCHAR(64) DEFAULT NULL,
+  -- B-05: SHA-256 of the canonical validated payload (PIN never
+  -- included) bound to the key: same key + different payload is
+  -- a 409, not a silent replay of the first request. Existing
+  -- databases get this column via migration 051; until then the
+  -- controller compares the stored request/receivers instead.
+  `idempotency_payload_hash` CHAR(64) DEFAULT NULL,
   `status` ENUM('PENDING','APPROVED','REJECTED') NOT NULL DEFAULT 'PENDING',
   `reviewed_by` INT DEFAULT NULL,
   `reviewed_at` DATETIME DEFAULT NULL,
@@ -1586,6 +1695,7 @@ CREATE TABLE `hawala_requests` (
   CONSTRAINT `fk_hawala_req_reviewer` FOREIGN KEY (`reviewed_by`) REFERENCES `users` (`id`) ON DELETE SET NULL,
   CONSTRAINT `fk_hawala_req_order` FOREIGN KEY (`approved_order_id`) REFERENCES `hawala_orders` (`id`) ON DELETE SET NULL,
   CONSTRAINT `chk_hawala_req_total` CHECK (`total_amount` > 0),
+  CONSTRAINT `chk_hawala_req_idempotency_hash` CHECK (`idempotency_payload_hash` IS NULL OR CHAR_LENGTH(`idempotency_payload_hash`) = 64),
   CONSTRAINT `chk_hawala_req_riyal_rate` CHECK (`riyal_rate` IS NULL OR (`riyal_rate` > 0 AND `riyal_rate` <= 1000)),
   CONSTRAINT `chk_hawala_req_riyal_total` CHECK (`riyal_total` IS NULL OR `riyal_total` > 0),
   CONSTRAINT `chk_hawala_req_payment_account` CHECK (
@@ -1628,6 +1738,10 @@ CREATE TABLE `general_loans` (
   `void_reason` VARCHAR(255) DEFAULT NULL,
   `voided_by` INT DEFAULT NULL,
   `voided_at` DATETIME DEFAULT NULL,
+  -- Migration 052: shift whose drawer takes the correcting
+  -- cash when this entry is voided after its own shift closed
+  -- (original shift when voided while still open; NULL legacy).
+  `void_shift_id` INT DEFAULT NULL,
   `idempotency_key` VARCHAR(128) DEFAULT NULL,
   `idempotency_request_hash` CHAR(64) DEFAULT NULL,
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -1635,11 +1749,13 @@ CREATE TABLE `general_loans` (
   INDEX `idx_general_loans_branch_date` (`branch_id`, `loan_date`),
   INDEX `idx_general_loans_branch_status` (`branch_id`, `status`),
   INDEX `idx_general_loans_shift` (`shift_id`),
+  INDEX `idx_general_loans_void_shift` (`void_shift_id`),
   UNIQUE INDEX `uq_general_loans_idempotency` (`idempotency_key`),
   CONSTRAINT `fk_general_loans_branch` FOREIGN KEY (`branch_id`) REFERENCES `branches` (`id`),
   CONSTRAINT `fk_general_loans_shift` FOREIGN KEY (`shift_id`) REFERENCES `cash_drawer_shifts` (`id`) ON DELETE SET NULL,
   CONSTRAINT `fk_general_loans_creator` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`),
   CONSTRAINT `fk_general_loans_voider` FOREIGN KEY (`voided_by`) REFERENCES `users` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `fk_general_loans_void_shift` FOREIGN KEY (`void_shift_id`) REFERENCES `cash_drawer_shifts` (`id`) ON DELETE SET NULL,
   CONSTRAINT `chk_general_loans_amount` CHECK (`amount` > 0)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
@@ -1656,6 +1772,10 @@ CREATE TABLE `general_loan_repayments` (
   `void_reason` VARCHAR(255) DEFAULT NULL,
   `voided_by` INT DEFAULT NULL,
   `voided_at` DATETIME DEFAULT NULL,
+  -- Migration 052: shift whose drawer takes the correcting
+  -- cash when this entry is voided after its own shift closed
+  -- (original shift when voided while still open; NULL legacy).
+  `void_shift_id` INT DEFAULT NULL,
   `idempotency_key` VARCHAR(128) DEFAULT NULL,
   `idempotency_request_hash` CHAR(64) DEFAULT NULL,
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -1663,12 +1783,14 @@ CREATE TABLE `general_loan_repayments` (
   INDEX `idx_general_repayments_loan` (`loan_id`, `status`),
   INDEX `idx_general_repayments_branch_date` (`branch_id`, `repay_date`),
   INDEX `idx_general_repayments_shift` (`shift_id`),
+  INDEX `idx_general_repayments_void_shift` (`void_shift_id`),
   UNIQUE INDEX `uq_general_repayments_idempotency` (`idempotency_key`),
   CONSTRAINT `fk_general_repayments_loan` FOREIGN KEY (`loan_id`) REFERENCES `general_loans` (`id`),
   CONSTRAINT `fk_general_repayments_branch` FOREIGN KEY (`branch_id`) REFERENCES `branches` (`id`),
   CONSTRAINT `fk_general_repayments_shift` FOREIGN KEY (`shift_id`) REFERENCES `cash_drawer_shifts` (`id`) ON DELETE SET NULL,
   CONSTRAINT `fk_general_repayments_receiver` FOREIGN KEY (`received_by`) REFERENCES `users` (`id`),
   CONSTRAINT `fk_general_repayments_voider` FOREIGN KEY (`voided_by`) REFERENCES `users` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `fk_general_repayments_void_shift` FOREIGN KEY (`void_shift_id`) REFERENCES `cash_drawer_shifts` (`id`) ON DELETE SET NULL,
   CONSTRAINT `chk_general_repayments_amount` CHECK (`amount` > 0)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
@@ -1741,7 +1863,7 @@ CREATE TABLE `rate_limit_buckets` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- 33. SCHEMA MIGRATIONS (Migration tracking)
--- NOTE: Migrations 001-050 are pre-applied in fresh installs: their schema changes
+-- NOTE: Migrations 001-052 are pre-applied in fresh installs: their schema changes
 -- are already reflected in the table definitions above and their data changes in
 -- seed.sql, so they are recorded here as applied to keep the migrator in sync.
 -- DB-03 parity: migration 003's opening-batch INSERT only converts stock that
@@ -1814,7 +1936,9 @@ INSERT INTO `schema_migrations` (`migration`) VALUES
   ('047_hawala_proof_picture.sql'),
   ('048_admin_passkey_login.sql'),
   ('049_riyal_sale_cost_snapshot.sql'),
-  ('050_product_variants.sql')
+  ('050_product_variants.sql'),
+  ('051_passkey_revoke_triggers_idempotency_hash.sql'),
+  ('052_closed_shift_corrections_z_snapshot.sql')
 ON DUPLICATE KEY UPDATE `migration` = `migration`;
 
 SET FOREIGN_KEY_CHECKS = 1;

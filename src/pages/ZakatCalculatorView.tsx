@@ -22,9 +22,12 @@ import { formatMoney } from '../utils/format';
 // owner's Zakat date may fall in the previous Hijri year.
 const currentZakatYearLabel = (): string => {
   const now = new Date();
-  const gregorianYear = now.getFullYear();
+  // R-11: year label follows Asia/Karachi, not the device timezone.
+  const gregorianYear = Number(
+    new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Karachi', year: 'numeric' }).format(now)
+  );
   try {
-    const hijriYear = new Intl.DateTimeFormat('en-u-ca-islamic', { year: 'numeric' })
+    const hijriYear = new Intl.DateTimeFormat('en-u-ca-islamic', { year: 'numeric', timeZone: 'Asia/Karachi' })
       .formatToParts(now)
       .find((part) => part.type === 'year')?.value;
     if (hijriYear) return `${hijriYear} AH / ${gregorianYear}`;

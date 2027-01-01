@@ -9,6 +9,7 @@ import {
   Percent,
 } from 'lucide-react';
 import { apiRequest } from '../services/api';
+import { karachiDatePlus, karachiToday } from '../utils/format';
 
 export const ProfitLossView: React.FC = () => {
   const [range, setRange] = useState('this_month');
@@ -30,38 +31,38 @@ export const ProfitLossView: React.FC = () => {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const rangeToDates = (): { from: string; to: string } | null => {
-    const fmt = (d: Date) =>
-      `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-    const today = new Date();
-    const to = fmt(today);
+    // R-11: preset ranges anchor on Asia/Karachi today (backend
+    // dating), not the device timezone.
+    const to = karachiToday();
+    const [y, m] = to.split('-').map(Number);
+    const pad = (n: number) => String(n).padStart(2, '0');
     switch (range) {
       case 'today':
         return { from: to, to };
       case 'yesterday': {
-        const y = new Date(today);
-        y.setDate(y.getDate() - 1);
-        return { from: fmt(y), to: fmt(y) };
+        const yest = karachiDatePlus(-1);
+        return { from: yest, to: yest };
       }
-      case 'this_week': {
-        const w = new Date(today);
-        w.setDate(w.getDate() - 6);
-        return { from: fmt(w), to };
-      }
+      case 'this_week':
+        return { from: karachiDatePlus(-6), to };
       case 'this_month':
-        return { from: fmt(new Date(today.getFullYear(), today.getMonth(), 1)), to };
-      case 'last_month':
+        return { from: `${y}-${pad(m)}-01`, to };
+      case 'last_month': {
+        const prev = new Date(Date.UTC(y, m - 2, 1));
+        const lastDay = new Date(Date.UTC(y, m - 1, 0)).getUTCDate();
         return {
-          from: fmt(new Date(today.getFullYear(), today.getMonth() - 1, 1)),
-          to: fmt(new Date(today.getFullYear(), today.getMonth(), 0)),
+          from: `${prev.getUTCFullYear()}-${pad(prev.getUTCMonth() + 1)}-01`,
+          to: `${prev.getUTCFullYear()}-${pad(prev.getUTCMonth() + 1)}-${pad(lastDay)}`,
         };
+      }
       case 'this_year':
-        return { from: fmt(new Date(today.getFullYear(), 0, 1)), to };
+        return { from: `${y}-01-01`, to };
       case 'all':
         return { from: '2000-01-01', to };
       case 'custom':
         return dateFrom && dateTo ? { from: dateFrom, to: dateTo } : null;
       default:
-        return { from: fmt(new Date(today.getFullYear(), today.getMonth(), 1)), to };
+        return { from: `${y}-${pad(m)}-01`, to };
     }
   };
 

@@ -500,6 +500,14 @@ class SuppliersController
 
         $entries = [];
         $scopePayableCents = 0;
+        // S-20: legacy NULL-branch purchases/payments/allocations
+        // used to vanish from a branch-scoped ledger, so its
+        // running balance and reconciliation silently omitted
+        // real money. They are now included, flagged
+        // legacy_unassigned_branch, and totalled separately in
+        // the summary so the branch figure can be read both ways.
+        $unassignedPayableCents = 0;
+        $unassignedAdvanceSourceCents = 0;
 
         // Opening payables (credit).
         $sql = 'SELECT r.id, r.branch_id, b.name AS branch_name, r.amount, r.remaining_amount,
@@ -549,13 +557,16 @@ class SuppliersController
                 WHERE p.supplier_id = ?';
         $bindings = [$id];
         if ($branchScope !== null) {
-            $sql .= ' AND p.branch_id = ?';
+            $sql .= ' AND (p.branch_id = ? OR p.branch_id IS NULL)';
             $bindings[] = $branchScope;
         }
         $stmt = $pdo->prepare($sql);
         $stmt->execute($bindings);
         foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
             $scopePayableCents += SupplierPaymentService::decimalToCents((string)$row['due_amount']);
+            if ($row['branch_id'] === null) {
+                $unassignedPayableCents += SupplierPaymentService::decimalToCents((string)$row['due_amount']);
+            }
             $entries[] = [
                 'id' => (int)$row['id'],
                 'reference' => (string)$row['purchase_number'],
@@ -570,6 +581,7 @@ class SuppliersController
                 'type' => 'PURCHASE',
                 'branch_id' => $row['branch_id'] !== null ? (int)$row['branch_id'] : null,
                 'branch_name' => $row['branch_name'],
+                'legacy_unassigned_branch' => $row['branch_id'] === null,
                 'allocations' => [],
                 'type_order' => 1,
             ];
@@ -583,7 +595,12 @@ class SuppliersController
                 WHERE a.supplier_id = ?';
         $bindings = [$id];
         if ($branchScope !== null) {
-            $sql .= ' AND a.branch_id = ?';
+            // NULL-branch allocation counts here only when its
+            // target is in scope (this branch / unassigned /
+            // opening), never another branch's purchase.
+            $sql .= ' AND (a.branch_id = ? OR (a.branch_id IS NULL AND (
+                        a.purchase_id IS NULL OR p.branch_id = ? OR p.branch_id IS NULL)))';
+            $bindings[] = $branchScope;
             $bindings[] = $branchScope;
         }
         $sql .= ' ORDER BY a.id ASC';
@@ -621,8 +638,16 @@ class SuppliersController
                 WHERE sp.supplier_id = ?';
         $bindings = [$id];
         if ($branchScope !== null) {
-            $sql .= ' AND (sp.branch_id = ? OR (sp.branch_id IS NULL AND sp.purchase_id IN
-                        (SELECT id FROM purchases WHERE supplier_id = ? AND branch_id = ?)))';
+            // S-20: NULL-branch payments are shown (flagged) when
+            // they are general legacy payments or paid a purchase
+            // of this branch / an unassigned purchase; a general
+            // legacy payment previously disappeared entirely. A
+            // checkout payment of ANOTHER branch's purchase stays
+            // in that branch's ledger.
+            $sql .= ' AND (sp.branch_id = ? OR (sp.branch_id IS NULL AND (
+                        sp.purchase_id IS NULL OR sp.purchase_id IN
+                        (SELECT id FROM purchases WHERE supplier_id = ?
+                          AND (branch_id = ? OR branch_id IS NULL)))))';
             $bindings[] = $branchScope;
             $bindings[] = $id;
             $bindings[] = $branchScope;
@@ -633,8 +658,16 @@ class SuppliersController
         foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
             $isReversed = ($row['status'] ?? 'COMPLETED') === 'REVERSED';
             $amountCents = SupplierPaymentService::decimalToCents((string)$row['amount']);
-            if (!$isReversed && $row['branch_id'] !== null) {
+            // Advance source: branch settlement payments, plus
+            // legacy NULL-branch GENERAL payments (no purchase).
+            // A NULL-branch checkout payment paid its own bill and
+            // is never advance.
+            if (!$isReversed
+                && ($row['branch_id'] !== null || $row['purchase_id'] === null)) {
                 $branchAdvanceSourceCents += $amountCents;
+                if ($row['branch_id'] === null) {
+                    $unassignedAdvanceSourceCents += $amountCents;
+                }
             }
             $entries[] = [
                 'id' => (int)$row['id'],
@@ -657,6 +690,7 @@ class SuppliersController
                 'can_reverse' => !$isReversed && $row['branch_id'] !== null,
                 'branch_id' => $row['branch_id'] !== null ? (int)$row['branch_id'] : null,
                 'branch_name' => $row['branch_name'],
+                'legacy_unassigned_branch' => $row['branch_id'] === null,
                 'allocations' => $allocationsByPayment[(int)$row['id']] ?? [],
                 'type_order' => 2,
             ];
@@ -725,6 +759,7 @@ class SuppliersController
                 'type' => $entry['type'],
                 'branch_id' => $entry['branch_id'],
                 'branch_name' => $entry['branch_name'],
+                'legacy_unassigned_branch' => $entry['legacy_unassigned_branch'] ?? false,
                 'allocations' => $entry['allocations'],
                 'payment_id' => $entry['payment_id'] ?? null,
                 'reversal_reason' => $entry['reversal_reason'] ?? null,
@@ -733,7 +768,10 @@ class SuppliersController
             ];
         }
 
-        $advanceCents = max(0, $branchAdvanceSourceCents - $netAllocatedCents);
+        // S-17: no zero floor; a negative advance means allocations
+        // exceed advance sources and must surface in reconciliation
+        // instead of being erased.
+        $advanceCents = $branchAdvanceSourceCents - $netAllocatedCents;
         $storedBalanceCents = SupplierPaymentService::decimalToCents((string)$supplier['payable_balance']);
         if ($branchScope === null) {
             $scopePayableCents = $storedBalanceCents;
@@ -756,6 +794,9 @@ class SuppliersController
                 'payable_balance' => $scopePayableCents / 100,
                 'stored_payable_balance' => $storedBalanceCents / 100,
                 'advance_amount' => $advanceCents / 100,
+                'advance_inconsistent' => $advanceCents < 0,
+                'unassigned_payable_amount' => $unassignedPayableCents / 100,
+                'unassigned_advance_source_amount' => $unassignedAdvanceSourceCents / 100,
                 'total_credit' => $totalCreditCents / 100,
                 'total_debit' => $totalDebitCents / 100,
                 'ledger_net' => $ledgerNetCents / 100,

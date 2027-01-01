@@ -1180,9 +1180,72 @@ class CustomerPaymentService
     }
 
     /**
+     * S-16: net existing same-branch advance against same-branch
+     * due, oldest first. Advance-creating paths that are not a
+     * payment (sales-return khata credit, sale-void advance
+     * restore, loading-fee store credit) used to park the credit
+     * as advance while other invoices/opening receivables of the
+     * same branch still showed due — advance and due coexisting,
+     * outstanding overstated until some later sale happened to
+     * consume it. Callers invoke this in the same transaction
+     * (customer row already locked, which serializes every khata
+     * path for this customer) and subtract the applied amount
+     * from outstanding_balance themselves, mirroring
+     * consumeAdvance's contract. $excludeSaleId keeps a voiding /
+     * returning bill from re-settling itself. Cross-branch due is
+     * deliberately not netted: advance is branch money.
+     *
+     * @return array{advance_applied: float, advance_applied_cents: int, allocations: array}
+     */
+    public static function netAdvanceAgainstDue(
+        PDO $pdo,
+        int $customerId,
+        int $branchId,
+        int $userId,
+        ?int $excludeSaleId = null
+    ): array {
+        $targets = self::lockGeneralTargets($pdo, $customerId, $branchId);
+        $appliedCents = 0;
+        $allocations = [];
+        foreach ($targets as $target) {
+            if ($excludeSaleId !== null && $target['type'] === 'sale'
+                && (int)$target['id'] === $excludeSaleId) {
+                continue;
+            }
+            $result = self::consumeAdvance($pdo, $customerId, $branchId, $target, $userId);
+            $applied = (int)round(((float)$result['advance_applied']) * 100);
+            if ($applied > 0) {
+                $appliedCents += $applied;
+                $allocations = array_merge($allocations, $result['allocations']);
+            }
+            if ((float)$result['advance_remaining'] <= 0.005) {
+                // No advance left; later targets cannot settle.
+                // (consumeAdvance reports 0 remaining both when the
+                // advance is exhausted and when there never was any.)
+                if ($applied === 0 && $appliedCents === 0) {
+                    break;
+                }
+                if ($applied < (int)$target['remaining_cents']) {
+                    break;
+                }
+            }
+        }
+        return [
+            'advance_applied' => $appliedCents / 100,
+            'advance_applied_cents' => $appliedCents,
+            'allocations' => $allocations,
+        ];
+    }
+
+    /**
      * total_paid grows by the full payment. outstanding_balance falls only
-     * by the allocated part and is floored at zero; the unallocated part is
-     * the customer's advance, calculated from payment minus allocations.
+     * by the allocated part; the unallocated part is the customer's
+     * advance, calculated from payment minus allocations.
+     * S-17: no zero floor. Allocated money settles recorded due, so
+     * it can never legitimately exceed the stored balance; if it
+     * does, the ledger is already inconsistent and flooring at
+     * zero would silently erase the difference. Reject for manual
+     * review instead (same rule payment reversal already uses).
      */
     private static function updateCustomerTotals(
         PDO $pdo,
@@ -1191,10 +1254,15 @@ class CustomerPaymentService
         int $allocatedCents
     ): int {
         $newTotalPaidCents = self::decimalToCents((string)$customer['total_paid']) + $amountCents;
-        $newBalanceCents = max(
-            0,
-            self::decimalToCents((string)$customer['outstanding_balance']) - $allocatedCents
-        );
+        $newBalanceCents = self::decimalToCents((string)$customer['outstanding_balance'])
+            - $allocatedCents;
+        if ($newBalanceCents < 0) {
+            throw new CustomerPaymentException(
+                'Allocated amount exceeds the customer outstanding balance, so the ledger is inconsistent. '
+                . 'Please review the customer ledger manually before recording this payment.',
+                409
+            );
+        }
         $pdo->prepare(
             'UPDATE customers SET total_paid = ?, outstanding_balance = ? WHERE id = ?'
         )->execute([

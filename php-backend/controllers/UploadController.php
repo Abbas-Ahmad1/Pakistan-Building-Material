@@ -224,7 +224,15 @@ class UploadController
             // The re-encoded output must itself be a valid image of
             // the same type before it may be stored.
             $outInfo = @getimagesize($destination);
-            return $outInfo !== false && ($outInfo['mime'] ?? '') === $mime;
+            if ($outInfo === false || ($outInfo['mime'] ?? '') !== $mime) {
+                return false;
+            }
+            // D-01: the re-encoded file starts private (0600).
+            // Product uploads are chmodded 0644 by upload() after
+            // the rename because they are public storefront
+            // images; Hawala proof pictures stay 0600.
+            @chmod($destination, 0600);
+            return true;
         } catch (\Throwable $e) {
             if ($image instanceof \GdImage) {
                 imagedestroy($image);

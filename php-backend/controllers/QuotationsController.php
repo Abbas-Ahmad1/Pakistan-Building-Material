@@ -1023,9 +1023,21 @@ class QuotationsController
             $existingStmt->execute([$id]);
             $existingLines = $existingStmt->fetchAll(PDO::FETCH_ASSOC);
             $existingRates = [];
+            // R-09: quantity already quoted at each existing rate.
+            // Keeping an ADMIN custom rate is only for the quantity
+            // already quoted at it; raising the quantity (or adding
+            // duplicate lines) at that rate multiplies a custom
+            // price the cashier may not set.
+            $existingQtyAtRate = [];
             foreach ($existingLines as $line) {
+                $rateKey = (int)$line['product_id'] . ':'
+                    . number_format(round((float)$line['unit_price'], 2), 2, '.', '');
                 $existingRates[(int)$line['product_id']][] = round((float)$line['unit_price'], 2);
+                $existingQtyAtRate[$rateKey] = round(
+                    ($existingQtyAtRate[$rateKey] ?? 0.0)
+                    + round((float)$line['quantity'], 2), 2);
             }
+            $keptQtyAtRate = [];
 
             // Customer / header fields (absent = keep stored value).
             $customerId = $quote['customer_id'] !== null ? (int)$quote['customer_id'] : null;
@@ -1193,11 +1205,25 @@ class QuotationsController
                             $fail('Quotation item prices cannot be negative.', 422);
                         }
                         // Cashier: catalog selling price, or the
-                        // line's existing rate kept unchanged.
+                        // line's existing rate kept unchanged for
+                        // no more than the quantity already quoted
+                        // at that rate (R-09).
                         if (!Policy::isAdmin($session)
-                            && abs($price - $retailPrice) >= 0.005
-                            && !in_array($price, $existingRates[$pId] ?? [], true)) {
-                            $fail('Custom quotation prices are ADMIN-only. A cashier quotes at the selling price (an existing line rate may be kept unchanged).', 403);
+                            && abs($price - $retailPrice) >= 0.005) {
+                            if (!in_array($price, $existingRates[$pId] ?? [], true)) {
+                                $fail('Custom quotation prices are ADMIN-only. A cashier quotes at the selling price (an existing line rate may be kept unchanged).', 403);
+                            }
+                            $rateKey = $pId . ':'
+                                . number_format($price, 2, '.', '');
+                            $keptQtyAtRate[$rateKey] = round(
+                                ($keptQtyAtRate[$rateKey] ?? 0.0) + $qty, 2);
+                            if ($keptQtyAtRate[$rateKey]
+                                > ($existingQtyAtRate[$rateKey] ?? 0.0) + 0.005) {
+                                $fail('Quantity at the existing custom rate cannot be increased by a cashier (already quoted '
+                                    . number_format($existingQtyAtRate[$rateKey] ?? 0.0, 2)
+                                    . ' at Rs. ' . number_format($price, 2)
+                                    . '). Extra quantity must be at the selling price, or an ADMIN must edit this quotation.', 403);
+                            }
                         }
                     }
                     $lineTotal = round($qty * $price, 2);

@@ -48,6 +48,18 @@ class PaintCardsController
         return $id ? (int)$id : null;
     }
 
+    /** Migration 052 void_shift_id probe. */
+    private static function voidShiftColumnExists(PDO $pdo): bool
+    {
+        try {
+            return (bool)$pdo->query(
+                "SHOW COLUMNS FROM paint_card_returns LIKE 'void_shift_id'"
+            )->fetchColumn();
+        } catch (\Throwable $e) {
+            return false;
+        }
+    }
+
     /** Strict Y-m-d date or null (no strtotime rollovers). */
     private static function parseDate(mixed $raw): ?string
     {
@@ -102,11 +114,25 @@ class PaintCardsController
         $pdo = Database::getConnection();
 
         $branchScope = null;
-        if (!$isAdmin) {
+        $rawBranch = $request->query('branch_id');
+        if ($rawBranch !== null && $rawBranch !== '' && $rawBranch !== 'all') {
+            if (!is_scalar($rawBranch)
+                || !preg_match('/^\d+$/', trim((string)$rawBranch))
+                || (int)$rawBranch <= 0) {
+                Response::error('branch_id must be a valid branch id, or all.', 422);
+                return;
+            }
+            if (!$isAdmin && (int)$rawBranch !== (int)$session['branchId']) {
+                Response::error('Forbidden: cashiers can only view their own branch.', 403);
+                return;
+            }
+            $branchScope = (int)$rawBranch;
+        } elseif (!$isAdmin) {
+            if ($rawBranch === 'all') {
+                Response::error('Forbidden: cashiers can only view their own branch.', 403);
+                return;
+            }
             $branchScope = (int)$session['branchId'];
-        } elseif ($request->query('branch_id') !== null && $request->query('branch_id') !== ''
-            && $request->query('branch_id') !== 'all') {
-            $branchScope = (int)$request->query('branch_id');
         }
 
         $supplierId = (int)($request->query('supplier_id', 0));
@@ -187,58 +213,86 @@ class PaintCardsController
         }
         unset($r);
 
-        // Per-supplier claim position (all-time). BIZ-15: a
-        // settlement is capped against the GLOBAL claim, so booking
-        // it in a branch that paid out less used to drive that
-        // branch's claim negative. Settlements are therefore
-        // ALLOCATED to branches FIFO (oldest payout branch first)
-        // for reporting: every branch claim stays >= 0 and the
-        // branch claims sum to the global claim. The settlement row
-        // itself keeps the branch/shift where cash was received.
-        $payoutStmt = $pdo->query(
+        // Per-supplier claim position (all-time, R-19). The old
+        // report ALLOCATED settlements to branches FIFO
+        // (oldest-payout branch first): a synthetic branch claim
+        // that moved when another branch paid out cards and never
+        // matched where claim money was actually received. Branch
+        // rows now use the ACTUAL settlement branch, so a branch
+        // that received more than it paid out shows a negative
+        // branch claim (money received here against another
+        // branch's cards) and branch rows still sum to the global
+        // claim. The supplier filter applies here and to the
+        // monthly summary below, like it does to both lists.
+        $claimSupplierSql = $supplierId > 0 ? ' AND r.supplier_id = ?' : '';
+        $payoutStmt = $pdo->prepare(
             "SELECT r.supplier_id, r.branch_id, s.company, s.name,
                     COUNT(r.id) AS cards_count,
-                    COALESCE(SUM(r.card_amount), 0) AS total_paid_out,
-                    MIN(r.return_date) AS first_payout_date
+                    COALESCE(SUM(r.card_amount), 0) AS total_paid_out
              FROM paint_card_returns r
              JOIN suppliers s ON s.id = r.supplier_id
-             WHERE r.status = 'ACTIVE'
+             WHERE r.status = 'ACTIVE'" . $claimSupplierSql . "
              GROUP BY r.supplier_id, r.branch_id, s.company, s.name"
         );
-        $settledBySupplier = [];
-        foreach ($pdo->query(
-            "SELECT supplier_id, COALESCE(SUM(amount), 0) AS settled
+        $payoutStmt->execute($supplierId > 0 ? [$supplierId] : []);
+        $settledBySupplierBranch = [];
+        $settledStmt = $pdo->prepare(
+            "SELECT supplier_id, branch_id, COALESCE(SUM(amount), 0) AS settled
              FROM paint_card_claim_settlements
-             WHERE status = 'ACTIVE' GROUP BY supplier_id"
-        )->fetchAll(PDO::FETCH_ASSOC) as $row) {
-            $settledBySupplier[(int)$row['supplier_id']] = (float)$row['settled'];
-        }
-        $payoutsBySupplier = [];
-        foreach ($payoutStmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
-            $payoutsBySupplier[(int)$row['supplier_id']][] = $row;
+             WHERE status = 'ACTIVE'"
+            . ($supplierId > 0 ? ' AND supplier_id = ?' : '')
+            . " GROUP BY supplier_id, branch_id"
+        );
+        $settledStmt->execute($supplierId > 0 ? [$supplierId] : []);
+        foreach ($settledStmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $settledBySupplierBranch[(int)$row['supplier_id']][(int)$row['branch_id']]
+                = (float)$row['settled'];
         }
         $claims = [];
-        foreach ($payoutsBySupplier as $supplierId => $branchRows) {
-            usort($branchRows, static fn($a, $b) =>
-                [$a['first_payout_date'], (int)$a['branch_id']]
-                <=> [$b['first_payout_date'], (int)$b['branch_id']]);
-            $settledLeft = $settledBySupplier[$supplierId] ?? 0.0;
-            foreach ($branchRows as $row) {
-                $paidOut = round((float)$row['total_paid_out'], 2);
-                $allocated = round(min($paidOut, max(0.0, $settledLeft)), 2);
-                $settledLeft = round($settledLeft - $allocated, 2);
-                if ($branchScope !== null && (int)$row['branch_id'] !== $branchScope) {
+        $seenClaimKeys = [];
+        foreach ($payoutStmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $sid = (int)$row['supplier_id'];
+            $bid = (int)$row['branch_id'];
+            $seenClaimKeys[$sid . ':' . $bid] = true;
+            if ($branchScope !== null && $bid !== $branchScope) {
+                continue;
+            }
+            $paidOut = round((float)$row['total_paid_out'], 2);
+            $received = round($settledBySupplierBranch[$sid][$bid] ?? 0.0, 2);
+            $claims[] = [
+                'supplier_id' => $sid,
+                'branch_id' => $bid,
+                'company' => $row['company'],
+                'name' => $row['name'],
+                'cards_count' => (int)$row['cards_count'],
+                'total_paid_out' => $paidOut,
+                'claim_received' => $received,
+                'claim_outstanding' => round($paidOut - $received, 2),
+            ];
+        }
+        // Settlement-only branch rows (claim money received in a
+        // branch that paid out no cards for this supplier) are
+        // real activity and must not vanish from the branch view.
+        foreach ($settledBySupplierBranch as $sid => $byBranch) {
+            foreach ($byBranch as $bid => $settled) {
+                if (isset($seenClaimKeys[$sid . ':' . $bid])
+                    || ($branchScope !== null && $bid !== $branchScope)) {
                     continue;
                 }
+                $nameStmt = $pdo->prepare(
+                    'SELECT company, name FROM suppliers WHERE id = ?');
+                $nameStmt->execute([$sid]);
+                $supplierRow = $nameStmt->fetch(PDO::FETCH_ASSOC) ?: [];
+                $received = round((float)$settled, 2);
                 $claims[] = [
-                    'supplier_id' => $supplierId,
-                    'branch_id' => (int)$row['branch_id'],
-                    'company' => $row['company'],
-                    'name' => $row['name'],
-                    'cards_count' => (int)$row['cards_count'],
-                    'total_paid_out' => $paidOut,
-                    'claim_received' => $allocated,
-                    'claim_outstanding' => round($paidOut - $allocated, 2),
+                    'supplier_id' => $sid,
+                    'branch_id' => $bid,
+                    'company' => $supplierRow['company'] ?? null,
+                    'name' => $supplierRow['name'] ?? null,
+                    'cards_count' => 0,
+                    'total_paid_out' => 0.0,
+                    'claim_received' => $received,
+                    'claim_outstanding' => round(-$received, 2),
                 ];
             }
         }
@@ -270,6 +324,10 @@ class PaintCardsController
         if ($branchScope !== null) {
             $monthBranch = ' AND branch_id = :branch_scope';
             $monthBindings[':branch_scope'] = $branchScope;
+        }
+        if ($supplierId > 0) {
+            $monthBranch .= ' AND supplier_id = :supplier_id';
+            $monthBindings[':supplier_id'] = $supplierId;
         }
         $monthReturnsStmt = $pdo->prepare(
             "SELECT COUNT(*) AS cards, COALESCE(SUM(card_amount), 0) AS paid_out
@@ -358,7 +416,12 @@ class PaintCardsController
                 'paid_out' => (float)$monthReturns['paid_out'],
                 'claim_received' => $monthReceived,
                 'claim_outstanding' => round($totalOutstanding, 2),
-                'claim_basis' => 'Settlements are allocated to branches oldest-payout-first, so a branch claim never goes negative; the global claim is payouts minus active settlements.',
+                'claim_basis' => 'Branch claim uses the actual settlement branch: payouts in the branch minus claim money received in the branch (negative means claim money was received here against cards paid out in another branch). Branch rows sum to the global claim. Monthly figures and claims honour the branch and supplier filters; status/search apply to the lists only.',
+                'summary_filters_applied' => [
+                    'branch_id' => $branchScope,
+                    'supplier_id' => $supplierId > 0 ? $supplierId : null,
+                    'month' => $month,
+                ],
             ],
         ]);
     }
@@ -603,15 +666,27 @@ class PaintCardsController
                 return;
             }
 
+            // R-24 correcting entry, as in HawalaController.
+            $voidShiftId = null;
             if (!empty($row['shift_id'])) {
                 $shiftStmt = $pdo->prepare(
                     "SELECT status FROM cash_drawer_shifts WHERE id = ? FOR UPDATE"
                 );
                 $shiftStmt->execute([(int)$row['shift_id']]);
-                if ($shiftStmt->fetchColumn() !== 'OPEN') {
+                if ($shiftStmt->fetchColumn() === 'OPEN') {
+                    $voidShiftId = (int)$row['shift_id'];
+                } elseif (!self::voidShiftColumnExists($pdo)) {
                     Database::rollBack();
-                    Response::error('This card was paid from a closed drawer shift; its Z-report cannot be rewritten. Record a correcting entry instead of voiding.', 409);
+                    Response::error('This card was paid from a closed drawer shift; its Z-report cannot be rewritten. Run migration 052, then void again: the void will record a correcting cash-in entry in your current open shift.', 409);
                     return;
+                } else {
+                    $voidShiftId = self::lockOpenShift(
+                        $pdo, (int)$session['userId'], (int)$row['branch_id']);
+                    if ($voidShiftId === null) {
+                        Database::rollBack();
+                        Response::error('This card was paid from a closed drawer shift. Open your drawer shift in that branch first: voiding will record the correcting cash-in entry there and leave the closed Z-report unchanged.', 409);
+                        return;
+                    }
                 }
             }
 
@@ -624,11 +699,20 @@ class PaintCardsController
                 return;
             }
 
-            $pdo->prepare(
-                "UPDATE paint_card_returns
-                 SET status = 'VOID', void_reason = ?, voided_by = ?, voided_at = NOW()
-                 WHERE id = ?"
-            )->execute([$reason, (int)$session['userId'], $id]);
+            if (self::voidShiftColumnExists($pdo)) {
+                $pdo->prepare(
+                    "UPDATE paint_card_returns
+                     SET status = 'VOID', void_reason = ?, voided_by = ?,
+                         voided_at = NOW(), void_shift_id = ?
+                     WHERE id = ?"
+                )->execute([$reason, (int)$session['userId'], $voidShiftId, $id]);
+            } else {
+                $pdo->prepare(
+                    "UPDATE paint_card_returns
+                     SET status = 'VOID', void_reason = ?, voided_by = ?, voided_at = NOW()
+                     WHERE id = ?"
+                )->execute([$reason, (int)$session['userId'], $id]);
+            }
 
             Auth::logAudit(
                 (int)$session['userId'],
@@ -646,7 +730,14 @@ class PaintCardsController
             throw $e;
         }
 
-        Response::success(['id' => $id, 'status' => 'VOID'], 'Card return voided. Drawer cash and company claim are reversed.');
+        Response::success(
+            ['id' => $id, 'status' => 'VOID',
+             'void_shift_id' => $voidShiftId ?? null,
+             'correcting_entry' => ($voidShiftId ?? null) !== null
+                 && !empty($row['shift_id'])
+                 && $voidShiftId !== (int)$row['shift_id']],
+            'Card return voided. Drawer cash and company claim are reversed.'
+        );
     }
 
     /**
@@ -720,6 +811,14 @@ class PaintCardsController
         }
         if ($method === null) {
             Response::error('Method must be Cash, Bank, or Adjusted in Purchase Bill.', 422);
+            return;
+        }
+        // R-08: Bank / Adjusted settlements move no drawer cash a
+        // cashier can verify, and Adjusted also reduces the
+        // supplier payable — ADMIN-only. A cashier records only
+        // Cash claim money received into their open shift.
+        if (!$isAdmin && $method !== 'Cash') {
+            Response::error('Bank aur Adjusted in Purchase Bill settlement sirf ADMIN record kar sakta hai. Cashier sirf Cash claim receipt apni open shift mein record karega. (Bank and Adjusted in Purchase Bill claim settlements are ADMIN-only; a cashier can only record Cash received into the open drawer shift.)', 403);
             return;
         }
         if ($method === 'Adjusted in Purchase Bill'

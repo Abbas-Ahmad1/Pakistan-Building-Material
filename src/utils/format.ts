@@ -14,6 +14,31 @@ export const formatMoney = (amount: unknown): string => {
 export const formatRs = (amount: unknown): string => `Rs. ${formatMoney(amount)}`;
 
 /**
+ * Shop calendar date (Asia/Karachi) as YYYY-MM-DD, independent of the
+ * device timezone (R-11): the backend dates every bill/expense/report
+ * in Asia/Karachi, so a device set to another timezone must not
+ * default a form or filter to its own local "today".
+ */
+export const karachiToday = (now: Date = new Date()): string => {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Karachi',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(now);
+  const get = (type: string) => parts.find((p) => p.type === type)?.value ?? '';
+  return `${get('year')}-${get('month')}-${get('day')}`;
+};
+
+/** Karachi today shifted by whole days (e.g. quotation validity +15). */
+export const karachiDatePlus = (days: number, now: Date = new Date()): string => {
+  const [y, m, d] = karachiToday(now).split('-').map(Number);
+  const shifted = new Date(Date.UTC(y, m - 1, d + days));
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${shifted.getUTCFullYear()}-${pad(shifted.getUTCMonth() + 1)}-${pad(shifted.getUTCDate())}`;
+};
+
+/**
  * Normalise a Pakistani mobile to the international digits WhatsApp
  * expects (92xxxxxxxxxx, no + / 00 / leading 0):
  *   0300-1234567, +92 300 1234567, 0092 300 1234567, 923001234567

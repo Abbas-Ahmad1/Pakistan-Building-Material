@@ -98,7 +98,7 @@ const QuantityInput: React.FC<{
       <input
         type="number"
         inputMode="decimal"
-        step="0.001"
+        step="0.01"
         min="0"
         aria-label={ariaLabel}
         aria-invalid={!!qtyError}

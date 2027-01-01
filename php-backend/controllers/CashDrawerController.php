@@ -218,6 +218,8 @@ class CashDrawerController
                 'loading_fee_cash_out_amount' => $metrics['loading_fee_cash_out_amount'],
                 'general_udhaar_cash_out_amount' => $metrics['general_udhaar_cash_out_amount'],
                 'general_udhaar_cash_in_amount' => $metrics['general_udhaar_cash_in_amount'],
+                'correction_cash_in_amount' => $metrics['correction_cash_in_amount'] ?? 0,
+                'correction_cash_out_amount' => $metrics['correction_cash_out_amount'] ?? 0,
                 'expected_closing_cash'  => $expectedCash,
                 'expenses_list'          => $expenses,
             ],
@@ -658,6 +660,20 @@ class CashDrawerController
             // Cents-exact difference (L-18).
             $difference = ($actualCents - (int)round($expectedCash * 100)) / 100;
 
+            // R-06: store the FULL metrics snapshot at close
+            // (migration 052) so a closed Z-report reprint reads
+            // every term as closed, never a mix of stored totals
+            // and live-recomputed terms. Probed so code-first
+            // deployment still closes shifts before 052 runs.
+            $hasSnapshotColumn = false;
+            try {
+                $hasSnapshotColumn = (bool)$pdo->query(
+                    "SHOW COLUMNS FROM cash_drawer_shifts LIKE 'z_metrics_snapshot'"
+                )->fetchColumn();
+            } catch (\Throwable $e) {
+                $hasSnapshotColumn = false;
+            }
+            $snapshotSql = $hasSnapshotColumn ? ', z_metrics_snapshot = ?' : '';
             $update = $pdo->prepare("
                 UPDATE cash_drawer_shifts SET
                     closed_at = NOW(),
@@ -670,15 +686,20 @@ class CashDrawerController
                     expected_closing_cash = ?,
                     actual_closing_cash = ?,
                     cash_difference = ?,
-                    closing_notes = ?
+                    closing_notes = ?{$snapshotSql}
                 WHERE id = ?
             ");
 
-            $update->execute([
+            $updateParams = [
                 $finalCashSales, $finalOtherSales, self::addMoney($finalCashSales, $finalOtherSales),
                 $finalRefunds, $finalExpenses, $expectedCash, $actualClosingCash,
-                $difference, $closingNotes ?: null, $shiftId
-            ]);
+                $difference, $closingNotes ?: null,
+            ];
+            if ($hasSnapshotColumn) {
+                $updateParams[] = json_encode($metrics);
+            }
+            $updateParams[] = $shiftId;
+            $update->execute($updateParams);
 
             Auth::logAudit(
                 $session['userId'],
@@ -716,6 +737,8 @@ class CashDrawerController
                 'loading_fee_cash_out_amount' => $metrics['loading_fee_cash_out_amount'],
                 'general_udhaar_cash_out_amount' => $metrics['general_udhaar_cash_out_amount'],
                 'general_udhaar_cash_in_amount' => $metrics['general_udhaar_cash_in_amount'],
+                'correction_cash_in_amount' => $metrics['correction_cash_in_amount'] ?? 0,
+                'correction_cash_out_amount' => $metrics['correction_cash_out_amount'] ?? 0,
                 'expected_closing_cash' => $expectedCash,
                 'actual_closing_cash'   => $actualClosingCash,
                 'cash_difference'       => $difference,
@@ -845,6 +868,32 @@ class CashDrawerController
             return;
         }
         $metrics = self::drawerCashMetrics($pdo, $id);
+        $isClosed = (($shift['status'] ?? '') === 'CLOSED');
+        // R-06: a CLOSED shift's terms come from the snapshot
+        // stored at close (migration 052), so the slip foots to
+        // the stored expected cash forever. Legacy closed shifts
+        // (no snapshot) fall back to live terms but are flagged:
+        // later reversals may have moved them, and the stored
+        // expected/actual/difference remain the authority.
+        $snapshot = null;
+        if ($isClosed && !empty($shift['z_metrics_snapshot'])) {
+            $decoded = is_string($shift['z_metrics_snapshot'])
+                ? json_decode($shift['z_metrics_snapshot'], true)
+                : $shift['z_metrics_snapshot'];
+            if (is_array($decoded)) {
+                $snapshot = $decoded;
+            }
+        }
+        $shift['z_snapshot_complete'] = !$isClosed || $snapshot !== null;
+        $shift['z_terms_basis'] = !$isClosed
+            ? 'LIVE_OPEN_SHIFT'
+            : ($snapshot !== null ? 'STORED_AT_CLOSE' : 'LEGACY_LIVE_TERMS_STORED_TOTALS_AUTHORITATIVE');
+        if ($isClosed && $snapshot === null) {
+            $shift['live_expected_closing_cash'] = self::expectedCash(
+                (float)$shift['opening_balance'], $metrics);
+        }
+        unset($shift['z_metrics_snapshot']);
+        $termSource = $snapshot ?? $metrics;
         // M-12: every expected-cash term is returned so the
         // Z-report slip arithmetic reconciles exactly.
         foreach (['customer_cash_payments_amount', 'reversal_cash_out_amount',
@@ -854,10 +903,11 @@ class CashDrawerController
                   'paint_card_reversal_cash_out_amount', 'hawala_cash_out_amount',
                   'hawala_client_cash_in_amount', 'hawala_reversal_cash_out_amount',
                   'loading_fee_cash_out_amount', 'general_udhaar_cash_out_amount',
-                  'general_udhaar_cash_in_amount'] as $term) {
-            $shift[$term] = $metrics[$term];
+                  'general_udhaar_cash_in_amount',
+                  'correction_cash_in_amount', 'correction_cash_out_amount'] as $term) {
+            $shift[$term] = isset($termSource[$term]) ? (float)$termSource[$term] : 0.0;
         }
-        if (($shift['status'] ?? '') === 'CLOSED') {
+        if ($isClosed) {
             // M-13: a closed shift returns its stored snapshot —
             // expected/actual/difference and the stored sales/
             // refund/expense totals as closed, never recomputed

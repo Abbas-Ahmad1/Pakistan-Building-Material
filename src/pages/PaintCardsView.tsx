@@ -11,6 +11,7 @@ import {
 import { apiRequest } from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import { idempotencyKeyFor, IdempotencyRef } from '../utils/idempotency';
+import { karachiToday } from '../utils/format';
 
 // Paint Card Claims: prize cards from paint cans. The shop pays the
 // painter/customer cash from the drawer and claims it back from the
@@ -63,8 +64,9 @@ interface Settlement {
 }
 
 const rs = (n: number) => `Rs. ${Number(n || 0).toLocaleString()}`;
-const todayLocal = () => new Date().toLocaleDateString('en-CA');
-const currentMonth = () => todayLocal().slice(0, 7);
+// R-11: shop date is Asia/Karachi, not the device timezone.
+const todayKarachi = karachiToday;
+const currentMonth = () => todayKarachi().slice(0, 7);
 
 export const PaintCardsView: React.FC = () => {
   const { user } = useAuth();
@@ -121,7 +123,7 @@ export const PaintCardsView: React.FC = () => {
     supplier_id: '',
     amount: '',
     method: 'Cash',
-    settlement_date: todayLocal(),
+    settlement_date: todayKarachi(),
     bill_reference: '',
     note: '',
   });
@@ -253,7 +255,7 @@ export const PaintCardsView: React.FC = () => {
       card_number: returnForm.card_number.trim() || undefined,
       paid_to_name: returnForm.paid_to_name.trim(),
       paid_to_mobile: returnForm.paid_to_mobile.trim(),
-      return_date: todayLocal(),
+      return_date: todayKarachi(),
     };
 
     setIsSavingReturn(true);
@@ -332,7 +334,7 @@ export const PaintCardsView: React.FC = () => {
       if (res.success) {
         settleIdempotencyRef.current = null;
         setShowSettleModal(false);
-        setSettleForm({ supplier_id: '', amount: '', method: 'Cash', settlement_date: todayLocal(), bill_reference: '', note: '' });
+        setSettleForm({ supplier_id: '', amount: '', method: 'Cash', settlement_date: todayKarachi(), bill_reference: '', note: '' });
         setSuccessMessage(res.message || 'Claim receipt recorded.');
         fetchData(true);
       } else {
@@ -940,7 +942,7 @@ export const PaintCardsView: React.FC = () => {
                 <input
                   id="paint-settle-date"
                   type="date"
-                  max={todayLocal()}
+                  max={todayKarachi()}
                   value={settleForm.settlement_date}
                   onChange={(e) => { setSettleForm({ ...settleForm, settlement_date: e.target.value }); setSettleError(null); }}
                   className={inputClass}

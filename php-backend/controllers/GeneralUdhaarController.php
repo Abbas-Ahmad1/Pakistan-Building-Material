@@ -44,6 +44,47 @@ class GeneralUdhaarController
         return $id ? (int)$id : null;
     }
 
+    /** Migration 052 void_shift_id probe. */
+    private static function voidShiftColumnExists(PDO $pdo, string $table): bool
+    {
+        try {
+            return (bool)$pdo->query(
+                "SHOW COLUMNS FROM {$table} LIKE 'void_shift_id'"
+            )->fetchColumn();
+        } catch (\Throwable $e) {
+            return false;
+        }
+    }
+
+    /**
+     * R-24: resolve the shift that takes a void's correcting
+     * cash. Original shift still OPEN (or no shift): that shift
+     * (same-shift net). Closed: the ADMIN's current OPEN shift
+     * in the branch. Returns [ok, voidShiftId, errorMessage].
+     */
+    private static function resolveVoidShift(
+        PDO $pdo, array $session, array $row, string $table, string $what
+    ): array {
+        $shiftId = !empty($row['shift_id']) ? (int)$row['shift_id'] : null;
+        if ($shiftId === null) {
+            return [true, null, null];
+        }
+        if (self::shiftStillOpen($pdo, $shiftId)) {
+            return [true, $shiftId, null];
+        }
+        if (!self::voidShiftColumnExists($pdo, $table)) {
+            return [false, null,
+                "This {$what} was recorded in a closed drawer shift; its Z-report cannot be rewritten. Run migration 052, then void again: the void will record a correcting entry in your current open shift."];
+        }
+        $voidShiftId = self::lockOpenShift(
+            $pdo, (int)$session['userId'], (int)$row['branch_id']);
+        if ($voidShiftId === null) {
+            return [false, null,
+                "This {$what} was recorded in a closed drawer shift. Open your drawer shift in that branch first: voiding will record the correcting entry there and leave the closed Z-report unchanged."];
+        }
+        return [true, $voidShiftId, null];
+    }
+
     private static function shiftStillOpen(PDO $pdo, ?int $shiftId): bool
     {
         if (!$shiftId) {
@@ -630,17 +671,28 @@ class GeneralUdhaarController
                 Response::error('Repayments are recorded on this udhaar. Void the repayments first, then void the udhaar.', 409);
                 return;
             }
-            if (!self::shiftStillOpen($pdo, $row['shift_id'] !== null ? (int)$row['shift_id'] : null)) {
+            [$voidOk, $voidShiftId, $voidError] = self::resolveVoidShift(
+                $pdo, $session, $row, 'general_loans', 'udhaar');
+            if (!$voidOk) {
                 Database::rollBack();
-                Response::error('This udhaar was given from a closed drawer shift; its Z-report cannot be rewritten. Record a correcting entry instead of voiding.', 409);
+                Response::error($voidError, 409);
                 return;
             }
 
-            $pdo->prepare(
-                "UPDATE general_loans
-                 SET status = 'VOID', void_reason = ?, voided_by = ?, voided_at = NOW()
-                 WHERE id = ?"
-            )->execute([$reason, (int)$session['userId'], $id]);
+            if (self::voidShiftColumnExists($pdo, 'general_loans')) {
+                $pdo->prepare(
+                    "UPDATE general_loans
+                     SET status = 'VOID', void_reason = ?, voided_by = ?,
+                         voided_at = NOW(), void_shift_id = ?
+                     WHERE id = ?"
+                )->execute([$reason, (int)$session['userId'], $voidShiftId, $id]);
+            } else {
+                $pdo->prepare(
+                    "UPDATE general_loans
+                     SET status = 'VOID', void_reason = ?, voided_by = ?, voided_at = NOW()
+                     WHERE id = ?"
+                )->execute([$reason, (int)$session['userId'], $id]);
+            }
 
             Auth::logAudit(
                 (int)$session['userId'],
@@ -658,7 +710,14 @@ class GeneralUdhaarController
             throw $e;
         }
 
-        Response::success(['id' => $id, 'status' => 'VOID'], 'Udhaar voided. Drawer cash is restored.');
+        Response::success(
+            ['id' => $id, 'status' => 'VOID',
+             'void_shift_id' => $voidShiftId ?? null,
+             'correcting_entry' => ($voidShiftId ?? null) !== null
+                 && !empty($row['shift_id'])
+                 && $voidShiftId !== (int)$row['shift_id']],
+            'Udhaar voided. Drawer cash is restored.'
+        );
     }
 
     /**
@@ -700,9 +759,11 @@ class GeneralUdhaarController
                 Response::error('This repayment is already void.', 409);
                 return;
             }
-            if (!self::shiftStillOpen($pdo, $row['shift_id'] !== null ? (int)$row['shift_id'] : null)) {
+            [$voidOk, $voidShiftId, $voidError] = self::resolveVoidShift(
+                $pdo, $session, $row, 'general_loan_repayments', 'repayment');
+            if (!$voidOk) {
                 Database::rollBack();
-                Response::error('This repayment was received in a closed drawer shift; its Z-report cannot be rewritten. Record a correcting entry instead of voiding.', 409);
+                Response::error($voidError, 409);
                 return;
             }
 
@@ -710,11 +771,20 @@ class GeneralUdhaarController
             $loanStmt->execute([(int)$row['loan_id']]);
             $loan = $loanStmt->fetch(PDO::FETCH_ASSOC);
 
-            $pdo->prepare(
-                "UPDATE general_loan_repayments
-                 SET status = 'VOID', void_reason = ?, voided_by = ?, voided_at = NOW()
-                 WHERE id = ?"
-            )->execute([$reason, (int)$session['userId'], $id]);
+            if (self::voidShiftColumnExists($pdo, 'general_loan_repayments')) {
+                $pdo->prepare(
+                    "UPDATE general_loan_repayments
+                     SET status = 'VOID', void_reason = ?, voided_by = ?,
+                         voided_at = NOW(), void_shift_id = ?
+                     WHERE id = ?"
+                )->execute([$reason, (int)$session['userId'], $voidShiftId, $id]);
+            } else {
+                $pdo->prepare(
+                    "UPDATE general_loan_repayments
+                     SET status = 'VOID', void_reason = ?, voided_by = ?, voided_at = NOW()
+                     WHERE id = ?"
+                )->execute([$reason, (int)$session['userId'], $id]);
+            }
 
             $loanStatus = $loan['status'] ?? 'ACTIVE';
             if ($loan && $loan['status'] === 'CLEARED') {
@@ -740,7 +810,11 @@ class GeneralUdhaarController
         }
 
         Response::success(
-            ['id' => $id, 'status' => 'VOID', 'loan_status' => $loanStatus],
+            ['id' => $id, 'status' => 'VOID', 'loan_status' => $loanStatus,
+             'void_shift_id' => $voidShiftId ?? null,
+             'correcting_entry' => ($voidShiftId ?? null) !== null
+                 && !empty($row['shift_id'])
+                 && $voidShiftId !== (int)$row['shift_id']],
             'Repayment voided. Drawer cash and udhaar balance are restored.'
         );
     }

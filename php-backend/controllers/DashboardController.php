@@ -23,21 +23,30 @@ class DashboardController
         $range = (string)$request->query('range', '7days');
         // Branch scope (Stage E): cashier always own branch; ADMIN all
         // branches or ?branch_id= filter.
+        // R-10: branch_id is validated, never cast ('2abc' used
+        // to scope to branch 2, 'abc' to branch 0 / empty cards).
         $scopeBranchId = null;
-        if ($isCashier) {
-            $requestedBranch = $request->query('branch_id');
-            if ($requestedBranch !== null && $requestedBranch !== '' && $requestedBranch !== 'all'
+        $requestedBranch = $request->query('branch_id');
+        if ($requestedBranch !== null && $requestedBranch !== ''
+            && $requestedBranch !== 'all') {
+            if (!is_scalar($requestedBranch)
+                || !preg_match('/^\d+$/', trim((string)$requestedBranch))
+                || (int)$requestedBranch <= 0) {
+                Response::error('branch_id must be a valid branch id, or all.', 422);
+                return;
+            }
+            if ($isCashier
                 && (int)$requestedBranch !== (int)$session['branchId']) {
                 Response::error('Forbidden: cashiers can only view their own branch.', 403);
                 return;
             }
+            $scopeBranchId = (int)$requestedBranch;
+        } elseif ($isCashier) {
             if ($requestedBranch === 'all') {
                 Response::error('Forbidden: cashiers can only view their own branch.', 403);
                 return;
             }
             $scopeBranchId = (int)$session['branchId'];
-        } elseif ($request->query('branch_id') && $request->query('branch_id') !== 'all') {
-            $scopeBranchId = (int)$request->query('branch_id');
         }
 
         $pdo = Database::getConnection();
@@ -165,6 +174,27 @@ class DashboardController
                 )->fetchColumn() > 0;
                 $orderCashOnly = $orderMethodColumn
                     ? "AND COALESCE(o.payment_method, 'CASH') = 'CASH'" : '';
+                // R-05: untick legs (migration 052) keep the
+                // original payout on its paid day and subtract on
+                // the untick day, instead of erasing history.
+                $unpayTable = (int)$pdo->query(
+                    "SELECT COUNT(*) FROM information_schema.TABLES
+                     WHERE TABLE_SCHEMA = DATABASE()
+                       AND TABLE_NAME = 'hawala_receiver_unpay_events'"
+                )->fetchColumn() > 0;
+                $unpayCashOnly = $orderMethodColumn
+                    ? "AND payment_method = 'CASH'" : '';
+                $unpayLegs = $unpayTable ? "
+                        UNION ALL
+                        SELECT branch_id, amount AS net
+                        FROM hawala_receiver_unpay_events
+                        WHERE DATE(original_paid_at) = CURDATE()
+                          {$unpayCashOnly}
+                        UNION ALL
+                        SELECT branch_id, -amount AS net
+                        FROM hawala_receiver_unpay_events
+                        WHERE DATE(unpaid_at) = CURDATE()
+                          {$unpayCashOnly}" : '';
                 // Payouts today = CASH order receivers PAID today
                 // (paid_at; untick/unpay erases paid_at so a
                 // same-day untick nets to zero) + direct payments
@@ -192,6 +222,7 @@ class DashboardController
                         WHERE status = 'VOID' AND voided_at IS NOT NULL
                           AND DATE(voided_at) = CURDATE()
                           AND payment_date < CURDATE()
+                        {$unpayLegs}
                      ) p GROUP BY branch_id"
                 );
                 foreach ($paidStmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
@@ -350,7 +381,9 @@ class DashboardController
                 COALESCE(SUM(COALESCE(net_total, grand_total) - COALESCE(loading_fee, 0)), 0) as sales,
                 COALESCE(SUM(gross_profit - COALESCE(loading_fee, 0)), 0) as profit
             FROM sales
-            WHERE sale_date >= DATE_SUB(NOW(), INTERVAL :days DAY) AND status = 'COMPLETED'
+            WHERE sale_date >= DATE_SUB(CURDATE(), INTERVAL :days DAY)
+              AND sale_date < CURDATE() + INTERVAL 1 DAY
+              AND status = 'COMPLETED'
         ";
         $trendBindings = [':days' => $daysCount];
         if ($scopeBranchId !== null) {
@@ -372,11 +405,11 @@ class DashboardController
                 SELECT day, COALESCE(SUM(expenses), 0) as expenses FROM (
                     SELECT DATE(expense_date) as day, amount as expenses
                     FROM expenses
-                    WHERE expense_date >= DATE_SUB(NOW(), INTERVAL :days DAY){$expBranchSql}
+                    WHERE expense_date >= DATE_SUB(CURDATE(), INTERVAL :days DAY) AND expense_date < CURDATE() + INTERVAL 1 DAY{$expBranchSql}
                     UNION ALL
                     SELECT DATE(voided_at) as day, -amount as expenses
                     FROM expenses
-                    WHERE status = 'VOID' AND voided_at >= DATE_SUB(NOW(), INTERVAL :days2 DAY){$expBranchSql2}
+                    WHERE status = 'VOID' AND voided_at >= DATE_SUB(CURDATE(), INTERVAL :days2 DAY) AND voided_at < CURDATE() + INTERVAL 1 DAY{$expBranchSql2}
                 ) signed_expenses GROUP BY day";
             $rawExpBindings = [':days' => $daysCount, ':days2' => $daysCount];
             if ($scopeBranchId !== null) {
@@ -388,7 +421,7 @@ class DashboardController
                 SELECT DATE(expense_date) as day,
                        COALESCE(SUM(amount), 0) as expenses
                 FROM expenses
-                WHERE expense_date >= DATE_SUB(NOW(), INTERVAL :days DAY){$expBranchSql}
+                WHERE expense_date >= DATE_SUB(CURDATE(), INTERVAL :days DAY) AND expense_date < CURDATE() + INTERVAL 1 DAY{$expBranchSql}
                 GROUP BY DATE(expense_date)";
             $rawExpBindings = [':days' => $daysCount];
             if ($scopeBranchId !== null) {
@@ -501,12 +534,12 @@ class DashboardController
                             AND ((expense_date >= CURDATE() AND expense_date < CURDATE() + INTERVAL 1 DAY)
                               OR (status = 'VOID' AND voided_at >= CURDATE() AND voided_at < CURDATE() + INTERVAL 1 DAY))), 0) AS today_expenses,
                 COALESCE((SELECT SUM(COALESCE(net_total, grand_total) - COALESCE(loading_fee, 0)) FROM sales
-                          WHERE branch_id = b.id AND sale_date >= DATE_FORMAT(CURDATE(), '%Y-%m-01') AND status = 'COMPLETED'), 0) AS month_sales,
-                COALESCE((SELECT SUM(CASE WHEN expense_date >= DATE_FORMAT(CURDATE(), '%Y-%m-01') THEN amount ELSE 0 END
-                                     - CASE WHEN status = 'VOID' AND voided_at >= DATE_FORMAT(CURDATE(), '%Y-%m-01') THEN amount ELSE 0 END)
+                          WHERE branch_id = b.id AND sale_date >= DATE_FORMAT(CURDATE(), '%Y-%m-01') AND sale_date < CURDATE() + INTERVAL 1 DAY AND status = 'COMPLETED'), 0) AS month_sales,
+                COALESCE((SELECT SUM(CASE WHEN expense_date >= DATE_FORMAT(CURDATE(), '%Y-%m-01') AND expense_date < CURDATE() + INTERVAL 1 DAY THEN amount ELSE 0 END
+                                     - CASE WHEN status = 'VOID' AND voided_at >= DATE_FORMAT(CURDATE(), '%Y-%m-01') AND voided_at < CURDATE() + INTERVAL 1 DAY THEN amount ELSE 0 END)
                           FROM expenses WHERE branch_id = b.id
-                            AND (expense_date >= DATE_FORMAT(CURDATE(), '%Y-%m-01')
-                              OR (status = 'VOID' AND voided_at >= DATE_FORMAT(CURDATE(), '%Y-%m-01')))), 0) AS month_expenses
+                            AND ((expense_date >= DATE_FORMAT(CURDATE(), '%Y-%m-01') AND expense_date < CURDATE() + INTERVAL 1 DAY)
+                              OR (status = 'VOID' AND voided_at >= DATE_FORMAT(CURDATE(), '%Y-%m-01') AND voided_at < CURDATE() + INTERVAL 1 DAY))), 0) AS month_expenses
             FROM branches b
             " . ($scopeBranchId !== null ? "WHERE b.id = :scope_branch" : "") . "
             ORDER BY b.id ASC
@@ -538,6 +571,99 @@ class DashboardController
                 'month_sales' => (float)$b['month_sales'],
                 'month_expenses' => (float)$b['month_expenses'],
             ];
+        }
+
+        // R-10: legacy NULL-branch sales/expenses count in the
+        // all-branches cards but belonged to no breakdown row, so
+        // rows never summed to the cards. Surface them as an
+        // explicit Unassigned row (ADMIN all-branches only; a
+        // scoped/cashier view excludes NULL-branch rows already).
+        if ($scopeBranchId === null && !$isCashier) {
+            $nullStmt = $pdo->query("
+                SELECT
+                    COALESCE((SELECT SUM(COALESCE(net_total, grand_total) - COALESCE(loading_fee, 0)) FROM sales
+                              WHERE branch_id IS NULL AND sale_date >= CURDATE() AND sale_date < CURDATE() + INTERVAL 1 DAY AND status = 'COMPLETED'), 0) AS today_sales,
+                    COALESCE((SELECT SUM(CASE WHEN expense_date >= CURDATE() AND expense_date < CURDATE() + INTERVAL 1 DAY THEN amount ELSE 0 END
+                                         - CASE WHEN status = 'VOID' AND voided_at >= CURDATE() AND voided_at < CURDATE() + INTERVAL 1 DAY THEN amount ELSE 0 END)
+                              FROM expenses WHERE branch_id IS NULL
+                                AND ((expense_date >= CURDATE() AND expense_date < CURDATE() + INTERVAL 1 DAY)
+                                  OR (status = 'VOID' AND voided_at >= CURDATE() AND voided_at < CURDATE() + INTERVAL 1 DAY))), 0) AS today_expenses,
+                    COALESCE((SELECT SUM(COALESCE(net_total, grand_total) - COALESCE(loading_fee, 0)) FROM sales
+                              WHERE branch_id IS NULL AND sale_date >= DATE_FORMAT(CURDATE(), '%Y-%m-01') AND sale_date < CURDATE() + INTERVAL 1 DAY AND status = 'COMPLETED'), 0) AS month_sales,
+                    COALESCE((SELECT SUM(CASE WHEN expense_date >= DATE_FORMAT(CURDATE(), '%Y-%m-01') AND expense_date < CURDATE() + INTERVAL 1 DAY THEN amount ELSE 0 END
+                                         - CASE WHEN status = 'VOID' AND voided_at >= DATE_FORMAT(CURDATE(), '%Y-%m-01') AND voided_at < CURDATE() + INTERVAL 1 DAY THEN amount ELSE 0 END)
+                              FROM expenses WHERE branch_id IS NULL
+                                AND ((expense_date >= DATE_FORMAT(CURDATE(), '%Y-%m-01') AND expense_date < CURDATE() + INTERVAL 1 DAY)
+                                  OR (status = 'VOID' AND voided_at >= DATE_FORMAT(CURDATE(), '%Y-%m-01') AND voided_at < CURDATE() + INTERVAL 1 DAY))), 0) AS month_expenses
+            ");
+            $nullRow = $nullStmt->fetch(PDO::FETCH_ASSOC) ?: [];
+            $nullTodaySales = round(
+                (float)($nullRow['today_sales'] ?? 0)
+                - ($udhaarGivenByBranch[0] ?? 0.0)
+                + ($udhaarRepaidByBranch[0] ?? 0.0)
+                - ($hawalaPaidByBranch[0] ?? 0.0)
+                + ($hawalaFundsByBranch[0] ?? 0.0), 2);
+            if (abs($nullTodaySales) > 0.004
+                || abs((float)($nullRow['today_expenses'] ?? 0)) > 0.004
+                || abs((float)($nullRow['month_sales'] ?? 0)) > 0.004
+                || abs((float)($nullRow['month_expenses'] ?? 0)) > 0.004) {
+                $branchBreakdown[] = [
+                    'branch_id' => null,
+                    'branch_name' => 'Unassigned (no branch)',
+                    'branch_code' => null,
+                    'today_sales' => $nullTodaySales,
+                    'today_expenses' => (float)($nullRow['today_expenses'] ?? 0),
+                    'month_sales' => (float)($nullRow['month_sales'] ?? 0),
+                    'month_expenses' => (float)($nullRow['month_expenses'] ?? 0),
+                ];
+            }
+        }
+
+        // R-04 memo (ADMIN only): Riyal profit sold today, from
+        // the locked sale snapshots (migration 049), event-dated
+        // with void reversal. Reporting only: Riyal sale cash is
+        // NOT wired into Today's Sales or the drawer (owner
+        // decision still open), so this never moves the cards.
+        $riyalProfitToday = null;
+        $riyalSoldRsToday = null;
+        if (!$isCashier) {
+            try {
+                $riyalReady = (bool)$pdo->query(
+                    "SHOW COLUMNS FROM riyal_transactions LIKE 'profit_rs_snapshot'"
+                )->fetchColumn();
+                if ($riyalReady) {
+                    $riyalBranchSql = $scopeBranchId !== null
+                        ? ' AND branch_id = :branch_id' : '';
+                    $riyalBranchSql2 = $scopeBranchId !== null
+                        ? ' AND branch_id = :branch_id2' : '';
+                    $riyalStmt = $pdo->prepare(
+                        "SELECT COALESCE(SUM(profit), 0) AS profit,
+                                COALESCE(SUM(sold_rs), 0) AS sold_rs FROM (
+                            SELECT profit_rs_snapshot AS profit, rs_amount AS sold_rs
+                            FROM riyal_transactions
+                            WHERE type = 'SOLD' AND txn_date = CURDATE()
+                              AND (status = 'ACTIVE' OR voided_at IS NULL
+                                   OR DATE(voided_at) > CURDATE()){$riyalBranchSql}
+                            UNION ALL
+                            SELECT -profit_rs_snapshot, -rs_amount
+                            FROM riyal_transactions
+                            WHERE type = 'SOLD' AND status = 'VOID'
+                              AND voided_at IS NOT NULL
+                              AND DATE(voided_at) = CURDATE()
+                              AND txn_date < CURDATE(){$riyalBranchSql2}
+                         ) r"
+                    );
+                    $riyalStmt->execute($scopeBranchId !== null
+                        ? [':branch_id' => $scopeBranchId,
+                           ':branch_id2' => $scopeBranchId] : []);
+                    $riyalRow = $riyalStmt->fetch(PDO::FETCH_ASSOC) ?: [];
+                    $riyalProfitToday = round((float)($riyalRow['profit'] ?? 0), 2);
+                    $riyalSoldRsToday = round((float)($riyalRow['sold_rs'] ?? 0), 2);
+                }
+            } catch (\Throwable $e) {
+                $riyalProfitToday = null;
+                $riyalSoldRsToday = null;
+            }
         }
 
         $metrics = [
@@ -581,6 +707,10 @@ class DashboardController
             // not silently changed — aligning is an owner decision.
             'basis'                      => 'SALE_DATE_CURRENT_NET',
             'basis_note'                 => 'Dashboard uses sale-date basis at current net values: a later return or void restates the original sale day. Profit & Loss uses event-period basis (returns/voids in the period recorded), so totals can differ for the same dates.',
+            'riyal_profit_today'         => $riyalProfitToday,
+            'riyal_sold_rs_today'        => $riyalSoldRsToday,
+            'riyal_basis_note'           => $isCashier ? null
+                : 'Riyal profit is a memo only on the dashboard: it is included in Profit & Loss, but Riyal sale cash is not wired into Today\'s Sales or the drawer until the owner decides the cash path.',
         ];
 
         Response::success($metrics);

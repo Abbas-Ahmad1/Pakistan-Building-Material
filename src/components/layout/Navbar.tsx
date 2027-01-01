@@ -69,6 +69,8 @@ export const Navbar: React.FC<NavbarProps> = ({
       const now = new Date();
       setTime(
         now.toLocaleTimeString('en-US', {
+          // R-11: shop clock is Asia/Karachi on any device.
+          timeZone: 'Asia/Karachi',
           hour: '2-digit',
           minute: '2-digit',
           second: '2-digit',

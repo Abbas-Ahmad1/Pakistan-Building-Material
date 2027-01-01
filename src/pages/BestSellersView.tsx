@@ -24,6 +24,11 @@ export const BestSellersView: React.FC = () => {
   // branch); this screen is ADMIN-only, so the filter always shows.
   const [branches, setBranches] = useState<Branch[]>([]);
   const [selectedBranch, setSelectedBranch] = useState('all');
+  // F-07: dead-stock is global-only on the backend (branch_id is
+  // rejected) and capped at 100 items with full-set totals; surface
+  // both instead of implying the branch filter covers it.
+  const [deadTotal, setDeadTotal] = useState<number | null>(null);
+  const [lowTruncated, setLowTruncated] = useState(false);
 
   const dataSeqRef = useRef(0);
   const [showAllLow, setShowAllLow] = useState(false);
@@ -38,28 +43,65 @@ export const BestSellersView: React.FC = () => {
       //  GET /api/reports/dead-stock?days=60   -> data: { items: [{ ..., tied_capital,
       //    last_sold_date }], total_tied_capital, ... }
       //  Low/out-of-stock lists come from /api/products?stock_status=...
+      // F-07: the branch filter must cover low/out stock too, not
+      // only best sellers. /api/products scopes stock to one
+      // branch_id (default: the ADMIN's own branch), so "All
+      // Branches" fans out per branch and tags each alert with its
+      // branch. Dead stock stays global (backend rejects branch_id).
       const branchQs = selectedBranch !== 'all'
         ? `&branch_id=${encodeURIComponent(selectedBranch)}`
         : '';
-      const [bestRes, deadRes, lowRes, outRes] = await Promise.all([
+      let branchList = branches;
+      if (selectedBranch === 'all' && branchList.length === 0) {
+        const bRes = await apiRequest<Branch[]>('/api/branches');
+        if (bRes.success && Array.isArray(bRes.data)) {
+          branchList = bRes.data;
+          setBranches(bRes.data);
+        }
+      }
+      const stockBranches =
+        selectedBranch !== 'all'
+          ? [{ id: Number(selectedBranch), name: branches.find((b) => String(b.id) === selectedBranch)?.name || '' }]
+          : branchList.map((b) => ({ id: b.id, name: b.name }));
+      const stockCalls = stockBranches.flatMap((b) => [
+        apiRequest<any[]>(`/api/products?stock_status=out_of_stock&branch_id=${b.id}&limit=1000`),
+        apiRequest<any[]>(`/api/products?stock_status=low_stock&branch_id=${b.id}&limit=1000`),
+      ]);
+      const [bestRes, deadRes, ...stockRes] = await Promise.all([
         apiRequest<any[]>(`/api/reports/bestsellers?limit=15${branchQs}`),
         apiRequest<any>('/api/reports/dead-stock?days=60'),
-        apiRequest<any[]>('/api/products?stock_status=low_stock'),
-        apiRequest<any[]>('/api/products?stock_status=out_of_stock'),
+        ...stockCalls,
       ]);
       if (seq !== dataSeqRef.current) return;
       const errors: string[] = [];
       if (!bestRes.success) errors.push(bestRes.message || 'Failed to load best sellers.');
       if (!deadRes.success) errors.push(deadRes.message || 'Failed to load dead stock.');
-      if (!lowRes.success) errors.push(lowRes.message || 'Failed to load low-stock alerts.');
-      if (!outRes.success) errors.push(outRes.message || 'Failed to load out-of-stock alerts.');
+      const lowStock: any[] = [];
+      let truncated = false;
+      stockRes.forEach((res, i) => {
+        const branch = stockBranches[Math.floor(i / 2)];
+        if (!res.success) {
+          errors.push(res.message || 'Failed to load stock alerts.');
+          return;
+        }
+        const rows = Array.isArray(res.data) ? res.data : [];
+        if (res.total !== undefined && res.total !== null && Number(res.total) > rows.length) {
+          truncated = true;
+        }
+        for (const row of rows) {
+          lowStock.push({ ...row, _branch_id: branch?.id, _branch_name: branch?.name || '' });
+        }
+      });
+      setLowTruncated(truncated);
       setErrorMessage(errors.length ? errors.join(' ') : null);
+      setDeadTotal(
+        deadRes.success && deadRes.data?.total_items_count !== undefined
+          ? Number(deadRes.data.total_items_count)
+          : null
+      );
       setData({
         bestsellers: bestRes.success && Array.isArray(bestRes.data) ? bestRes.data : [],
-        low_stock: [
-          ...(outRes.success && Array.isArray(outRes.data) ? outRes.data : []),
-          ...(lowRes.success && Array.isArray(lowRes.data) ? lowRes.data : []),
-        ],
+        low_stock: lowStock,
         dead_stock:
           deadRes.success && Array.isArray(deadRes.data?.items) ? deadRes.data.items : [],
       });
@@ -239,7 +281,7 @@ export const BestSellersView: React.FC = () => {
                 ) : (
                   (showAllLow ? data.low_stock : data.low_stock.slice(0, 50)).map((item) => (
                     <div
-                      key={item.id}
+                      key={`${item._branch_id ?? ''}-${item.id}`}
                       className="p-3 bg-stone-50 border border-stone-200 rounded-lg flex justify-between items-center text-xs"
                     >
                       <div>
@@ -247,6 +289,7 @@ export const BestSellersView: React.FC = () => {
                         <div className="text-[11px] text-stone-500">
                           {[item.brand, item.category_name].filter(Boolean).join(' • ')}
                           {item.brand || item.category_name ? ' • ' : ''}SKU: {item.sku}
+                          {selectedBranch === 'all' && item._branch_name ? ` • ${item._branch_name}` : ''}
                         </div>
                       </div>
                       <div className="text-right">
@@ -264,6 +307,11 @@ export const BestSellersView: React.FC = () => {
                     </div>
                   ))
                 )}
+                {lowTruncated && (
+                  <p className="text-[11px] font-semibold text-amber-800">
+                    Stock alerts hit the 1,000-row page cap for a branch, so this list may be short.
+                  </p>
+                )}
                 {data.low_stock.length > 50 && (
                   <button type="button" onClick={() => setShowAllLow((v) => !v)} className="w-full py-2 text-xs font-bold text-amber-800 hover:underline">
                     {showAllLow ? 'Show fewer' : `Show all ${data.low_stock.length} alerts (showing 50)`}
@@ -278,13 +326,20 @@ export const BestSellersView: React.FC = () => {
                 <div className="flex items-center space-x-2">
                   <Clock className="w-5 h-5 text-amber-600" />
                   <h3 className="font-bold text-xs uppercase tracking-wider">
-                    Dormant / Slow-Moving Stock — not sold in 60+ days ({data.dead_stock.length})
+                    Dormant / Slow-Moving Stock — not sold in 60+ days ({deadTotal ?? data.dead_stock.length}, all branches)
                   </h3>
                 </div>
                 <span className="text-[11px] font-semibold">Tied-up working capital</span>
               </div>
 
               <div className="p-4 space-y-3">
+                <p className="text-[11px] text-stone-500">
+                  Dead stock uses global stock across all branches; the branch filter above applies to
+                  Best Sellers and Low Stock Alerts.
+                  {deadTotal !== null && deadTotal > data.dead_stock.length
+                    ? ` Showing the ${data.dead_stock.length} items with the most tied-up capital of ${deadTotal}.`
+                    : ''}
+                </p>
                 {data.dead_stock.length === 0 ? (
                   <div className="py-8 text-center text-stone-400 text-xs">
                     No stagnant inventory detected. Product turnover is healthy.

@@ -372,14 +372,37 @@ class InventoryController
                 );
                 return;
             }
+            // S-02: batch total is read (and its rows locked FIFO)
+            // BEFORE the no-change shortcut. A count that already
+            // matches branch stock can still hide a batch desync
+            // (legacy stock with no layer, or layers above branch
+            // stock); returning early left that desync in place
+            // forever while reporting "no adjustment necessary".
+            $batchLockStmt = $pdo->prepare(
+                "SELECT id FROM inventory_batches
+                 WHERE product_id = ? AND branch_id = ? AND remaining_quantity > 0
+                 ORDER BY received_date ASC, id ASC FOR UPDATE"
+            );
+            $batchLockStmt->execute([$productId, $branchId]);
+            $batchLockStmt->fetchAll(PDO::FETCH_COLUMN);
+            $batchTotalStmt = $pdo->prepare(
+                "SELECT COALESCE(SUM(remaining_quantity), 0) FROM inventory_batches
+                 WHERE product_id = ? AND branch_id = ? AND remaining_quantity > 0"
+            );
+            $batchTotalStmt->execute([$productId, $branchId]);
+            $batchTotal = round((float)$batchTotalStmt->fetchColumn(), 2);
+            $batchDelta = round($newStock - $batchTotal, 2);
             $payload = [
                 'product_id'   => $productId,
                 'branch_id'    => $branchId,
                 'stock_before' => $currentBranchStock,
                 'stock_after'  => $newStock,
                 'difference'   => $difference,
+                'batch_total_before' => $batchTotal,
+                'batch_delta' => $batchDelta,
+                'batch_desync_corrected' => abs($batchDelta - $difference) > 0.001,
             ];
-            if (abs($difference) < 0.001) {
+            if (abs($difference) < 0.001 && abs($batchDelta) < 0.001) {
                 if ($idempotencyRecordId !== null) {
                     Idempotency::complete($pdo, $idempotencyRecordId, 'inventory_adjust', $productId, $payload);
                 }
@@ -389,7 +412,12 @@ class InventoryController
                 return;
             }
 
-            $txType = ($difference > 0) ? 'ADJUSTMENT_IN' : 'ADJUSTMENT_OUT';
+            // Zero physical difference with a batch desync still
+            // reconciles the layers below; its transaction type
+            // follows the layer movement and its quantity/value
+            // stay 0 (no goods gained or lost, records corrected).
+            $txType = ($difference > 0 || (abs($difference) < 0.001 && $batchDelta > 0))
+                ? 'ADJUSTMENT_IN' : 'ADJUSTMENT_OUT';
 
             // Update branch stock. L-13: a row created here
             // inherits the product threshold (0 stays 0), not a
@@ -400,9 +428,16 @@ class InventoryController
                 ON DUPLICATE KEY UPDATE current_stock = VALUES(current_stock)
             ")->execute([$branchId, $productId, $newStock, (float)($product['minimum_stock'] ?? 5)]);
 
-            // Update product global stock
-            $pdo->prepare("UPDATE products SET current_stock = current_stock + ? WHERE id = ?")
-                ->execute([$difference, $productId]);
+            // S-02/S-29: global stock is re-derived as the sum of
+            // branch stocks (the quantity authority), not merely
+            // incremented. Incrementing preserved any pre-existing
+            // global desync forever, and that stale global figure
+            // then blocked branch sales (see SalesController).
+            $pdo->prepare(
+                "UPDATE products SET current_stock = COALESCE((
+                     SELECT SUM(current_stock) FROM branch_stocks WHERE product_id = ?
+                 ), 0) WHERE id = ?"
+            )->execute([$productId, $productId]);
 
             // Batch layers reconciled to the counted branch stock
             // (F-14 desync): batches must total exactly newStock
@@ -415,13 +450,7 @@ class InventoryController
             // was already valued at purchase_price, so value does
             // not jump); excess depletes FIFO.
             $globalStockBefore = (float)$product['current_stock'];
-            $batchTotalStmt = $pdo->prepare(
-                "SELECT COALESCE(SUM(remaining_quantity), 0) FROM inventory_batches
-                 WHERE product_id = ? AND branch_id = ? AND remaining_quantity > 0"
-            );
-            $batchTotalStmt->execute([$productId, $branchId]);
-            $batchTotal = round((float)$batchTotalStmt->fetchColumn(), 2);
-            $batchDelta = round($newStock - $batchTotal, 2);
+            // $batchTotal/$batchDelta were computed and locked above.
             // Unit cost recorded on the adjustment transaction: P&L
             // (ReportsController) values the gain/loss from it, so
             // OUT carries the actual FIFO cost depleted, not the
@@ -491,7 +520,10 @@ class InventoryController
                 ) VALUES (?, ?, 'STOCK_ADJUSTMENT', NULL, ?, ?, ?, ?, ?, ?, ?)
             ")->execute([
                 $productId, $txType, $difference, $txUnitCost,
-                $currentBranchStock, $newStock, $reason, $session['userId'], $branchId
+                $currentBranchStock, $newStock,
+                $reason . (abs($batchDelta - $difference) > 0.001
+                    ? " [batch desync corrected: layers {$batchTotal} -> {$newStock}]" : ''),
+                $session['userId'], $branchId
             ]);
 
             $payload['unit_cost'] = $txUnitCost;

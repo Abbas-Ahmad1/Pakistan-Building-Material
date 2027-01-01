@@ -99,7 +99,8 @@ class ProductsController
      * message, or null when the combination is valid.
      */
     private static function catalogRefError(
-        PDO $pdo, int $categoryId, ?int $subcategoryId, ?int $supplierId
+        PDO $pdo, int $categoryId, ?int $subcategoryId, ?int $supplierId,
+        bool $supplierAssignmentIsNew = true
     ): ?string {
         $stmt = $pdo->prepare("SELECT id FROM categories WHERE id = ?");
         $stmt->execute([$categoryId]);
@@ -119,10 +120,19 @@ class ProductsController
             }
         }
         if ($supplierId !== null) {
-            $stmt = $pdo->prepare("SELECT id FROM suppliers WHERE id = ?");
+            $stmt = $pdo->prepare("SELECT status FROM suppliers WHERE id = ?");
             $stmt->execute([$supplierId]);
-            if (!$stmt->fetchColumn()) {
+            $supplierStatus = $stmt->fetchColumn();
+            if ($supplierStatus === false) {
                 return 'Selected supplier does not exist.';
+            }
+            // S-25: an INACTIVE supplier cannot be newly assigned
+            // to a product. Keeping the supplier a product already
+            // had (update with no supplier change) stays allowed,
+            // so inactivating a supplier never traps product edits.
+            if ($supplierAssignmentIsNew
+                && strtoupper((string)$supplierStatus) !== 'ACTIVE') {
+                return 'Selected supplier is INACTIVE. Reactivate the supplier first, or choose an active supplier.';
             }
         }
         return null;
@@ -1251,7 +1261,10 @@ class ProductsController
                 return;
             }
         }
-        $refError = self::catalogRefError($pdo, $categoryId, $subcategoryId, $supplierId);
+        $refError = self::catalogRefError(
+            $pdo, $categoryId, $subcategoryId, $supplierId,
+            $supplierId !== ($prod['supplier_id'] !== null ? (int)$prod['supplier_id'] : null)
+        );
         if ($refError !== null) {
             Response::error($refError, 422);
             return;
@@ -1537,16 +1550,19 @@ class ProductsController
 
             $batchesRepriced = 0;
             if ($priceChanged || $wholesaleChanged) {
-                // L-13 batch-price flattening fix: only batches
-                // whose retail price was MIRRORING the old catalog
-                // selling price (equal, or unset 0.00) follow the
-                // new catalog price. A batch deliberately priced
-                // differently (e.g. an opening-stock row with its
-                // own price) keeps its price instead of being
-                // flattened to the catalog price. Wholesale keeps
-                // its existing rule: follows an explicit wholesale
-                // change, or mirrors retail when it was only
-                // mirroring the old retail price.
+                // L-13/S-05 batch-price flattening fix: only batches
+                // whose price was MIRRORING the old catalog price
+                // (equal, or unset 0.00) follow the new catalog
+                // price — for wholesale exactly as for retail. A
+                // batch deliberately priced differently (e.g. an
+                // opening-stock row with its own price) keeps its
+                // price instead of being flattened to the catalog
+                // price. Before S-05 an explicit wholesale change
+                // rewrote EVERY batch's wholesale price, erasing
+                // per-batch wholesale differentials that retail
+                // already preserved. Wholesale also mirrors retail
+                // when it was only mirroring the old retail price
+                // and no explicit wholesale change was made.
                 $batchUpd = $pdo->prepare(
                     "UPDATE inventory_batches
                      SET retail_selling_price = CASE
@@ -1554,7 +1570,10 @@ class ProductsController
                                   OR ABS(retail_selling_price - ?) < 0.005)
                              THEN ? ELSE retail_selling_price END,
                          wholesale_selling_price = CASE
-                             WHEN ? THEN ?
+                             WHEN ? AND (wholesale_selling_price <= 0
+                                  OR ABS(wholesale_selling_price - ?) < 0.005
+                                  OR ABS(wholesale_selling_price - ?) < 0.005)
+                             THEN ?
                              WHEN ? AND (wholesale_selling_price <= 0
                                   OR ABS(wholesale_selling_price - ?) < 0.005)
                              THEN ? ELSE wholesale_selling_price END
@@ -1562,7 +1581,7 @@ class ProductsController
                 );
                 $batchUpd->execute([
                     $priceChanged ? 1 : 0, $oldSelling, $sellingPrice,
-                    $wholesaleChanged ? 1 : 0,
+                    $wholesaleChanged ? 1 : 0, $oldWholesale, $oldSelling,
                     $wholesalePrice > 0 ? $wholesalePrice : $sellingPrice,
                     $priceChanged ? 1 : 0, $oldSelling, $sellingPrice,
                     $id,
@@ -1800,18 +1819,42 @@ class ProductsController
             Response::error('Invalid bulk price action_type.', 422);
             return;
         }
-        // Directional actions carry direction in the action itself; the
-        // modal sends a signed adjustment_value (decrease negative), so
-        // only the magnitude is used. Legacy PERCENT/FIXED_AMOUNT keep
-        // signed-value semantics.
-        if (in_array($actionType, ['PERCENTAGE_INCREASE', 'PERCENTAGE_DECREASE', 'FIXED_AMOUNT_ADD'], true)) {
+        // S-06 direction/zero rules, never a silent inversion or
+        // no-op: directional actions carry direction in the action
+        // itself. The modal sends a signed adjustment_value
+        // (decrease negative, increase/add positive), so a negative
+        // PERCENTAGE_DECREASE is read as its magnitude, but a
+        // negative PERCENTAGE_INCREASE / FIXED_AMOUNT_ADD is a
+        // contradictory instruction and is rejected instead of
+        // being abs()-flipped into the opposite price move.
+        // Legacy PERCENT/FIXED_AMOUNT keep signed semantics, but
+        // zero and a percent at/below -100 (price to zero or
+        // negative, previously floored and silently skipped per
+        // product) are rejected up front.
+        if (!is_finite($value)) {
+            Response::error('Adjustment value must be a finite number.', 422);
+            return;
+        }
+        if (in_array($actionType, ['PERCENTAGE_INCREASE', 'FIXED_AMOUNT_ADD'], true)
+            && $value < 0) {
+            Response::error(
+                'Adjustment value must be positive for ' . $actionType
+                . '; use PERCENTAGE_DECREASE (or a signed legacy PERCENT/FIXED_AMOUNT) to lower prices.',
+                422
+            );
+            return;
+        }
+        if (in_array($actionType, ['PERCENTAGE_INCREASE', 'PERCENTAGE_DECREASE', 'FIXED_AMOUNT_ADD', 'PERCENT', 'FIXED_AMOUNT'], true)) {
             if ($value == 0.0) {
-                Response::error('Adjustment value must be greater than zero.', 422);
+                Response::error('Adjustment value must not be zero; nothing would change.', 422);
                 return;
             }
-            $value = abs($value);
+            if ($actionType === 'PERCENTAGE_DECREASE') {
+                $value = abs($value);
+            }
         }
-        if ($actionType === 'PERCENTAGE_DECREASE' && $value >= 100) {
+        if (($actionType === 'PERCENTAGE_DECREASE' && $value >= 100)
+            || ($actionType === 'PERCENT' && $value <= -100)) {
             Response::error('Percentage decrease must be less than 100%.', 422);
             return;
         }
@@ -1857,6 +1900,12 @@ class ProductsController
 
             $updatedCount = 0;
             $batchesUpdated = 0;
+            // S-06: every product the action could not move is
+            // counted with a reason, and a run that changes
+            // nothing at all is a 422 below, never a silent
+            // "Successfully updated prices for 0 products".
+            $skippedCount = 0;
+            $skippedReasons = [];
             $updStmt = $pdo->prepare("UPDATE products SET selling_price = ? WHERE id = ?");
             // POS prices come from the FIFO batches actually consumed
             // (major 3), so a bulk price change must move the
@@ -1980,6 +2029,18 @@ class ProductsController
                         $batchesUpdated += $batchMirrorStmt->rowCount();
                     }
                 }
+                if ($newPrice <= 0) {
+                    $skippedCount++;
+                    $skippedReasons['price_would_be_zero'] =
+                        ($skippedReasons['price_would_be_zero'] ?? 0) + 1;
+                } elseif (abs($newPrice - $oldPrice) <= 0.001) {
+                    $skippedCount++;
+                    $skipReason = $actionType === 'RECALCULATE_FROM_COST'
+                        ? 'no_markup_or_margin_to_recalculate'
+                        : 'rounded_price_unchanged';
+                    $skippedReasons[$skipReason] =
+                        ($skippedReasons[$skipReason] ?? 0) + 1;
+                }
                 if (abs($newPrice - $oldPrice) > 0.001 && $newPrice > 0) {
                     $updStmt->execute([$newPrice, $p['id']]);
                     $priceChangePercent = $oldPrice > 0 ? round((($newPrice - $oldPrice) / $oldPrice) * 100, 2) : 0.0;
@@ -1998,6 +2059,24 @@ class ProductsController
                 }
             }
 
+            if ($products === []) {
+                throw new \InvalidArgumentException(
+                    'No active products matched the selected scope, so no prices were changed. '
+                    . 'Check the product/category/supplier selection (inactive products are excluded).'
+                );
+            }
+            if ($updatedCount === 0 && $batchesUpdated === 0) {
+                throw new \InvalidArgumentException(
+                    'Bulk price update changed nothing: all ' . count($products)
+                    . ' matched product(s) were skipped ('
+                    . implode(', ', array_map(
+                        static fn($k, $v) => "{$k}: {$v}",
+                        array_keys($skippedReasons), array_values($skippedReasons)
+                    ))
+                    . '). No prices were changed.'
+                );
+            }
+
             Auth::logAudit(
                 $session['userId'],
                 'BULK_PRICE_UPDATE',
@@ -2007,7 +2086,13 @@ class ProductsController
                 $request->getClientIp()
             );
 
-            $resultPayload = ['updated_count' => $updatedCount, 'batches_updated' => $batchesUpdated];
+            $resultPayload = [
+                'updated_count' => $updatedCount,
+                'batches_updated' => $batchesUpdated,
+                'matched_count' => count($products),
+                'skipped_count' => $skippedCount,
+                'skipped_reasons' => $skippedReasons,
+            ];
             if ($idempotencyRecordId !== null) {
                 Idempotency::complete($pdo, $idempotencyRecordId, 'bulk_price_update', null, $resultPayload);
             }
@@ -2016,9 +2101,12 @@ class ProductsController
             $resultPayload['idempotent_replay'] = false;
             Response::success(
                 $resultPayload,
-                "Successfully updated prices for {$updatedCount} products ({$batchesUpdated} stock batches repriced).",
+                "Successfully updated prices for {$updatedCount} products ({$batchesUpdated} stock batches repriced)"
+                    . ($skippedCount > 0 ? "; {$skippedCount} product(s) skipped unchanged." : '.'),
                 200,
-                ['updated_count' => $updatedCount, 'batches_updated' => $batchesUpdated]
+                ['updated_count' => $updatedCount, 'batches_updated' => $batchesUpdated,
+                 'matched_count' => count($products), 'skipped_count' => $skippedCount,
+                 'skipped_reasons' => $skippedReasons]
             );
         } catch (\InvalidArgumentException $e) {
             Database::rollBack();

@@ -240,6 +240,53 @@ class SupplierPaymentService
         ];
     }
 
+    /**
+     * S-16: net existing same-branch advance (payments + purchase
+     * return credits) against same-branch due, oldest first.
+     * A purchase return's excess credit used to park as advance
+     * while other bills/opening payables of the same branch still
+     * showed due. Caller is inside a transaction with the
+     * supplier row locked (serializing every supplier-money path
+     * for this supplier) and subtracts the applied amount from
+     * payable_balance itself, mirroring consumeAdvance.
+     * $excludePurchaseId keeps the returning bill from
+     * re-settling itself. Cross-branch due is not netted.
+     *
+     * @return array{advance_applied: float, advance_applied_cents: int, allocations: array}
+     */
+    public static function netAdvanceAgainstDue(
+        PDO $pdo,
+        int $supplierId,
+        int $branchId,
+        int $userId,
+        ?int $excludePurchaseId = null
+    ): array {
+        $targets = self::lockGeneralTargets($pdo, $supplierId, $branchId);
+        $appliedCents = 0;
+        $allocations = [];
+        foreach ($targets as $target) {
+            if ($excludePurchaseId !== null && $target['type'] === 'purchase'
+                && (int)$target['id'] === $excludePurchaseId) {
+                continue;
+            }
+            $result = self::consumeAdvance($pdo, $supplierId, $branchId, $target, $userId);
+            $applied = (int)round(((float)$result['advance_applied']) * 100);
+            if ($applied > 0) {
+                $appliedCents += $applied;
+                $allocations = array_merge($allocations, $result['allocations']);
+            }
+            if ((float)$result['advance_remaining'] <= 0.005
+                && $applied < (int)$target['remaining_cents']) {
+                break;
+            }
+        }
+        return [
+            'advance_applied' => $appliedCents / 100,
+            'advance_applied_cents' => $appliedCents,
+            'allocations' => $allocations,
+        ];
+    }
+
     /** Advance available in a branch, in cents (read-only helper). */
     public static function advanceAvailableCents(PDO $pdo, int $supplierId, int $branchId): int
     {
@@ -1054,7 +1101,17 @@ class SupplierPaymentService
     private static function updateSupplierTotals(PDO $pdo, array $supplier, int $amountCents, int $allocatedCents): int
     {
         $newPaid = self::decimalToCents((string)$supplier['paid_amount']) + $amountCents;
-        $newBalance = max(0, self::decimalToCents((string)$supplier['payable_balance']) - $allocatedCents);
+        // S-17: no zero floor — allocated money settles recorded
+        // due and cannot legitimately exceed the stored payable;
+        // flooring would silently erase a ledger inconsistency.
+        $newBalance = self::decimalToCents((string)$supplier['payable_balance']) - $allocatedCents;
+        if ($newBalance < 0) {
+            throw new SupplierPaymentException(
+                'Allocated amount exceeds the supplier payable balance, so the ledger is inconsistent. '
+                . 'Please review the supplier ledger manually before recording this payment.',
+                409
+            );
+        }
         $pdo->prepare('UPDATE suppliers SET paid_amount = ?, payable_balance = ? WHERE id = ?')
             ->execute([self::centsToDecimal($newPaid), self::centsToDecimal($newBalance), (int)$supplier['id']]);
         return $newBalance;

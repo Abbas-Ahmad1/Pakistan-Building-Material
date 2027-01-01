@@ -42,7 +42,9 @@ class InputValidation
         if ($value === null) {
             return $default;
         }
-        if (is_float($value) && !is_finite($value)) {
+        if (is_float($value) && (!is_finite($value) || abs($value) >= 1e15)) {
+            // Non-finite, or so large (string) would render it in
+            // scientific notation ("1.0E+20") as if it were text.
             return null;
         }
         if (!is_string($value) && !is_int($value) && !is_float($value)) {
@@ -70,6 +72,9 @@ class InputValidation
             if (!is_finite($value) || $value < 0) {
                 return null;
             }
+            if ($value > $maxCents / 100) {
+                return null; // also keeps the (int) cast below in range
+            }
             $cents = (int)round($value * 100);
             if (abs($value * 100 - $cents) > 0.000001 || $cents > $maxCents) {
                 return null;
@@ -95,6 +100,9 @@ class InputValidation
      */
     public static function decimalRate(mixed $value, int $decimals, float $max): ?float
     {
+        if ($decimals < 0 || $decimals > 10 || !is_finite($max) || $max <= 0) {
+            return null;
+        }
         if (is_int($value) || is_float($value)) {
             if (!is_finite((float)$value)) {
                 return null;
@@ -104,7 +112,9 @@ class InputValidation
                 return null;
             }
         } elseif (is_string($value)
-            && preg_match('/^[0-9]{1,9}(?:\.[0-9]{1,' . $decimals . '})?$/', trim($value)) === 1) {
+            && preg_match($decimals === 0
+                ? '/^[0-9]{1,9}$/'
+                : '/^[0-9]{1,9}(?:\.[0-9]{1,' . $decimals . '})?$/', trim($value)) === 1) {
             $rate = (float)trim($value);
         } else {
             return null;
@@ -118,7 +128,10 @@ class InputValidation
         if (is_int($value)) {
             return $value > 0 ? $value : null;
         }
-        if (is_string($value) && preg_match('/^[1-9][0-9]*$/', trim($value)) === 1) {
+        if (is_string($value) && preg_match('/^[1-9][0-9]{0,17}$/', trim($value)) === 1) {
+            // 18 digits max: a longer digit string would silently
+            // saturate the (int) cast at PHP_INT_MAX and could be
+            // mistaken for a real (huge) id downstream.
             return (int)trim($value);
         }
         return null;
@@ -160,10 +173,58 @@ class InputValidation
         if (is_int($value)) {
             $n = $value;
         } elseif (is_string($value) && preg_match('/^-?[0-9]+$/', trim($value)) === 1) {
+            $digits = ltrim(ltrim(trim($value), '-'), '0');
+            if (strlen($digits) > 18) {
+                // Beyond int range: negative is below any $min,
+                // positive clamps to $max like any large page size.
+                return str_starts_with(trim($value), '-') ? null : $max;
+            }
             $n = (int)trim($value);
         } else {
             return null;
         }
         return $n < $min ? null : min($max, $n);
+    }
+
+    /**
+     * Strict whole number in [$min, $max], else null: int, or a
+     * plain digit string (optional leading '-'). Floats (even
+     * 5.0), bools, '5abc', '1e3' and digit strings beyond int
+     * range are null instead of a silent (int) cast (B-06).
+     */
+    public static function integer(mixed $value, int $min, int $max): ?int
+    {
+        if (is_int($value)) {
+            $n = $value;
+        } elseif (is_string($value) && preg_match('/^-?(?:0|[1-9][0-9]{0,17})$/', trim($value)) === 1) {
+            $n = (int)trim($value);
+        } else {
+            return null;
+        }
+        return ($n >= $min && $n <= $max) ? $n : null;
+    }
+
+    /**
+     * Strict boolean, else null: a real bool, int 0/1, or the
+     * strings '0'/'1'/'true'/'false' (form encoding). Anything
+     * else ('yes', 2, array, null) is null, never a (bool) cast
+     * where the string "false" would become true (B-06).
+     */
+    public static function boolean(mixed $value): ?bool
+    {
+        if (is_bool($value)) {
+            return $value;
+        }
+        if ($value === 0 || $value === 1) {
+            return $value === 1;
+        }
+        if (is_string($value)) {
+            return match (strtolower(trim($value))) {
+                '1', 'true' => true,
+                '0', 'false' => false,
+                default => null,
+            };
+        }
+        return null;
     }
 }

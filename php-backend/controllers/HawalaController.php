@@ -138,6 +138,23 @@ class HawalaController
     }
 
     /** Strict Y-m-d date or null (no strtotime rollovers). */
+    /** Migration 052 probes (unpay events / void_shift_id). */
+    private static function unpayEventsExist(PDO $pdo): bool
+    {
+        try {
+            return (bool)$pdo->query(
+                "SHOW TABLES LIKE 'hawala_receiver_unpay_events'"
+            )->fetchColumn();
+        } catch (\Throwable $e) {
+            return false;
+        }
+    }
+
+    private static function voidShiftColumnExists(PDO $pdo, string $table): bool
+    {
+        return self::hawalaColumnExists($pdo, $table, 'void_shift_id');
+    }
+
     private static function parseDate(mixed $raw): ?string
     {
         if (!is_scalar($raw)) {
@@ -317,12 +334,28 @@ class HawalaController
         $isAdmin = ($session['role'] ?? '') === 'ADMIN';
         $pdo = Database::getConnection();
 
+        // R-15: branch_id is validated, never cast ('2abc' used to
+        // scope to branch 2, 'abc' to branch 0 with empty lists).
         $branchScope = null;
-        if (!$isAdmin) {
+        $rawBranch = $request->query('branch_id');
+        if ($rawBranch !== null && $rawBranch !== '' && $rawBranch !== 'all') {
+            if (!is_scalar($rawBranch)
+                || !preg_match('/^\d+$/', trim((string)$rawBranch))
+                || (int)$rawBranch <= 0) {
+                Response::error('branch_id must be a valid branch id, or all.', 422);
+                return;
+            }
+            if (!$isAdmin && (int)$rawBranch !== (int)$session['branchId']) {
+                Response::error('Forbidden: cashiers can only view their own branch.', 403);
+                return;
+            }
+            $branchScope = (int)$rawBranch;
+        } elseif (!$isAdmin) {
+            if ($rawBranch === 'all') {
+                Response::error('Forbidden: cashiers can only view their own branch.', 403);
+                return;
+            }
             $branchScope = (int)$session['branchId'];
-        } elseif ($request->query('branch_id') !== null && $request->query('branch_id') !== ''
-            && $request->query('branch_id') !== 'all') {
-            $branchScope = (int)$request->query('branch_id');
         }
 
         $status = strtoupper(trim((string)$request->query('status', 'ACTIVE')));
@@ -513,7 +546,69 @@ class HawalaController
             $totalOrdersCount = (int)$ordered['orders_count'];
             $totalOrdered = (float)$ordered['orders_amount'];
         }
+        // R-05: untick legs. The original payout stays in its
+        // paid period and the untick subtracts in its own period,
+        // so neither period restates when an untick happens later.
+        $unpayOriginalInRange = 0.0;
+        $unpayReversalInRange = 0.0;
+        if ($ordersExist && self::unpayEventsExist($pdo)) {
+            $evScope = $branchScope !== null ? ' AND branch_id = :branch_scope' : '';
+            $evBindings = $scopeBindings;
+            $origRange = '';
+            $unpaidRange = '';
+            if ($dateFrom !== null) {
+                $origRange .= ' AND DATE(original_paid_at) >= :ev_from';
+                $unpaidRange .= ' AND DATE(unpaid_at) >= :ev_from2';
+                $evBindings[':ev_from'] = $dateFrom;
+                $evBindings[':ev_from2'] = $dateFrom;
+            }
+            if ($dateTo !== null) {
+                $origRange .= ' AND DATE(original_paid_at) <= :ev_to';
+                $unpaidRange .= ' AND DATE(unpaid_at) <= :ev_to2';
+                $evBindings[':ev_to'] = $dateTo;
+                $evBindings[':ev_to2'] = $dateTo;
+            }
+            $evStmt = $pdo->prepare(
+                "SELECT
+                    COALESCE(SUM(CASE WHEN 1=1{$origRange} THEN amount ELSE 0 END), 0) AS orig_total,
+                    COALESCE(SUM(CASE WHEN 1=1{$unpaidRange} THEN amount ELSE 0 END), 0) AS unpaid_total
+                 FROM hawala_receiver_unpay_events WHERE 1=1" . $evScope
+            );
+            // CASE placeholders above are only present when the
+            // matching binding exists; drop unused bindings.
+            $used = [];
+            foreach ($evBindings as $k => $v) {
+                if (str_contains($origRange . $unpaidRange, $k) || $k === ':branch_scope') {
+                    $used[$k] = $v;
+                }
+            }
+            $evStmt->execute($used);
+            $evRow = $evStmt->fetch(PDO::FETCH_ASSOC) ?: [];
+            $unpayOriginalInRange = (float)($evRow['orig_total'] ?? 0);
+            $unpayReversalInRange = (float)($evRow['unpaid_total'] ?? 0);
+            $orderPaidOut = round(
+                $orderPaidOut + $unpayOriginalInRange - $unpayReversalInRange, 2);
+        }
         $totalPaidOut = round($directPaidOut + $orderPaidOut, 2);
+
+        // R-15 reconciliation memos: the lists honour the status
+        // filter (VOID rows visible) while summary cards are
+        // ACTIVE activity; these figures let the two be tied out
+        // instead of looking contradictory.
+        $voidDirectInRange = 0.0;
+        $voidStmt = $pdo->prepare(
+            "SELECT COALESCE(SUM(amount), 0) FROM hawala_payments
+             WHERE status = 'VOID'" . $scopeSql . $rangeSql('payment_date')
+        );
+        $voidStmt->execute(array_merge($scopeBindings, $rangeBindings));
+        $voidDirectInRange = (float)$voidStmt->fetchColumn();
+        $reversedFundsInRange = 0.0;
+        $revFundStmt = $pdo->prepare(
+            "SELECT COALESCE(SUM(amount), 0) FROM hawala_client_funds
+             WHERE status = 'REVERSED'" . $scopeSql . $rangeSql('fund_date')
+        );
+        $revFundStmt->execute(array_merge($scopeBindings, $rangeBindings));
+        $reversedFundsInRange = (float)$revFundStmt->fetchColumn();
 
         // BIZ-16: reversed client funds no longer count.
         $fundStmt = $pdo->prepare(
@@ -549,6 +644,19 @@ class HawalaController
             );
             $recvMonthStmt->execute($monthBindings);
             $monthPaid += (float)$recvMonthStmt->fetchColumn();
+            if (self::unpayEventsExist($pdo)) {
+                $evMonthStmt = $pdo->prepare(
+                    "SELECT COALESCE(SUM(CASE
+                                WHEN DATE_FORMAT(original_paid_at, '%Y-%m') COLLATE utf8mb4_unicode_ci = :month THEN amount ELSE 0 END), 0)
+                          - COALESCE(SUM(CASE
+                                WHEN DATE_FORMAT(unpaid_at, '%Y-%m') COLLATE utf8mb4_unicode_ci = :month2 THEN amount ELSE 0 END), 0)
+                     FROM hawala_receiver_unpay_events WHERE 1=1"
+                    . ($branchScope !== null ? ' AND branch_id = :branch_scope' : '')
+                );
+                $evMonthStmt->execute(array_merge(
+                    $monthBindings, [':month2' => $month]));
+                $monthPaid += (float)$evMonthStmt->fetchColumn();
+            }
         }
 
         // Branch activity balance is all-time even when a date
@@ -636,8 +744,18 @@ class HawalaController
                 $orderWhere .= ' AND o.status = :status COLLATE utf8mb4_unicode_ci';
                 $orderBindings[':status'] = $status;
             }
-            $orderWhere .= $rangeSql('o.order_date');
-            $orderBindings = array_merge($orderBindings, $rangeBindings);
+            // R-15: an order whose receiver was PAID in the range
+            // counts in the summary paid figure, so it must also
+            // appear in the list even when order_date is outside
+            // the range (and vice versa for pending by order_date).
+            if ($hasRange) {
+                $orderWhere .= ' AND (1=1' . $rangeSql('o.order_date')
+                    . ' OR EXISTS (SELECT 1 FROM hawala_order_receivers pr'
+                    . ' WHERE pr.order_id = o.id AND pr.status = \'PAID\''
+                    . $rangeSql('pr.paid_at', '_listpaid') . '))';
+                $orderBindings = array_merge(
+                    $orderBindings, $rangeBindings, $rangeBindingsFor('_listpaid'));
+            }
             if ($search !== '') {
                 $orderWhere .= ' AND (' . SearchHelper::clause('o.sender_name', ':osearch_1')
                     . ' OR EXISTS (SELECT 1 FROM hawala_order_receivers sr'
@@ -766,6 +884,16 @@ class HawalaController
                 'pending_receivers_amount' => round($pendingReceiversAmount, 2),
                 'pending_receivers_count' => $pendingReceiversCount,
                 'month_paid_out' => round($monthPaid, 2),
+                // R-15 basis labels: exactly what each card counts,
+                // so list-vs-summary differences are explainable.
+                'summary_basis' => 'ACTIVE_ACTIVITY_EVENT_DATED',
+                'summary_basis_note' => 'Summary cards count ACTIVE activity in the date range (direct payments by payment_date, order receivers by paid_at with untick legs on original/unpaid dates, pending receivers and orders by order_date, client funds by fund_date). The status/search filters apply to the lists only; void_direct_paid_out_in_range and reversed_client_funds_in_range reconcile the VOID/REVERSED rows the lists can show. month_paid_out is the named month regardless of the date range. Client balance is all-time global.',
+                'list_status_filter' => $status,
+                'list_search_applied_to_summary' => false,
+                'void_direct_paid_out_in_range' => round($voidDirectInRange, 2),
+                'reversed_client_funds_in_range' => round($reversedFundsInRange, 2),
+                'unpay_original_in_range' => round($unpayOriginalInRange, 2),
+                'unpay_reversal_in_range' => round($unpayReversalInRange, 2),
             ],
         ]);
     }
@@ -1127,23 +1255,48 @@ class HawalaController
                 return;
             }
 
+            // R-24: voiding after the payout shift closed is a
+            // correcting entry: the closed Z keeps the cash-out,
+            // the cash back in is recorded in the ADMIN's current
+            // OPEN shift (void_shift_id, migration 052). Voiding
+            // while open nets in the original shift.
+            $voidShiftId = null;
             if (!empty($row['shift_id'])) {
                 $shiftStmt = $pdo->prepare(
                     "SELECT status FROM cash_drawer_shifts WHERE id = ? FOR UPDATE"
                 );
                 $shiftStmt->execute([(int)$row['shift_id']]);
-                if ($shiftStmt->fetchColumn() !== 'OPEN') {
+                if ($shiftStmt->fetchColumn() === 'OPEN') {
+                    $voidShiftId = (int)$row['shift_id'];
+                } elseif (!self::voidShiftColumnExists($pdo, 'hawala_payments')) {
                     Database::rollBack();
-                    Response::error('This Wadi-AL-Maidan Group payment was paid from a closed drawer shift; its Z-report cannot be rewritten. Record a correcting entry instead of voiding.', 409);
+                    Response::error('This Wadi-AL-Maidan Group payment was paid from a closed drawer shift; its Z-report cannot be rewritten. Run migration 052, then void it again: the void will record a correcting cash-in entry in your current open shift instead of rewriting the closed Z-report.', 409);
                     return;
+                } else {
+                    $voidShiftId = self::lockOpenShift(
+                        $pdo, (int)$session['userId'], (int)$row['branch_id']);
+                    if ($voidShiftId === null) {
+                        Database::rollBack();
+                        Response::error('This payment was paid from a closed drawer shift. Open your drawer shift in that branch first: voiding will record the correcting cash-in entry there and leave the closed Z-report unchanged.', 409);
+                        return;
+                    }
                 }
             }
 
-            $pdo->prepare(
-                "UPDATE hawala_payments
-                 SET status = 'VOID', void_reason = ?, voided_by = ?, voided_at = NOW()
-                 WHERE id = ?"
-            )->execute([$reason, (int)$session['userId'], $id]);
+            if (self::voidShiftColumnExists($pdo, 'hawala_payments')) {
+                $pdo->prepare(
+                    "UPDATE hawala_payments
+                     SET status = 'VOID', void_reason = ?, voided_by = ?,
+                         voided_at = NOW(), void_shift_id = ?
+                     WHERE id = ?"
+                )->execute([$reason, (int)$session['userId'], $voidShiftId, $id]);
+            } else {
+                $pdo->prepare(
+                    "UPDATE hawala_payments
+                     SET status = 'VOID', void_reason = ?, voided_by = ?, voided_at = NOW()
+                     WHERE id = ?"
+                )->execute([$reason, (int)$session['userId'], $id]);
+            }
 
             Auth::logAudit(
                 (int)$session['userId'],
@@ -1151,6 +1304,10 @@ class HawalaController
                 'Wadi-AL-Maidan Group',
                 $id,
                 "Voided Wadi-AL-Maidan Group payment #{$id} (Rs. " . number_format((float)$row['amount'], 2) . " to {$row['receiver_name']})"
+                    . ($voidShiftId !== null && !empty($row['shift_id'])
+                        && $voidShiftId !== (int)$row['shift_id']
+                        ? ", correcting cash-in in shift #{$voidShiftId} (original shift #{$row['shift_id']} closed, Z unchanged)"
+                        : '')
                     . ($reason !== null ? ": {$reason}" : ''),
                 $request->getClientIp()
             );
@@ -1161,7 +1318,14 @@ class HawalaController
             throw $e;
         }
 
-        Response::success(['id' => $id, 'status' => 'VOID'], 'Wadi-AL-Maidan Group payment voided. Drawer cash and client balance are reversed.');
+        Response::success(
+            ['id' => $id, 'status' => 'VOID',
+             'void_shift_id' => $voidShiftId ?? null,
+             'correcting_entry' => ($voidShiftId ?? null) !== null
+                 && !empty($row['shift_id'])
+                 && $voidShiftId !== (int)$row['shift_id']],
+            'Wadi-AL-Maidan Group payment voided. Drawer cash and client balance are reversed.'
+        );
     }
 
     /**
@@ -1663,16 +1827,63 @@ class HawalaController
             // drawer cash (DrawerCashHelper excludes it by method),
             // so its untick is not blocked by that shift closing.
             $isCashPayout = strtoupper((string)($row['order_payment_method'] ?? 'CASH')) === 'CASH';
+            $paymentMethod = strtoupper((string)($row['order_payment_method'] ?? 'CASH'));
+            // R-05/R-24: every untick writes a dated event
+            // (migration 052) so the original period keeps the
+            // payout and the untick period carries the reversal.
+            // Cash unticked after the payout shift closed is a
+            // correcting entry in the ADMIN's current OPEN shift;
+            // the closed Z-report is never rewritten.
+            $hasEvents = self::unpayEventsExist($pdo);
+            if (!$hasEvents && !empty($row['paid_at'])
+                && substr((string)$row['paid_at'], 0, 10) !== date('Y-m-d')) {
+                // Pre-052 there is nowhere to record the reversal
+                // leg, so a later-day untick would silently erase
+                // the payout from its original day (R-05).
+                Database::rollBack();
+                Response::error('This receiver was paid on an earlier day. Run migration 052 first, then untick: the untick will be recorded as a dated reversal instead of erasing the original payout day. Nothing was changed.', 409);
+                return;
+            }
+            $correctionShiftId = null;
             if ($isCashPayout && !empty($row['shift_id'])) {
                 $shiftStmt = $pdo->prepare(
                     "SELECT status FROM cash_drawer_shifts WHERE id = ? FOR UPDATE"
                 );
                 $shiftStmt->execute([(int)$row['shift_id']]);
-                if ($shiftStmt->fetchColumn() !== 'OPEN') {
+                if ($shiftStmt->fetchColumn() === 'OPEN') {
+                    $correctionShiftId = (int)$row['shift_id'];
+                } elseif (!$hasEvents) {
                     Database::rollBack();
-                    Response::error('This receiver was paid from a closed drawer shift; its Z-report cannot be rewritten. Record a correcting entry instead of unticking.', 409);
+                    Response::error('This receiver was paid from a closed drawer shift; its Z-report cannot be rewritten. Run migration 052, then untick again: the untick will record a correcting cash-in entry in your current open shift and a dated reversal, leaving the closed Z-report and the original payout date unchanged.', 409);
                     return;
+                } else {
+                    $correctionShiftId = self::lockOpenShift(
+                        $pdo, (int)$session['userId'], (int)$row['branch_id']);
+                    if ($correctionShiftId === null) {
+                        Database::rollBack();
+                        Response::error('This receiver was paid from a closed drawer shift. Open your drawer shift in that branch first: unticking will record the correcting cash-in entry there and leave the closed Z-report unchanged.', 409);
+                        return;
+                    }
                 }
+            }
+            $reasonRaw = $request->body('reason');
+            $reason = is_scalar($reasonRaw)
+                ? (substr(trim((string)$reasonRaw), 0, 255) ?: null) : null;
+            if ($hasEvents) {
+                $pdo->prepare(
+                    "INSERT INTO hawala_receiver_unpay_events
+                        (receiver_id, order_id, branch_id, amount,
+                         payment_method, original_paid_at,
+                         original_shift_id, correction_shift_id,
+                         unpaid_by, reason)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                )->execute([
+                    $id, (int)$row['order_id'], (int)$row['branch_id'],
+                    round((float)$row['amount'], 2), $paymentMethod,
+                    $row['paid_at'] ?? null,
+                    !empty($row['shift_id']) ? (int)$row['shift_id'] : null,
+                    $correctionShiftId, (int)$session['userId'], $reason,
+                ]);
             }
 
             $pdo->prepare(
@@ -1688,7 +1899,13 @@ class HawalaController
                 $id,
                 "Unticked Wadi-AL-Maidan Group order receiver #{$id} (Rs. " . number_format((float)$row['amount'], 2)
                     . " to {$row['receiver_name']}); back to Pending, "
-                    . ($isCashPayout && !empty($row['shift_id']) ? 'drawer cash reversed' : 'client balance reversed (no drawer cash)'),
+                    . ($correctionShiftId !== null && !empty($row['shift_id'])
+                        && $correctionShiftId !== (int)$row['shift_id']
+                        ? "correcting cash-in in shift #{$correctionShiftId} (original shift #{$row['shift_id']} closed, Z unchanged)"
+                        : ($isCashPayout && !empty($row['shift_id'])
+                            ? 'drawer cash reversed in the open shift'
+                            : 'client balance reversed (no drawer cash)'))
+                    . ($reason !== null ? ": {$reason}" : ''),
                 $request->getClientIp()
             );
 
@@ -1698,13 +1915,21 @@ class HawalaController
             throw $e;
         }
 
+        $isCorrection = ($correctionShiftId ?? null) !== null
+            && !empty($row['shift_id'])
+            && $correctionShiftId !== (int)$row['shift_id'];
         Response::success(
             ['id' => $id, 'status' => 'PENDING',
-             'payment_method' => strtoupper((string)($row['order_payment_method'] ?? 'CASH'))],
+             'payment_method' => strtoupper((string)($row['order_payment_method'] ?? 'CASH')),
+             'correction_shift_id' => $correctionShiftId ?? null,
+             'correcting_entry' => $isCorrection,
+             'unpay_event_recorded' => $hasEvents ?? false],
             'Receiver is Pending again. Client balance is reversed'
-                . (($row['order_payment_method'] ?? 'CASH') === 'CASH' && !empty($row['shift_id'])
-                    ? ' and drawer cash is back in the open shift.'
-                    : ' (no drawer cash was involved).')
+                . ($isCorrection
+                    ? ' and the correcting cash-in entry is recorded in your open shift; the closed Z-report and original payout date are unchanged.'
+                    : ((($row['order_payment_method'] ?? 'CASH') === 'CASH' && !empty($row['shift_id']))
+                        ? ' and drawer cash is back in the open shift.'
+                        : ' (no drawer cash was involved).'))
         );
     }
 

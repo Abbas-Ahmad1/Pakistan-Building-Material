@@ -16,7 +16,7 @@ import { apiRequest } from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import { useSettings } from '../context/SettingsContext';
 import { idempotencyKeyFor, IdempotencyRef } from '../utils/idempotency';
-import { amountInWords } from '../utils/format';
+import { amountInWords, karachiDatePlus, karachiToday } from '../utils/format';
 import { HawalaFormAdmin } from './HawalaFormAdmin';
 import { ProofPicture } from '../components/common/ProofPicture';
 import { RiyalSection } from './RiyalSection';
@@ -161,19 +161,17 @@ interface HawalaReceipt {
   branch_name?: string | null;
   note?: string | null;
 }
-const todayLocal = () => new Date().toLocaleDateString('en-CA');
-const currentMonth = () => todayLocal().slice(0, 7);
-const toLocalDate = (d: Date) => d.toLocaleDateString('en-CA');
+// R-11: shop date is Asia/Karachi, not the device timezone.
+const todayKarachi = karachiToday;
+const currentMonth = () => todayKarachi().slice(0, 7);
 // Date-range presets (Abbas 2026-12-31). Week starts Monday.
 const presetRange = (preset: string): { from: string; to: string } => {
-  const now = new Date();
-  const today = todayLocal();
+  const today = todayKarachi();
   if (preset === 'today') return { from: today, to: today };
   if (preset === 'week') {
-    const monday = new Date(now);
-    const day = (now.getDay() + 6) % 7;
-    monday.setDate(now.getDate() - day);
-    return { from: toLocalDate(monday), to: today };
+    const [y, m, d] = today.split('-').map(Number);
+    const day = (new Date(Date.UTC(y, m - 1, d)).getUTCDay() + 6) % 7;
+    return { from: karachiDatePlus(-day), to: today };
   }
   if (preset === 'month') return { from: `${currentMonth()}-01`, to: today };
   return { from: '', to: '' };
@@ -240,8 +238,8 @@ export const HawalaView: React.FC = () => {
       setDateFrom(r.from);
       setDateTo(r.to);
     } else if (!dateFrom && !dateTo) {
-      setDateFrom(todayLocal());
-      setDateTo(todayLocal());
+      setDateFrom(todayKarachi());
+      setDateTo(todayKarachi());
     }
   };
   const periodLabel = datePreset === 'all'
@@ -271,7 +269,7 @@ export const HawalaView: React.FC = () => {
     type: 'ADVANCE',
     amount: '',
     method: 'Cash',
-    fund_date: todayLocal(),
+    fund_date: todayKarachi(),
     note: '',
   });
   const [fundError, setFundError] = useState<string | null>(null);
@@ -283,7 +281,7 @@ export const HawalaView: React.FC = () => {
   const [showOrderModal, setShowOrderModal] = useState(false);
   const [orderForm, setOrderForm] = useState({
     sender_name: '',
-    order_date: todayLocal(),
+    order_date: todayKarachi(),
     note: '',
     receivers: [emptyReceiverRow()],
   });
@@ -452,7 +450,7 @@ export const HawalaView: React.FC = () => {
       receiver_mobile: paymentForm.receiver_mobile.trim(),
       receiver_cnic: paymentForm.receiver_cnic.trim() ? formatCnic(paymentForm.receiver_cnic) : undefined,
       amount,
-      payment_date: todayLocal(),
+      payment_date: todayKarachi(),
       note: paymentForm.note.trim() || undefined,
     };
 
@@ -516,7 +514,7 @@ export const HawalaView: React.FC = () => {
       if (res.success) {
         fundIdempotencyRef.current = null;
         setShowFundModal(false);
-        setFundForm({ type: 'ADVANCE', amount: '', method: 'Cash', fund_date: todayLocal(), note: '' });
+        setFundForm({ type: 'ADVANCE', amount: '', method: 'Cash', fund_date: todayKarachi(), note: '' });
         setSuccessMessage(res.message || 'Client money recorded.');
         fetchData(true);
       } else {
@@ -603,7 +601,7 @@ export const HawalaView: React.FC = () => {
       if (res.success) {
         orderIdempotencyRef.current = null;
         setShowOrderModal(false);
-        setOrderForm({ sender_name: '', order_date: todayLocal(), note: '', receivers: [emptyReceiverRow()] });
+        setOrderForm({ sender_name: '', order_date: todayKarachi(), note: '', receivers: [emptyReceiverRow()] });
         setSuccessMessage(res.message || 'Wadi-AL-Maidan Group order recorded.');
         fetchData(true);
       } else {
@@ -1364,7 +1362,7 @@ export const HawalaView: React.FC = () => {
                   <input
                     id="hawala-order-date"
                     type="date"
-                    max={todayLocal()}
+                    max={todayKarachi()}
                     value={orderForm.order_date}
                     onChange={(e) => { setOrderForm({ ...orderForm, order_date: e.target.value }); setOrderError(null); }}
                     className={inputClass}
@@ -1950,7 +1948,7 @@ export const HawalaView: React.FC = () => {
                 <input
                   id="hawala-fund-date"
                   type="date"
-                  max={todayLocal()}
+                  max={todayKarachi()}
                   value={fundForm.fund_date}
                   onChange={(e) => { setFundForm({ ...fundForm, fund_date: e.target.value }); setFundError(null); }}
                   className={inputClass}

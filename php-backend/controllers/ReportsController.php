@@ -84,7 +84,8 @@ class ReportsController
     /**
      * L-18: no report endpoint consumes a `month` parameter (periods
      * are date_from/date_to, or today/this-month for summary), and
-     * dead-stock / price-change-alerts / daily take no branch_id.
+     * price-change-alerts / daily take no branch_id (dead-stock
+     * accepts an optional branch_id, absent/all = all branches).
      * Silently ignoring such a parameter returned a misleading
      * all-branches / current-month report with 200; reject it with
      * a clear 422 instead (an invalid month value included).
@@ -239,17 +240,64 @@ class ReportsController
             $memoBranchSql = ' AND branch_id = :b_id';
             $memoBindings[':b_id'] = $branchId;
         }
-        // M-04: billed/paid memo figures are event-dated like the
-        // rest of P&L — a later void reverses in the void period,
-        // never restating the original period.
-        $billedStmt = $pdo->prepare(
-            "SELECT COALESCE(SUM(COALESCE(loading_fee, 0)), 0) FROM sales
-             WHERE sale_date >= :d_from AND sale_date < :d_to
-               AND (status <> 'VOID' OR voided_at IS NULL OR voided_at >= :d_to2)"
-            . $memoBranchSql
-        );
-        $billedStmt->execute(array_merge($memoBindings, [':d_to2' => self::dayAfter($dateTo)]));
-        $loadingBilled = round((float)$billedStmt->fetchColumn(), 2);
+        // M-04/R-07: billed memo is event-dated like the rest of
+        // P&L. The old figure summed the CURRENT loading_fee of
+        // period bills, so changing a fee next month restated
+        // this period, and sale_loading_fee_adjustments (024)
+        // was written but never read. Now: period bills at their
+        // fee as known at period end (current minus later
+        // changes), plus fee changes recorded in the period on
+        // earlier bills, minus voids in the period of earlier
+        // bills at their then-current fee.
+        $adjTableExists = (bool)$pdo->query(
+            "SHOW TABLES LIKE 'sale_loading_fee_adjustments'"
+        )->fetchColumn();
+        if ($adjTableExists) {
+            $billedStmt = $pdo->prepare(
+                "SELECT COALESCE(SUM(
+                    COALESCE(s.loading_fee, 0) - COALESCE(adj.later_diff, 0)), 0)
+                 FROM sales s
+                 LEFT JOIN (
+                    SELECT sale_id, SUM(amount_diff) AS later_diff
+                    FROM sale_loading_fee_adjustments
+                    WHERE created_at >= :d_to2
+                    GROUP BY sale_id
+                 ) adj ON adj.sale_id = s.id
+                 WHERE s.sale_date >= :d_from AND s.sale_date < :d_to
+                   AND (s.status <> 'VOID' OR s.voided_at IS NULL
+                        OR s.voided_at >= :d_to3)"
+                . ($branchId !== null ? ' AND s.branch_id = :b_id' : '')
+            );
+            $billedStmt->execute(array_merge($memoBindings, [
+                ':d_to2' => self::dayAfter($dateTo),
+                ':d_to3' => self::dayAfter($dateTo),
+            ]));
+            $loadingBilled = round((float)$billedStmt->fetchColumn(), 2);
+            $adjStmt = $pdo->prepare(
+                "SELECT COALESCE(SUM(a.amount_diff), 0)
+                 FROM sale_loading_fee_adjustments a
+                 INNER JOIN sales s ON s.id = a.sale_id
+                 WHERE a.created_at >= :d_from AND a.created_at < :d_to
+                   AND s.sale_date < :d_from2
+                   AND (s.status <> 'VOID' OR s.voided_at IS NULL
+                        OR s.voided_at >= :d_from3)"
+                . ($branchId !== null ? ' AND a.branch_id = :b_id' : '')
+            );
+            $adjStmt->execute(array_merge($memoBindings, [
+                ':d_from2' => $dateFrom, ':d_from3' => $dateFrom,
+            ]));
+            $loadingBilled = round(
+                $loadingBilled + (float)$adjStmt->fetchColumn(), 2);
+        } else {
+            $billedStmt = $pdo->prepare(
+                "SELECT COALESCE(SUM(COALESCE(loading_fee, 0)), 0) FROM sales
+                 WHERE sale_date >= :d_from AND sale_date < :d_to
+                   AND (status <> 'VOID' OR voided_at IS NULL OR voided_at >= :d_to2)"
+                . $memoBranchSql
+            );
+            $billedStmt->execute(array_merge($memoBindings, [':d_to2' => self::dayAfter($dateTo)]));
+            $loadingBilled = round((float)$billedStmt->fetchColumn(), 2);
+        }
         $billedVoidStmt = $pdo->prepare(
             "SELECT COALESCE(SUM(COALESCE(loading_fee, 0)), 0) FROM sales
              WHERE status = 'VOID' AND voided_at IS NOT NULL
@@ -366,8 +414,75 @@ class ReportsController
             $totalExpenses += (float)$ec['category_total'];
         }
 
+        // R-04: Riyal sale profit is real other income and was
+        // outside P&L entirely. It now counts in net profit,
+        // event-dated from the locked sale snapshots (migration
+        // 049): sale in its txn period, void reversing in the
+        // void period. Reporting inclusion only — Riyal sale
+        // cash is still NOT wired into the drawer/daily cash
+        // movement (owner cash-path decision open), and the
+        // fields below say so. Pre-049 (no snapshot column) the
+        // figure is null, never a restated estimate.
+        $riyalProfit = null;
+        $riyalSoldRs = null;
+        $riyalCostRs = null;
+        try {
+            $riyalReady = (bool)$pdo->query(
+                "SHOW COLUMNS FROM riyal_transactions LIKE 'profit_rs_snapshot'"
+            )->fetchColumn();
+            if ($riyalReady) {
+                $riyalBranch = $branchId !== null ? ' AND branch_id = :b_id' : '';
+                $riyalBranch2 = $branchId !== null ? ' AND branch_id = :b_id2' : '';
+                $riyalStmt = $pdo->prepare(
+                    "SELECT COALESCE(SUM(profit), 0) AS profit,
+                            COALESCE(SUM(sold_rs), 0) AS sold_rs,
+                            COALESCE(SUM(cost_rs), 0) AS cost_rs FROM (
+                        SELECT profit_rs_snapshot AS profit,
+                               rs_amount AS sold_rs,
+                               cost_rs_snapshot AS cost_rs
+                        FROM riyal_transactions
+                        WHERE type = 'SOLD'
+                          AND txn_date >= :d_from AND txn_date < :d_to
+                          AND (status = 'ACTIVE' OR voided_at IS NULL
+                               OR voided_at >= :d_to2){$riyalBranch}
+                        UNION ALL
+                        SELECT -profit_rs_snapshot, -rs_amount,
+                               -cost_rs_snapshot
+                        FROM riyal_transactions
+                        WHERE type = 'SOLD' AND status = 'VOID'
+                          AND voided_at IS NOT NULL
+                          AND voided_at >= :d_from2 AND voided_at < :d_to3
+                          AND txn_date < :d_from3{$riyalBranch2}
+                     ) r"
+                );
+                $riyalBindings = [
+                    ':d_from' => $dateFrom,
+                    ':d_to' => self::dayAfter($dateTo),
+                    ':d_to2' => self::dayAfter($dateTo),
+                    ':d_from2' => $dateFrom,
+                    ':d_to3' => self::dayAfter($dateTo),
+                    ':d_from3' => $dateFrom,
+                ];
+                if ($branchId !== null) {
+                    $riyalBindings[':b_id'] = $branchId;
+                    $riyalBindings[':b_id2'] = $branchId;
+                }
+                $riyalStmt->execute($riyalBindings);
+                $riyalRow = $riyalStmt->fetch(PDO::FETCH_ASSOC) ?: [];
+                $riyalProfit = round((float)($riyalRow['profit'] ?? 0), 2);
+                $riyalSoldRs = round((float)($riyalRow['sold_rs'] ?? 0), 2);
+                $riyalCostRs = round((float)($riyalRow['cost_rs'] ?? 0), 2);
+            }
+        } catch (\Throwable $e) {
+            $riyalProfit = null;
+            $riyalSoldRs = null;
+            $riyalCostRs = null;
+        }
+
         $grossProfit = (float)$salesData['gross_profit'];
-        $netProfit = round($grossProfit - $totalExpenses + $inventoryAdjustment, 2);
+        $netProfit = round(
+            $grossProfit - $totalExpenses + $inventoryAdjustment
+            + ($riyalProfit ?? 0.0), 2);
         $netMargin = ((float)$salesData['total_revenue'] > 0)
             ? round(($netProfit / (float)$salesData['total_revenue']) * 100, 2)
             : 0.00;
@@ -400,6 +515,13 @@ class ReportsController
             'total_voids'         => (float)$voidData['void_revenue'],
             'void_count'          => (int)$voidData['void_count'],
             'inventory_adjustment' => $inventoryAdjustment,
+            'riyal_profit' => $riyalProfit,
+            'riyal_sold_rs' => $riyalSoldRs,
+            'riyal_cost_rs' => $riyalCostRs,
+            'riyal_included_in_net_profit' => $riyalProfit !== null,
+            'riyal_basis_note' => $riyalProfit !== null
+                ? 'Riyal profit (locked sale snapshots, event-dated) is included in net profit as other income. Riyal sale cash is not wired into the drawer or daily cash movement until the owner decides the cash path.'
+                : 'Riyal profit is not included: migration 049 (sale profit snapshots) has not run on this server yet.',
             'total_cogs'          => (float)$salesData['total_cogs'],
             'gross_profit'        => $grossProfit,
             'total_expenses'      => $totalExpenses,
@@ -684,7 +806,7 @@ class ReportsController
     {
         $session = Auth::requireAuth($request);
         Auth::requireAdmin($session);
-        self::rejectUnsupportedParams($request, ['month', 'branch_id']);
+        self::rejectUnsupportedParams($request, ['month']);
 
         $rawDays = $request->query('days');
         if ($rawDays !== null && $rawDays !== ''
@@ -697,6 +819,20 @@ class ReportsController
         $cutoffDate = date('Y-m-d', strtotime("-{$days} days"));
 
         $pdo = Database::getConnection();
+        // Optional branch scope: absent/''/'all' keeps the
+        // all-branch report (global products.current_stock,
+        // last sale anywhere). With a branch_id, stock and tied
+        // capital come from that branch's branch_stocks row
+        // only and last_sold_date counts only that branch's
+        // sales, so stock sitting dead in one branch is not
+        // hidden by sales in another.
+        $branchId = self::branchParam($request, $pdo);
+        $stockExpr = $branchId === null ? 'p.current_stock' : 'bs.current_stock';
+        $branchJoin = $branchId === null ? '' :
+            'INNER JOIN branch_stocks bs ON bs.product_id = p.id AND bs.branch_id = :branch_stock';
+        $saleBranch = $branchId === null ? '' : ' AND s.branch_id = :branch_sale';
+        $branchParams = $branchId === null ? [] :
+            [':branch_stock' => $branchId, ':branch_sale' => $branchId];
 
         $stmt = $pdo->prepare("
             SELECT 
@@ -706,23 +842,24 @@ class ReportsController
                 p.unit,
                 p.purchase_price,
                 p.selling_price,
-                p.current_stock,
-                (p.current_stock * CASE WHEN p.weighted_avg_cost > 0
+                {$stockExpr} as current_stock,
+                ({$stockExpr} * CASE WHEN p.weighted_avg_cost > 0
                      THEN p.weighted_avg_cost ELSE p.purchase_price END) as tied_capital,
                 c.name as category_name,
                 MAX(s.sale_date) as last_sold_date
             FROM products p
+            {$branchJoin}
             LEFT JOIN categories c ON p.category_id = c.id
             LEFT JOIN sale_items si ON p.id = si.product_id
-            LEFT JOIN sales s ON si.sale_id = s.id AND s.status = 'COMPLETED'
-            WHERE p.status = 'active' AND p.current_stock > 0
-            GROUP BY p.id, p.sku, p.name, p.unit, p.purchase_price, p.selling_price, p.current_stock, c.name
+            LEFT JOIN sales s ON si.sale_id = s.id AND s.status = 'COMPLETED'{$saleBranch}
+            WHERE p.status = 'active' AND {$stockExpr} > 0
+            GROUP BY p.id, p.sku, p.name, p.unit, p.purchase_price, p.selling_price, {$stockExpr}, c.name
             HAVING last_sold_date IS NULL OR last_sold_date < :cutoff
             ORDER BY tied_capital DESC
             LIMIT 100
         ");
 
-        $stmt->execute([':cutoff' => $cutoffDate]);
+        $stmt->execute([':cutoff' => $cutoffDate] + $branchParams);
         $deadStock = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
         foreach ($deadStock as &$ds) {
@@ -734,28 +871,36 @@ class ReportsController
         // the top-100 page above. Same WHERE/HAVING definition,
         // aggregated in a derived table so the count/capital can
         // never disagree with the list's membership rule.
+        $aggBranchParams = $branchId === null ? [] :
+            [':branch_stock_agg' => $branchId, ':branch_sale_agg' => $branchId];
+        $aggBranchJoin = $branchId === null ? '' :
+            'INNER JOIN branch_stocks bs ON bs.product_id = p.id AND bs.branch_id = :branch_stock_agg';
+        $aggSaleBranch = $branchId === null ? '' : ' AND s.branch_id = :branch_sale_agg';
         $aggStmt = $pdo->prepare("
             SELECT COUNT(*) AS total_items_count,
                    COALESCE(SUM(tied_capital), 0) AS total_tied_capital
             FROM (
                 SELECT
                     p.id,
-                    (p.current_stock * CASE WHEN p.weighted_avg_cost > 0
+                    ({$stockExpr} * CASE WHEN p.weighted_avg_cost > 0
                          THEN p.weighted_avg_cost ELSE p.purchase_price END) as tied_capital,
                     MAX(s.sale_date) as last_sold_date
                 FROM products p
+                {$aggBranchJoin}
                 LEFT JOIN sale_items si ON p.id = si.product_id
-                LEFT JOIN sales s ON si.sale_id = s.id AND s.status = 'COMPLETED'
-                WHERE p.status = 'active' AND p.current_stock > 0
-                GROUP BY p.id, p.current_stock, p.weighted_avg_cost, p.purchase_price
+                LEFT JOIN sales s ON si.sale_id = s.id AND s.status = 'COMPLETED'{$aggSaleBranch}
+                WHERE p.status = 'active' AND {$stockExpr} > 0
+                GROUP BY p.id, {$stockExpr}, p.weighted_avg_cost, p.purchase_price
                 HAVING last_sold_date IS NULL OR last_sold_date < :cutoff_agg
             ) dead
         ");
-        $aggStmt->execute([':cutoff_agg' => $cutoffDate]);
+        $aggStmt->execute([':cutoff_agg' => $cutoffDate] + $aggBranchParams);
         $agg = $aggStmt->fetch(PDO::FETCH_ASSOC);
 
         Response::success([
             'days_threshold'     => $days,
+            // null = all branches (the default report).
+            'branch_id'          => $branchId,
             // Full-set totals (all dead items, not only the page).
             'total_items_count'  => (int)$agg['total_items_count'],
             'total_tied_capital' => round((float)$agg['total_tied_capital'], 2),
@@ -784,6 +929,26 @@ class ReportsController
             return;
         }
         $threshold = $rawThreshold === null || $rawThreshold === '' ? 5.0 : (float)$rawThreshold;
+        // Pagination: limit defaults to the historical 500-row
+        // page; offset walks the rest of the alert set (meta
+        // total says how many there are). Invalid values are a
+        // clear 422, never silently cast (BIZ-24).
+        $rawLimit = $request->query('limit');
+        if ($rawLimit !== null && $rawLimit !== ''
+            && (!is_scalar($rawLimit) || !preg_match('/^\d+$/', trim((string)$rawLimit))
+                || (int)$rawLimit < 1 || (int)$rawLimit > 5000)) {
+            Response::error('limit must be a whole number between 1 and 5000.', 422);
+            return;
+        }
+        $limit = $rawLimit === null || $rawLimit === '' ? 500 : (int)$rawLimit;
+        $rawOffset = $request->query('offset');
+        if ($rawOffset !== null && $rawOffset !== ''
+            && (!is_scalar($rawOffset) || !preg_match('/^\d+$/', trim((string)$rawOffset))
+                || (int)$rawOffset > 1000000)) {
+            Response::error('offset must be a whole number between 0 and 1000000.', 422);
+            return;
+        }
+        $offset = $rawOffset === null || $rawOffset === '' ? 0 : (int)$rawOffset;
         $pdo = Database::getConnection();
 
         $stmt = $pdo->prepare("
@@ -811,18 +976,22 @@ class ReportsController
             LEFT JOIN categories c ON p.category_id = c.id
             WHERE p.status = 'active'
               AND ABS(p.cost_change_percent) >= :threshold
-            ORDER BY ABS(p.cost_change_percent) DESC, p.last_cost_update DESC
-            LIMIT 500
+            ORDER BY ABS(p.cost_change_percent) DESC, p.last_cost_update DESC, p.id ASC
+            LIMIT :limit OFFSET :offset
         ");
-        $stmt->execute([':threshold' => $threshold]);
+        $stmt->bindValue(':threshold', $threshold);
+        $stmt->bindValue(':limit', $limit, PDO::PARAM_INT);
+        $stmt->bindValue(':offset', $offset, PDO::PARAM_INT);
+        $stmt->execute();
         $alerts = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
         // M-18: the old OR clause (any cost != previous_cost)
         // bypassed the threshold entirely; the filter is now
         // only ABS(cost_change_percent) >= threshold, so
         // threshold=0 matches every active product (>=, not >).
-        // Total uses the identical WHERE, so a capped 500-row
-        // page is never mistaken for the whole alert set.
+        // Total uses the identical WHERE, so a capped page
+        // (default 500 rows) is never mistaken for the whole
+        // alert set; offset/limit walk the rest.
         $countStmt = $pdo->prepare("
             SELECT COUNT(*) FROM products p
             WHERE p.status = 'active'
@@ -846,7 +1015,8 @@ class ReportsController
         Response::success($alerts, '', 200, [
             'total' => $alertsTotal,
             'returned' => count($alerts),
-            'limit' => 500,
+            'limit' => $limit,
+            'offset' => $offset,
             'threshold' => $threshold,
         ]);
     }
@@ -967,6 +1137,7 @@ class ReportsController
             'hawala_client_cash_received',
             'hawala_client_bank_received', 'loading_fee_cash_out',
             'general_udhaar_cash_out', 'general_udhaar_cash_in',
+            'riyal_sold_rs', 'riyal_profit',
             'opening_cash', 'opening_bank', 'net_cash_movement'];
         $rows = [];
         $ensure = function ($branchId) use (&$rows, $fields) {
@@ -1270,6 +1441,64 @@ class ReportsController
             }
         }
 
+        // R-05 unpay legs: original payout stays on its paid
+        // day, untick subtracts on the untick day (cash vs
+        // non-cash split like PAID receivers above).
+        try {
+            foreach ($run("SELECT branch_id,
+                                  COALESCE(SUM(CASE WHEN payment_method = 'CASH' THEN amount ELSE 0 END),0) AS cash_t,
+                                  COALESCE(SUM(CASE WHEN payment_method <> 'CASH' THEN amount ELSE 0 END),0) AS non_cash_t
+                            FROM hawala_receiver_unpay_events
+                            WHERE original_paid_at >= ? AND original_paid_at < ?
+                            GROUP BY branch_id") as $r) {
+                $add($r['branch_id'], 'hawala_cash_out', $cents($r['cash_t']));
+                $add($r['branch_id'], 'hawala_non_cash_paid_out', $cents($r['non_cash_t']));
+            }
+            foreach ($run("SELECT branch_id,
+                                  COALESCE(SUM(CASE WHEN payment_method = 'CASH' THEN amount ELSE 0 END),0) AS cash_t,
+                                  COALESCE(SUM(CASE WHEN payment_method <> 'CASH' THEN amount ELSE 0 END),0) AS non_cash_t
+                            FROM hawala_receiver_unpay_events
+                            WHERE unpaid_at >= ? AND unpaid_at < ?
+                            GROUP BY branch_id") as $r) {
+                $add($r['branch_id'], 'hawala_cash_out', -$cents($r['cash_t']));
+                $add($r['branch_id'], 'hawala_non_cash_paid_out', -$cents($r['non_cash_t']));
+            }
+        } catch (\Throwable $e) {
+            // Pre-052 database: no unpay events recorded.
+        }
+
+        // R-04 Riyal memo legs (ADMIN fields below): sold Rs.
+        // and locked profit on txn_date, void reversing on
+        // voided_at. Deliberately NOT in net_cash_movement:
+        // Riyal sale cash has no drawer path yet (owner decision).
+        try {
+            foreach ($run("SELECT branch_id,
+                                  COALESCE(SUM(rs_amount),0) AS sold_t,
+                                  COALESCE(SUM(profit_rs_snapshot),0) AS profit_t
+                            FROM riyal_transactions
+                            WHERE type = 'SOLD' AND txn_date = ?
+                              AND (status = 'ACTIVE' OR voided_at IS NULL
+                                   OR DATE(voided_at) > ?)
+                            GROUP BY branch_id", [$date, $date]) as $r) {
+                $add($r['branch_id'], 'riyal_sold_rs', $cents($r['sold_t']));
+                $add($r['branch_id'], 'riyal_profit', $cents($r['profit_t']));
+            }
+            foreach ($run("SELECT branch_id,
+                                  COALESCE(SUM(rs_amount),0) AS sold_t,
+                                  COALESCE(SUM(profit_rs_snapshot),0) AS profit_t
+                            FROM riyal_transactions
+                            WHERE type = 'SOLD' AND status = 'VOID'
+                              AND voided_at IS NOT NULL
+                              AND voided_at >= ? AND voided_at < ?
+                              AND txn_date < ?
+                            GROUP BY branch_id", [$date, $dateNext, $date]) as $r) {
+                $add($r['branch_id'], 'riyal_sold_rs', -$cents($r['sold_t']));
+                $add($r['branch_id'], 'riyal_profit', -$cents($r['profit_t']));
+            }
+        } catch (\Throwable $e) {
+            // Pre-043/049 database: Riyal memo absent (zero).
+        }
+
         // Loading / Unloading (migration 036): ACTIVE mazdoor
         // payments are cash out on payment_date, same drawer term.
         try {
@@ -1403,7 +1632,8 @@ class ReportsController
                 // that actually left/entered the drawer, so drawer
                 // reconciliation stays truthful.
                 foreach (['supplier_payments_paid', 'supplier_cash_paid',
-                          'general_udhaar_cash_out', 'general_udhaar_cash_in'] as $adminOnlyField) {
+                          'general_udhaar_cash_out', 'general_udhaar_cash_in',
+                          'riyal_sold_rs', 'riyal_profit'] as $adminOnlyField) {
                     $formatted[$adminOnlyField] = null;
                 }
             }
@@ -1431,6 +1661,9 @@ class ReportsController
             'date' => $date,
             'branches' => $out,
             'total' => $totalOut,
+            'riyal_basis_note' => $isAdmin
+                ? 'riyal_sold_rs / riyal_profit are memo legs (locked sale snapshots, event-dated) and are not part of net_cash_movement: Riyal sale cash is not wired into the drawer until the owner decides the cash path.'
+                : null,
         ]);
     }
 }

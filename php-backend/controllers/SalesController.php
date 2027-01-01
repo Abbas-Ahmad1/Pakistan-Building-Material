@@ -819,9 +819,14 @@ class SalesController
                 // is rejected instead of selling 16 into negative stock.
                 $alreadyReserved = $reservedByProduct[$pId] ?? 0.0;
                 if (!$allowNegativeStock) {
-                    if ((float)$prod['current_stock'] + 0.001 < $alreadyReserved + $qty) {
-                        throw new \Exception("Insufficient stock available for '{$prod['name']}'. Requested: " . ($alreadyReserved + $qty) . ", Available: " . max(0, (float)$prod['current_stock']) . " {$prod['unit']}.");
-                    }
+                    // S-29: branch stock is the quantity authority
+                    // for a branch sale. The old global
+                    // products.current_stock check blocked a sale
+                    // this branch could fulfil whenever the global
+                    // figure had desynced below the branch sum
+                    // (legacy/manual drift); the global figure is
+                    // re-derived from branch stocks after the sale
+                    // below instead of gating it.
                     if ($branchStockBefore + 0.001 < $alreadyReserved + $qty) {
                         throw new \Exception("Insufficient branch stock available for '{$prod['name']}'. Requested: " . ($alreadyReserved + $qty) . ", Available: " . max(0, $branchStockBefore) . " {$prod['unit']}.");
                     }
@@ -918,16 +923,28 @@ class SalesController
                     $unitPrice = $editedPrice;
                     $lineRevenue = round($editedPrice * $qty, 2);
                 }
-                // L-17: per-unit prices are rounded to the paisa on
-                // both sides, so a match must be exact (< half a
-                // paisa). The old 1-paisa tolerance let a stale/
-                // invented unit price pass at qty 1000 with a
-                // Rs. 10 line difference from what was quoted.
+                // L-17/S-09: per-unit prices are rounded to the
+                // paisa on both sides, so a match must be exact
+                // (< half a paisa) against the CURRENT batch-quoted
+                // weighted price. The old check also accepted the
+                // catalog retail/wholesale price, so a stale quote
+                // (batch price moved after the cart was priced)
+                // passed silently and the bill charged a different
+                // price than the customer was shown. A mismatch is
+                // now a clear stale-quote rejection: refresh the
+                // cart price (quote-price) and confirm again. The
+                // tier itself is still selected by price_tier or by
+                // sending the wholesale catalog price, but the
+                // charged price must equal the fresh batch quote.
                 if ($editedPrice === null && $clientPrice !== null
-                    && abs($clientPrice - $unitPrice) >= 0.005
-                    && abs($clientPrice - $sellingPrice) >= 0.005
-                    && !($wholesalePrice > 0 && abs($clientPrice - $wholesalePrice) < 0.005)) {
-                    throw new \Exception("Price mismatch for '{$prod['name']}': price must match the batch selling price for the selected tier.");
+                    && abs($clientPrice - $unitPrice) >= 0.005) {
+                    throw new \Exception(
+                        "STALE_QUOTE: '{$prod['name']}' ki price badal gayi hai (cart Rs. "
+                        . number_format($clientPrice, 2) . ', current batch price Rs. '
+                        . number_format($unitPrice, 2)
+                        . '). Cart price refresh karke dobara confirm karein. '
+                        . '(Stale quote: the batch price changed after this cart was priced; refresh the cart price and confirm again.)'
+                    );
                 }
                 if ($discount < 0 || $discount > $lineRevenue) {
                     throw new \Exception("Invalid discount for '{$prod['name']}'.");
@@ -1176,8 +1193,12 @@ class SalesController
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ");
 
+            // S-29: global stock re-derived from branch stocks
+            // after each branch deduction (see stock check above).
             $stockUpdateGlobal = $pdo->prepare("
-                UPDATE products SET current_stock = current_stock - ? WHERE id = ?
+                UPDATE products SET current_stock = COALESCE((
+                    SELECT SUM(current_stock) FROM branch_stocks WHERE product_id = ?
+                ), 0) WHERE id = ?
             ");
 
             $stockUpdateBranch = $pdo->prepare("
@@ -1284,12 +1305,20 @@ class SalesController
                     'batch_layers' => $presentedLayers,
                 ];
 
-                // Deduct stock from catalog and branch stock
-                $stockUpdateGlobal->execute([$pi['quantity'], $pi['product_id']]);
+                // Deduct branch stock, then re-derive the global
+                // figure from the branch sum.
                 $stockUpdateBranch->execute([$branchId, $pi['product_id'], $pi['quantity']]);
+                $stockUpdateGlobal->execute([$pi['product_id'], $pi['product_id']]);
 
-                // Inventory transaction audit
-                $stockAfterGlobal = $pi['global_stock_before'] - $pi['quantity'];
+                // Inventory transaction audit: global before/after
+                // derived from the branch sum so a pre-existing
+                // global desync is not written into the audit row.
+                $globalSumStmt = $pdo->prepare(
+                    "SELECT COALESCE(SUM(current_stock), 0) FROM branch_stocks WHERE product_id = ?"
+                );
+                $globalSumStmt->execute([$pi['product_id']]);
+                $stockAfterGlobal = round((float)$globalSumStmt->fetchColumn(), 2);
+                $pi['global_stock_before'] = round($stockAfterGlobal + $pi['quantity'], 2);
                 $invTxInsert->execute([
                     $pi['product_id'], $saleId, -$pi['quantity'], $actualUnitCost,
                     $pi['global_stock_before'], $stockAfterGlobal,
@@ -1512,7 +1541,7 @@ class SalesController
                 }
             }
             $msg = $e->getMessage();
-            foreach (['MOBILE_REQUIRED:', 'CUSTOMER_NAME_REQUIRED:', 'ZERO_PRICE:', 'EDITED_PRICE:'] as $prefix) {
+            foreach (['MOBILE_REQUIRED:', 'CUSTOMER_NAME_REQUIRED:', 'ZERO_PRICE:', 'EDITED_PRICE:', 'STALE_QUOTE:'] as $prefix) {
                 if (str_contains($msg, $prefix)) {
                     Response::error(trim(str_replace($prefix, '', $msg)), 422);
                     return;
@@ -1543,7 +1572,8 @@ class SalesController
                 Response::error(trim(str_replace('CREDIT_LIMIT_EXCEEDED:', '', $msg)), 422);
                 return;
             }
-            $known = ['Insufficient stock', 'Price mismatch', 'Invalid discount',
+            $known = ['Insufficient stock', 'Insufficient branch stock',
+                      'Price mismatch', 'Invalid discount',
                       'Invalid shift', 'Discount cannot',
                       'Paid amount cannot', 'Sale total cannot', 'valid product',
                       'Walk-in customers cannot', 'not found in catalog', 'not found.',
@@ -2386,6 +2416,24 @@ class SalesController
             );
             $itemsStmt->execute([$saleId]);
             $items = $itemsStmt->fetchAll(PDO::FETCH_ASSOC);
+            // S-15 canonical lock order: product rows (then their
+            // branch stock rows) in ASCENDING product_id, matching
+            // sale store, before any batch restore. Locking in
+            // sale-item order let a void and a sale/return with
+            // reversed product order deadlock.
+            $voidProductIds = array_values(array_unique(array_map(
+                static fn($i) => (int)$i['product_id'], $items
+            )));
+            sort($voidProductIds);
+            foreach ($voidProductIds as $voidPid) {
+                $pdo->prepare('SELECT id FROM products WHERE id = ? FOR UPDATE')
+                    ->execute([$voidPid]);
+                $bsLock = $pdo->prepare(
+                    'SELECT id FROM branch_stocks WHERE branch_id = ? AND product_id = ? FOR UPDATE'
+                );
+                $bsLock->execute([$branchId, $voidPid]);
+                $bsLock->fetchColumn();
+            }
             $cogsReversed = 0.0;
             $stockRestored = [];
             $wacRestore = []; // F-05
@@ -2407,13 +2455,16 @@ class SalesController
                 $cogsReversed += $restore['cogs_reversed'];
 
                 $pdo->prepare(
-                    'UPDATE products SET current_stock = current_stock + ? WHERE id = ?'
-                )->execute([$qty, $productId]);
-                $pdo->prepare(
                     'INSERT INTO branch_stocks (branch_id, product_id, current_stock, minimum_stock)
                      VALUES (?, ?, ?, 5.00)
                      ON DUPLICATE KEY UPDATE current_stock = current_stock + VALUES(current_stock)'
                 )->execute([$branchId, $productId, $qty]);
+                // S-29: global re-derived from branch sum.
+                $pdo->prepare(
+                    'UPDATE products SET current_stock = COALESCE((
+                         SELECT SUM(current_stock) FROM branch_stocks WHERE product_id = ?
+                     ), 0) WHERE id = ?'
+                )->execute([$productId, $productId]);
                 $pdo->prepare(
                     "INSERT INTO inventory_transactions (
                         product_id, transaction_type, reference_type, reference_id,
@@ -2470,6 +2521,16 @@ class SalesController
                 ]);
             }
 
+            // S-16: restored advance nets against other same-branch
+            // due immediately instead of coexisting with it. The
+            // voiding sale is excluded (its due is being cancelled,
+            // not settled). Netted money reduces outstanding just
+            // like a payment allocation would.
+            $netting = CustomerPaymentService::netAdvanceAgainstDue(
+                $pdo, $customerId, $branchId, $userId, $saleId
+            );
+            $advanceNettedCents = (int)$netting['advance_applied_cents'];
+
             $pdo->prepare(
                 'UPDATE customers SET
                     total_purchases = total_purchases - ?,
@@ -2479,7 +2540,7 @@ class SalesController
             )->execute([
                 self::voidDecimal($b['grand_cents']),
                 self::voidDecimal($b['checkout_cents']),
-                self::voidDecimal($b['due_cents']),
+                self::voidDecimal($b['due_cents'] + $advanceNettedCents),
                 $customerId,
             ]);
 
@@ -2545,6 +2606,7 @@ class SalesController
                 'cash_refund' => $b['cash_cents'] / 100,
                 'external_refund' => $b['external_cents'] / 100,
                 'advance_restored' => $b['advance_cents'] / 100,
+                'advance_netted_against_due' => $advanceNettedCents / 100,
                 'due_cancelled' => $b['due_cents'] / 100,
                 'void_shift_id' => $voidShiftId,
                 'refund_reference' => $refundReference !== '' ? $refundReference : null,
@@ -2651,6 +2713,45 @@ class SalesController
         if ($reason === '') {
             $reason = 'Customer return';
         }
+        // S-14 goods-received flag: default true keeps the existing
+        // return screen's behaviour (goods handed back, restocked).
+        // Explicit false (top-level, or per item) records the refund
+        // WITHOUT restocking or reversing COGS — damaged/scrapped or
+        // never-received goods must not reappear as sellable stock.
+        // No migration: the flag is persisted as a marker in the
+        // return reason + audit log and returned in the response;
+        // a structured column is deferred (see report).
+        $parseGoodsReceived = static function (mixed $raw): ?bool {
+            if ($raw === null) {
+                return null;
+            }
+            if (is_bool($raw)) {
+                return $raw;
+            }
+            if ($raw === 1 || $raw === '1') {
+                return true;
+            }
+            if ($raw === 0 || $raw === '0') {
+                return false;
+            }
+            if (is_string($raw)) {
+                $v = strtolower(trim($raw));
+                if (in_array($v, ['true', 'yes'], true)) {
+                    return true;
+                }
+                if (in_array($v, ['false', 'no'], true)) {
+                    return false;
+                }
+            }
+            return null;
+        };
+        $goodsReceivedRaw = $request->body('goods_received');
+        $goodsReceivedDefault = $parseGoodsReceived($goodsReceivedRaw);
+        if ($goodsReceivedRaw !== null && $goodsReceivedDefault === null) {
+            Response::error('goods_received must be true or false.', 422);
+            return;
+        }
+        $goodsReceivedDefault = $goodsReceivedDefault ?? true;
 
         $pdo = Database::getConnection();
 
@@ -2742,7 +2843,9 @@ class SalesController
             // first, then product-only quantities allocated across that
             // product's lines up to each line's returnable balance.
             $qtyByItem = [];
+            $receivedQtyByItem = [];
             $qtyByProduct = [];
+            $receivedQtyByProduct = [];
             foreach ($returnItems as $ri) {
                 if (!is_array($ri)) {
                     throw new CustomerPaymentException('Each return item must be an object with quantity.', 422);
@@ -2760,13 +2863,27 @@ class SalesController
                 }
                 $saleItemId = (int)($ri['sale_item_id'] ?? 0);
                 $productId = (int)($ri['product_id'] ?? 0);
+                $itemGoodsRaw = $ri['goods_received'] ?? null;
+                $itemGoodsReceived = $parseGoodsReceived($itemGoodsRaw);
+                if ($itemGoodsRaw !== null && $itemGoodsReceived === null) {
+                    throw new CustomerPaymentException('goods_received must be true or false for each return item.', 422);
+                }
+                $itemGoodsReceived = $itemGoodsReceived ?? $goodsReceivedDefault;
                 if ($saleItemId > 0) {
                     if (!isset($itemsById[$saleItemId])) {
                         throw new CustomerPaymentException("Sale item #{$saleItemId} does not belong to invoice #{$sale['invoice_number']}.", 422);
                     }
                     $qtyByItem[$saleItemId] = round(($qtyByItem[$saleItemId] ?? 0) + $returnQty, 2);
+                    if ($itemGoodsReceived) {
+                        $receivedQtyByItem[$saleItemId] =
+                            round(($receivedQtyByItem[$saleItemId] ?? 0) + $returnQty, 2);
+                    }
                 } elseif ($productId > 0) {
                     $qtyByProduct[$productId] = round(($qtyByProduct[$productId] ?? 0) + $returnQty, 2);
+                    if ($itemGoodsReceived) {
+                        $receivedQtyByProduct[$productId] =
+                            round(($receivedQtyByProduct[$productId] ?? 0) + $returnQty, 2);
+                    }
                 } else {
                     throw new CustomerPaymentException('Each return item needs a sale_item_id or product_id.', 422);
                 }
@@ -2787,6 +2904,13 @@ class SalesController
                     }
                     $take = min($capacity, $poolLeft);
                     $qtyByItem[$itemId] = round(($qtyByItem[$itemId] ?? 0) + $take, 2);
+                    $receivedTake = min($take, $receivedQtyByProduct[$productId] ?? 0.0);
+                    if ($receivedTake > 0.001) {
+                        $receivedQtyByItem[$itemId] =
+                            round(($receivedQtyByItem[$itemId] ?? 0) + $receivedTake, 2);
+                        $receivedQtyByProduct[$productId] =
+                            round($receivedQtyByProduct[$productId] - $receivedTake, 2);
+                    }
                     $poolLeft = round($poolLeft - $take, 2);
                 }
                 if ($poolLeft > 0.001) {
@@ -2817,12 +2941,27 @@ class SalesController
             }
 
             // Discounted return value (see docblock).
+            // S-12: use the per-line order-discount allocation stored
+            // at checkout (sale_items.order_discount_allocated, exact
+            // cents) instead of re-spreading the order discount by a
+            // global factor over line totals. The factor only remains
+            // as the legacy fallback for bills written before the
+            // allocation column was populated (allocations all zero
+            // while an order discount exists). Returning the last
+            // remaining quantity of a line absorbs the rounding
+            // residual: line refund = line net - refunds already
+            // given for that line, so partial returns can never
+            // over/under-refund the line by accumulated paisa.
             $sumLineTotal = 0.00;
+            $sumAllocated = 0.00;
             foreach ($saleItems as $si) {
                 $sumLineTotal += (float)$si['line_total'];
+                $sumAllocated += (float)($si['order_discount_allocated'] ?? 0);
             }
             $sumLineTotal = round($sumLineTotal, 2);
+            $sumAllocated = round($sumAllocated, 2);
             $orderDiscount = round((float)($sale['discount_amount'] ?? 0), 2);
+            $useAllocated = abs($sumAllocated - $orderDiscount) <= 0.01;
             $discountFactor = $sumLineTotal > 0.005
                 ? max(0.00, min(1.00, ($sumLineTotal - $orderDiscount) / $sumLineTotal))
                 : 0.00;
@@ -2831,31 +2970,89 @@ class SalesController
             $paidBefore = round((float)$sale['paid_amount'], 2);
             $dueBefore = round((float)$sale['due_amount'], 2);
 
+            $priorRefundByItem = [];
+            if ($qtyByItem !== []) {
+                $priorItemIds = array_keys($qtyByItem);
+                $priorPlaceholders = implode(',', array_fill(0, count($priorItemIds), '?'));
+                $priorRefundStmt = $pdo->prepare(
+                    "SELECT sale_item_id, COALESCE(SUM(refund_line_total), 0) AS refunded
+                     FROM sales_return_items
+                     WHERE sale_item_id IN ({$priorPlaceholders})
+                     GROUP BY sale_item_id"
+                );
+                $priorRefundStmt->execute($priorItemIds);
+                foreach ($priorRefundStmt->fetchAll(PDO::FETCH_ASSOC) as $priorRow) {
+                    $priorRefundByItem[(int)$priorRow['sale_item_id']] =
+                        round((float)$priorRow['refunded'], 2);
+                }
+            }
+
             $processedReturns = [];
             $totalRefund = 0.00;
+            $goodsNotReceivedQty = 0.00;
             foreach ($qtyByItem as $itemId => $returnQty) {
                 $si = $itemsById[$itemId];
                 $soldQty = (float)$si['quantity'];
-                $effectiveUnit = $soldQty > 0 ? ((float)$si['line_total'] / $soldQty) * $discountFactor : 0.00;
-                $lineRefund = round($returnQty * $effectiveUnit, 2);
+                $lineNet = $useAllocated
+                    ? round((float)$si['line_total']
+                        - (float)($si['order_discount_allocated'] ?? 0), 2)
+                    : round((float)$si['line_total'] * $discountFactor, 2);
+                $lineNet = max(0.00, $lineNet);
+                $priorRefund = $priorRefundByItem[$itemId] ?? 0.00;
+                $maxReturnableQty = round($soldQty - (float)$si['returned_quantity'], 2);
+                if ($returnQty >= $maxReturnableQty - 0.001) {
+                    // Last piece of the line: exact residual.
+                    $lineRefund = max(0.00, round($lineNet - $priorRefund, 2));
+                } else {
+                    $effectiveUnit = $soldQty > 0 ? $lineNet / $soldQty : 0.00;
+                    $lineRefund = round($returnQty * $effectiveUnit, 2);
+                    $lineRefund = min($lineRefund, max(0.00, round($lineNet - $priorRefund, 2)));
+                }
                 $totalRefund = round($totalRefund + $lineRefund, 2);
-                $processedReturns[] = [
-                    'sale_item_id' => $itemId,
-                    'product_id' => (int)$si['product_id'],
-                    'product_name' => (string)($si['product_name'] ?? ''),
-                    'returned_quantity' => $returnQty,
-                    'unit_price' => (float)$si['unit_price'],
-                    'line_refund' => $lineRefund,
-                    'unit_cost' => (float)($si['unit_cost'] ?? 0),
-                    'sold_quantity' => $soldQty,
-                    'returned_before' => (float)$si['returned_quantity'],
-                    'delivered_before' => $si['delivered_quantity'] !== null
-                        ? (float)$si['delivered_quantity']
-                        : max(0.00, $soldQty - (float)$si['returned_quantity'] - (float)($si['remaining_quantity'] ?? 0)),
-                    'remaining_before' => $si['remaining_quantity'] !== null
-                        ? (float)$si['remaining_quantity']
-                        : max(0.00, $soldQty - (float)$si['returned_quantity'] - (float)($si['delivered_quantity'] ?? 0)),
-                ];
+                // S-14: split received / not-received parts of the
+                // same line; refund splits proportionally, residual
+                // paisa stays with the last part.
+                $receivedQty = min($returnQty, $receivedQtyByItem[$itemId] ?? 0.00);
+                $notReceivedQty = round($returnQty - $receivedQty, 2);
+                $goodsNotReceivedQty = round($goodsNotReceivedQty + $notReceivedQty, 2);
+                $parts = [];
+                if ($receivedQty > 0.001) {
+                    $parts[] = [$receivedQty, true];
+                }
+                if ($notReceivedQty > 0.001) {
+                    $parts[] = [$notReceivedQty, false];
+                }
+                if ($parts === []) {
+                    $parts[] = [$returnQty, true];
+                }
+                $assignedRefund = 0.00;
+                foreach ($parts as $partIdx => [$partQty, $partReceived]) {
+                    if ($partIdx === count($parts) - 1) {
+                        $partRefund = round($lineRefund - $assignedRefund, 2);
+                    } else {
+                        $partRefund = $returnQty > 0
+                            ? round($lineRefund * $partQty / $returnQty, 2) : 0.00;
+                        $assignedRefund = round($assignedRefund + $partRefund, 2);
+                    }
+                    $processedReturns[] = [
+                        'sale_item_id' => $itemId,
+                        'product_id' => (int)$si['product_id'],
+                        'product_name' => (string)($si['product_name'] ?? ''),
+                        'returned_quantity' => $partQty,
+                        'goods_received' => $partReceived,
+                        'unit_price' => (float)$si['unit_price'],
+                        'line_refund' => $partRefund,
+                        'unit_cost' => (float)($si['unit_cost'] ?? 0),
+                        'sold_quantity' => $soldQty,
+                        'returned_before' => (float)$si['returned_quantity'],
+                        'delivered_before' => $si['delivered_quantity'] !== null
+                            ? (float)$si['delivered_quantity']
+                            : max(0.00, $soldQty - (float)$si['returned_quantity'] - (float)($si['remaining_quantity'] ?? 0)),
+                        'remaining_before' => $si['remaining_quantity'] !== null
+                            ? (float)$si['remaining_quantity']
+                            : max(0.00, $soldQty - (float)$si['returned_quantity'] - (float)($si['delivered_quantity'] ?? 0)),
+                    ];
+                }
             }
 
             // Returning the last goods closes the bill at the loading
@@ -3037,7 +3234,11 @@ class SalesController
                 $returnNumber, $saleId, $customerId, $branchId, $refundShiftId, $totalRefund, $storedRefundType,
                 $cashRefund, $externalRefund,
                 $externalRefund > 0.005 ? $externalRefundReference : null,
-                $ledgerCredit, $excess, $reason, $userId, $idempotencyKey,
+                $ledgerCredit, $excess,
+                $reason . ($goodsNotReceivedQty > 0.001
+                    ? " [GOODS_NOT_RECEIVED qty {$goodsNotReceivedQty}: refund without restock]"
+                    : ''),
+                $userId, $idempotencyKey,
                 $idempotencyKey !== null ? $idempotencyHash : null,
             ]);
             $returnId = (int)$pdo->lastInsertId();
@@ -3057,8 +3258,29 @@ class SalesController
                      line_profit = line_profit - ?
                  WHERE id = ?'
             );
+            // S-15 canonical lock order: product rows (then branch
+            // stock rows) ascending product_id before any batch
+            // restore, matching sale store / void.
+            $returnProductIds = array_values(array_unique(array_map(
+                static fn($pr) => (int)$pr['product_id'], $processedReturns
+            )));
+            sort($returnProductIds);
+            foreach ($returnProductIds as $returnPid) {
+                $pdo->prepare('SELECT id FROM products WHERE id = ? FOR UPDATE')
+                    ->execute([$returnPid]);
+                $bsLock = $pdo->prepare(
+                    'SELECT id FROM branch_stocks WHERE branch_id = ? AND product_id = ? FOR UPDATE'
+                );
+                $bsLock->execute([$branchId, $returnPid]);
+                $bsLock->fetchColumn();
+            }
             $prodLock = $pdo->prepare('SELECT current_stock FROM products WHERE id = ? FOR UPDATE');
-            $restockGlobal = $pdo->prepare('UPDATE products SET current_stock = current_stock + ? WHERE id = ?');
+            // S-29: global re-derived from branch sum after restock.
+            $restockGlobal = $pdo->prepare(
+                'UPDATE products SET current_stock = COALESCE((
+                     SELECT SUM(current_stock) FROM branch_stocks WHERE product_id = ?
+                 ), 0) WHERE id = ?'
+            );
             $restockBranch = $pdo->prepare(
                 'INSERT INTO branch_stocks (branch_id, product_id, current_stock, minimum_stock)
                  VALUES (?, ?, ?, 5.00)
@@ -3086,7 +3308,12 @@ class SalesController
                         : max(0.00, (float)$si['quantity'] - (float)$si['returned_quantity'] - (float)($si['delivered_quantity'] ?? 0));
                 }
             }
-            foreach ($processedReturns as $pr) {
+            $cumulativeReturnedByItem = [];
+            $lastPartIndexByItem = [];
+            foreach ($processedReturns as $partIdx => $prPart) {
+                $lastPartIndexByItem[(int)$prPart['sale_item_id']] = $partIdx;
+            }
+            foreach ($processedReturns as $partIdx => $pr) {
                 $effectiveUnitPrice = $pr['returned_quantity'] > 0
                     ? round($pr['line_refund'] / $pr['returned_quantity'], 2)
                     : 0.00;
@@ -3097,46 +3324,81 @@ class SalesController
 
                 $prodLock->execute([$pr['product_id']]);
                 $stockBefore = (float)($prodLock->fetchColumn() ?: 0);
+                $goodsReceivedPart = ($pr['goods_received'] ?? true) === true;
 
-                $restore = InventoryBatchHelper::restoreStockForReturn(
-                    $pdo,
-                    $pr['product_id'],
-                    $branchId,
-                    $pr['returned_quantity'],
-                    $returnId,
-                    $pr['unit_cost'],
-                    $pr['sale_item_id'],
-                    $pr['unit_price']
-                );
+                // S-14: goods not received => no batch restore, no
+                // restock, no COGS reversal (the cost stays expensed;
+                // profit reverses by the full refund). The refund,
+                // returned_quantity and pickup-remaining still move.
+                $restore = $goodsReceivedPart
+                    ? InventoryBatchHelper::restoreStockForReturn(
+                        $pdo,
+                        $pr['product_id'],
+                        $branchId,
+                        $pr['returned_quantity'],
+                        $returnId,
+                        $pr['unit_cost'],
+                        $pr['sale_item_id'],
+                        $pr['unit_price']
+                    )
+                    : ['cogs_reversed' => 0.0, 'layers' => []];
                 $cogsReversedTotal = round($cogsReversedTotal + $restore['cogs_reversed'], 2);
                 $profitReversed = round($pr['line_refund'] - $restore['cogs_reversed'], 2);
                 $profitReversedTotal = round($profitReversedTotal + $profitReversed, 2);
 
                 // Returned goods can no longer be picked up: remaining
                 // pickup = sold - returned - already delivered.
+                // Cumulative across received/not-received parts of
+                // the same line (S-14 split).
+                $cumulativeReturnedByItem[(int)$pr['sale_item_id']] = round(
+                    ($cumulativeReturnedByItem[(int)$pr['sale_item_id']] ?? 0)
+                        + $pr['returned_quantity'], 2
+                );
                 $remainingAfter = max(0.00, min(
                     $pr['remaining_before'],
-                    round($pr['sold_quantity'] - $pr['returned_before'] - $pr['returned_quantity'] - $pr['delivered_before'], 2)
+                    round($pr['sold_quantity'] - $pr['returned_before']
+                        - $cumulativeReturnedByItem[(int)$pr['sale_item_id']]
+                        - $pr['delivered_before'], 2)
                 ));
-                $remainingAfterTotal += $remainingAfter;
+                if (($lastPartIndexByItem[(int)$pr['sale_item_id']] ?? -1) === $partIdx) {
+                    $remainingAfterTotal += $remainingAfter;
+                }
                 $updateSaleItem->execute([
                     $pr['returned_quantity'], $remainingAfter, $profitReversed, $pr['sale_item_id'],
                 ]);
-                $restockGlobal->execute([$pr['returned_quantity'], $pr['product_id']]);
-                $restockBranch->execute([$branchId, $pr['product_id'], $pr['returned_quantity']]);
-                $invTxStmt->execute([
-                    $pr['product_id'], $returnId, $pr['returned_quantity'], $pr['unit_cost'],
-                    $stockBefore, $stockBefore + $pr['returned_quantity'],
-                    "Sale return #{$returnNumber} on Invoice #{$sale['invoice_number']}",
-                    $userId, $branchId,
-                ]);
-                if (!isset($wacRestore[$pr['product_id']])) {
-                    $wacRestore[$pr['product_id']] = [
-                        'stock_before' => $stockBefore, 'qty' => 0.0, 'value' => 0.0,
-                    ];
+                if ($goodsReceivedPart) {
+                    $restockBranch->execute([$branchId, $pr['product_id'], $pr['returned_quantity']]);
+                    $restockGlobal->execute([$pr['product_id'], $pr['product_id']]);
+                    $globalSumStmt = $pdo->prepare(
+                        "SELECT COALESCE(SUM(current_stock), 0) FROM branch_stocks WHERE product_id = ?"
+                    );
+                    $globalSumStmt->execute([$pr['product_id']]);
+                    $stockAfterGlobal = round((float)$globalSumStmt->fetchColumn(), 2);
+                    $invTxStmt->execute([
+                        $pr['product_id'], $returnId, $pr['returned_quantity'], $pr['unit_cost'],
+                        round($stockAfterGlobal - $pr['returned_quantity'], 2), $stockAfterGlobal,
+                        "Sale return #{$returnNumber} on Invoice #{$sale['invoice_number']}",
+                        $userId, $branchId,
+                    ]);
+                    if (!isset($wacRestore[$pr['product_id']])) {
+                        $wacRestore[$pr['product_id']] = [
+                            'stock_before' => $stockBefore, 'qty' => 0.0, 'value' => 0.0,
+                        ];
+                    }
+                    $wacRestore[$pr['product_id']]['qty'] += (float)$pr['returned_quantity'];
+                    $wacRestore[$pr['product_id']]['value'] += (float)$restore['cogs_reversed'];
+                } else {
+                    // Audit row with zero stock movement so the
+                    // not-received decision is visible in the stock
+                    // ledger, not only in the return reason.
+                    $invTxStmt->execute([
+                        $pr['product_id'], $returnId, 0, $pr['unit_cost'],
+                        $stockBefore, $stockBefore,
+                        "Sale return #{$returnNumber} on Invoice #{$sale['invoice_number']}"
+                            . " [GOODS_NOT_RECEIVED qty {$pr['returned_quantity']}: no restock]",
+                        $userId, $branchId,
+                    ]);
                 }
-                $wacRestore[$pr['product_id']]['qty'] += (float)$pr['returned_quantity'];
-                $wacRestore[$pr['product_id']]['value'] += (float)$restore['cogs_reversed'];
             }
             foreach ($wacRestore as $wacPid => $wacData) {
                 self::refreshWeightedAvgCost(
@@ -3239,7 +3501,16 @@ class SalesController
                 ? ($paidAfter > 0.005 ? 'PARTIAL' : 'DUE')
                 : 'PAID';
             $taxBefore = round((float)($sale['tax_amount'] ?? 0), 2);
-            $taxAfter = $netBefore > 0.005 ? round($taxBefore * max(0.00, $netAfter) / $netBefore, 2) : 0.00;
+            // S-08: tax was charged on goods only (loading fee is
+            // mazdoor amanat, never taxed — M-22 at checkout), so it
+            // rescales with the GOODS net, not the bill net. Scaling
+            // by netBefore/netAfter (which include the fee) left
+            // tax > 0 after a full return that closed the bill at
+            // the loading fee.
+            $goodsBeforeTax = max(0.00, round($netBefore - $loadingFee, 2));
+            $goodsAfterTax = max(0.00, round($netAfter - $loadingFee, 2));
+            $taxAfter = $goodsBeforeTax > 0.005
+                ? round($taxBefore * $goodsAfterTax / $goodsBeforeTax, 2) : 0.00;
             $deliveryStatusAfter = $remainingAfterTotal <= 0.001
                 ? 'DELIVERED'
                 : ($deliveredTotal <= 0.001 ? 'PENDING_DELIVERY' : 'PARTIAL_DELIVERY');
@@ -3261,13 +3532,49 @@ class SalesController
                 $cogsReversedTotal, $profitReversedTotal, $saleId,
             ]);
 
+            // S-16: khata credit created by this return nets against
+            // other same-branch due immediately (this sale excluded;
+            // its remaining due, if any, already absorbed the refund
+            // first). Netted advance reduces outstanding like a
+            // payment allocation.
+            $advanceNetted = 0.00;
+            if ($ledgerExcess > 0.005 && !$isWalkInCustomer) {
+                $netting = CustomerPaymentService::netAdvanceAgainstDue(
+                    $pdo, $customerId, $branchId, $userId, $saleId
+                );
+                $advanceNetted = round((float)$netting['advance_applied'], 2);
+            }
+
+            // S-17: no GREATEST(0, ...) floors. The subtractions are
+            // exact movements of recorded totals; a result below
+            // zero means the stored totals are already inconsistent
+            // and flooring would silently erase the difference.
+            $custTotalsStmt = $pdo->prepare(
+                'SELECT total_purchases, total_paid, outstanding_balance
+                 FROM customers WHERE id = ? FOR UPDATE'
+            );
+            $custTotalsStmt->execute([$customerId]);
+            $custTotals = $custTotalsStmt->fetch(PDO::FETCH_ASSOC) ?: [];
+            $newTotalPurchases = round((float)($custTotals['total_purchases'] ?? 0) - $totalRefund, 2);
+            $newTotalPaid = round((float)($custTotals['total_paid'] ?? 0)
+                - round($cashRefund + $externalRefund, 2), 2);
+            $newOutstanding = round((float)($custTotals['outstanding_balance'] ?? 0)
+                - $dueOffset - $advanceNetted, 2);
+            if ($newTotalPurchases < -0.005 || $newTotalPaid < -0.005 || $newOutstanding < -0.005) {
+                throw new CustomerPaymentException(
+                    'Customer totals are smaller than this return, so the ledger is inconsistent. '
+                    . 'Please review the customer ledger manually before processing this return.',
+                    409
+                );
+            }
             $pdo->prepare(
                 'UPDATE customers SET
-                    total_purchases = GREATEST(0, total_purchases - ?),
-                    total_paid = GREATEST(0, total_paid - ?),
-                    outstanding_balance = GREATEST(0, outstanding_balance - ?)
+                    total_purchases = ?, total_paid = ?, outstanding_balance = ?
                  WHERE id = ?'
-            )->execute([$totalRefund, round($cashRefund + $externalRefund, 2), $dueOffset, $customerId]);
+            )->execute([
+                max(0.00, $newTotalPurchases), max(0.00, $newTotalPaid),
+                max(0.00, $newOutstanding), $customerId,
+            ]);
 
             if ($refundShiftId !== null && $cashRefund > 0.005) {
                 $pdo->prepare(
@@ -3319,7 +3626,10 @@ class SalesController
                 'due_offset_amount' => $dueOffset,
                 'ledger_excess_amount' => $ledgerExcess,
                 'advance_restored' => $advanceRestored,
+                'advance_netted_against_due' => $advanceNetted,
                 'store_credit' => $storeCredit,
+                'goods_received' => $goodsNotReceivedQty <= 0.001,
+                'goods_not_received_quantity' => $goodsNotReceivedQty,
                 'refund_type' => $storedRefundType,
                 'refund_shift_id' => $refundShiftId,
                 'branch_id' => $branchId,
@@ -3734,8 +4044,33 @@ class SalesController
         $newFee = round((float)$feeRaw, 2);
 
         $pdo = Database::getConnection();
+        // S-15 canonical lock order: customer row before sale row,
+        // matching sale store / return / void / khata payments.
+        // This endpoint used to lock sale -> customer, the reverse
+        // of every other khata path.
+        $custLookup = $pdo->prepare('SELECT customer_id FROM sales WHERE id = ?');
+        $custLookup->execute([$saleId]);
+        $lookupCustomerId = $custLookup->fetchColumn();
         Database::beginTransaction();
         try {
+            $customerId = $lookupCustomerId !== false && !empty($lookupCustomerId)
+                ? (int)$lookupCustomerId : null;
+            $isWalkInCustomer = false;
+            $custRow = null;
+            if ($customerId !== null) {
+                $custStmt = $pdo->prepare(
+                    "SELECT id, total_purchases, outstanding_balance, is_walk_in
+                     FROM customers WHERE id = ? FOR UPDATE"
+                );
+                $custStmt->execute([$customerId]);
+                $custRow = $custStmt->fetch(PDO::FETCH_ASSOC) ?: null;
+                if (!$custRow) {
+                    $customerId = null;
+                } else {
+                    $isWalkInCustomer = (int)($custRow['is_walk_in'] ?? 0) === 1;
+                }
+            }
+
             $saleStmt = $pdo->prepare("SELECT * FROM sales WHERE id = ? FOR UPDATE");
             $saleStmt->execute([$saleId]);
             $sale = $saleStmt->fetch(PDO::FETCH_ASSOC);
@@ -3750,20 +4085,11 @@ class SalesController
                 Response::error('This sale has been voided; its loading fee cannot be changed.', 409);
                 return;
             }
-
-            $customerId = !empty($sale['customer_id']) ? (int)$sale['customer_id'] : null;
-            $isWalkInCustomer = false;
-            if ($customerId !== null) {
-                $custStmt = $pdo->prepare(
-                    "SELECT id, outstanding_balance, is_walk_in FROM customers WHERE id = ? FOR UPDATE"
-                );
-                $custStmt->execute([$customerId]);
-                $custRow = $custStmt->fetch(PDO::FETCH_ASSOC);
-                if (!$custRow) {
-                    $customerId = null;
-                } else {
-                    $isWalkInCustomer = (int)($custRow['is_walk_in'] ?? 0) === 1;
-                }
+            if ($customerId !== null
+                && (int)($sale['customer_id'] ?? 0) !== $customerId) {
+                Database::rollBack();
+                Response::error('Invoice customer changed; reload and try again.', 409);
+                return;
             }
 
             $currentFee = round((float)($sale['loading_fee'] ?? 0), 2);
@@ -3870,17 +4196,33 @@ class SalesController
             }
 
             $storeCreditPaymentId = null;
+            $advanceNetted = 0.00;
             if ($customerId !== null) {
                 // total_purchases follows the bill total; outstanding
                 // moves only by the due part (increase adds udhaar, a
                 // reduction cancels at most the due that existed).
+                // S-17: no GREATEST(0, ...) floors — a negative result
+                // is a ledger inconsistency to surface, not erase.
                 $outstandingDelta = $diff > 0 ? $diff : -$dueOffset;
+                $newTotalPurchases = round((float)($custRow['total_purchases'] ?? 0) + $diff, 2);
+                $newOutstanding = round((float)($custRow['outstanding_balance'] ?? 0)
+                    + $outstandingDelta, 2);
+                if ($newTotalPurchases < -0.005 || $newOutstanding < -0.005) {
+                    Database::rollBack();
+                    Response::error(
+                        'Customer totals are smaller than this loading-fee change, so the ledger is inconsistent. '
+                        . 'Please review the customer ledger manually first.',
+                        409
+                    );
+                    return;
+                }
                 $pdo->prepare("
                     UPDATE customers
-                    SET total_purchases = GREATEST(0, total_purchases + ?),
-                        outstanding_balance = GREATEST(0, outstanding_balance + ?)
+                    SET total_purchases = ?, outstanding_balance = ?
                     WHERE id = ?
-                ")->execute([$diff, $outstandingDelta, $customerId]);
+                ")->execute([
+                    max(0.00, $newTotalPurchases), max(0.00, $newOutstanding), $customerId,
+                ]);
 
                 if ($storeCredit > 0.005) {
                     $pdo->prepare(
@@ -3898,6 +4240,23 @@ class SalesController
                         (int)$session['userId'],
                     ]);
                     $storeCreditPaymentId = (int)$pdo->lastInsertId();
+                    // S-16: store credit nets against other
+                    // same-branch due immediately instead of
+                    // coexisting with it as advance.
+                    if (!$isWalkInCustomer && !empty($sale['branch_id'])) {
+                        $netting = CustomerPaymentService::netAdvanceAgainstDue(
+                            $pdo, $customerId, (int)$sale['branch_id'],
+                            (int)$session['userId'], $saleId
+                        );
+                        $advanceNetted = round((float)$netting['advance_applied'], 2);
+                        if ($advanceNetted > 0.005) {
+                            $pdo->prepare(
+                                'UPDATE customers
+                                 SET outstanding_balance = outstanding_balance - ?
+                                 WHERE id = ?'
+                            )->execute([$advanceNetted, $customerId]);
+                        }
+                    }
                 }
             }
 
@@ -3924,6 +4283,7 @@ class SalesController
                 'payment_status'          => $newPaymentStatus,
                 'due_cancelled'           => $dueOffset,
                 'store_credit'            => $storeCredit,
+                'advance_netted_against_due' => $advanceNetted,
                 'store_credit_payment_id' => $storeCreditPaymentId,
             ], $storeCredit > 0.005
                 ? 'Loading fee updated. Excess amount customer ke khate mein advance (store credit) ban gaya hai.'

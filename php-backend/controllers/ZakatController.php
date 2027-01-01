@@ -161,7 +161,20 @@ class ZakatController
             && (float)$settings['zakat_rate'] > 0
             ? (float)$settings['zakat_rate'] : 2.5;
 
-        $totalAssets = round($invCost + $cash + $bank + $receivables, 2);
+        // R-04: Riyal held is trade wealth that was invisible to
+        // Zakat. Balance at pool cost (received Rs. minus locked
+        // sale cost snapshots, migration 049) counts as an asset;
+        // lifetime Riyal profit is a memo (its cash is not wired
+        // into drawer/bank figures until the owner decides the
+        // cash path, so counting profit again here would invent
+        // wealth). Pre-043/049 the fields are null and nothing
+        // is added.
+        $riyal = self::riyalPosition($pdo);
+        $riyalAsset = $riyal !== null
+            ? round(max(0.0, $riyal['balance_cost_rs']), 2) : 0.0;
+
+        $totalAssets = round(
+            $invCost + $cash + $bank + $receivables + $riyalAsset, 2);
         $netZakatable = round(max(0.00, $totalAssets - $liabilities), 2);
         $isNisabMet = ($netZakatable >= $nisabThreshold);
         $zakatDue = $isNisabMet ? round($netZakatable * $zakatRate / 100, 2) : 0.00;
@@ -184,6 +197,13 @@ class ZakatController
             'hawala_client_balance' => $hawalaBalance,
             'general_udhaar_receivable' => $generalUdhaar,
             'loading_payable'      => $loadingPayable,
+            'riyal_balance'        => $riyal['balance_riyal'] ?? null,
+            'riyal_balance_cost_rs' => $riyal['balance_cost_rs'] ?? null,
+            'riyal_asset_included' => $riyal !== null ? $riyalAsset : null,
+            'riyal_profit_total_memo' => $riyal['total_profit'] ?? null,
+            'riyal_basis_note'     => $riyal !== null
+                ? 'Riyal held counts as an asset at pool cost. Riyal profit is memo only here (included in Profit & Loss); Riyal sale cash is not in the cash/bank figures until the owner decides the cash path, so add cash held outside the drawer manually if it exists.'
+                : 'Riyal position not included: migration 043/049 has not run on this server yet.',
             // Totals.
             'total_assets'         => $totalAssets,
             'net_zakatable_wealth' => $netZakatable,
@@ -512,6 +532,40 @@ class ZakatController
             // Pre-028 database: direct payments only.
         }
         return round($funds - $paid, 2);
+    }
+
+    /**
+     * Riyal position (R-04): ACTIVE balance, pool cost of the
+     * balance (received Rs. - locked sale cost snapshots) and
+     * lifetime locked profit. Null pre-043/049.
+     */
+    private static function riyalPosition(PDO $pdo): ?array
+    {
+        try {
+            $ready = (bool)$pdo->query(
+                "SHOW COLUMNS FROM riyal_transactions LIKE 'profit_rs_snapshot'"
+            )->fetchColumn();
+            if (!$ready) {
+                return null;
+            }
+            $row = $pdo->query(
+                "SELECT
+                    COALESCE(SUM(CASE WHEN type = 'RECEIVED'
+                        THEN riyal_amount ELSE -riyal_amount END), 0) AS balance_riyal,
+                    COALESCE(SUM(CASE WHEN type = 'RECEIVED'
+                        THEN rs_amount ELSE -COALESCE(cost_rs_snapshot, 0) END), 0) AS balance_cost_rs,
+                    COALESCE(SUM(CASE WHEN type = 'SOLD'
+                        THEN COALESCE(profit_rs_snapshot, 0) ELSE 0 END), 0) AS total_profit
+                 FROM riyal_transactions WHERE status = 'ACTIVE'"
+            )->fetch(PDO::FETCH_ASSOC) ?: [];
+            return [
+                'balance_riyal' => round((float)($row['balance_riyal'] ?? 0), 2),
+                'balance_cost_rs' => round((float)($row['balance_cost_rs'] ?? 0), 2),
+                'total_profit' => round((float)($row['total_profit'] ?? 0), 2),
+            ];
+        } catch (\Throwable $e) {
+            return null;
+        }
     }
 
     /**

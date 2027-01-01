@@ -63,9 +63,29 @@ export const SettingsProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       : await apiRequest('/api/settings', { skipAuth: true });
     if (res.success && res.data) {
       const raw: any = { ...res.data };
-      const data: any = user
+      let data: any = user
         ? raw
         : Object.fromEntries(PUBLIC_KEYS.filter((k) => raw[k]).map((k) => [k, raw[k]]));
+      if (user) {
+        // F-10: the authenticated settings payload for a cashier
+        // omits owner_name/email, so cashier-printed bills showed a
+        // blank "Proprietor:" / "Email:". Those fields are public
+        // storefront identity, so fill any blanks from the public
+        // (skipAuth) payload; authenticated values always win.
+        try {
+          const pub = await apiRequest('/api/settings', { skipAuth: true });
+          if (pub.success && pub.data) {
+            const filled: any = { ...data };
+            for (const k of PUBLIC_KEYS) {
+              if (!filled[k] && (pub.data as any)[k]) filled[k] = (pub.data as any)[k];
+            }
+            data = filled;
+          }
+        } catch {
+          // Public identity is a print-header nicety; the
+          // authenticated settings above still stand on their own.
+        }
+      }
       for (const key of ['tax_rate', 'default_discount', 'low_stock_threshold', 'zakat_rate', 'silver_rate_per_gram']) {
         if (data[key] !== undefined) data[key] = Number(data[key]) || 0;
       }

@@ -238,9 +238,36 @@ export const PurchasesView: React.FC = () => {
     setInwardItems((prev) => prev.filter((_, i) => i !== index));
   };
 
-  // Calculations for modal
-  const modalSubtotal = inwardItems.reduce((sum, item) => sum + item.quantity * item.unit_cost, 0);
-  const modalGrandTotal = Math.max(0, modalSubtotal - (Number(discountAmount) || 0));
+  // S-24: one merge + one total, shared by the modal figures and
+  // the submitted payload, in the backend's exact arithmetic
+  // (PurchasesController::store): duplicate lines merge only at
+  // the SAME product and SAME unit cost to 4dp (the old key rounded
+  // cost to 2dp, so Rs. 10.001 and Rs. 10.004 merged at the first
+  // cost and the sent total differed from the shown total), each
+  // merged line rounds to cents once, subtotal is the sum of line
+  // cents, grand = subtotal - discount (no tax in this form).
+  const mergedInwardItems = (() => {
+    const byKey = new Map<string, (typeof inwardItems)[number]>();
+    for (const item of inwardItems) {
+      const key = `${item.product_id}:${Math.round((Number(item.unit_cost) || 0) * 10000)}`;
+      const existing = byKey.get(key);
+      if (!existing) {
+        byKey.set(key, { ...item, quantity: Math.round((Number(item.quantity) || 0) * 100) / 100 });
+      } else {
+        existing.quantity =
+          Math.round((existing.quantity + (Number(item.quantity) || 0)) * 100) / 100;
+        if (item.new_selling_price !== undefined) existing.new_selling_price = item.new_selling_price;
+        if (item.wholesale_selling_price !== undefined) existing.wholesale_selling_price = item.wholesale_selling_price;
+      }
+    }
+    return Array.from(byKey.values());
+  })();
+  const lineCents = (item: (typeof inwardItems)[number]) =>
+    Math.round((Number(item.quantity) || 0) * (Number(item.unit_cost) || 0) * 100);
+  const modalSubtotalCents = mergedInwardItems.reduce((sum, item) => sum + lineCents(item), 0);
+  const modalSubtotal = modalSubtotalCents / 100;
+  const discountCents = Math.round((Number(discountAmount) || 0) * 100);
+  const modalGrandTotal = Math.max(0, modalSubtotalCents - discountCents) / 100;
 
   // Auto-sync paid amount default until manually edited (item 18).
   useEffect(() => {
@@ -265,27 +292,38 @@ export const PurchasesView: React.FC = () => {
       return;
     }
 
-    // Duplicate lines for the same product at the same cost are one
-    // delivery: aggregate them into a single line (one batch, summed
-    // quantity) instead of sending the product twice. Same product
-    // at a different cost stays separate, as it is a different batch.
-    // If the duplicate rows carry different batch selling prices, the
-    // last row's prices win, since the merged batch has one price.
-    const mergedItems = (() => {
-      const byKey = new Map<string, (typeof inwardItems)[number]>();
-      for (const item of inwardItems) {
-        const key = `${item.product_id}:${Math.round((Number(item.unit_cost) || 0) * 100) / 100}`;
-        const existing = byKey.get(key);
-        if (!existing) {
-          byKey.set(key, { ...item, quantity: Math.round((Number(item.quantity) || 0) * 1000) / 1000 });
-        } else {
-          existing.quantity = Math.round((existing.quantity + (Number(item.quantity) || 0)) * 1000) / 1000;
-          if (item.new_selling_price !== undefined) existing.new_selling_price = item.new_selling_price;
-          if (item.wholesale_selling_price !== undefined) existing.wholesale_selling_price = item.wholesale_selling_price;
-        }
+    // S-24 validation mirroring the backend, so the shown total is
+    // the sent total: qty 2dp > 0, unit cost 4dp >= 0, discount and
+    // paid 2dp, discount/paid never above the grand total.
+    const isDp = (v: number, dp: number) =>
+      Number.isFinite(v) && Math.abs(v * 10 ** dp - Math.round(v * 10 ** dp)) < 1e-6;
+    for (const item of inwardItems) {
+      if (!(Number(item.quantity) > 0) || !isDp(Number(item.quantity), 2)) {
+        setErrorMessage('Each quantity must be greater than zero with at most 2 decimal places.');
+        return;
       }
-      return Array.from(byKey.values());
-    })();
+      if (!(Number(item.unit_cost) >= 0) || !isDp(Number(item.unit_cost), 4)) {
+        setErrorMessage('Each cost rate must be zero or more with at most 4 decimal places.');
+        return;
+      }
+    }
+    if (!(Number(discountAmount) >= 0) || !isDp(Number(discountAmount) || 0, 2)) {
+      setErrorMessage('Supplier discount must be an amount of zero or more with at most 2 decimal places.');
+      return;
+    }
+    if (discountCents > modalSubtotalCents) {
+      setErrorMessage('Discount cannot exceed the purchase total.');
+      return;
+    }
+    if (!(Number(paidAmount) >= 0) || !isDp(Number(paidAmount) || 0, 2)) {
+      setErrorMessage('Amount paid must be an amount of zero or more with at most 2 decimal places.');
+      return;
+    }
+    if (Math.round((Number(paidAmount) || 0) * 100) > Math.round(modalGrandTotal * 100)) {
+      setErrorMessage('Paid amount cannot exceed the purchase total.');
+      return;
+    }
+    const mergedItems = mergedInwardItems;
 
     setIsSubmitting(true);
     try {
@@ -953,7 +991,7 @@ export const PurchasesView: React.FC = () => {
                           <div className="col-span-3 sm:col-span-2 text-right">
                             <span className="block text-[11px] text-stone-500 mb-0.5">Line Total</span>
                             <span className="font-bold text-stone-900">
-                              Rs. {(item.quantity * item.unit_cost).toLocaleString()}
+                              Rs. {(Math.round(item.quantity * item.unit_cost * 100) / 100).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                             </span>
                           </div>
 
@@ -1028,7 +1066,7 @@ export const PurchasesView: React.FC = () => {
               <div className="p-4 bg-stone-100 rounded-lg space-y-2 text-xs">
                 <div className="flex justify-between">
                   <span>Subtotal:</span>
-                  <span className="font-bold text-stone-900">Rs. {modalSubtotal.toLocaleString()}</span>
+                  <span className="font-bold text-stone-900">Rs. {modalSubtotal.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
                 </div>
 
                 <div className="flex items-center justify-between">
@@ -1045,7 +1083,7 @@ export const PurchasesView: React.FC = () => {
 
                 <div className="flex justify-between text-sm font-black text-stone-900 pt-1 border-t border-stone-300">
                   <span>Grand Total:</span>
-                  <span className="text-emerald-700">Rs. {modalGrandTotal.toLocaleString()}</span>
+                  <span className="text-emerald-700">Rs. {modalGrandTotal.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-2">

@@ -8,6 +8,23 @@ use PDO;
 class InventoryBatchHelper
 {
     /**
+     * S-03: quantities are DECIMAL(12,2) in every stock table.
+     * Entry points validate with Quantity/InputValidation and
+     * reject >2dp clearly; this guard is the last line so an
+     * internal caller can never silently round a 3dp quantity
+     * into a different stock movement than the money math used.
+     */
+    private static function assertQuantity2dp(float $quantity, string $where): void
+    {
+        if (!is_finite($quantity)
+            || abs($quantity - round($quantity, 2)) > 0.0000001) {
+            throw new \InvalidArgumentException(
+                "Quantity for {$where} must have at most 2 decimal places."
+            );
+        }
+    }
+
+    /**
      * M-21: weighted average cost derived from the actual batch
      * layers, across all branches:
      *
@@ -211,6 +228,7 @@ class InventoryBatchHelper
         ?float $wholesaleSellingPrice = null,
         ?int $purchaseItemId = null
     ): array {
+        self::assertQuantity2dp($quantity, 'stock inward');
         if ($quantity <= 0) {
             return ['status' => 'skipped', 'reason' => 'Zero quantity'];
         }
@@ -265,6 +283,21 @@ class InventoryBatchHelper
         $branchStmt->execute([$branchId, $productId]);
         $branchStockRaw = $branchStmt->fetchColumn();
         $branchStock = $branchStockRaw === false ? 0.0 : (float)$branchStockRaw;
+        // S-29: branch stocks are the quantity authority. A stale
+        // products.current_stock (desynced below the branch sum)
+        // must not invent a global deficit that eats this inward's
+        // batch layer; derive the global figure from branch rows
+        // when they exist. The product row lock above serializes
+        // same-product inwards, so this sum cannot race.
+        $branchSumStmt = $pdo->prepare(
+            "SELECT COUNT(*) AS rows_count, COALESCE(SUM(current_stock), 0) AS stock_sum
+             FROM branch_stocks WHERE product_id = ?"
+        );
+        $branchSumStmt->execute([$productId]);
+        $branchSumRow = $branchSumStmt->fetch(PDO::FETCH_ASSOC) ?: [];
+        if ((int)($branchSumRow['rows_count'] ?? 0) > 0) {
+            $currentStock = round((float)$branchSumRow['stock_sum'], 2);
+        }
         $totalStockAfter = round($currentStock + $quantity, 2);
         $deficitCovered = min($quantity, max(
             $currentStock < 0 ? -$currentStock : 0.0,
@@ -536,6 +569,8 @@ class InventoryBatchHelper
         float $reservedQty = 0.0,
         bool $lock = false
     ): array {
+        self::assertQuantity2dp($quantity, 'batch pricing quote');
+        self::assertQuantity2dp($reservedQty, 'batch pricing quote');
         $tier = $tier === 'wholesale' ? 'wholesale' : 'retail';
         $fallback = $tier === 'wholesale'
             ? ($fallbackWholesale > 0 ? $fallbackWholesale : $fallbackRetail)
@@ -574,8 +609,11 @@ class InventoryBatchHelper
             $take = min($remaining, $avail);
             $price = self::batchTierPrice($b, $tier, $fallbackRetail, $fallbackWholesale);
             $cost = round((float)$b['unit_cost'], 4);
-            $revenue += round($take * $price, 2);
-            $fifoCogs += round($take * $cost, 2);
+            // S-22: accumulate unrounded and round the total once;
+            // rounding every layer to the paisa first drifted the
+            // quoted revenue/COGS on multi-layer lines.
+            $revenue += $take * $price;
+            $fifoCogs += $take * $cost;
             $remaining = round($remaining - $take, 2);
             $layers[] = [
                 'batch_id' => (int)$b['id'],
@@ -588,7 +626,7 @@ class InventoryBatchHelper
 
         $shortage = max(0.0, $remaining);
         if ($shortage > 0.0001) {
-            $revenue += round($shortage * $fallback, 2);
+            $revenue += $shortage * $fallback;
             $layers[] = [
                 'batch_id' => null,
                 'batch_number' => 'UNBATCHED_STOCK',
@@ -629,6 +667,7 @@ class InventoryBatchHelper
         ?float $fallbackRetail = null,
         ?float $fallbackWholesale = null
     ): array {
+        self::assertQuantity2dp($quantity, 'sale stock consumption');
         if ($quantity <= 0) {
             return ['cogs' => 0.0, 'revenue' => 0.0, 'effective_unit_cost' => 0.0,
                     'weighted_unit_price' => 0.0, 'consumed_layers' => []];
@@ -708,11 +747,15 @@ class InventoryBatchHelper
             $takeQty = min($remainingToConsume, $bRem);
             $newRem = round($bRem - $takeQty, 2);
             $effectiveCost = round($isAvco ? $avgCost : $bCost, 4);
+            // S-22: layer subtotals are reported rounded, but the
+            // totals accumulate unrounded and round once at the
+            // end, so AVCO/FIFO COGS does not drift a paisa per
+            // layer on multi-batch lines.
             $lineCogs = round($takeQty * $effectiveCost, 2);
             $lineRevenue = round($takeQty * $bPrice, 2);
 
-            $totalCogs += $lineCogs;
-            $totalRevenue += $lineRevenue;
+            $totalCogs += $takeQty * $effectiveCost;
+            $totalRevenue += $takeQty * $bPrice;
             $remainingToConsume = round($remainingToConsume - $takeQty, 2);
 
             $updBatch->execute([$newRem, $bId]);
@@ -737,8 +780,8 @@ class InventoryBatchHelper
             $fallbackCost = $isAvco ? $avgCost : (float)($pData['purchase_price'] ?? 0.0);
             $shortageCogs = round($remainingToConsume * $fallbackCost, 2);
             $shortageRevenue = round($remainingToConsume * $fallbackPrice, 2);
-            $totalCogs += $shortageCogs;
-            $totalRevenue += $shortageRevenue;
+            $totalCogs += $remainingToConsume * $fallbackCost;
+            $totalRevenue += $remainingToConsume * $fallbackPrice;
             $consumedLayers[] = [
                 'batch_id' => null,
                 'batch_number' => 'UNBATCHED_STOCK',
@@ -816,6 +859,7 @@ class InventoryBatchHelper
         string $referenceType = 'RETURN',
         string $sourceLabel = 'Sales Return'
     ): array {
+        self::assertQuantity2dp($quantity, 'sales return restock');
         if ($quantity <= 0) {
             return ['cogs_reversed' => 0.0, 'layers' => [],
                     'deficit_covered' => 0.0, 'batch_quantity' => 0.0,
@@ -889,8 +933,23 @@ class InventoryBatchHelper
                 quantity, unit_cost, cogs_unit_cost, unit_price, remaining_quantity_after
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ");
+        // S-05: a legacy/leftover return batch must not flatten
+        // wholesale to the returned line's unit price. Its future
+        // selling prices are the product's current retail/wholesale
+        // tier prices (falling back to the line price only when the
+        // catalog has none), exactly like an opening batch.
+        $tierStmt = $pdo->prepare(
+            "SELECT selling_price, wholesale_price FROM products WHERE id = ?"
+        );
+        $tierStmt->execute([$productId]);
+        $tierRow = $tierStmt->fetch(PDO::FETCH_ASSOC) ?: [];
+        $returnBatchRetail = (float)($tierRow['selling_price'] ?? 0) > 0
+            ? round((float)$tierRow['selling_price'], 2) : $unitPrice;
+        $returnBatchWholesale = (float)($tierRow['wholesale_price'] ?? 0) > 0
+            ? round((float)$tierRow['wholesale_price'], 2) : $returnBatchRetail;
         $createReturnBatch = function (float $layerQty, string $note) use (
-            $pdo, $productId, $branchId, $unitCost, $unitPrice
+            $pdo, $productId, $branchId, $unitCost, $unitPrice,
+            $returnBatchRetail, $returnBatchWholesale
         ): int {
             $batchNum = "RET-" . date('Ymd') . "-P{$productId}-" . strtoupper(substr(uniqid(), -4));
             $pdo->prepare("
@@ -901,7 +960,8 @@ class InventoryBatchHelper
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NOW(), ?)
             ")->execute([
                 $productId, $branchId, $batchNum, $unitCost,
-                $unitPrice, $unitPrice, $layerQty, $layerQty, $note,
+                $returnBatchRetail, $returnBatchWholesale,
+                $layerQty, $layerQty, $note,
             ]);
             return (int)$pdo->lastInsertId();
         };

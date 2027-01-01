@@ -83,6 +83,12 @@ class Request
         if ($value === null) {
             return $default;
         }
+        if (is_float($value) && !is_finite($value)) {
+            // JSON 1e999 decodes to INF; (string)INF is the literal
+            // "INF", which must never reach validation as real input
+            // (B-06 cast guard, same rule as InputValidation).
+            return null;
+        }
         if (is_string($value) || is_int($value) || is_float($value)) {
             return (string)$value;
         }
