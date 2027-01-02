@@ -127,8 +127,9 @@ $sales = slurp($root . '/php-backend/controllers/SalesController.php');
 check(str_contains($purchases, 'one IN query for all return items')
     && str_contains($sales, 'one IN query for all return items'),
     'purchase/sale return items batched (no N+1)');
-check(str_contains($reports, "LIMIT 500"),
-    'price-change alerts capped');
+check(str_contains($reports, 'LIMIT :limit')
+    && str_contains($reports, 'limit must be a whole number between 1 and 100'),
+    'price-change alerts capped by validated limit');
 
 echo "\n==================================================\n";
 if ($failures === []) {
